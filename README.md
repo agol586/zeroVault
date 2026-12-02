@@ -1,0 +1,22 @@
+# ZeroVault
+
+ZeroVault 面向开发者与重度安全用户，目标是在 macOS、iOS 和 iPadOS 上提供原生的密钥保险库。用户可离线管理资产、使用设备生物识别解锁，并选择通过 iCloud 在自己的设备间同步客户端加密的记录。
+
+当前可运行 **原生开发版**，包含离线保险箱、开发者资产和 macOS 本机代理。macOS 构建还需要 Go（可执行文件位于 PATH、Homebrew 或 /usr/local/go/bin）。使用 Xcode 打开 [ZeroVault 工程](macOS/ZeroVault.xcodeproj)，选择 **ZeroVault → My Mac** 后按 **⌘R**。同一 scheme 支持 iPhone/iPad，最低系统目标分别为 macOS 14、iOS/iPadOS 17。macOS 窗口的「保险箱操作 → 打开交互演示」仍可试用早期示例。
+
+1. 从空库创建「工作」，设置主密码并解锁，保存一项登录凭据或安全笔记。
+2. 退出后重开，用同一主密码解锁。选择「导出当前箱备份」，设置独立备份口令，在系统面板中保存 `.zvbackup`。
+3. 从「从备份恢复」选择文件，验证备份口令后核对箱名与修订数量。恢复到新设备可设置新的主密码。同名同源合并保留冲突，同名异源需要为独立副本命名。
+
+4. 解锁后点「新建条目」，可保存 SSH 私钥、TOTP、API Token、实体密钥、助记词和环境变量集。系统填充和 iCloud 需要团队签名配置，操作与支持格式见[开发者资产与系统填充](docs/developer-assets.md)和[逐箱同步](docs/cloud-sync.md)。
+
+共享核心与测试位于 [Core](Core)。运行 `swift test -c release --package-path Core` 验证持久化、口令信封、具名恢复、同步冲突、SSH 代理和通行密钥。在 macOS 上运行 `cd CLI && go test ./...` 可验证 CLI 错误输入和对端身份检查。生物识别使用设备信封；真实指纹、移动端和跨物理设备验收进度见[分阶段实现计划](docs/implementation-roadmap.md)。当前开发构建尚未做发布签名与公证。
+
+## 开发入口
+
+- [架构与安全边界](docs/architecture.md)记录 Swift 与 Go 的模块职责、密钥生命周期、同步与恢复，以及分阶段交付目标。
+- [领域术语](GLOSSARY.md)统一保险库、信封、修订、冲突和授权等概念。
+- [界面与用户操作设计](docs/design.md)说明三端导航、逐箱操作、备份恢复和授权反馈。也可打开[早期网页交互草图](docs/vault-interaction-prototype.html)试走核心流程。
+- [分阶段实现计划](docs/implementation-roadmap.md)对应各阶段的工程交付和用户验收场景。
+- [项目章程](.specify/memory/constitution.md)约束后续规格、实现和验收。
+- [Codex 开发环境](docs/agents/setup.md)记录已选工具和安装验证方式。
