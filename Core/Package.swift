@@ -8,7 +8,7 @@ let package = Package(
     targets: [
         .target(name: "CArgon2", exclude: ["LICENSE"], cSettings: [.define("ARGON2_NO_THREADS")]),
         .systemLibrary(name: "CSQLite"),
-        .target(name: "VaultCore", dependencies: ["CArgon2", "CSQLite"]),
+        .target(name: "VaultCore", dependencies: ["CArgon2", "CSQLite"], resources: [.copy("Wordlists")]),
         .testTarget(name: "VaultCoreTests", dependencies: ["VaultCore"])
     ]
 )

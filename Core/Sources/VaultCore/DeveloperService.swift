@@ -1,0 +1,71 @@
+import CryptoKit
+import Foundation
+
+public struct RunRequest: Codable, Sendable {
+    public let version: Int
+    public let vault: String
+    public let set: String
+    public let argv: [String]
+    public let cwd: String
+}
+extension OfflineStore {
+    private func usable(_ kind: Entry.Kind, _ session: Session) throws -> [Revision] {
+        let groups = Dictionary(grouping: try heads(session), by: \.item)
+        return groups.values.compactMap { group in
+            guard group.count == 1, group[0].value?.kind == kind else { return nil }
+            return group[0]
+        }
+    }
+    public func agentReply(_ packet: Data, session: Session, peer: String) async throws -> Data {
+        var r = SSHReader(data: packet)
+        switch try r.take(1).first {
+        case 11:
+            guard r.offset == packet.count else { throw AssetError.key }
+            let keys = try usable(.ssh, session).flatMap { revision -> [Data] in
+                guard let entry = revision.value else { return [] }
+                let key = try SSHIdentity(entry.secret)
+                let blobs = try [key.publicBlob, key.certificateBlob(entry.sshCertificate)].compactMap { $0 }
+                return blobs.map { SSHWire.field($0) + SSHWire.text(session.box.name + " / " + entry.title) }
+            }
+            return Data([12]) + SSHWire.word(keys.count) + keys.reduce(Data(), +)
+        case 13:
+            let blob = try r.field(), message = try r.field(), flags = try r.word()
+            guard r.offset == packet.count else { throw AssetError.key }
+            let matches = try usable(.ssh, session).filter {
+                guard let value = $0.value else { return false }
+                let key = try SSHIdentity(value.secret)
+                return try key.publicBlob == blob || key.certificateBlob(value.sshCertificate) == blob
+            }
+            guard matches.count == 1, let selected = matches.first, let entry = selected.value else { throw AssetError.key }
+            let identity = try SSHIdentity(entry.secret)
+            let digest = Data(SHA256.hash(data: message)).base64EncodedString()
+            let reason = "允许 " + peer + " 使用「" + session.box.name + " / " + entry.title + "」签名一次？\n" + identity.fingerprint + "\n请求 SHA256:" + digest
+            try await approveSensitiveUse(session, reason: reason)
+            guard try usable(.ssh, session).contains(selected) else { throw VaultError.changed }
+            return try Data([14]) + SSHWire.field(identity.signature(for: message, flags: flags))
+        default: return Data([5])
+        }
+    }
+
+    public func revealProtected(_ revision: Revision, session: Session) async throws -> Entry {
+        guard let entry = revision.value, [.hardware, .seed].contains(entry.kind) else { throw VaultError.invalid }
+        try await approveSensitiveUse(session, reason: "显示「" + session.box.name + " / " + entry.title + "」的受保护字段")
+        guard try heads(session).contains(revision) else { throw VaultError.changed }
+        return entry
+    }
+    public func releaseEnvironment(_ request: RunRequest, session: Session) async throws -> [String:String] {
+        guard request.version == 1, VaultName.key(request.vault) == VaultName.key(session.box.name),
+              let executable = request.argv.first, executable.hasPrefix("/"), request.cwd.hasPrefix("/"),
+              !request.argv.contains(where: { $0.contains("\0") }) else { throw AssetError.environment }
+        let entries = try usable(.environment, session).filter { $0.value?.title == request.set }
+        guard entries.count == 1, let selected = entries.first, let entry = selected.value else { throw VaultError.invalid }
+        let fields = try EnvironmentSet.parse(entry.secret)
+        guard try JSONEncoder().encode(["values": fields]).count <= 1_048_576 else { throw AssetError.environment }
+        let args = String(decoding: try JSONEncoder().encode(request.argv), as: UTF8.self)
+        let prompt = "允许 zv 运行 " + args + "？\n目录：" + request.cwd + "\n保险箱：" + session.box.name + "\n变量集：" + entry.title + "\n变量：" + fields.keys.sorted().joined(separator: ", ")
+        guard prompt.utf8.count <= 2048 else { throw AssetError.environment }
+        try await approveSensitiveUse(session, reason: prompt)
+        guard try usable(.environment, session).contains(selected) else { throw VaultError.changed }
+        return fields
+    }
+}

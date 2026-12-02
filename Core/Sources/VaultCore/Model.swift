@@ -42,17 +42,27 @@ public struct Box: Identifiable, Codable, Equatable, Sendable {
 
 public struct Entry: Codable, Equatable, Sendable {
     public enum Kind: String, Codable, Sendable, CaseIterable {
-        case note, login
+        case note, login, totp, hardware, environment, ssh, seed, passkey, token
         public var label: String {
             switch self {
             case .note: "安全笔记"
             case .login: "登录凭据"
+            case .totp: "动态验证码"
+            case .hardware: "实体密钥"
+            case .environment: "环境变量集"
+            case .ssh: "SSH 私钥"
+            case .seed: "助记词"
+            case .token: "API Token"
+            case .passkey: "通行密钥"
             }
         }
     }
     public var kind: Kind
     public var title: String
     public var username: String
+    public var service: String?
+    public var sshCertificate: String?
+    public var hardware: HardwareInventory?
     public var secret: String
     public init(kind: Kind, title: String, username: String = "", secret: String) {
         self.kind = kind
