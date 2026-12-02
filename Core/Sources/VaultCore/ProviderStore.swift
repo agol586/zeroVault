@@ -1,0 +1,242 @@
+import Foundation
+import CryptoKit
+import LocalAuthentication
+import AuthenticationServices
+
+public struct ProviderIdentity: Codable, Equatable, Sendable, Identifiable {
+    public let box: Box
+    public let item: UUID
+    public let revision: UUID
+    public let kind: Entry.Kind
+    public let domain: String
+    public let user: String
+    public let credentialID: Data?
+    public let userHandle: Data?
+    public var id: String { box.id.uuidString + "/" + revision.uuidString }
+}
+
+private struct ProviderEntry: Codable {
+    let identity: ProviderIdentity
+    let sealed: Data
+    var pending: Bool
+}
+private struct ProviderBox: Codable {
+    let box: Box
+    let device: DeviceEnvelope
+    let hostWrap: Data
+    var generation = UUID()
+    var entries: [ProviderEntry]
+}
+
+public final class ProviderStore: Sendable {
+    let file: URL
+    let catalogKey: SymmetricKey
+    public static func configured() throws -> ProviderStore? {
+        let info = Bundle.main.infoDictionary ?? [:]
+        guard let group = info["ZeroVaultAppGroup"] as? String, !group.isEmpty, !group.contains("$"),
+              let keys = info["ZeroVaultKeychainGroup"] as? String, !keys.isEmpty, !keys.contains("$") else { return nil }
+        guard let directory = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) else { throw VaultError.keychain }
+        return try ProviderStore(file: directory.appendingPathComponent("Provider-v1.sqlite"),
+                                 catalogKey: DirectoryKey.load(service: "ZeroVault.Provider.Index.v1", group: keys))
+    }
+    init(file: URL, catalogKey: SymmetricKey) throws {
+        self.file = file; self.catalogKey = catalogKey
+        _ = try Database(file, create: true)
+    }
+    private func decode(_ bytes: Data, id: String) throws -> ProviderBox {
+        let value = try JSONDecoder().decode(ProviderBox.self, from: Cipher.open(bytes, key: catalogKey, domain: "provider-box/1/" + id))
+        guard value.box.id.uuidString == id else { throw VaultError.authentication }
+        return value
+    }
+    private func load(_ box: Box, db: Database) throws -> ProviderBox? {
+        try db.optional(box.id.uuidString).map { try decode($0, id: box.id.uuidString) }
+    }
+    private func write(_ box: ProviderBox, db: Database) throws {
+        let id = box.box.id.uuidString
+        try db.put(id, Cipher.seal(JSONEncoder().encode(box), key: catalogKey, domain: "provider-box/1/" + id))
+    }
+    private func all() throws -> [ProviderBox] {
+        var rows: [ProviderBox] = []
+        try Database(file).revisions { id, bytes in rows.append(try decode(bytes, id: id)) }
+        return rows.sorted { $0.box.name < $1.box.name }
+    }
+    public func boxes() throws -> [Box] { try all().map(\.box) }
+    public func identities() throws -> [ProviderIdentity] { try all().flatMap { $0.entries.map(\.identity) } }
+    private func projected(_ r: Revision, box: Box, key: SymmetricKey, pending: Bool) throws -> ProviderEntry? {
+        guard let entry = r.value, [.login,.totp,.passkey].contains(entry.kind), let service = entry.service else { return nil }
+        let passkey = try entry.kind == .passkey ? VaultPasskey(entry: entry) : nil
+        let identity = try ProviderIdentity(box: box, item: r.item, revision: r.id, kind: entry.kind,
+                                            domain: CredentialDomain.normalize(service), user: entry.username,
+                                            credentialID: passkey?.credentialID, userHandle: passkey?.userHandle)
+        let sealed = try Cipher.seal(JSONEncoder().encode(entry), key: key, domain: "provider-entry/1/" + identity.id)
+        return ProviderEntry(identity: identity, sealed: sealed, pending: pending)
+    }
+    private func decrypt(_ row: ProviderEntry, key: SymmetricKey) throws -> Entry {
+        try JSONDecoder().decode(Entry.self, from: Cipher.open(row.sealed, key: key, domain: "provider-entry/1/" + row.identity.id))
+    }
+    public func value(_ identity: ProviderIdentity, context: LAContext) throws -> Entry {
+        let db = try Database(file)
+        guard let snapshot = try load(identity.box, db: db) else { throw VaultError.changed }
+        let key = try snapshot.device.unwrap(for: identity.box, context: context)
+        return try db.transaction {
+            guard let box = try load(identity.box, db: db), box.generation == snapshot.generation,
+                  let row = box.entries.first(where: { $0.identity == identity }) else { throw VaultError.changed }
+            return try decrypt(row, key: key)
+        }
+    }
+    public func register(box: Box, rp: String, user: String, handle: Data, excluding: Set<Data>, context: LAContext) throws -> VaultPasskey {
+        try register(box: box, rp: rp, user: user, handle: handle, excluding: excluding) { device in
+            try device.unwrap(for: box, context: context)
+        }
+    }
+    func register(box: Box, rp: String, user: String, handle: Data, excluding: Set<Data>,
+                  unlock: (DeviceEnvelope) throws -> SymmetricKey) throws -> VaultPasskey {
+        let db = try Database(file)
+        guard let snapshot = try load(box, db: db) else { throw VaultError.changed }
+        let key = try unlock(snapshot.device)
+        let passkey = try VaultPasskey(rp: rp, userHandle: handle)
+        try db.transaction {
+            guard var current = try load(box, db: db), current.generation == snapshot.generation else { throw VaultError.changed }
+            // Check exclusions across all enabled boxes in the same index transaction.
+            var excluded = false
+            try db.revisions { id, bytes in
+                let row = try decode(bytes, id: id)
+                excluded = excluded || row.entries.contains { e in
+                    e.identity.domain == passkey.rp && e.identity.credentialID.map(excluding.contains) == true
+                }
+            }
+            guard !excluded else { throw VaultError.duplicate }
+            let revision = try Revision(id: UUID(), item: UUID(), parents: [], value: passkey.entry(user: user))
+            guard let row = try projected(revision, box: box, key: key, pending: true) else { throw VaultError.invalid }
+            current.entries.append(row)
+            current.generation = UUID()
+            try write(current, db: db)
+        }
+        return passkey
+    }
+    func enable(_ box: Box, vek: SymmetricKey, heads: [Revision], imported: Set<UUID>, fresh: (SymmetricKey, DeviceEnvelope)?) throws {
+        let db = try Database(file)
+        let old = try load(box, db: db)
+        let key: SymmetricKey
+        let device: DeviceEnvelope
+        if let old {
+            key = try hostKey(old, vek: vek)
+            device = old.device
+        } else {
+            guard let fresh else { throw VaultError.changed }
+            (key, device) = fresh
+        }
+        let wrap = try Cipher.seal(key.withUnsafeBytes { Data($0) }, key: vek, domain: "provider-host/1/" + box.id.uuidString)
+        let groups = Dictionary(grouping: heads, by: \.item)
+        let candidates = groups.values.compactMap { group -> UUID? in
+            guard group.count == 1, let value = group[0].value, value.service != nil,
+                  [.login,.totp,.passkey].contains(value.kind) else { return nil }
+            return group[0].id
+        }
+        if let old, !old.entries.contains(where: \.pending), Set(candidates) == Set(old.entries.map { $0.identity.revision }) { return }
+        let rows = try groups.values.compactMap { group in
+            group.count == 1 ? try projected(group[0], box: box, key: key, pending: false) : nil
+        }
+        try db.transaction {
+            let current = try load(box, db: db)
+            guard current?.generation == old?.generation else { throw VaultError.changed }
+            let waiting = (current?.entries ?? []).filter { $0.pending && !imported.contains($0.identity.revision) }
+            try write(ProviderBox(box: box, device: device, hostWrap: wrap, entries: rows + waiting), db: db)
+        }
+    }
+    private func hostKey(_ box: ProviderBox, vek: SymmetricKey) throws -> SymmetricKey {
+        let raw = try Cipher.open(box.hostWrap, key: vek, domain: "provider-host/1/" + box.box.id.uuidString)
+        guard raw.count == 32 else { throw VaultError.invalid }
+        return SymmetricKey(data: raw)
+    }
+    func pending(_ box: Box, vek: SymmetricKey) throws -> [Revision] {
+        guard let snapshot = try load(box, db: Database(file)) else { return [] }
+        let key = try hostKey(snapshot, vek: vek)
+        return try snapshot.entries.filter(\.pending).map { row in
+            try Revision(id: row.identity.revision, item: row.identity.item, parents: [], value: decrypt(row, key: key))
+        }
+    }
+    func invalidate(_ box: Box, items: Set<UUID>, committed: Set<UUID>) throws {
+        guard !items.isEmpty else { return }
+        let db = try Database(file)
+        try db.transaction {
+            guard var snapshot = try load(box, db: db) else { return }
+            let before = snapshot.entries.count
+            snapshot.entries.removeAll { items.contains($0.identity.item) && (!$0.pending || committed.contains($0.identity.revision)) }
+            if before != snapshot.entries.count {
+                snapshot.generation = UUID()
+                try write(snapshot, db: db)
+            }
+        }
+    }
+    func disable(_ box: Box) throws {
+        let db = try Database(file)
+        try db.transaction {
+            if let row = try load(box, db: db), row.entries.contains(where: \.pending) { throw VaultError.changed }
+            try db.remove(box.id.uuidString)
+        }
+    }
+    public func updateSystemIdentities() async throws {
+        let system = ASCredentialIdentityStore.shared
+        guard await system.state().isEnabled else { return }
+        let identities: [any ASCredentialIdentity] = try self.identities().compactMap { item in
+            let service = ASCredentialServiceIdentifier(identifier: item.domain, type: .domain)
+            switch item.kind {
+            case .login: return ASPasswordCredentialIdentity(serviceIdentifier: service, user: item.user, recordIdentifier: item.id)
+            case .totp:
+                if #available(macOS 15, iOS 18, *) { return ASOneTimeCodeCredentialIdentity(serviceIdentifier: service, label: item.user, recordIdentifier: item.id) }
+                return nil
+            case .passkey:
+                guard let id = item.credentialID, let handle = item.userHandle else { return nil }
+                return ASPasskeyCredentialIdentity(relyingPartyIdentifier: item.domain, userName: item.user, credentialID: id, userHandle: handle, recordIdentifier: item.id)
+            default: return nil
+            }
+        }
+        try await system.replaceCredentialIdentities(identities)
+    }
+}
+
+extension OfflineStore {
+    public func credentialsEnabled(_ session: Session) throws -> Bool {
+        _ = try key(session)
+        return try provider?.boxes().contains(session.box) == true
+    }
+    public func setCredentials(_ session: Session, enabled: Bool) async throws -> Bool {
+        guard let provider else { throw VaultError.keychain }
+        _ = try key(session)
+        var fresh: (SymmetricKey, DeviceEnvelope)?
+        if enabled, try !credentialsEnabled(session) {
+            let context = context(for: session.box)
+            defer { finishContext(context, for: session.box) }
+            context.localizedReason = "允许系统凭据扩展使用「" + session.box.name + "」中匹配服务的凭据？"
+            let projectionKey = SymmetricKey(size: .bits256)
+            let device = try await Task.detached { try DeviceEnvelope.make(box: session.box, vek: projectionKey, context: context) }.value
+            _ = try key(session)
+            fresh = (projectionKey, device)
+        }
+        try refreshPublishedCredentials(session, fresh: fresh)
+        if !enabled { try provider.disable(session.box) }
+        do { try await provider.updateSystemIdentities(); return true } catch { return false }
+    }
+    func refreshPublishedCredentials(_ s: Session, fresh: (SymmetricKey, DeviceEnvelope)? = nil) throws {
+        guard let provider, try fresh != nil || credentialsEnabled(s) else { return }
+        let vek = try key(s)
+        let db = try Database(url(s.box.name))
+        // Commit new registrations before clearing the provider's pending markers (including across crashes).
+        let pending = try provider.pending(s.box, vek: vek)
+        if !pending.isEmpty {
+            try db.transaction {
+                var h = try history(db, s.box, vek)
+                for r in pending {
+                    let exists = h.byID[r.id] != nil
+                    try h.insert(r)
+                    if !exists { try encodeRevision(r, in: db, box: s.box, key: vek) }
+                }
+            }
+        }
+        try db.transaction {
+            let graph = try history(db, s.box, vek)
+            try provider.enable(s.box, vek: vek, heads: graph.heads(), imported: Set(graph.byID.keys), fresh: fresh)
+        }
+    }
+}

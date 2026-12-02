@@ -8,6 +8,7 @@ public struct Session: Equatable, Sendable {
 }
 public struct VaultContents: Sendable {
     public let heads: [Revision]
+    public let credentialRefreshFailed: Bool
     public let unreadableRevisions: Int
 }
 public struct RestorePreview: Equatable, Sendable {
@@ -37,6 +38,7 @@ private struct Archive: Codable {
 
 public actor OfflineStore {
     private let directory: URL
+    let provider: ProviderStore?
     let directoryKey: SymmetricKey
     private var sessions: [UUID: (Session, SessionKey)] = [:]
     private var authentication: [UUID: LAContext] = [:]
@@ -45,9 +47,10 @@ public actor OfflineStore {
     public static let archiveLimit = 64 * 1024 * 1024
 
     public init(directory: URL) throws {
-        try self.init(directory: directory, directoryKey: DirectoryKey.load())
+        try self.init(directory: directory, directoryKey: DirectoryKey.load(), provider: ProviderStore.configured())
     }
-    init(directory: URL, directoryKey: SymmetricKey) throws {
+    init(directory: URL, directoryKey: SymmetricKey, provider: ProviderStore? = nil) throws {
+        self.provider = provider
         self.directory = directory
         self.directoryKey = directoryKey
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
@@ -215,6 +218,8 @@ public actor OfflineStore {
     }
     public func contents(_ s: Session) throws -> VaultContents {
         let vek = try key(s)
+        var refreshFailed = false
+        do { try refreshPublishedCredentials(s) } catch { refreshFailed = true }
         let db = try Database(url(s.box.name))
         var damaged = 0
         var items: [UUID: History] = [:]
@@ -229,7 +234,7 @@ public actor OfflineStore {
             do { try history.validate(); heads += history.heads() }
             catch { damaged += history.byID.count }
         }
-        return VaultContents(heads: heads, unreadableRevisions: damaged)
+        return VaultContents(heads: heads, credentialRefreshFailed: refreshFailed, unreadableRevisions: damaged)
     }
     public func save(_ value: Entry?, item: UUID, parents: Set<UUID>, session s: Session) throws {
         let vek = try key(s)
@@ -240,6 +245,7 @@ public actor OfflineStore {
             guard Set(heads.map(\.id)) == parents else { throw VaultError.changed }
             guard value != nil || !parents.isEmpty else { throw VaultError.invalid }
             let r = Revision(id: UUID(), item: item, parents: parents, value: value)
+            try provider?.invalidate(s.box, items: [item], committed: Set(graph.byID.keys))
             try encodeRevision(r, in: db, box: s.box, key: vek)
         }
     }
@@ -330,6 +336,7 @@ public actor OfflineStore {
             try db.transaction {
                 let local = try history(db, target, vek)
                 guard try plan(.merge(target), local: local, session: session) == approved else { throw VaultError.changed }
+                try provider?.invalidate(target, items: Set(incoming.byID.values.filter { local.byID[$0.id] == nil }.map(\.item)), committed: Set(local.byID.keys))
                 for r in incoming.byID.values where local.byID[r.id] == nil {
                     try encodeRevision(r, in: db, box: target, key: vek)
                 }

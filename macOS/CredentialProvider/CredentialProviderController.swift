@@ -1,0 +1,212 @@
+import SwiftUI
+import AuthenticationServices
+import LocalAuthentication
+import VaultCore
+
+private struct Selection {
+    let title: String
+    let action: () -> Void
+}
+private struct ProviderPicker: View {
+    let title: String
+    let choices: [Selection]
+    let cancel: () -> Void
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(title).font(.headline)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(choices.indices, id: \.self) { i in Button(choices[i].title, action: choices[i].action) }
+                }
+            }
+            HStack { Spacer(); Button("取消", action: cancel).keyboardShortcut(.cancelAction) }
+        }.padding()
+    }
+}
+
+@MainActor final class CredentialProviderController: ASCredentialProviderViewController {
+    private var authentication: LAContext?
+    private var generation = UUID()
+    #if os(iOS)
+    private var host: UIHostingController<ProviderPicker>?
+    #endif
+
+    override func loadView() {
+        #if os(macOS)
+        self.view = NSView(frame: CGRect(x: 0, y: 0, width: 480, height: 320))
+        #else
+        self.view = UIView()
+        #endif
+    }
+    private func show(_ title: String, _ choices: [Selection]) {
+        let picker = ProviderPicker(title: title, choices: choices, cancel: { [weak self] in self?.cancel(.userCanceled) })
+        #if os(macOS)
+        view.subviews.forEach { $0.removeFromSuperview() }
+        let content = NSHostingView(rootView: picker)
+        #else
+        host?.willMove(toParent: nil)
+        host?.view.removeFromSuperview()
+        host?.removeFromParent()
+        let controller = UIHostingController(rootView: picker)
+        host = controller
+        addChild(controller)
+        let content = controller.view!
+        #endif
+        content.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(content)
+        NSLayoutConstraint.activate([content.leadingAnchor.constraint(equalTo: view.leadingAnchor), content.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+                                     content.topAnchor.constraint(equalTo: view.topAnchor), content.bottomAnchor.constraint(equalTo: view.bottomAnchor)])
+        #if os(iOS)
+        controller.didMove(toParent: self)
+        #endif
+    }
+    #if os(macOS)
+    override func viewWillDisappear() {
+        super.viewWillDisappear()
+        generation = UUID(); authentication?.invalidate()
+    }
+    #else
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        generation = UUID(); authentication?.invalidate()
+    }
+    #endif
+    private func cancel(_ code: ASExtensionError.Code) {
+        generation = UUID()
+        authentication?.invalidate()
+        extensionContext.cancelRequest(withError: NSError(domain: ASExtensionErrorDomain, code: code.rawValue))
+    }
+    private func store() throws -> ProviderStore {
+        guard let store = try ProviderStore.configured() else { throw VaultError.keychain }
+        return store
+    }
+    private func perform<T: Sendable>(reason: String, operation: @escaping @Sendable (LAContext) throws -> T,
+                                       completion: @escaping (T) -> Void) {
+        authentication?.invalidate()
+        let context = LAContext(), token = UUID()
+        context.localizedReason = reason
+        authentication = context
+        generation = token
+        show(reason, [])
+        Task {
+            defer { context.invalidate() }
+            do {
+                let value = try await Task.detached { try operation(context) }.value
+                guard generation == token else { return }
+                completion(value)
+            } catch {
+                guard generation == token else { return }
+                cancel((error as? LAError)?.code == .userCancel ? .userCanceled : .failed)
+            }
+        }
+    }
+    override func provideCredentialWithoutUserInteraction(for credentialRequest: any ASCredentialRequest) {
+        cancel(.userInteractionRequired)
+    }
+    override func provideCredentialWithoutUserInteraction(for credentialIdentity: ASPasswordCredentialIdentity) {
+        cancel(.userInteractionRequired)
+    }
+    private func domains(_ services: [ASCredentialServiceIdentifier]) -> Set<String> {
+        Set(services.compactMap {
+            let host = $0.type == .domain ? $0.identifier : URLComponents(string: $0.identifier)?.host
+            return host.flatMap { try? CredentialDomain.normalize($0) }
+        })
+    }
+    private func choices(_ services: [ASCredentialServiceIdentifier], kind: Entry.Kind,
+                         parameters: ASPasskeyCredentialRequestParameters? = nil) {
+        do {
+            let store = try store(), hosts = domains(services)
+            let rows = try store.identities().filter { row in
+                if let p = parameters, row.kind == .passkey {
+                    return row.domain == p.relyingPartyIdentifier && (p.allowedCredentials.isEmpty || row.credentialID.map(p.allowedCredentials.contains) == true)
+                }
+                return row.kind == kind && (services.isEmpty || hosts.contains(row.domain))
+            }
+            show(rows.isEmpty ? "没有已授权的匹配凭据" : "选择要使用的凭据", rows.map { row in
+                Selection(title: row.domain + " · " + row.user + " · " + row.box.name) {
+                    self.provide(row, store: store, hash: parameters?.clientDataHash)
+                }
+            })
+        } catch { cancel(.failed) }
+    }
+    override func prepareCredentialList(for serviceIdentifiers: [ASCredentialServiceIdentifier]) { choices(serviceIdentifiers, kind: .login) }
+    override func prepareCredentialList(for serviceIdentifiers: [ASCredentialServiceIdentifier], requestParameters: ASPasskeyCredentialRequestParameters) {
+        choices(serviceIdentifiers, kind: .login, parameters: requestParameters)
+    }
+    @available(macOS 15, iOS 18, *)
+    override func prepareOneTimeCodeCredentialList(for serviceIdentifiers: [ASCredentialServiceIdentifier]) { choices(serviceIdentifiers, kind: .totp) }
+    override func prepareInterfaceToProvideCredential(for credentialIdentity: ASPasswordCredentialIdentity) {
+        direct(credentialIdentity, hash: nil)
+    }
+    override func prepareInterfaceToProvideCredential(for credentialRequest: any ASCredentialRequest) {
+        direct(credentialRequest.credentialIdentity, hash: (credentialRequest as? ASPasskeyCredentialRequest)?.clientDataHash)
+    }
+    private func direct(_ identity: any ASCredentialIdentity, hash: Data?) {
+        do {
+            let store = try store()
+            guard let row = try store.identities().first(where: { $0.id == identity.recordIdentifier }) else { cancel(.credentialIdentityNotFound); return }
+            if let passkey = identity as? ASPasskeyCredentialIdentity {
+                guard row.kind == .passkey, row.domain == passkey.relyingPartyIdentifier,
+                      row.credentialID == passkey.credentialID, row.userHandle == passkey.userHandle else { throw VaultError.changed }
+            } else {
+                guard domains([identity.serviceIdentifier]).contains(row.domain) else { throw VaultError.changed }
+                if let login = identity as? ASPasswordCredentialIdentity {
+                    guard row.kind == .login && row.user == login.user else { throw VaultError.changed }
+                } else if #available(macOS 15, iOS 18, *), identity is ASOneTimeCodeCredentialIdentity, row.kind == .totp {}
+                else { throw VaultError.changed }
+            }
+            provide(row, store: store, hash: hash)
+        } catch { cancel(.credentialIdentityNotFound) }
+    }
+    private func provide(_ row: ProviderIdentity, store: ProviderStore, hash: Data?) {
+        perform(reason: "为 " + row.domain + " 使用「" + row.box.name + "」中的 " + row.user,
+                operation: { try store.value(row, context: $0) }) { entry in
+            do {
+                switch row.kind {
+                case .login: self.extensionContext.completeRequest(withSelectedCredential: ASPasswordCredential(user: entry.username, password: entry.secret), completionHandler: nil)
+                case .totp:
+                    if #available(macOS 15, iOS 18, *) {
+                        let code = try TimeCode(entry.secret).code(at: .now)
+                        self.extensionContext.completeOneTimeCodeRequest(using: .init(code: code), completionHandler: nil)
+                    } else { self.cancel(.failed) }
+                case .passkey:
+                    guard let hash else { throw VaultError.invalid }
+                    let passkey = try VaultPasskey(entry: entry)
+                    let assertion = try passkey.assertion(rp: row.domain, clientDataHash: hash)
+                    self.extensionContext.completeAssertionRequest(using: .init(userHandle: passkey.userHandle, relyingParty: row.domain,
+                        signature: assertion.signature, clientDataHash: hash, authenticatorData: assertion.authData, credentialID: passkey.credentialID), completionHandler: nil)
+                default: self.cancel(.failed)
+                }
+            } catch { self.cancel(.failed) }
+        }
+    }
+    override func prepareInterface(forPasskeyRegistration registrationRequest: any ASCredentialRequest) {
+        guard let request = registrationRequest as? ASPasskeyCredentialRequest,
+              let identity = request.credentialIdentity as? ASPasskeyCredentialIdentity,
+              request.clientDataHash.count == 32, request.supportedAlgorithms.contains(where: { $0.rawValue == -7 }) else { cancel(.failed); return }
+        do {
+            let store = try store(), boxes = try store.boxes()
+            var excluded = Set<Data>()
+            if #available(macOS 15, iOS 18, *) { excluded = Set((request.excludedCredentials ?? []).map(\.credentialID)) }
+            let excludedIDs = excluded, rp = identity.relyingPartyIdentifier, user = identity.userName, handle = identity.userHandle
+            show(boxes.isEmpty ? "请先在 ZeroVault 为保险箱启用系统填充" : "为 " + rp + " 选择保险箱", boxes.map { box in
+                Selection(title: box.name) {
+                    self.perform(reason: "为 " + rp + " 的 " + user + " 创建通行密钥", operation: { context in
+                        try store.register(box: box, rp: rp, user: user, handle: handle, excluding: excludedIDs, context: context)
+                    }) { passkey in
+                        do {
+                            let credential = try ASPasskeyRegistrationCredential(relyingParty: rp, clientDataHash: request.clientDataHash,
+                                                                                 credentialID: passkey.credentialID, attestationObject: passkey.attestation())
+                            let generation = self.generation
+                            Task {
+                                try? await store.updateSystemIdentities()
+                                guard self.generation == generation else { return }
+                                self.extensionContext.completeRegistrationRequest(using: credential, completionHandler: nil)
+                            }
+                        } catch { self.cancel(.failed) }
+                    }
+                }
+            })
+        } catch { cancel(.failed) }
+    }
+}

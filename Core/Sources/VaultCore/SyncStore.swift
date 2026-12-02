@@ -164,12 +164,16 @@ extension OfflineStore {
             let h = try readHeader(db, box: box)
             guard try CloudManifest.digest(h.master) == CloudManifest.digest(offer.manifest.master) else { throw VaultError.changed }
             var graph = try history(db, box, key)
+            let committed = Set(graph.byID.keys)
+            var changedItems = Set<UUID>()
             for (id, encrypted) in delta.records {
                 let revision = try decodeRevision(id.uuidString, encrypted, box: box, key: key)
+                if graph.byID[id] == nil { changedItems.insert(revision.item) }
                 try graph.insert(revision)
                 try db.put(id.uuidString, encrypted)
             }
             try graph.validate()
+            try provider?.invalidate(box, items: changedItems, committed: committed)
             guard delta.acknowledged.isSubset(of: Set(offer.pending.keys)) else { throw VaultError.invalid }
             try db.put("header", JSONEncoder().encode(Header(version: 1, id: box.id, master: manifest.master)))
             var state = offer.state

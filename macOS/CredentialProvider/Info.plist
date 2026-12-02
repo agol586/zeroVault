@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>ZeroVaultAppGroup</key><string>$(ZV_APP_GROUP)</string>
+<key>ZeroVaultKeychainGroup</key><string>$(ZV_KEYCHAIN_GROUP)</string>
+<key>NSFaceIDUsageDescription</key><string>验证身份以使用所选保险箱中的凭据。</string>
+<key>NSExtension</key><dict>
+<key>NSExtensionPrincipalClass</key><string>$(PRODUCT_MODULE_NAME).CredentialProviderController</string>
+<key>NSExtensionPointIdentifier</key><string>com.apple.authentication-services-credential-provider-ui</string>
+<key>NSExtensionAttributes</key><dict><key>ASCredentialProviderExtensionCapabilities</key><dict>
+<key>ProvidesPasswords</key><true/><key>ProvidesPasskeys</key><true/><key>ProvidesOneTimeCodes</key><true/>
+</dict></dict></dict></dict></plist>
