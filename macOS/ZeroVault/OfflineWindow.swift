@@ -651,7 +651,7 @@ private struct OfflineForm: View {
             switch preview.route {
             case .new: return "恢复为「" + preview.name + "」"
             case .independent: return name.isEmpty ? "恢复副本" : "恢复为「" + name + "」"
-            case .merge(let box): return preview.addedRevisions == 0 ? "完成" : "合并到「" + box.name + "」"
+            case .merge(let box): return preview.hasChanges ? "合并到「" + box.name + "」" : "完成"
             case .unlock: return "解锁目标箱"
             }
         case .backup: return "选择保存位置…"
@@ -753,7 +753,7 @@ private struct OfflineForm: View {
                         }
                         if case .unlock = preview.route { EmptyView() }
                         else {
-                            if case .merge = preview.route, preview.addedRevisions == 0 { Label("已是最新", systemImage: "checkmark.circle") }
+                            if case .merge = preview.route, !preview.hasChanges { Label("已是最新", systemImage: "checkmark.circle") }
                             if !preview.changes.isEmpty {
                                 DisclosureGroup("涉及的条目（" + String(preview.changes.count) + "）") {
                                     ScrollView {
@@ -766,6 +766,9 @@ private struct OfflineForm: View {
                                 }
                             }
                             LabeledContent("新增修订", value: String(preview.addedRevisions))
+                            if preview.enrichedRevisions > 0 {
+                                LabeledContent("补全收藏或时间的修订", value: String(preview.enrichedRevisions))
+                            }
                             LabeledContent("已有修订", value: String(preview.existingRevisions))
                             LabeledContent("新增修订中的删除记录", value: String(preview.incomingDeletions))
                             LabeledContent("合并后待解决的冲突", value: String(preview.conflicts))
@@ -933,7 +936,7 @@ private struct OfflineForm: View {
                 let box = try await store.restore(preview, alias: alias, newPassword: password)
                 let boxes = try await store.list()
                 return {
-                    if case .merge = preview.route, preview.addedRevisions == 0 {
+                    if case .merge = preview.route, !preview.hasChanges {
                         model.panel = nil
                         model.message = "「" + box.name + "」已是最新。"
                         return

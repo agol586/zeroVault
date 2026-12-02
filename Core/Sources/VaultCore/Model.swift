@@ -85,6 +85,13 @@ public struct Revision: Identifiable, Codable, Equatable, Sendable {
     public let parents: Set<UUID>
     public let value: Entry?
     public var createdAt: Date? = nil
+
+    // Older v1 writers omit exactly these two fields when re-encoding a revision.
+    fileprivate var legacyRepresentation: Revision {
+        var entry = value
+        entry?.isFavorite = false
+        return Revision(id: id, item: item, parents: parents, value: entry)
+    }
 }
 
 public struct RevisionSummary: Identifiable, Sendable {
@@ -98,9 +105,37 @@ public struct RevisionSummary: Identifiable, Sendable {
 
 struct History {
     var byID: [UUID: Revision] = [:]
-    mutating func insert(_ r: Revision) throws {
-        if let old = byID[r.id], old != r { throw VaultError.invalid }
+    /// Returns true if the incoming representation should be persisted.
+    @discardableResult
+    mutating func insert(_ r: Revision) throws -> Bool {
+        if let old = byID[r.id] {
+            if old == r || old.legacyRepresentation == r { return false }
+            guard r.legacyRepresentation == old else { throw VaultError.invalid }
+        }
         byID[r.id] = r
+        return true
+    }
+
+    func deletedTitles() -> [UUID: String] {
+        var children: [UUID: [UUID]] = [:]
+        for revision in byID.values where revision.value == nil {
+            for parent in revision.parents { children[parent, default: []].append(revision.id) }
+        }
+        // Multi-source BFS gives each tombstone its nearest live ancestor. Sorted
+        // source IDs break equal-distance ties independently of dictionary order.
+        var queue = children.keys.filter { byID[$0]?.value != nil }.sorted { $0.uuidString < $1.uuidString }
+        var titles: [UUID: String] = [:]
+        var index = 0
+        while index < queue.count {
+            let id = queue[index]
+            index += 1
+            guard let title = byID[id]?.value?.title ?? titles[id] else { continue }
+            for child in children[id] ?? [] where titles[child] == nil {
+                titles[child] = title
+                queue.append(child)
+            }
+        }
+        return titles
     }
     func heads() -> [Revision] {
         let parents = Set(byID.values.flatMap(\.parents))

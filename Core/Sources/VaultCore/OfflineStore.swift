@@ -25,6 +25,9 @@ public struct RestorePreview: Equatable, Sendable {
     public let exportedAt: Date?
     public let changes: [Change]
     public let route: Route
+    fileprivate let enrichedIDs: Set<UUID>
+    public var enrichedRevisions: Int { enrichedIDs.count }
+    public var hasChanges: Bool { addedRevisions != 0 || !enrichedIDs.isEmpty }
     public let addedRevisions: Int
     public let existingRevisions: Int
     public let incomingDeletions: Int
@@ -231,18 +234,26 @@ public actor OfflineStore {
         let vek = try key(s)
         return try history(Database(url(s.box.name)), s.box, vek).heads()
     }
+    @discardableResult
+    private func readAuthenticatedRevisions(_ db: Database, box: Box, key: SymmetricKey,
+                                            visit: (Revision) throws -> Void) throws -> Int {
+        var unreadable = 0
+        try db.revisions { id, data in
+            let revision: Revision
+            do { revision = try decodeRevision(id, data, box: box, key: key) }
+            catch { unreadable += 1; return }
+            try visit(revision)
+        }
+        return unreadable
+    }
     public func contents(_ s: Session) throws -> VaultContents {
         let vek = try key(s)
         var refreshFailed = false
         do { try refreshPublishedCredentials(s) } catch { refreshFailed = true }
         let db = try Database(url(s.box.name))
-        var damaged = 0
         var items: [UUID: History] = [:]
-        try db.revisions { id, data in
-            do {
-                let r = try decodeRevision(id, data, box: s.box, key: vek)
-                try items[r.item, default: History()].insert(r)
-            } catch { damaged += 1 }
+        var damaged = try readAuthenticatedRevisions(db, box: s.box, key: vek) { revision in
+            try items[revision.item, default: History()].insert(revision)
         }
         var heads: [Revision] = []
         var deletedTitles: [UUID:String] = [:]
@@ -252,7 +263,7 @@ public actor OfflineStore {
                 let tips = history.heads()
                 heads += tips
                 if tips.count == 1, let tip = tips.first, tip.value == nil {
-                    deletedTitles[tip.item] = tip.parents.sorted { $0.uuidString < $1.uuidString }.compactMap { history.byID[$0]?.value?.title }.first
+                    deletedTitles[tip.item] = history.deletedTitles()[tip.id]
                 }
             }
             catch { damaged += history.byID.count }
@@ -260,12 +271,17 @@ public actor OfflineStore {
         return VaultContents(heads: heads, credentialRefreshFailed: refreshFailed, deletedTitles: deletedTitles, unreadableRevisions: damaged)
     }
     public func versions(of item: UUID, session: Session) throws -> [RevisionSummary] {
-        let graph = try history(Database(url(session.box.name)), session.box, key(session))
-        let tips = Set(graph.heads().filter { $0.item == item }.map(\.id))
+        let vek = try key(session)
+        var graph = History()
+        try readAuthenticatedRevisions(Database(url(session.box.name)), box: session.box, key: vek) { revision in
+            if revision.item == item { try graph.insert(revision) }
+        }
+        try graph.validate()
+        let deletedTitles = graph.deletedTitles()
+        let tips = Set(graph.heads().map(\.id))
         // Walk from tips toward roots. A shared parent appears only after all its children.
-        let revisions = graph.byID.values.filter { $0.item == item }
         var childCount: [UUID:Int] = [:]
-        for revision in revisions {
+        for revision in graph.byID.values {
             for parent in revision.parents { childCount[parent, default: 0] += 1 }
         }
         var layer = Array(tips)
@@ -274,8 +290,7 @@ public actor OfflineStore {
             var next: [UUID] = []
             for id in layer.sorted(by: { $0.uuidString < $1.uuidString }) {
                 guard let revision = graph.byID[id] else { throw VaultError.invalid }
-                let parentTitle = revision.parents.sorted { $0.uuidString < $1.uuidString }.compactMap { graph.byID[$0]?.value?.title }.first
-                summaries.append(RevisionSummary(id: id, title: revision.value?.title ?? parentTitle ?? "已删除条目",
+                summaries.append(RevisionSummary(id: id, title: revision.value?.title ?? deletedTitles[id] ?? "已删除条目",
                                                  createdAt: revision.createdAt, parents: revision.parents,
                                                  isDeleted: revision.value == nil, isHead: tips.contains(id)))
                 for parent in revision.parents {
@@ -381,7 +396,10 @@ public actor OfflineStore {
     private func plan(_ route: RestorePreview.Route, local: History = History(), session: Session? = nil) throws -> RestorePreview {
         guard let (id, archive, incoming) = pending else { throw VaultError.changed }
         var merged = local
-        for r in incoming.byID.values { try merged.insert(r) }
+        var enrichedIDs = Set<UUID>()
+        for r in incoming.byID.values {
+            if try merged.insert(r), local.byID[r.id] != nil { enrichedIDs.insert(r.id) }
+        }
         let heads = Dictionary(grouping: merged.heads(), by: \.item)
         let imported = incoming.byID.values.filter { local.byID[$0.id] == nil }
         let changes: [RestorePreview.Change]
@@ -389,19 +407,20 @@ public actor OfflineStore {
             changes = []
         } else {
             let localItems = Set(local.byID.values.map(\.item))
-            changes = Set(imported.map(\.item)).compactMap { item in
+            let deletedTitles = merged.deletedTitles()
+            let changedItems = Set(imported.map(\.item)).union(enrichedIDs.compactMap { merged.byID[$0]?.item })
+            changes = changedItems.compactMap { item in
                 guard let tips = heads[item], let tip = tips.first else { return nil }
                 let kind: RestorePreview.Change.Kind
                 if tips.count > 1 { kind = .conflict }
                 else if tip.value == nil { kind = .deleted }
                 else { kind = localItems.contains(item) ? .updated : .added }
-                let previousTitle = tip.parents.sorted { $0.uuidString < $1.uuidString }
-                    .compactMap { merged.byID[$0]?.value?.title }.first
-                let title = tips.compactMap { $0.value?.title }.first ?? previousTitle ?? "已删除条目"
+                let title = tips.lazy.compactMap { $0.value?.title }.first
+                    ?? tips.lazy.compactMap { deletedTitles[$0.id] }.first ?? "已删除条目"
                 return RestorePreview.Change(id: item, title: title, kind: kind)
             }.sorted { ($0.title, $0.id.uuidString) < ($1.title, $1.id.uuidString) }
         }
-        return RestorePreview(name: archive.box.name, sourceID: archive.box.id, exportedAt: archive.exportedAt, changes: changes, route: route, addedRevisions: imported.count,
+        return RestorePreview(name: archive.box.name, sourceID: archive.box.id, exportedAt: archive.exportedAt, changes: changes, route: route, enrichedIDs: enrichedIDs, addedRevisions: imported.count,
                               existingRevisions: incoming.byID.count - imported.count,
                               incomingDeletions: imported.filter { $0.value == nil }.count,
                               conflicts: heads.values.filter { $0.count > 1 }.count,
@@ -425,7 +444,7 @@ public actor OfflineStore {
                 let local = try history(db, target, vek)
                 guard try plan(.merge(target), local: local, session: session) == approved else { throw VaultError.changed }
                 try provider?.invalidate(target, items: Set(incoming.byID.values.filter { local.byID[$0.id] == nil }.map(\.item)), committed: Set(local.byID.keys))
-                for r in incoming.byID.values where local.byID[r.id] == nil {
+                for r in incoming.byID.values where local.byID[r.id] == nil || approved.enrichedIDs.contains(r.id) {
                     try encodeRevision(r, in: db, box: target, key: vek)
                 }
             }

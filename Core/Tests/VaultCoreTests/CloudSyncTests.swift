@@ -57,6 +57,42 @@ final class CloudSyncTests: XCTestCase {
         _ = try await a.unlock(sa.box, password: "b")
     }
 
+    func testSyncReplayKeepsRichRevisionAndRejectsDivergentContent() async throws {
+        let store = try device()
+        let s = try await store.createAndUnlock(name: "Replay", password: "fixture")
+        var entry = Entry(kind: .note, title: "fixture", secret: "synthetic")
+        entry.isFavorite = true
+        try await store.save(entry, item: UUID(), parents: [], session: s)
+        try await store.enableSync(s, account: "fixture")
+        let outgoing = try await store.offer(s, account: "fixture")
+        let roots = try await store.heads(s)
+        let original = try XCTUnwrap(roots.first)
+        let key = try await store.key(s)
+        func incoming(_ value: Entry, date: Date? = nil) throws -> SyncDelta {
+            let revision = Revision(id: original.id, item: original.item, parents: [], value: value, createdAt: date)
+            let encrypted = try Cipher.seal(JSONEncoder().encode(revision), key: key,
+                                            domain: "revision/1/" + s.box.id.uuidString + "/" + revision.id.uuidString)
+            return SyncDelta(records: [revision.id: encrypted], checkpoint: Data([1]))
+        }
+        entry.isFavorite = false
+        try await store.commit(incoming(entry), manifest: outgoing.manifest, offer: outgoing, session: s)
+        let saved = try await store.heads(s)
+        XCTAssertEqual(saved, roots)
+        let next = try await store.offer(s, account: "fixture")
+        XCTAssertEqual(next.state.checkpoint, Data([1]))
+        do {
+            try await store.commit(incoming(entry, date: original.createdAt), manifest: next.manifest, offer: next, session: s)
+            XCTFail("Accepted a conflicting modern favorite value")
+        } catch VaultError.invalid {}
+        entry.secret = "different synthetic content"
+        do {
+            try await store.commit(incoming(entry), manifest: next.manifest, offer: next, session: s)
+            XCTFail("Accepted different content under the same revision ID")
+        } catch VaultError.invalid {}
+        let after = try await store.offer(s, account: "fixture")
+        XCTAssertEqual(after.state, next.state)
+    }
+
     func testLockedInboxNeverAdvancesTrustedCursor() async throws {
         let a = try device()
         let s = try await a.createAndUnlock(name: "Push", password: "fixture")

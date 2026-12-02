@@ -228,9 +228,7 @@ extension OfflineStore {
             try db.transaction {
                 var h = try history(db, s.box, vek)
                 for r in pending {
-                    let exists = h.byID[r.id] != nil
-                    try h.insert(r)
-                    if !exists { try encodeRevision(r, in: db, box: s.box, key: vek) }
+                    if try h.insert(r) { try encodeRevision(r, in: db, box: s.box, key: vek) }
                 }
             }
         }

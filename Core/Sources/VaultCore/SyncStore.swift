@@ -169,8 +169,7 @@ extension OfflineStore {
             for (id, encrypted) in delta.records {
                 let revision = try decodeRevision(id.uuidString, encrypted, box: box, key: key)
                 if graph.byID[id] == nil { changedItems.insert(revision.item) }
-                try graph.insert(revision)
-                try db.put(id.uuidString, encrypted)
+                if try graph.insert(revision) { try db.put(id.uuidString, encrypted) }
             }
             try graph.validate()
             try provider?.invalidate(box, items: changedItems, committed: committed)
