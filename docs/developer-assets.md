@@ -15,11 +15,11 @@ zv run --vault 工作 --set 开发 -- /bin/sh -c 'test "$APP_MODE" = fixture'
 
 | 资产 | 当前行为 |
 | --- | --- |
-| SSH | 生成 Ed25519、ECDSA P-256、RSA 3072。导入 Ed25519 种子、未加密 OpenSSH Ed25519/P-256、P-256 PEM、PKCS#1 RSA PEM。支持与私钥匹配的 OpenSSH 用户证书。RSA 签名使用 SHA-256/512。套接字校验本机 UID 和进程签名，接受系统 ssh、ssh-add，CLI 则匹配应用内所附二进制。签名授权显示本地请求进程，不能据此识别远端主机。 |
+| SSH | 生成 Ed25519、ECDSA P-256、RSA 3072。导入 Ed25519 种子、未加密 OpenSSH Ed25519/P-256、P-256 PEM、PKCS#1 RSA PEM，以及未加密的 PKCS#8 Ed25519、RSA 和 P-256 私钥。可通过文件面板导入私钥和配套用户证书。选择「SSH 公钥或用户证书」可独立保存公开材料并查看指纹。SSH Agent 只列出有私钥的身份。RSA 签名使用 SHA-256/512。套接字校验本机 UID 和进程签名，接受系统 ssh、ssh-add，CLI 则匹配应用内所附二进制。签名授权显示本地请求进程，不能据此识别远端主机。 |
 | TOTP | 输入 Base32 或 otpauth TOTP 地址，支持 SHA-1/256/512。复制使用本机剪贴板，最长 30 秒，验证码临近到期时缩短有效期。 |
-| 安全笔记、API Token | 笔记显示 Markdown 行内样式并保留换行。Token 输入时遮挡，可单独复制。 |
+| 安全笔记、API Token | 笔记支持 Markdown 标题、列表、引用、行内样式和等宽代码块。Token 输入时遮挡，可单独复制。 |
 | 实体安全密钥、助记词 | 记录序列号、绑定服务、PIN、PUK 与恢复码。查看受保护字段时逐次授权。助记词按 BIP-39 校验词数与校验和，每次显示一个词，支持英文、简体中文、繁体中文。词表及许可证随 Swift 包分发。[上游词表](https://github.com/trezor/python-mnemonic/tree/d4b106cdec196202d44628026fcb8fedc8ea50c1/src/mnemonic/wordlist) |
-| 密码审计 | 长度小于 12 的密码与跨条目完全相同的密码在本机检查。用户为单项发起泄露查询时，客户端将 SHA-1 的前五位发送到启用响应填充的范围接口，在本地匹配余下部分。服务可见请求来源与前缀。[Pwned Passwords API](https://haveibeenpwned.com/API/v3#PwnedPasswords) |
+| 密码审计 | 长度小于 12 的密码与跨条目完全相同的密码在本机检查。本地泄露检查使用用户选定的 SHA-1 前缀目录，只读取对应的五位大写十六进制文件（如 `ABCDE.txt`），支持后缀或完整哈希加出现次数。文件缺失、损坏或超过 4 MiB 时提示未完成。选择联网查询时，客户端将 SHA-1 的前五位发送到启用响应填充的范围接口，在本地匹配余下部分。服务可见请求来源与前缀。[Pwned Passwords API](https://haveibeenpwned.com/API/v3#PwnedPasswords) |
 
 ## 配置 Apple 系统能力
 
