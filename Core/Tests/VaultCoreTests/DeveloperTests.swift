@@ -1,5 +1,6 @@
 import XCTest
 import CryptoKit
+import Darwin
 @testable import VaultCore
 
 final class DeveloperTests: XCTestCase {
@@ -22,7 +23,8 @@ final class DeveloperTests: XCTestCase {
         let password = "synthetic-login-fixture"
         let digest = Insecure.SHA1.hash(data: Data(password.utf8)).map { String(format: "%02X", $0) }.joined()
         let file = folder.appendingPathComponent(String(digest.prefix(5)) + ".txt")
-        do { _ = try await PasswordAudit.offlineBreachCount(password: password, directory: folder); XCTFail("Missing range") } catch {}
+        do { _ = try await PasswordAudit.offlineBreachCount(password: password, directory: folder); XCTFail("Missing range") }
+        catch PasswordAudit.RangeError.missing {}
         for line in [digest + ":71", String(digest.dropFirst(5)) + ":71\r\n"] {
             try Data(line.utf8).write(to: file)
             let count = try await PasswordAudit.offlineBreachCount(password: password, directory: folder)
@@ -36,6 +38,26 @@ final class DeveloperTests: XCTestCase {
             do { _ = try await PasswordAudit.offlineBreachCount(password: password, directory: folder); XCTFail("Malformed range accepted") }
             catch PasswordAudit.RangeError.invalid {}
         }
+        let target = folder.appendingPathComponent("valid.txt")
+        try Data((digest + ":71").utf8).write(to: target)
+        try FileManager.default.removeItem(at: file)
+        try FileManager.default.createSymbolicLink(at: file, withDestinationURL: target)
+        do { _ = try await PasswordAudit.offlineBreachCount(password: password, directory: folder); XCTFail("Followed a symlink") }
+        catch PasswordAudit.RangeError.invalid {}
+
+        try FileManager.default.removeItem(at: file)
+        XCTAssertEqual(mkfifo(file.path, 0o600), 0)
+        let finished = expectation(description: "Reject the FIFO with no writer")
+        let read = Task {
+            defer { finished.fulfill() }
+            do { _ = try await PasswordAudit.offlineBreachCount(password: password, directory: folder); XCTFail("Accepted a FIFO") }
+            catch PasswordAudit.RangeError.invalid {}
+        }
+        await fulfillment(of: [finished], timeout: 2)
+        // Release a blocked reader after a timeout so a regression cannot hang the suite.
+        let writer = Darwin.open(file.path, O_WRONLY | O_NONBLOCK)
+        if writer >= 0 { Darwin.close(writer) }
+        try await read.value
     }
 
     func testPublicKeyCertificateBindingAndPKCS8() throws {

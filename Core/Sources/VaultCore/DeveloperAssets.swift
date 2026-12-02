@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import Darwin
 
 public struct HardwareInventory: Codable, Equatable, Sendable {
     public var serial = ""
@@ -151,12 +152,22 @@ public enum PasswordAudit {
     public static func offlineBreachCount(password: String, directory: URL) async throws -> Int {
         let digest = hash(password)
         let file = directory.appendingPathComponent(String(digest.prefix(5)) + ".txt")
-        let metadata: URLResourceValues
-        do { metadata = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]) }
-        catch let error as CocoaError where error.code == .fileReadNoSuchFile { throw RangeError.missing }
-        guard metadata.isRegularFile == true, metadata.isSymbolicLink != true else { throw RangeError.invalid }
-        let input = try FileHandle(forReadingFrom: file)
+        let fd = try file.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else { throw RangeError.invalid }
+            let descriptor = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            if descriptor >= 0 { return descriptor }
+            let reason = errno
+            switch reason {
+            case ENOENT: throw RangeError.missing
+            case ELOOP: throw RangeError.invalid
+            default: throw POSIXError(POSIXErrorCode(rawValue: reason) ?? .EIO)
+            }
+        }
+        let input = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? input.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_size <= rangeLimit else { throw RangeError.invalid }
         try Task.checkCancellation()
         return try match(input.read(upToCount: rangeLimit + 1) ?? Data(), hash: digest)
     }
