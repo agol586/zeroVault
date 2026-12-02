@@ -70,8 +70,26 @@ final class Database {
         guard sqlite3_step(stmt) == SQLITE_ROW else { throw VaultError.io }
         return Data(bytes: sqlite3_column_blob(stmt, 0), count: Int(sqlite3_column_bytes(stmt, 0)))
     }
+    func cloudState() throws -> Data? {
+        try execute("CREATE TABLE IF NOT EXISTS cloud_state (singleton INTEGER PRIMARY KEY CHECK(singleton=1), data BLOB NOT NULL)")
+        let stmt = try statement("SELECT data FROM cloud_state WHERE singleton=1")
+        defer { sqlite3_finalize(stmt) }
+        switch sqlite3_step(stmt) {
+        case SQLITE_DONE: return nil
+        case SQLITE_ROW: return Data(bytes: sqlite3_column_blob(stmt, 0), count: Int(sqlite3_column_bytes(stmt, 0)))
+        default: throw VaultError.io
+        }
+    }
+    func setCloudState(_ data: Data) throws {
+        let stmt = try statement("INSERT OR REPLACE INTO cloud_state VALUES (1,?)")
+        defer { sqlite3_finalize(stmt) }
+        let result = data.withUnsafeBytes {
+            sqlite3_bind_blob(stmt, 1, $0.baseAddress, Int32($0.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+        }
+        guard result == SQLITE_OK, sqlite3_step(stmt) == SQLITE_DONE else { throw VaultError.io }
+    }
     func revisions(_ consume: (String, Data) throws -> Void) throws {
-        let stmt = try statement("SELECT id,data FROM objects WHERE id NOT IN ('header','name')")
+        let stmt = try statement("SELECT id,data FROM objects WHERE id NOT IN ('header','name','cloud-inbox')")
         defer { sqlite3_finalize(stmt) }
         var step = sqlite3_step(stmt)
         while step == SQLITE_ROW {

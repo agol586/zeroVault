@@ -1,0 +1,101 @@
+import XCTest
+import CryptoKit
+@testable import VaultCore
+
+final class CloudSyncTests: XCTestCase {
+    private func device() throws -> OfflineStore {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        return try OfflineStore(directory: root, directoryKey: SymmetricKey(size: .bits256))
+    }
+
+    func testInstallConcurrentEditDeleteAndPasswordFork() async throws {
+        let a = try device(), b = try device()
+        let sa = try await a.createAndUnlock(name: "研究", password: "pw")
+        let item = UUID()
+        let original = Entry(kind: .note, title: "test fixture", secret: "secret fixture")
+        try await a.save(original, item: item, parents: [], session: sa)
+        try await a.enableSync(sa, account: "accountA")
+        let initial = try await a.offer(sa, account: "accountA")
+        let manifestBytes = try JSONEncoder().encode(initial.manifest)
+        for bytes in [manifestBytes] + Array(initial.pending.values) {
+            for plaintext in ["研究", "test fixture", "secret fixture"] { XCTAssertNil(bytes.range(of: Data(plaintext.utf8))) }
+        }
+        do {
+            _ = try await b.openCloudBox(id: sa.box.id, name: "研究", password: "wrong", manifest: initial.manifest)
+            XCTFail("Wrong password accepted")
+        } catch VaultError.authentication {}
+        let cloud = SyncDelta(records: initial.pending, checkpoint: Data([1]))
+        let box = try await b.importCloudBox(id: sa.box.id, name: "研究", password: "pw", manifest: initial.manifest, delta: cloud, account: "accountA")
+        let sb = try await b.unlock(box, password: "pw")
+        try await a.commit(SyncDelta(acknowledged: Set(initial.pending.keys), checkpoint: Data([1])),
+                           manifest: initial.manifest, offer: initial, session: sa)
+        let root = try XCTUnwrap(initial.pending.keys.first)
+        try await a.save(nil, item: item, parents: [root], session: sa)
+        try await b.save(original, item: item, parents: [root], session: sb)
+        let outgoingA = try await a.offer(sa, account: "accountA")
+        let outgoingB = try await b.offer(sb, account: "accountA")
+        XCTAssertEqual(outgoingA.pending.count, 1)
+        let fromB = SyncDelta(records: outgoingB.pending, acknowledged: Set(outgoingA.pending.keys), checkpoint: Data([2]))
+        try await a.commit(fromB, manifest: initial.manifest, offer: outgoingA, session: sa)
+        let heads = try await a.heads(sa)
+        XCTAssertEqual(heads.count, 2)
+        XCTAssertTrue(heads.contains { $0.value == nil })
+        let replay = try await a.offer(sa, account: "accountA")
+        XCTAssertTrue(replay.pending.isEmpty)
+        try await a.commit(SyncDelta(records: outgoingB.pending), manifest: initial.manifest, offer: replay, session: sa)
+        try await a.changePassword(sa, current: "pw", new: "a")
+        try await b.changePassword(sb, current: "pw", new: "b")
+        let changedA = try await a.offer(sa, account: "accountA")
+        let changedB = try await b.offer(sb, account: "accountA")
+        do {
+            _ = try await a.decide(changedB.manifest, offer: changedA, session: sa, choice: .automatic)
+            XCTFail("Concurrent password change was overwritten")
+        } catch VaultSyncError.passwords {}
+        try await a.commit(SyncDelta(), manifest: changedB.manifest, offer: changedA, session: sa)
+        await a.lockAll()
+        _ = try await a.unlock(sa.box, password: "b")
+    }
+
+    func testLockedInboxNeverAdvancesTrustedCursor() async throws {
+        let a = try device()
+        let s = try await a.createAndUnlock(name: "Push", password: "fixture")
+        try await a.enableSync(s, account: "fixture")
+        let offer = try await a.offer(s, account: "fixture")
+        await a.lockAll()
+        let bad = SyncDelta(records: [UUID(): Data([0])], checkpoint: Data([1]))
+        try await a.stageIncoming(bad, box: s.box, state: offer.state)
+        let active = try await a.unlock(s.box, password: "fixture")
+        let staged = try await a.offer(active, account: "fixture")
+        XCTAssertEqual(staged.state, offer.state)
+        let inbox = try XCTUnwrap(staged.inbox)
+        XCTAssertEqual(inbox.records, bad.records)
+        do { try await a.commit(inbox, manifest: offer.manifest, offer: staged, session: active); XCTFail() }
+        catch VaultError.authentication {}
+        let state = try await a.syncState(s.box)
+        XCTAssertEqual(state, offer.state)
+        try await a.pauseSync(s.box)
+        do { try await a.stageIncoming(bad, box: s.box, state: offer.state); XCTFail() } catch VaultSyncError.disabled {}
+        try await a.enableSync(active, account: "fixture")
+        let resumed = try await a.offer(active, account: "fixture")
+        XCTAssertNil(resumed.inbox)
+    }
+
+    func testTamperAccountSwitchPauseAndStaleBatch() async throws {
+        let a = try device(), s = try await a.createAndUnlock(name: "Test", password: "pw")
+        try await a.enableSync(s, account: "one")
+        do { _ = try await a.offer(s, account: "two"); XCTFail() } catch VaultSyncError.account {}
+        let offer = try await a.offer(s, account: "one")
+        let bad = SyncDelta(records: [UUID(): Data([0])], checkpoint: Data([1]))
+        do { try await a.commit(bad, manifest: offer.manifest, offer: offer, session: s); XCTFail() } catch VaultError.authentication {}
+        let after = try await a.offer(s, account: "one")
+        XCTAssertEqual(after.state, offer.state)
+        try await a.pauseSync(s.box)
+        do { try await a.commit(SyncDelta(), manifest: offer.manifest, offer: offer, session: s); XCTFail() } catch VaultError.changed {}
+        do { try await a.enableSync(s, account: "two"); XCTFail() } catch VaultSyncError.account {}
+        try await a.enableSync(s, account: "one")
+        do { try await a.commit(SyncDelta(), manifest: offer.manifest, offer: offer, session: s); XCTFail() } catch VaultError.changed {}
+        await a.lockAll()
+        do { _ = try await a.offer(s, account: "one"); XCTFail() } catch VaultError.locked {}
+    }
+}

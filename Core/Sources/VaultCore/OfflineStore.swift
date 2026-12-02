@@ -94,17 +94,21 @@ public actor OfflineStore {
         guard revision.id.uuidString == id else { throw VaultError.invalid }
         return revision
     }
-    func publish(_ box: Box, password: String, key: SymmetricKey, revisions: [Revision]) throws {
+    func publish(_ box: Box, password: String, key: SymmetricKey, revisions: [Revision], importedMaster: Envelope? = nil, sync: SyncState? = nil) throws {
         let final = url(box.name)
         guard !FileManager.default.fileExists(atPath: final.path) else { throw VaultError.duplicate }
         let temp = directory.appendingPathComponent("." + UUID().uuidString + ".tmp")
         defer { try? FileManager.default.removeItem(at: temp) }
         let db = try Database(temp, create: true)
-        let master = try Envelope(key.withUnsafeBytes { Data($0) }, password: password, domain: masterDomain(box))
+        let master = try importedMaster ?? Envelope(key.withUnsafeBytes { Data($0) }, password: password, domain: masterDomain(box))
         try db.transaction {
             try db.put("header", JSONEncoder().encode(Header(version: 1, id: box.id, master: master)))
             try db.put("name", Cipher.seal(JSONEncoder().encode(box), key: directoryKey, domain: "catalog/1/" + final.lastPathComponent))
             for r in revisions { try encodeRevision(r, in: db, box: box, key: key) }
+            if let sync {
+                _ = try db.cloudState()
+                try db.setCloudState(JSONEncoder().encode(sync))
+            }
         }
         // Link publishes only the committed file and fails atomically if the name was taken.
         try Task.checkCancellation()
