@@ -1,0 +1,72 @@
+import CryptoKit
+import Foundation
+import LocalAuthentication
+import Security
+
+struct DeviceEnvelope: Codable {
+    let version: Int
+    let boxID: UUID
+    let protectedKey: Data
+    let peer: Data
+    let wrapped: Data
+
+    static var available: Bool {
+        SecureEnclave.isAvailable && LAContext().canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
+    }
+    private static func wrappingKey(_ shared: SharedSecret, id: UUID) -> SymmetricKey {
+        shared.hkdfDerivedSymmetricKey(using: SHA256.self, salt: Data(id.uuidString.utf8),
+                                       sharedInfo: Data("ZeroVault/device/1".utf8), outputByteCount: 32)
+    }
+    static func make(box: Box, vek: SymmetricKey, context: LAContext) throws -> Self {
+        guard let acl = SecAccessControlCreateWithFlags(nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+                                                       [.privateKeyUsage, .biometryCurrentSet], nil)
+        else { throw VaultError.authentication }
+        let key = try SecureEnclave.P256.KeyAgreement.PrivateKey(accessControl: acl, authenticationContext: context)
+        let ephemeral = P256.KeyAgreement.PrivateKey()
+        let peer = ephemeral.publicKey
+        let shared = try key.sharedSecretFromKeyAgreement(with: peer)
+        let sealed = try Cipher.seal(vek.withUnsafeBytes { Data($0) }, key: wrappingKey(shared, id: box.id),
+                                     domain: "device/1/" + box.id.uuidString)
+        return DeviceEnvelope(version: 1, boxID: box.id, protectedKey: key.dataRepresentation,
+                              peer: peer.x963Representation, wrapped: sealed)
+    }
+    func unwrap(for box: Box, context: LAContext) throws -> SymmetricKey {
+        guard version == 1, boxID == box.id else { throw VaultError.invalid }
+        let key = try SecureEnclave.P256.KeyAgreement.PrivateKey(dataRepresentation: protectedKey, authenticationContext: context)
+        let shared = try key.sharedSecretFromKeyAgreement(with: P256.KeyAgreement.PublicKey(x963Representation: peer))
+        var clear = try Cipher.open(wrapped, key: Self.wrappingKey(shared, id: box.id), domain: "device/1/" + box.id.uuidString)
+        defer { clear.resetBytes(in: 0..<clear.count) }
+        guard clear.count == 32 else { throw VaultError.invalid }
+        return SymmetricKey(data: clear)
+    }
+
+    private static func query(_ box: Box) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword, kSecAttrAccount as String: box.id.uuidString,
+         kSecAttrService as String: "ZeroVault.DeviceEnvelope.v1", kSecUseDataProtectionKeychain as String: true]
+    }
+    static func read(_ box: Box) throws -> Self? {
+        var query = query(box)
+        query[kSecReturnData as String] = true
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess, let data = result as? Data else { throw VaultError.keychain }
+        return try JSONDecoder().decode(Self.self, from: data)
+    }
+    func install(_ box: Box) throws {
+        let query = Self.query(box)
+        let value = try JSONEncoder().encode(self)
+        var create = query
+        create[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        create[kSecValueData as String] = value
+        let result = SecItemAdd(create as CFDictionary, nil)
+        if result == errSecDuplicateItem {
+            guard SecItemUpdate(query as CFDictionary, [kSecValueData as String: value] as CFDictionary) == errSecSuccess
+            else { throw VaultError.keychain }
+        } else if result != errSecSuccess { throw VaultError.keychain }
+    }
+    static func remove(_ box: Box) throws {
+        let status = SecItemDelete(query(box) as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else { throw VaultError.keychain }
+    }
+}

@@ -1,0 +1,84 @@
+import Foundation
+import CSQLite
+
+final class Database {
+    private let handle: OpaquePointer
+    init(_ url: URL, create: Bool = false) throws {
+        var ptr: OpaquePointer?
+        let flags = SQLITE_OPEN_READWRITE | (create ? SQLITE_OPEN_CREATE : 0)
+        guard sqlite3_open_v2(url.path, &ptr, flags, nil) == SQLITE_OK, let ptr else {
+            sqlite3_close(ptr)
+            throw VaultError.io
+        }
+        handle = ptr
+        sqlite3_busy_timeout(ptr, 3000)
+        if create { try execute("CREATE TABLE IF NOT EXISTS objects (id TEXT PRIMARY KEY NOT NULL, data BLOB NOT NULL)") }
+    }
+    deinit { sqlite3_close(handle) }
+    private func execute(_ sql: String) throws {
+        guard sqlite3_exec(handle, sql, nil, nil, nil) == SQLITE_OK else { throw VaultError.io }
+    }
+    func transaction<T>(_ action: () throws -> T) throws -> T {
+        try execute("BEGIN IMMEDIATE")
+        do {
+            let result = try action()
+            try execute("COMMIT")
+            return result
+        } catch {
+            try? execute("ROLLBACK")
+            throw error
+        }
+    }
+    private func statement(_ sql: String) throws -> OpaquePointer {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { throw VaultError.io }
+        return stmt
+    }
+    private func bind(_ id: String, _ stmt: OpaquePointer) throws {
+        guard sqlite3_bind_text(stmt, 1, id, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self)) == SQLITE_OK
+        else { throw VaultError.io }
+    }
+    func put(_ id: String, _ data: Data) throws {
+        let stmt = try statement("INSERT OR REPLACE INTO objects (id,data) VALUES (?,?)")
+        defer { sqlite3_finalize(stmt) }
+        try bind(id, stmt)
+        let status = data.withUnsafeBytes {
+            sqlite3_bind_blob(stmt, 2, $0.baseAddress, Int32($0.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+        }
+        guard status == SQLITE_OK, sqlite3_step(stmt) == SQLITE_DONE else { throw VaultError.io }
+    }
+    func remove(_ id: String) throws {
+        let stmt = try statement("DELETE FROM objects WHERE id=?")
+        defer { sqlite3_finalize(stmt) }
+        try bind(id, stmt)
+        guard sqlite3_step(stmt) == SQLITE_DONE else { throw VaultError.io }
+    }
+    func optional(_ id: String) throws -> Data? {
+        let stmt = try statement("SELECT data FROM objects WHERE id=?")
+        defer { sqlite3_finalize(stmt) }
+        try bind(id, stmt)
+        switch sqlite3_step(stmt) {
+        case SQLITE_DONE: return nil
+        case SQLITE_ROW: return Data(bytes: sqlite3_column_blob(stmt, 0), count: Int(sqlite3_column_bytes(stmt, 0)))
+        default: throw VaultError.io
+        }
+    }
+    func read(_ id: String) throws -> Data {
+        let stmt = try statement("SELECT data FROM objects WHERE id=?")
+        defer { sqlite3_finalize(stmt) }
+        try bind(id, stmt)
+        guard sqlite3_step(stmt) == SQLITE_ROW else { throw VaultError.io }
+        return Data(bytes: sqlite3_column_blob(stmt, 0), count: Int(sqlite3_column_bytes(stmt, 0)))
+    }
+    func revisions(_ consume: (String, Data) throws -> Void) throws {
+        let stmt = try statement("SELECT id,data FROM objects WHERE id NOT IN ('header','name')")
+        defer { sqlite3_finalize(stmt) }
+        var step = sqlite3_step(stmt)
+        while step == SQLITE_ROW {
+            try consume(String(cString: sqlite3_column_text(stmt, 0)),
+                        Data(bytes: sqlite3_column_blob(stmt, 1), count: Int(sqlite3_column_bytes(stmt, 1))))
+            step = sqlite3_step(stmt)
+        }
+        guard step == SQLITE_DONE else { throw VaultError.io }
+    }
+}
