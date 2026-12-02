@@ -112,21 +112,65 @@ public enum PasswordAudit {
         }.sorted { $0.title < $1.title }
     }
 
+    public enum RangeError: LocalizedError {
+        case missing, invalid
+        public var errorDescription: String? {
+            switch self {
+            case .missing: "所选目录缺少此密码的前缀文件，无法完成检查。"
+            case .invalid: "哈希范围文件为空、过大或格式有误，无法完成检查。"
+            }
+        }
+    }
+    private static func hash(_ password: String) -> String {
+        Insecure.SHA1.hash(data: Data(password.utf8)).map { String(format: "%02X", $0) }.joined()
+    }
+    private static let rangeLimit = 4 * 1024 * 1024
+
+    // Accept range responses and full SHA-1 rows in a per-prefix offline export.
+    private static func match(_ data: Data, hash: String) throws -> Int {
+        guard !data.isEmpty, data.count <= rangeLimit, let body = String(data: data, encoding: .ascii) else { throw RangeError.invalid }
+        let rows = body.split(whereSeparator: \.isNewline)
+        guard !rows.isEmpty else { throw RangeError.invalid }
+        let prefix = hash.prefix(5), suffix = hash.dropFirst(5)
+        var found: Int?
+        for row in rows {
+            try Task.checkCancellation()
+            let parts = row.split(separator: ":", omittingEmptySubsequences: false)
+            guard parts.count == 2, parts[1].utf8.allSatisfy({ (48...57).contains($0) }), let count = Int(parts[1]) else { throw RangeError.invalid }
+            let key = parts[0].uppercased()
+            guard (key.utf8.count == 35 || (key.utf8.count == 40 && key.hasPrefix(prefix))),
+                  key.utf8.allSatisfy({ (48...57).contains($0) || (65...70).contains($0) }) else { throw RangeError.invalid }
+            if key.suffix(35) == suffix {
+                guard found == nil else { throw RangeError.invalid }
+                found = count
+            }
+        }
+        return found ?? 0
+    }
+
+    public static func offlineBreachCount(password: String, directory: URL) async throws -> Int {
+        let digest = hash(password)
+        let file = directory.appendingPathComponent(String(digest.prefix(5)) + ".txt")
+        let metadata: URLResourceValues
+        do { metadata = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile { throw RangeError.missing }
+        guard metadata.isRegularFile == true, metadata.isSymbolicLink != true else { throw RangeError.invalid }
+        let input = try FileHandle(forReadingFrom: file)
+        defer { try? input.close() }
+        try Task.checkCancellation()
+        return try match(input.read(upToCount: rangeLimit + 1) ?? Data(), hash: digest)
+    }
+
     public static func breachCount(password: String) async throws -> Int {
-        let hash = Insecure.SHA1.hash(data: Data(password.utf8)).map { String(format: "%02X", $0) }.joined()
-        var request = URLRequest(url: URL(string: "https://api.pwnedpasswords.com/range/" + hash.prefix(5))!)
+        let digest = hash(password)
+        var request = URLRequest(url: URL(string: "https://api.pwnedpasswords.com/range/" + digest.prefix(5))!)
         request.setValue("true", forHTTPHeaderField: "Add-Padding")
         request.timeoutInterval = 15
         let client = URLSession(configuration: .ephemeral)
         defer { client.finishTasksAndInvalidate() }
         let (data, response) = try await client.data(for: request)
-        guard (response as? HTTPURLResponse)?.statusCode == 200, let body = String(data: data, encoding: .utf8) else { throw AssetError.breach }
-        let suffix = hash.dropFirst(5)
-        for line in body.split(whereSeparator: \.isNewline) {
-            let parts = line.split(separator: ":")
-            if parts.count == 2, parts[0] == suffix, let count = Int(parts[1]) { return count }
-        }
-        return 0
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw AssetError.breach }
+        return try match(data, hash: digest)
     }
 }
 

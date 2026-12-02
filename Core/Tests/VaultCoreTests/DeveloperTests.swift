@@ -15,6 +15,56 @@ final class DeveloperTests: XCTestCase {
         }
     }
 
+    func testOfflineBreachRangeValidatesTheSelectedFile() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let password = "synthetic-login-fixture"
+        let digest = Insecure.SHA1.hash(data: Data(password.utf8)).map { String(format: "%02X", $0) }.joined()
+        let file = folder.appendingPathComponent(String(digest.prefix(5)) + ".txt")
+        do { _ = try await PasswordAudit.offlineBreachCount(password: password, directory: folder); XCTFail("Missing range") } catch {}
+        for line in [digest + ":71", String(digest.dropFirst(5)) + ":71\r\n"] {
+            try Data(line.utf8).write(to: file)
+            let count = try await PasswordAudit.offlineBreachCount(password: password, directory: folder)
+            XCTAssertEqual(count, 71)
+        }
+        try Data((String(repeating: "0", count: 35) + ":2").utf8).write(to: file)
+        let missing = try await PasswordAudit.offlineBreachCount(password: password, directory: folder)
+        XCTAssertEqual(missing, 0)
+        for invalid in ["", "malformed", digest + ":-1", digest + ":3\n" + digest + ":3"] {
+            try Data(invalid.utf8).write(to: file)
+            do { _ = try await PasswordAudit.offlineBreachCount(password: password, directory: folder); XCTFail("Malformed range accepted") }
+            catch PasswordAudit.RangeError.invalid {}
+        }
+    }
+
+    func testPublicKeyCertificateBindingAndPKCS8() throws {
+        let scalar = Curve25519.Signing.PrivateKey()
+        let seed = scalar.rawRepresentation
+        let pkcs8 = Data([0x30,0x2e,2,1,0,0x30,5,6,3,0x2b,0x65,0x70,4,0x22,4,0x20]) + seed
+        let ed = try SSHIdentity("-----BEGIN PRIVATE KEY-----\n" + pkcs8.base64EncodedString() + "\n-----END PRIVATE KEY-----")
+        let expected = try SSHIdentity("ed25519:" + seed.base64EncodedString())
+        XCTAssertEqual(ed.fingerprint, expected.fingerprint)
+        let pub = try SSHPublicIdentity(ed.authorizedKey + " fixture comment")
+        XCTAssertEqual(pub.fingerprint, ed.fingerprint)
+        let type = "ssh-ed25519-cert-v01@openssh.com"
+        var bytes = SSHWire.text(type) + SSHWire.field(Data([1])) + SSHWire.field(scalar.publicKey.rawRepresentation)
+        bytes += Data(repeating: 0, count: 8) + SSHWire.word(1)
+        bytes += SSHWire.text("fixture") + SSHWire.field(Data()) + Data(repeating: 0, count: 16)
+        for _ in 0..<3 { bytes += SSHWire.field(Data()) }
+        let ca = Curve25519.Signing.PrivateKey()
+        bytes += SSHWire.field(SSHWire.text("ssh-ed25519") + SSHWire.field(ca.publicKey.rawRepresentation))
+        let signature = try ca.signature(for: bytes)
+        bytes += SSHWire.field(SSHWire.text("ssh-ed25519") + SSHWire.field(signature))
+        let cert = type + " " + bytes.base64EncodedString()
+        XCTAssertEqual(try SSHPublicIdentity(cert).fingerprint, ed.fingerprint)
+        XCTAssertEqual(try ed.certificateBlob(cert), bytes)
+        let other = try SSHIdentity(SSHIdentity.generate(.ed25519))
+        XCTAssertThrowsError(try other.certificateBlob(cert))
+        XCTAssertThrowsError(try SSHPublicIdentity(ed.authorizedKey + "\n" + other.authorizedKey))
+        XCTAssertThrowsError(try SSHPublicIdentity("ssh-rsa " + ed.publicBlob.base64EncodedString()))
+    }
+
     func testMnemonicChecksumAndPasswordAudit() throws {
         for (first, last) in [("abandon", "about"), ("的", "在")] {
             let words = Array(repeating: first, count: 11) + [last]
@@ -69,6 +119,22 @@ final class DeveloperTests: XCTestCase {
     }
 
     #if os(macOS)
+    func testRSAImportFromOpenSSLPKCS8() throws {
+        let original = try SSHIdentity.generate(.rsa)
+        let process = Process(), input = Pipe(), output = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
+        process.arguments = ["pkcs8", "-topk8", "-nocrypt"]
+        process.standardInput = input; process.standardOutput = output
+        try process.run()
+        try input.fileHandleForWriting.write(contentsOf: Data(original.utf8))
+        try input.fileHandleForWriting.close()
+        let converted = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 0)
+        let imported = try SSHIdentity(String(decoding: converted, as: UTF8.self))
+        XCTAssertEqual(try SSHIdentity(original).publicBlob, imported.publicBlob)
+    }
+
     func testSystemSSHAddListsOnlySessionKeysAndLockRevokesAccess() async throws {
         let root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

@@ -85,11 +85,41 @@ public struct SSHIdentity {
             guard advertised == actual.1 else { throw AssetError.key }
         } else if value.hasPrefix("-----BEGIN RSA PRIVATE KEY-----") {
             let der = try Self.pem(value, name: "RSA PRIVATE KEY")
-            let attrs: [String: Any] = [kSecAttrKeyType as String: kSecAttrKeyTypeRSA, kSecAttrKeyClass as String: kSecAttrKeyClassPrivate]
-            guard let k = SecKeyCreateWithData(der as CFData, attrs as CFDictionary, nil) else { throw AssetError.key }
-            key = .rsa(k)
+            key = try Self.rsa(der)
+        } else if value.hasPrefix("-----BEGIN PRIVATE KEY-----") {
+            key = try Self.pkcs8(value)
         } else { key = try .ec(P256.Signing.PrivateKey(pemRepresentation: value)) }
         (algorithm, publicBlob) = try Self.publicPart(key)
+    }
+    private static func rsa(_ der: Data) throws -> Key {
+        let attrs: [String: Any] = [kSecAttrKeyType as String: kSecAttrKeyTypeRSA, kSecAttrKeyClass as String: kSecAttrKeyClassPrivate]
+        guard let key = SecKeyCreateWithData(der as CFData, attrs as CFDictionary, nil) else { throw AssetError.key }
+        return .rsa(key)
+    }
+    private static func pkcs8(_ pem: String) throws -> Key {
+        // CryptoKit handles the named curve, scalar and public point checks for P-256.
+        if let curve = try? P256.Signing.PrivateKey(pemRepresentation: pem) { return .ec(curve) }
+        var outer = try SSHReader(data: Self.pem(pem, name: "PRIVATE KEY"))
+        var info = try SSHReader(data: derValue(&outer, tag: 0x30))
+        guard outer.offset == outer.data.count, try derValue(&info, tag: 2) == Data([0]) else { throw AssetError.key }
+        var algorithm = try SSHReader(data: derValue(&info, tag: 0x30))
+        let oid = try derValue(&algorithm, tag: 6)
+        let bytes = try derValue(&info, tag: 4)
+        guard info.offset == info.data.count else { throw AssetError.key }
+        switch Array(oid) {
+        case [0x2a,0x86,0x48,0x86,0xf7,0x0d,1,1,1]:
+            if algorithm.offset < algorithm.data.count {
+                guard try derValue(&algorithm, tag: 5).isEmpty else { throw AssetError.key }
+            }
+            guard algorithm.offset == algorithm.data.count else { throw AssetError.key }
+            return try rsa(bytes)
+        case [0x2b,0x65,0x70]:
+            var scalar = SSHReader(data: bytes)
+            let seed = try derValue(&scalar, tag: 4)
+            guard algorithm.offset == algorithm.data.count, scalar.offset == bytes.count else { throw AssetError.key }
+            return try .ed(Curve25519.Signing.PrivateKey(rawRepresentation: seed))
+        default: throw AssetError.key
+        }
     }
     private static func pem(_ source: String, name: String) throws -> Data {
         let lines = source.split(whereSeparator: \.isNewline)
@@ -142,25 +172,68 @@ public struct SSHIdentity {
     }
 }
 
+public struct SSHPublicIdentity {
+    public let algorithm: String
+    public let blob: Data
+    public let keyBlob: Data
+    public let isCertificate: Bool
+    public var authorizedKey: String { algorithm + " " + blob.base64EncodedString() }
+    // ssh-keygen fingerprints the underlying key for both public keys and certificates.
+    public var fingerprint: String {
+        "SHA256:" + Data(SHA256.hash(data: keyBlob)).base64EncodedString().replacingOccurrences(of: "=", with: "")
+    }
+
+    public init(_ line: String) throws {
+        guard line.utf8.count <= 256 * 1024 else { throw AssetError.key }
+        let clean = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.contains(where: \.isNewline) else { throw AssetError.key }
+        let fields = clean.split(whereSeparator: \.isWhitespace)
+        guard fields.count >= 2, let data = Data(base64Encoded: String(fields[1])) else { throw AssetError.key }
+        algorithm = String(fields[0])
+        blob = data
+        var r = SSHReader(data: data)
+        guard try r.string() == algorithm else { throw AssetError.key }
+        let suffix = "-cert-v01@openssh.com"
+        isCertificate = algorithm.hasSuffix(suffix)
+        let base = isCertificate ? String(algorithm.dropLast(suffix.count)) : algorithm
+        if isCertificate { _ = try r.field() }
+        let start = r.offset
+        switch base {
+        case "ssh-ed25519":
+            _ = try Curve25519.Signing.PublicKey(rawRepresentation: r.field())
+        case "ecdsa-sha2-nistp256":
+            guard try r.string() == "nistp256" else { throw AssetError.key }
+            _ = try P256.Signing.PublicKey(x963Representation: r.field())
+        case "ssh-rsa":
+            for _ in 0..<2 {
+                let number = try r.field()
+                guard !number.isEmpty, number == SSHWire.positive(number), number.contains(where: { $0 != 0 }) else { throw AssetError.key }
+            }
+        default: throw AssetError.key
+        }
+        keyBlob = SSHWire.text(base) + data[start..<r.offset]
+        if isCertificate {
+            _ = try r.take(8)
+            guard try r.word() == 1 else { throw AssetError.key }
+            _ = try r.field(); _ = try r.field(); _ = try r.take(16)
+            // Critical options, extensions and the reserved field precede the signing key.
+            for _ in 0..<3 { _ = try r.field() }
+            var ca = try SSHReader(data: r.field())
+            guard try !ca.string().isEmpty, ca.offset < ca.data.count else { throw AssetError.key }
+            var signature = try SSHReader(data: r.field())
+            guard try !signature.string().isEmpty, try !signature.field().isEmpty,
+                  signature.offset == signature.data.count else { throw AssetError.key }
+        }
+        guard r.offset == data.count else { throw AssetError.key }
+    }
+}
+
 extension SSHIdentity {
-    /// Verifies the certificate is structurally a user certificate for this private key. The SSH server validates the CA.
+    /// Checks the certificate's subject key. Trust in the signing CA is evaluated by the SSH server.
     public func certificateBlob(_ line: String?) throws -> Data? {
         guard let line, !line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-        let fields = line.split(whereSeparator: \.isWhitespace)
-        let type = algorithm + "-cert-v01@openssh.com"
-        guard fields.count >= 2, fields[0] == type, let blob = Data(base64Encoded: String(fields[1])) else { throw AssetError.key }
-        var r = SSHReader(data: blob)
-        guard try r.string() == type else { throw AssetError.key }
-        _ = try r.field()
-        var underlying = SSHWire.text(algorithm)
-        let count = algorithm == "ssh-ed25519" ? 1 : 2
-        for _ in 0..<count { underlying += try SSHWire.field(r.field()) }
-        guard underlying == publicBlob else { throw AssetError.key }
-        _ = try r.take(8)
-        guard try r.word() == 1 else { throw AssetError.key }
-        _ = try r.field(); _ = try r.field(); _ = try r.take(16)
-        for _ in 0..<5 { _ = try r.field() }
-        guard r.offset == blob.count else { throw AssetError.key }
-        return blob
+        let cert = try SSHPublicIdentity(line)
+        guard cert.isCertificate, cert.keyBlob == publicBlob else { throw AssetError.key }
+        return cert.blob
     }
 }
