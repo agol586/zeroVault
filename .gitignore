@@ -1,0 +1,25 @@
+# macOS and Xcode
+.DS_Store
+DerivedData/
+xcuserdata/
+*.xcuserstate
+
+# Swift and Go build output
+.build/
+/build/
+/bin/
+
+# Local CodeGraph database
+.codegraph/
+
+# Local credentials and vault exports
+.env
+.env.*
+!.env.example
+*.zvbackup
+
+.agents/
+.specify/*
+!.specify/memory/
+.specify/memory/*
+!.specify/memory/constitution.md
