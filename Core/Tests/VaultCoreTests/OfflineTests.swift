@@ -82,6 +82,98 @@ final class OfflineTests: XCTestCase {
         XCTAssertEqual(partial.unreadableRevisions, 1)
         XCTAssertEqual(partial.heads.compactMap(\.value).map(\.title), ["完整条目"])
     }
+    func testFreshExportAuthorizationAndLegacyArchive() async throws {
+        let store = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
+        let session = try await store.createAndUnlock(name: "fixture", password: "master")
+        var entry = note
+        entry.isFavorite = true
+        try await store.save(entry, item: UUID(), parents: [], session: session)
+        await expect(.authentication) { _ = try await store.export(session, password: "backup", authorization: .masterPassword("backup")) }
+        let snapshot = try await store.export(session, password: "backup", authorization: .masterPassword("master"))
+        let envelope = try JSONDecoder().decode(Envelope.self, from: snapshot)
+        let clear = try envelope.open(password: "backup", domain: "zvbackup/1")
+        var archive = try XCTUnwrap(JSONSerialization.jsonObject(with: clear) as? [String:Any])
+        var revisions = try XCTUnwrap(archive["revisions"] as? [[String:Any]])
+        var oldEntry = try XCTUnwrap(revisions[0]["value"] as? [String:Any])
+        XCTAssertEqual(oldEntry.removeValue(forKey: "favorite") as? Bool, true)
+        revisions[0]["value"] = oldEntry
+        revisions[0].removeValue(forKey: "createdAt")
+        archive["revisions"] = revisions
+        archive.removeValue(forKey: "exportedAt")
+        let legacy = try Envelope(JSONSerialization.data(withJSONObject: archive), password: "backup", domain: "zvbackup/1")
+        let newDevice = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
+        let preview = try await newDevice.inspect(JSONEncoder().encode(legacy), password: "backup")
+        XCTAssertNil(preview.exportedAt)
+        let box = try await newDevice.restore(preview, newPassword: "new")
+        let local = try await newDevice.unlock(box, password: "new")
+        let heads = try await newDevice.heads(local)
+        XCTAssertEqual(heads.first?.value, note)
+        await store.lockAll()
+        await expect(.locked) { _ = try await store.export(session, password: "backup", authorization: .masterPassword("master")) }
+    }
+    func testVersionHistoryRecoversDeletionAndRejectsStaleSelection() async throws {
+        let store = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
+        let s = try await store.createAndUnlock(name: "History", password: "test")
+        let item = UUID()
+        try await store.save(note, item: item, parents: [], session: s)
+        let roots = try await store.versions(of: item, session: s)
+        let original = try XCTUnwrap(roots.first)
+        try await store.save(nil, item: item, parents: [original.id], session: s)
+        let rows = try await store.versions(of: item, session: s)
+        XCTAssertEqual(rows.count, 2)
+        XCTAssertTrue(rows[0].isHead && rows[0].isDeleted)
+        XCTAssertEqual(rows[0].parents, [original.id])
+        XCTAssertNotNil(rows[0].createdAt)
+        let contents = try await store.contents(s)
+        XCTAssertEqual(contents.deletedTitles[item], note.title)
+        await expect(.changed) { try await store.restoreVersion(original.id, of: item, currentHeads: [original.id], session: s) }
+        await expect(.invalid) { try await store.restoreVersion(original.id, of: UUID(), currentHeads: [rows[0].id], session: s) }
+        try await store.restoreVersion(original.id, of: item, currentHeads: [rows[0].id], session: s)
+        let restored = try await store.heads(s)
+        XCTAssertEqual(restored.first?.value, note)
+        XCTAssertEqual(restored.first?.parents, [rows[0].id])
+        let history = try await store.versions(of: item, session: s)
+        XCTAssertEqual(history.count, 3)
+        await store.lockAll()
+        await expect(.locked) { _ = try await store.versions(of: item, session: s) }
+    }
+
+    #if os(macOS)
+    func testMergeWriteFailurePreservesTargetAndAllowsRetry() async throws {
+        let a = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
+        let b = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
+        let source = try await a.createAndUnlock(name: "Retry", password: "pw")
+        let empty = try await a.export(source, password: "b", authorization: .masterPassword("pw"))
+        let initial = try await b.inspect(empty, password: "b")
+        let box = try await b.restore(initial, newPassword: "other")
+        let target = try await b.unlock(box, password: "other")
+        for _ in 0..<2 { try await a.save(note, item: UUID(), parents: [], session: source) }
+        let archive = try await a.export(source, password: "b", authorization: .masterPassword("pw"))
+        let before = try await b.inspect(archive, password: "b")
+        let db = await b.url(box.name)
+        func sql(_ statement: String) throws {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3"); p.arguments = [db.path, statement]
+            try p.run(); p.waitUntilExit()
+            XCTAssertEqual(p.terminationStatus, 0)
+        }
+        try sql("""
+            CREATE TRIGGER partial_write BEFORE INSERT ON objects
+            WHEN length(NEW.id) = 36 AND (SELECT count(*) FROM objects WHERE length(id) = 36) = 1
+            BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END;
+            """)
+        await expect(.io) { _ = try await b.restore(before) }
+        let after = try await b.heads(target)
+        XCTAssertTrue(after.isEmpty)
+        let retry = try await b.preview()
+        XCTAssertEqual(retry, before)
+        try sql("DROP TRIGGER partial_write")
+        _ = try await b.restore(retry)
+        let restored = try await b.heads(target)
+        XCTAssertEqual(restored.count, 2)
+    }
+    #endif
+
     func testBackupBranchesAndAtomicPreview() async throws {
         let devices = try (0..<3).map { _ in try OfflineStore(directory: directory(), directoryKey: SymmetricKey(size: .bits256)) }
         let a = devices[0], b = devices[1], c = devices[2]
@@ -91,7 +183,7 @@ final class OfflineTests: XCTestCase {
         try await a.save(note, item: item, parents: [], session: sa)
         let heads = try await a.heads(sa)
         let parent = try XCTUnwrap(heads.first?.id)
-        let base = try await a.export(sa, password: "backup")
+        let base = try await a.export(sa, password: "backup", authorization: .masterPassword("alpha"))
         XCTAssertNil(base.range(of: Data(label.utf8)))
         await expect(.authentication) { _ = try await b.inspect(base, password: "wrong") }
         var encoded = try XCTUnwrap(JSONSerialization.jsonObject(with: base) as? [String: Any])
@@ -114,16 +206,21 @@ final class OfflineTests: XCTestCase {
         try FileManager.default.moveItem(at: originalFile, to: renamed)
         let first = try await b.inspect(Data(contentsOf: renamed), password: "backup")
         XCTAssertEqual(first.route, .new)
+        XCTAssertNotNil(first.exportedAt)
+        XCTAssertEqual(first.sourceID, box.id)
+        XCTAssertEqual(first.changes.map(\.title), [label])
+        XCTAssertEqual(first.changes.map(\.kind), [.added])
         let copy = try await b.restore(first, newPassword: "beta")
         XCTAssertEqual(copy, box)
         let sb = try await b.unlock(copy, password: "beta")
         try await b.save(nil, item: item, parents: [parent], session: sb)
         let edit = Entry(kind: .note, title: label, secret: "other")
         try await a.save(edit, item: item, parents: [parent], session: sa)
-        let updated = try await a.export(sa, password: "backup")
+        let updated = try await a.export(sa, password: "backup", authorization: .masterPassword("alpha"))
         await b.lockAll()
         let blocked = try await b.inspect(updated, password: "backup")
         XCTAssertEqual(blocked.route, .unlock(copy))
+        XCTAssertTrue(blocked.changes.isEmpty)
         await expect(.locked) { _ = try await b.restore(blocked) }
         _ = try await b.unlockForRestore(blocked, password: "beta")
         await b.cancelRestore()
@@ -132,11 +229,13 @@ final class OfflineTests: XCTestCase {
         let current = try await b.unlock(copy, password: "beta")
         let plan = try await b.preview()
         XCTAssertEqual(plan.conflicts, 1)
+        XCTAssertEqual(plan.changes.map(\.kind), [.conflict])
         try await b.save(note, item: UUID(), parents: [], session: current)
         await expect(.changed) { _ = try await b.restore(plan) }
         _ = try await b.restore(b.preview())
         let repeatPlan = try await b.inspect(updated, password: "backup")
         XCTAssertEqual(repeatPlan.addedRevisions, 0)
+        XCTAssertTrue(repeatPlan.changes.isEmpty)
         _ = try await b.restore(repeatPlan)
         let branches = try await b.heads(current).filter { $0.item == item }
         XCTAssertEqual(branches.count, 2)

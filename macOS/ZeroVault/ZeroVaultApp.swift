@@ -60,14 +60,16 @@ struct ZeroVaultApp: App {
     #endif
     #if os(macOS)
     @StateObject private var workspace = Workspace()
+    @StateObject private var offline = OfflineWorkspace()
     @FocusedValue(\.isDemo) private var isDemo
 
     #endif
 
     var body: some Scene {
         #if os(macOS)
-        Window("ZeroVault", id: "offline") { OfflineWindow().frame(minWidth: 720, minHeight: 450) }
+        Window("ZeroVault", id: "offline") { OfflineWindow(model: offline).frame(minWidth: 720, minHeight: 450) }
             .defaultSize(width: 1000, height: 670)
+        MenuBarExtra("ZeroVault", systemImage: "lock.shield") { VaultMenu(model: offline) }
         Window("ZeroVault 交互演示", id: "library") {
             LibraryWindow(workspace: workspace)
                 .focusedSceneValue(\.isDemo, true)

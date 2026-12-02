@@ -42,7 +42,7 @@ public struct Box: Identifiable, Codable, Equatable, Sendable {
 
 public struct Entry: Codable, Equatable, Sendable {
     public enum Kind: String, Codable, Sendable, CaseIterable {
-        case note, login, totp, hardware, environment, ssh, seed, passkey, token
+        case note, login, totp, hardware, environment, ssh, seed, passkey, token, sshPublic
         public var label: String {
             switch self {
             case .note: "安全笔记"
@@ -51,6 +51,7 @@ public struct Entry: Codable, Equatable, Sendable {
             case .hardware: "实体密钥"
             case .environment: "环境变量集"
             case .ssh: "SSH 私钥"
+            case .sshPublic: "SSH 公钥或用户证书"
             case .seed: "助记词"
             case .token: "API Token"
             case .passkey: "通行密钥"
@@ -61,6 +62,12 @@ public struct Entry: Codable, Equatable, Sendable {
     public var title: String
     public var username: String
     public var service: String?
+    // v1 entries written before favorites omit this key. Keep the default representation sparse.
+    private var favorite: Bool?
+    public var isFavorite: Bool {
+        get { favorite == true }
+        set { favorite = newValue ? true : nil }
+    }
     public var sshCertificate: String?
     public var hardware: HardwareInventory?
     public var secret: String
@@ -77,6 +84,16 @@ public struct Revision: Identifiable, Codable, Equatable, Sendable {
     public let item: UUID
     public let parents: Set<UUID>
     public let value: Entry?
+    public var createdAt: Date? = nil
+}
+
+public struct RevisionSummary: Identifiable, Sendable {
+    public let id: UUID
+    public let title: String
+    public let createdAt: Date?
+    public let parents: Set<UUID>
+    public let isDeleted: Bool
+    public let isHead: Bool
 }
 
 struct History {

@@ -9,11 +9,21 @@ public struct Session: Equatable, Sendable {
 public struct VaultContents: Sendable {
     public let heads: [Revision]
     public let credentialRefreshFailed: Bool
+    public let deletedTitles: [UUID:String]
     public let unreadableRevisions: Int
 }
 public struct RestorePreview: Equatable, Sendable {
     public enum Route: Equatable, Sendable { case new, independent, unlock(Box), merge(Box) }
     public let name: String
+    public struct Change: Identifiable, Equatable, Sendable {
+        public enum Kind: String, Sendable { case added, updated, deleted, conflict }
+        public let id: UUID
+        public let title: String
+        public let kind: Kind
+    }
+    public let sourceID: UUID
+    public let exportedAt: Date?
+    public let changes: [Change]
     public let route: Route
     public let addedRevisions: Int
     public let existingRevisions: Int
@@ -29,7 +39,12 @@ struct Header: Codable {
     let id: UUID
     var master: Envelope
 }
+public enum BackupAuthorization: Sendable {
+    case masterPassword(String)
+    case biometrics
+}
 private struct Archive: Codable {
+    let exportedAt: Date?
     let version: Int
     let box: Box
     let vek: Data
@@ -230,12 +245,57 @@ public actor OfflineStore {
             } catch { damaged += 1 }
         }
         var heads: [Revision] = []
+        var deletedTitles: [UUID:String] = [:]
         for history in items.values {
-            do { try history.validate(); heads += history.heads() }
+            do {
+                try history.validate()
+                let tips = history.heads()
+                heads += tips
+                if tips.count == 1, let tip = tips.first, tip.value == nil {
+                    deletedTitles[tip.item] = tip.parents.sorted { $0.uuidString < $1.uuidString }.compactMap { history.byID[$0]?.value?.title }.first
+                }
+            }
             catch { damaged += history.byID.count }
         }
-        return VaultContents(heads: heads, credentialRefreshFailed: refreshFailed, unreadableRevisions: damaged)
+        return VaultContents(heads: heads, credentialRefreshFailed: refreshFailed, deletedTitles: deletedTitles, unreadableRevisions: damaged)
     }
+    public func versions(of item: UUID, session: Session) throws -> [RevisionSummary] {
+        let graph = try history(Database(url(session.box.name)), session.box, key(session))
+        let tips = Set(graph.heads().filter { $0.item == item }.map(\.id))
+        // Walk from tips toward roots. A shared parent appears only after all its children.
+        let revisions = graph.byID.values.filter { $0.item == item }
+        var childCount: [UUID:Int] = [:]
+        for revision in revisions {
+            for parent in revision.parents { childCount[parent, default: 0] += 1 }
+        }
+        var layer = Array(tips)
+        var summaries: [RevisionSummary] = []
+        while !layer.isEmpty {
+            var next: [UUID] = []
+            for id in layer.sorted(by: { $0.uuidString < $1.uuidString }) {
+                guard let revision = graph.byID[id] else { throw VaultError.invalid }
+                let parentTitle = revision.parents.sorted { $0.uuidString < $1.uuidString }.compactMap { graph.byID[$0]?.value?.title }.first
+                summaries.append(RevisionSummary(id: id, title: revision.value?.title ?? parentTitle ?? "已删除条目",
+                                                 createdAt: revision.createdAt, parents: revision.parents,
+                                                 isDeleted: revision.value == nil, isHead: tips.contains(id)))
+                for parent in revision.parents {
+                    childCount[parent, default: 0] -= 1
+                    if childCount[parent] == 0 { next.append(parent) }
+                }
+            }
+            layer = next
+        }
+        return summaries
+    }
+
+    public func restoreVersion(_ version: UUID, of item: UUID, currentHeads: Set<UUID>, session: Session) throws {
+        let vek = try key(session)
+        let db = try Database(url(session.box.name))
+        let revision = try decodeRevision(version.uuidString, db.read(version.uuidString), box: session.box, key: vek)
+        guard revision.item == item, let entry = revision.value, !currentHeads.isEmpty else { throw VaultError.invalid }
+        try save(entry, item: item, parents: currentHeads, session: session)
+    }
+
     public func save(_ value: Entry?, item: UUID, parents: Set<UUID>, session s: Session) throws {
         let vek = try key(s)
         let db = try Database(url(s.box.name))
@@ -244,7 +304,7 @@ public actor OfflineStore {
             let heads = graph.heads().filter { $0.item == item }
             guard Set(heads.map(\.id)) == parents else { throw VaultError.changed }
             guard value != nil || !parents.isEmpty else { throw VaultError.invalid }
-            let r = Revision(id: UUID(), item: item, parents: parents, value: value)
+            let r = Revision(id: UUID(), item: item, parents: parents, value: value, createdAt: Date())
             try provider?.invalidate(s.box, items: [item], committed: Set(graph.byID.keys))
             try encodeRevision(r, in: db, box: s.box, key: vek)
         }
@@ -261,10 +321,21 @@ public actor OfflineStore {
             try db.put("header", JSONEncoder().encode(h))
         }
     }
-    public func export(_ s: Session, password: String) throws -> Data {
+    public func export(_ s: Session, password: String, authorization: BackupAuthorization) async throws -> Data {
+        switch authorization {
+        case .masterPassword(let current):
+            let sessionKey = try key(s)
+            let header = try readHeader(Database(url(s.box.name)), box: s.box)
+            var clear = try header.master.open(password: current, domain: masterDomain(s.box))
+            defer { clear.resetBytes(in: 0..<clear.count) }
+            guard SymmetricKey(data: clear) == sessionKey else { throw VaultError.authentication }
+        case .biometrics:
+            try await approveSensitiveUse(s, reason: "导出「" + s.box.name + "」的完整加密备份")
+        }
+        try Task.checkCancellation()
         let vek = try key(s)
         let revisions = try history(Database(url(s.box.name)), s.box, vek)
-        let archive = Archive(version: 1, box: s.box, vek: vek.withUnsafeBytes { Data($0) }, revisions: Array(revisions.byID.values))
+        let archive = Archive(exportedAt: Date(), version: 1, box: s.box, vek: vek.withUnsafeBytes { Data($0) }, revisions: Array(revisions.byID.values))
         let envelope = try Envelope(JSONEncoder().encode(archive), password: password, domain: "zvbackup/1")
         let data = try JSONEncoder().encode(envelope)
         guard data.count <= Self.archiveLimit else { throw VaultError.invalid }
@@ -313,7 +384,24 @@ public actor OfflineStore {
         for r in incoming.byID.values { try merged.insert(r) }
         let heads = Dictionary(grouping: merged.heads(), by: \.item)
         let imported = incoming.byID.values.filter { local.byID[$0.id] == nil }
-        return RestorePreview(name: archive.box.name, route: route, addedRevisions: imported.count,
+        let changes: [RestorePreview.Change]
+        if case .unlock = route {
+            changes = []
+        } else {
+            let localItems = Set(local.byID.values.map(\.item))
+            changes = Set(imported.map(\.item)).compactMap { item in
+                guard let tips = heads[item], let tip = tips.first else { return nil }
+                let kind: RestorePreview.Change.Kind
+                if tips.count > 1 { kind = .conflict }
+                else if tip.value == nil { kind = .deleted }
+                else { kind = localItems.contains(item) ? .updated : .added }
+                let previousTitle = tip.parents.sorted { $0.uuidString < $1.uuidString }
+                    .compactMap { merged.byID[$0]?.value?.title }.first
+                let title = tips.compactMap { $0.value?.title }.first ?? previousTitle ?? "已删除条目"
+                return RestorePreview.Change(id: item, title: title, kind: kind)
+            }.sorted { ($0.title, $0.id.uuidString) < ($1.title, $1.id.uuidString) }
+        }
+        return RestorePreview(name: archive.box.name, sourceID: archive.box.id, exportedAt: archive.exportedAt, changes: changes, route: route, addedRevisions: imported.count,
                               existingRevisions: incoming.byID.count - imported.count,
                               incomingDeletions: imported.filter { $0.value == nil }.count,
                               conflicts: heads.values.filter { $0.count > 1 }.count,

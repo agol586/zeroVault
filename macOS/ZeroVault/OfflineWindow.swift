@@ -3,7 +3,7 @@ import Combine
 import UniformTypeIdentifiers
 import VaultCore
 
-private enum OfflinePanel: Identifiable {
+enum OfflinePanel: Identifiable {
     case create, edit(UUID, [Revision]), backup, restore(Data), password, biometrics
     var id: String {
         switch self {
@@ -21,7 +21,7 @@ private extension UTType {
     static let vaultBackup = UTType(exportedAs: "local.zerovault.backup", conformingTo: .data)
 }
 
-private struct BackupDocument: FileDocument {
+struct BackupDocument: FileDocument {
     static var readableContentTypes: [UTType] { [.vaultBackup] }
     let data: Data
     init(_ data: Data) { self.data = data }
@@ -32,11 +32,12 @@ private struct BackupDocument: FileDocument {
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper { FileWrapper(regularFileWithContents: data) }
 }
 
-@MainActor private final class OfflineWorkspace: ObservableObject {
+@MainActor final class OfflineWorkspace: ObservableObject {
     @Published var boxes: [Box] = []
     @Published var selected: Box?
     @Published var session: Session?
     @Published var heads: [Revision] = []
+    @Published var deletedTitles: [UUID:String] = [:]
     @Published var itemID: UUID?
     @Published var panel: OfflinePanel?
     @Published var error: String?
@@ -91,7 +92,7 @@ private struct BackupDocument: FileDocument {
             self?.clearClipboard()
         }
     }
-    private func clearClipboard() {
+    fileprivate func clearClipboard() {
         clipboardTask?.cancel()
         clipboardSeconds = 0
         defer { clipboardChange = nil }
@@ -148,7 +149,7 @@ private struct BackupDocument: FileDocument {
         #endif
         epoch = UUID()
         panel = nil
-        heads = []
+        heads = []; deletedTitles = [:]
         itemID = nil
         session = nil
         cloudStatus = nil
@@ -166,6 +167,7 @@ private struct BackupDocument: FileDocument {
     func show(_ contents: VaultContents, session: Session) {
         self.session = session
         heads = contents.heads
+        deletedTitles = contents.deletedTitles
         var notices: [String] = []
         if contents.unreadableRevisions > 0 { notices.append("有修订未通过验证。可查看完整条目，原库已保留。") }
         if contents.credentialRefreshFailed { notices.append("系统填充索引更新失败，可继续使用离线保险箱。") }
@@ -202,18 +204,50 @@ private struct BackupDocument: FileDocument {
             if session == active { cloudStatus = error.localizedDescription }
         }
     }
+    static let lockIntervals = [1, 5, 15, 30]
+    var autoLockMinutes: Int {
+        get {
+            guard let selected else { return 5 }
+            let value = UserDefaults.standard.integer(forKey: "LockMinutes." + selected.id.uuidString)
+            return Self.lockIntervals.contains(value) ? value : 5
+        }
+        set {
+            guard let selected, Self.lockIntervals.contains(newValue) else { return }
+            objectWillChange.send()
+            UserDefaults.standard.set(newValue, forKey: "LockMinutes." + selected.id.uuidString)
+            lastActivity = Date()
+        }
+    }
+    func toggleFavorite(_ revision: Revision) {
+        guard let session, var entry = revision.value else { return }
+        entry.isFavorite.toggle()
+        let updated = entry
+        run { store in
+            try await store.save(updated, item: revision.item, parents: [revision.id], session: session)
+            let contents = try await store.contents(session)
+            return { self.show(contents, session: session) }
+        }
+    }
     func tick() {
-        if (session != nil || panel != nil || busy), Date().timeIntervalSince(lastActivity) >= 300 { lock() }
+        if (session != nil || panel != nil || busy), Date().timeIntervalSince(lastActivity) >= Double(autoLockMinutes * 60) { lock() }
     }
     var groups: [(item: UUID, versions: [Revision])] {
-        Dictionary(grouping: heads, by: \.item).filter { $0.value.count > 1 || $0.value.first?.value != nil }
+        allGroups.filter { $0.versions.count > 1 || $0.versions.first?.value != nil }
+    }
+    var allGroups: [(item: UUID, versions: [Revision])] {
+        Dictionary(grouping: heads, by: \.item)
             .map { (item: $0.key, versions: $0.value) }
             .sorted { ($0.versions.first?.value?.title ?? "", $0.item.uuidString) < ($1.versions.first?.value?.title ?? "", $1.item.uuidString) }
     }
 }
 
 struct OfflineWindow: View {
+    #if os(macOS)
+    @ObservedObject var model: OfflineWorkspace
+    init(model: OfflineWorkspace) { self.model = model }
+    #else
     @StateObject private var model = OfflineWorkspace()
+    #endif
     @State private var credentialEnabled = false
     @State private var showingDeveloper = false
     @State private var showingAudit = false
@@ -222,6 +256,12 @@ struct OfflineWindow: View {
     @State private var opening = false
     @State private var revealedLogin: UUID?
     @State private var query = ""
+    @State private var searching = false
+    @State private var favoritesOnly = false
+    @State private var conflictsOnly = false
+    @State private var deletedOnly = false
+    @State private var showingVersions = false
+    @State private var category: Entry.Kind?
     @State private var password = ""
     @Environment(\.scenePhase) private var phase
     @Environment(\.openWindow) private var openWindow
@@ -230,6 +270,80 @@ struct OfflineWindow: View {
     #endif
     private let timer = Timer.publish(every: 5, on: .main, in: .common).autoconnect()
 
+    private var visibleGroups: [(item: UUID, versions: [Revision])] {
+        model.allGroups.filter { group in
+            let deleted = group.versions.count == 1 && group.versions.first?.value == nil
+            if deletedOnly { return deleted && (query.isEmpty || model.deletedTitles[group.item]?.localizedCaseInsensitiveContains(query) == true) }
+            guard !deleted, !conflictsOnly || group.versions.count > 1 else { return false }
+            let entries = group.versions.compactMap(\.value)
+            if entries.isEmpty { return category == nil && !favoritesOnly && query.isEmpty }
+            return entries.contains { entry in
+                (!favoritesOnly || entry.isFavorite) && (category == nil || category == entry.kind) &&
+                    (query.isEmpty || [entry.title, entry.username, entry.service ?? ""].contains { $0.localizedCaseInsensitiveContains(query) })
+            }
+        }
+    }
+    private func resetFilters() {
+        query = ""; category = nil; favoritesOnly = false; conflictsOnly = false; deletedOnly = false
+    }
+    private func entryList(box: Box) -> some View {
+        let groups = visibleGroups
+        return List(selection: $model.itemID) {
+            ForEach(groups, id: \.item) { group in
+                let value = group.versions.compactMap(\.value).first
+                NavigationLink(value: group.item) {
+                    HStack {
+                        VStack(alignment: .leading) {
+                            Text(value?.title ?? model.deletedTitles[group.item] ?? "删除记录")
+                            Text(group.versions.count > 1 ? "有待处理的冲突" : value?.kind.label ?? "删除")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if group.versions.contains(where: { $0.value?.isFavorite == true }) {
+                            Image(systemName: "star.fill").foregroundStyle(.secondary).accessibilityLabel("已收藏")
+                        }
+                    }
+                }
+            }
+        }
+        .overlay {
+            if groups.isEmpty {
+                if model.allGroups.isEmpty {
+                    ContentUnavailableView {
+                        Label("保险箱里还没有条目", systemImage: "tray")
+                    } actions: { Button("创建第一个条目") { model.panel = .edit(UUID(), []) } }
+                } else {
+                    ContentUnavailableView {
+                        Label("没有匹配的条目", systemImage: "magnifyingglass")
+                    } actions: {
+                        if model.groups.isEmpty && !deletedOnly { Button("查看已删除条目") { resetFilters(); deletedOnly = true } }
+                        else { Button("清除筛选和搜索", action: resetFilters) }
+                    }
+                }
+            }
+        }
+        .onChange(of: groups.map(\.item)) { _, visible in
+            if let item = model.itemID, !visible.contains(item) { model.itemID = nil }
+        }
+        .navigationTitle(box.name)
+        .searchable(text: $query, isPresented: $searching, prompt: "搜索标题、账号或域名")
+        .toolbar {
+            Menu {
+                Picker("类型", selection: $category) {
+                    Text("全部类型").tag(nil as Entry.Kind?)
+                    ForEach(Entry.Kind.allCases, id: \.self) { Text($0.label).tag(Optional($0)) }
+                }.disabled(deletedOnly)
+                Toggle("仅看收藏", isOn: $favoritesOnly).disabled(deletedOnly)
+                Toggle("仅看冲突", isOn: $conflictsOnly).disabled(deletedOnly)
+                Toggle("已删除条目", isOn: $deletedOnly)
+                Button("清除筛选和搜索", action: resetFilters)
+            } label: {
+                Label("筛选条目", systemImage: category != nil || favoritesOnly || conflictsOnly || deletedOnly ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+            }
+            Button { model.panel = .edit(UUID(), []) } label: { Label("新建条目", systemImage: "square.and.pencil") }
+                .keyboardShortcut("n")
+        }
+    }
     var body: some View {
         NavigationSplitView {
             List(selection: Binding(get: { model.selected?.id }, set: { id in
@@ -267,20 +381,7 @@ struct OfflineWindow: View {
                             .disabled(password.isEmpty || model.busy)
                     }.frame(maxWidth: 300).padding().navigationTitle(selected.name)
                 } else {
-                    List(selection: $model.itemID) {
-                        ForEach(model.groups.filter { group in
-                            query.isEmpty || group.versions.contains { $0.value?.title.localizedCaseInsensitiveContains(query) == true }
-                        }, id: \.item) { group in
-                            let title = group.versions.compactMap(\.value).first?.title ?? "删除记录"
-                            NavigationLink(value: group.item) {
-                                Label(title, systemImage: group.versions.count > 1 ? "exclamationmark.triangle" : "doc.text")
-                            }
-                        }
-                    }.navigationTitle(selected.name).searchable(text: $query, prompt: "搜索当前箱")
-                    .toolbar {
-                        Button { model.panel = .edit(UUID(), []) } label: { Label("新建条目", systemImage: "square.and.pencil") }
-                            .keyboardShortcut("n")
-                    }
+                    entryList(box: selected)
                 }
             } else {
                 ContentUnavailableView {
@@ -292,12 +393,21 @@ struct OfflineWindow: View {
                 }
             }
         } detail: {
-            if let group = model.groups.first(where: { $0.item == model.itemID }) {
+            if let group = visibleGroups.first(where: { $0.item == model.itemID }) {
                 Form {
+                    Button("版本历史…") { showingVersions = true }
                     if group.versions.count > 1 { Text("有多个修订。选择要保留的版本，再保存合并结果。") }
                     ForEach(group.versions) { revision in
                         Section {
-                            Text(revision.value?.title ?? "此版本已删除").font(.headline)
+                            HStack {
+                                Text(revision.value?.title ?? "此版本已删除").font(.headline)
+                                Spacer()
+                                if group.versions.count == 1, let entry = revision.value {
+                                    Button { model.toggleFavorite(revision) } label: {
+                                        Label(entry.isFavorite ? "取消收藏" : "收藏", systemImage: entry.isFavorite ? "star.fill" : "star")
+                                    }.disabled(model.busy)
+                                }
+                            }
                             if let entry = revision.value {
                                 if entry.kind == .login {
                                     Text(entry.username)
@@ -310,18 +420,24 @@ struct OfflineWindow: View {
                                     }
                                 }
                                 else if entry.kind == .note {
-                                    Text((try? AttributedString(markdown: entry.secret, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(entry.secret))
+                                    MarkdownNote(entry.secret)
                                 }
                                 else { AssetSummary(entry: entry, revision: revision, model: model).id(revision.id) }
                             }
-                            Button(group.versions.count > 1 ? "选择此版本…" : "编辑…") {
-                                let edit = OfflinePanel.edit(group.item, [revision] + group.versions.filter { $0.id != revision.id })
-                                if let kind = revision.value?.kind, [.hardware,.seed].contains(kind), let session = model.session {
-                                    model.run { core in
-                                        _ = try await core.revealProtected(revision, session: session)
-                                        return { model.panel = edit }
-                                    }
-                                } else { model.panel = edit }
+                            if revision.value == nil {
+                                if group.versions.count > 1 {
+                                    Button("选择删除版本…") { showingVersions = true }
+                                }
+                            } else {
+                                Button(group.versions.count > 1 ? "选择此版本…" : "编辑…") {
+                                    let edit = OfflinePanel.edit(group.item, [revision] + group.versions.filter { $0.id != revision.id })
+                                    if let kind = revision.value?.kind, [.hardware,.seed].contains(kind), let session = model.session {
+                                        model.run { core in
+                                            _ = try await core.revealProtected(revision, session: session)
+                                            return { model.panel = edit }
+                                        }
+                                    } else { model.panel = edit }
+                                }
                             }
                         }
                     }
@@ -333,10 +449,14 @@ struct OfflineWindow: View {
         }
         .toolbar {
             Menu {
-                Button("新建保险箱…") { model.panel = .create }
+                Button("新建保险箱…") { model.panel = .create }.keyboardShortcut("n", modifiers: [.command,.shift])
+                Button("搜索当前保险箱") { searching = true }.keyboardShortcut("f").disabled(model.session == nil)
                 Button("导出当前箱备份…") { model.panel = .backup }.disabled(model.session == nil)
                 Button("从备份恢复…") { opening = true }
                 if let session = model.session {
+                    Picker("自动锁定「" + session.box.name + "」", selection: Binding(get: { model.autoLockMinutes }, set: { model.autoLockMinutes = $0 })) {
+                        ForEach(OfflineWorkspace.lockIntervals, id: \.self) { Text(String($0) + " 分钟").tag($0) }
+                    }
                     Button(credentialEnabled ? "停用本箱系统填充" : "启用本箱系统填充…") {
                         let enable = !credentialEnabled
                         model.run { core in
@@ -391,11 +511,18 @@ struct OfflineWindow: View {
                 do { try await Task.sleep(for: .seconds(60)) } catch { return }
             }
         }
-        .sheet(isPresented: $showingAudit) { PasswordReview(model: model) }
+        .sheet(isPresented: $showingVersions) {
+            if let session = model.session, let item = model.itemID {
+                VersionHistory(model: model, session: session, item: item) {
+                    resetFilters(); model.itemID = item
+                }.modifier(SheetPrivacy())
+            }
+        }
+        .sheet(isPresented: $showingAudit) { PasswordReview(model: model) { item in resetFilters(); model.itemID = item }.modifier(SheetPrivacy()) }
         #if os(macOS)
-        .sheet(isPresented: $showingDeveloper) { DeveloperSettings(model: model) }
+        .sheet(isPresented: $showingDeveloper) { DeveloperSettings(model: model).modifier(SheetPrivacy()) }
         #endif
-        .sheet(isPresented: $showingCloud) { CloudSettings(model: model) }
+        .sheet(isPresented: $showingCloud) { CloudSettings(model: model).modifier(SheetPrivacy()) }
         .task(id: model.selected?.id) {
             deviceEnabled = false
             guard let box = model.selected else { return }
@@ -403,8 +530,8 @@ struct OfflineWindow: View {
             if !Task.isCancelled { deviceEnabled = hasKey }
         }
         .onChange(of: password) { _, _ in model.lastActivity = Date() }
-        .onChange(of: model.epoch) { _, _ in showingCloud = false; showingAudit = false; showingDeveloper = false; password = ""; query = ""; revealedLogin = nil }
-        .onChange(of: model.selected?.id) { _, _ in password = ""; query = ""; revealedLogin = nil }
+        .onChange(of: model.epoch) { _, _ in showingVersions = false; showingCloud = false; showingAudit = false; showingDeveloper = false; password = ""; resetFilters(); searching = false; revealedLogin = nil }
+        .onChange(of: model.selected?.id) { _, _ in password = ""; resetFilters(); searching = false; revealedLogin = nil }
         .onChange(of: model.itemID) { _, _ in revealedLogin = nil }
         .onReceive(timer) { _ in model.tick() }
         .onChange(of: phase) { _, phase in
@@ -450,7 +577,7 @@ struct OfflineWindow: View {
                       defaultFilename: (model.selected?.name ?? "ZeroVault") + ".zvbackup") { result in
             model.document = nil
             switch result {
-            case .success: model.message = "备份已保存"
+            case .success(let url): model.message = "已保存 " + url.lastPathComponent + " · " + Date().formatted(date: .abbreviated, time: .shortened)
             case .failure(let e): if (e as NSError).code != NSUserCancelledError { model.error = e.localizedDescription }
             }
         }
@@ -478,16 +605,31 @@ private struct OfflineForm: View {
     @State private var hardware = HardwareInventory()
     @State private var service = ""
     @State private var certificate = ""
+    @State private var choosingSSHFile = false
+    @State private var importingCertificate = false
     @State private var sshAlgorithm = SSHAlgorithm.ed25519
     @State private var kind = Entry.Kind.note
     @State private var preview: RestorePreview?
     @State private var deleting = false
+    @State private var useMasterForBackup = false
+    @State private var discarding = false
+    @State private var loaded = false
+    private var duplicateName: Bool {
+        model.boxes.contains { VaultName.key($0.name) == VaultName.key(name) }
+    }
+    private var dirtyEditor: Bool {
+        guard loaded, case .edit(_, let revisions) = panel else { return false }
+        let base = revisions.first?.value
+        return kind != (base?.kind ?? .note) || name != (base?.title ?? "") || text != (base?.secret ?? "") ||
+            username != (base?.username ?? "") || service != (base?.service ?? "") ||
+            certificate != (base?.sshCertificate ?? "") || hardware != (base?.hardware ?? HardwareInventory())
+    }
     @Environment(\.scenePhase) private var phase
 
     private var title: String {
         switch panel {
         case .create: "新建离线保险箱"
-        case .edit: "编辑条目"
+        case .edit(_, let versions): versions.isEmpty ? "新建条目" : "编辑条目"
         case .password: "修改主密码"
         case .biometrics: "启用本箱生物识别"
         case .backup: "导出「" + (model.selected?.name ?? "") + "」"
@@ -506,9 +648,15 @@ private struct OfflineForm: View {
         case .restore:
             guard let preview else { return "验证备份" }
             if case .unlock = preview.route { return "解锁目标箱" }
-            return "确认恢复"
+            switch preview.route {
+            case .new: return "恢复为「" + preview.name + "」"
+            case .independent: return name.isEmpty ? "恢复副本" : "恢复为「" + name + "」"
+            case .merge(let box): return preview.addedRevisions == 0 ? "完成" : "合并到「" + box.name + "」"
+            case .unlock: return "解锁目标箱"
+            }
         case .backup: return "选择保存位置…"
         case .create: return "创建"
+        case .edit(_, let revisions): return revisions.isEmpty ? "保存到「" + (model.selected?.name ?? "") + "」" : "保存更改"
         default: return "保存"
         }
     }
@@ -516,15 +664,15 @@ private struct OfflineForm: View {
         if model.busy { return false }
         if needsNewPassword && (pass.isEmpty || pass != confirm) { return false }
         switch panel {
-        case .create: return (try? VaultName.display(name)) != nil
+        case .create: return !duplicateName && (try? VaultName.display(name)) != nil
         case .edit: return !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         case .password, .biometrics: return !current.isEmpty
-        case .backup: return true
+        case .backup: return (deviceEnabled && !useMasterForBackup) || !current.isEmpty
         case .restore:
             guard let preview else { return !pass.isEmpty }
             switch preview.route {
             case .unlock: return !pass.isEmpty
-            case .independent: return (try? VaultName.display(name)) != nil
+            case .independent: return !duplicateName && (try? VaultName.display(name)) != nil
             default: return true
             }
         }
@@ -536,6 +684,7 @@ private struct OfflineForm: View {
                 switch panel {
                 case .create:
                     TextField("保险箱名称", text: $name)
+                    Text(duplicateName ? "这个名称已被使用。" : "箱名创建后固定，用于备份和恢复。").font(.caption)
                 case .password, .biometrics:
                     SecureField("当前主密码", text: $current)
                 case .edit(_, let revisions):
@@ -565,9 +714,14 @@ private struct OfflineForm: View {
                         TextField("每行一个 NAME=value", text: $text, axis: .vertical).lineLimit(3...8)
                     case .seed: SecureField("助记词", text: $text)
                     case .token: SecureField("API Token", text: $text)
+                    case .sshPublic:
+                        TextField("OpenSSH 公钥或用户证书", text: $text, axis: .vertical)
+                        Button("从文件导入…") { importingCertificate = false; choosingSSHFile = true }
                     case .ssh:
                         SecureField("粘贴私钥", text: $text)
+                        Button("从文件导入私钥…") { importingCertificate = false; choosingSSHFile = true }
                         TextField("OpenSSH 用户证书（可选）", text: $certificate)
+                        Button("从文件导入配套证书…") { importingCertificate = true; choosingSSHFile = true }.disabled(text.isEmpty)
                         Picker("生成算法", selection: $sshAlgorithm) {
                             ForEach(SSHAlgorithm.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                         }
@@ -579,19 +733,38 @@ private struct OfflineForm: View {
                         Button("删除条目…", role: .destructive) { deleting = true }
                     }
                 case .backup:
-                    Text("恢复需要这份备份的独立口令。文件名可在下一步修改。")
+                    LabeledContent("当前条目", value: String(model.groups.count))
+                    LabeledContent("建议文件名", value: (model.selected?.name ?? "ZeroVault") + ".zvbackup")
+                    if deviceEnabled { Toggle("使用当前主密码验证导出", isOn: $useMasterForBackup) }
+                    if !deviceEnabled || useMasterForBackup { SecureField("当前主密码", text: $current) }
+                    Text("备份口令用于离线恢复。文件名可在下一步修改。").font(.callout)
                 case .restore:
                     if let preview {
+                        LabeledContent("来源保险箱 ID", value: preview.sourceID.uuidString).font(.caption)
+                        if let date = preview.exportedAt { LabeledContent("备份时间", value: date.formatted()) }
                         switch preview.route {
                         case .new: Text("按原名新建保险箱，并设置本机主密码。")
                         case .independent:
                             Text("本机已有其他来源的保险箱。请为独立副本命名并设置主密码。")
                             TextField("副本名称", text: $name)
+                            if duplicateName { Text("这个名称已被使用。").font(.caption) }
                         case .unlock(let box): SecureField("「" + box.name + "」的主密码", text: $pass)
                         case .merge(let box): LabeledContent("合并目标", value: box.name)
                         }
                         if case .unlock = preview.route { EmptyView() }
                         else {
+                            if case .merge = preview.route, preview.addedRevisions == 0 { Label("已是最新", systemImage: "checkmark.circle") }
+                            if !preview.changes.isEmpty {
+                                DisclosureGroup("涉及的条目（" + String(preview.changes.count) + "）") {
+                                    ScrollView {
+                                        LazyVStack(alignment: .leading) {
+                                            ForEach(preview.changes) { change in
+                                                LabeledContent(change.title, value: change.kind.label)
+                                            }
+                                        }
+                                    }.frame(maxHeight: 150)
+                                }
+                            }
                             LabeledContent("新增修订", value: String(preview.addedRevisions))
                             LabeledContent("已有修订", value: String(preview.existingRevisions))
                             LabeledContent("新增修订中的删除记录", value: String(preview.incomingDeletions))
@@ -611,14 +784,14 @@ private struct OfflineForm: View {
                     Button("重新核对目标") {
                         model.run { store in
                             let updated = try await store.preview()
-                            return { preview = updated; pass = ""; confirm = "" }
+                            return { preview = updated; pass = ""; confirm = ""; current = "" }
                         }
                     }
                 }
             }
             HStack {
                 Spacer()
-                Button("取消") { model.error = nil; model.panel = nil }.keyboardShortcut(.cancelAction).disabled(model.busy)
+                Button("取消") { if dirtyEditor { discarding = true } else { model.error = nil; model.panel = nil } }.keyboardShortcut(.cancelAction).disabled(model.busy)
                 Button(actionLabel, action: submit).keyboardShortcut(.defaultAction).disabled(!valid)
             }
         }
@@ -626,14 +799,43 @@ private struct OfflineForm: View {
         #if os(macOS)
         .frame(width: 450)
         #endif
-        .interactiveDismissDisabled(model.busy)
+        .fileImporter(isPresented: $choosingSSHFile, allowedContentTypes: [.data]) { result in
+            guard case .edit = panel, model.session != nil, [.ssh,.sshPublic].contains(kind) else { return }
+            do {
+                let url = try result.get()
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                let file = try FileHandle(forReadingFrom: url)
+                defer { try? file.close() }
+                let limit = 256 * 1024
+                guard let data = try file.read(upToCount: limit + 1), data.count <= limit,
+                      let contents = String(data: data, encoding: .utf8) else { throw AssetError.key }
+                if kind == .sshPublic {
+                    text = try SSHPublicIdentity(contents).authorizedKey
+                } else if importingCertificate {
+                    guard try SSHIdentity(text).certificateBlob(contents) != nil else { throw AssetError.key }
+                    certificate = contents.trimmingCharacters(in: .whitespacesAndNewlines)
+                } else {
+                    let key = try SSHIdentity(contents)
+                    _ = try key.certificateBlob(certificate)
+                    text = contents
+                }
+                model.error = nil
+            } catch { if (error as NSError).code != NSUserCancelledError { model.error = error.localizedDescription } }
+        }
+        .interactiveDismissDisabled(model.busy || dirtyEditor)
         .onChange(of: [name, pass, confirm, current, username, text]) { _, _ in model.lastActivity = Date() }
         .onAppear {
             if case .edit(_, let revisions) = panel, let value = revisions.first?.value {
                 kind = value.kind; certificate = value.sshCertificate ?? ""; hardware = value.hardware ?? HardwareInventory(); service = value.service ?? ""; name = value.title; username = value.username; text = value.secret
             }
+            loaded = true
         }
-        .confirmationDialog("删除这个条目？", isPresented: $deleting) {
+        .confirmationDialog("放弃未保存的更改？", isPresented: $discarding) {
+            Button("放弃更改", role: .destructive) { model.error = nil; model.panel = nil }
+            Button("继续编辑", role: .cancel) {}
+        }
+        .confirmationDialog("从「" + (model.selected?.name ?? "") + "」删除「" + name + "」？", isPresented: $deleting) {
             Button("删除", role: .destructive) { save(nil) }
         }
         .overlay { if phase != .active { Rectangle().fill(.background).overlay { Image(systemName: "lock") } } }
@@ -663,9 +865,10 @@ private struct OfflineForm: View {
                     #if os(macOS)
                     model.sockets?.stop(); model.sockets = nil
                     #endif
+                    model.clearClipboard()
                     model.selected = session.box
                     model.session = session
-                    model.heads = []
+                    model.heads = []; model.deletedTitles = [:]
                     model.itemID = nil
                     model.message = nil
                     model.boxes = boxes
@@ -676,6 +879,7 @@ private struct OfflineForm: View {
             do {
                 switch kind {
                 case .totp: _ = try TimeCode(text)
+                case .sshPublic: _ = try SSHPublicIdentity(text)
                 case .ssh: _ = try SSHIdentity(text).certificateBlob(certificate)
                 case .seed: _ = try Mnemonic.validate(text)
                 case .environment: _ = try EnvironmentSet.parse(text)
@@ -683,6 +887,7 @@ private struct OfflineForm: View {
                 }
                 var entry = Entry(kind: kind, title: name, username: [.login, .totp, .passkey].contains(kind) ? username : "", secret: kind == .hardware ? "" : text)
                 if [.login,.totp,.passkey].contains(kind), !service.isEmpty { entry.service = try CredentialDomain.normalize(service) }
+                if case .edit(_, let versions) = panel { entry.isFavorite = versions.first?.value?.isFavorite == true }
                 if kind == .ssh && !certificate.isEmpty { entry.sshCertificate = certificate }
                 if kind == .hardware { entry.hardware = hardware }
                 save(entry)
@@ -703,8 +908,9 @@ private struct OfflineForm: View {
             }
         case .backup:
             guard let session = model.session else { return }
+            let authorization: BackupAuthorization = (deviceEnabled && !useMasterForBackup) ? .biometrics : .masterPassword(current)
             model.run { store in
-                let data = try await store.export(session, password: password)
+                let data = try await store.export(session, password: password, authorization: authorization)
                 return { model.panel = nil; model.document = BackupDocument(data) }
             }
         case .restore(let data):
@@ -727,6 +933,11 @@ private struct OfflineForm: View {
                 let box = try await store.restore(preview, alias: alias, newPassword: password)
                 let boxes = try await store.list()
                 return {
+                    if case .merge = preview.route, preview.addedRevisions == 0 {
+                        model.panel = nil
+                        model.message = "「" + box.name + "」已是最新。"
+                        return
+                    }
                     model.lock()
                     model.boxes = boxes
                     model.selected = box
@@ -870,9 +1081,22 @@ private struct AssetSummary: View {
                         let now = Date()
                         model.copySecret(token.code(at: now), lifetime: token.period - Int(now.timeIntervalSince1970) % token.period)
                     }
-                    Text(String(token.period - Int(tick.date.timeIntervalSince1970) % token.period) + " 秒后刷新")
-                        .font(.caption).foregroundStyle(.secondary)
+                    let remaining = token.period - Int(tick.date.timeIntervalSince1970) % token.period
+                    HStack {
+                        ZStack {
+                            Circle().stroke(.quaternary, lineWidth: 2)
+                            Circle().trim(from: 0, to: CGFloat(remaining) / CGFloat(token.period))
+                                .stroke(.tint, lineWidth: 2).rotationEffect(.degrees(-90))
+                        }.frame(width: 14, height: 14).accessibilityHidden(true)
+                        Text(String(remaining) + " 秒后刷新").monospacedDigit()
+                    }.font(.caption).foregroundStyle(.secondary)
                 }
+            }
+        case .sshPublic:
+            if let key = try? SSHPublicIdentity(entry.secret) {
+                LabeledContent("格式", value: key.algorithm)
+                Text(key.fingerprint).monospaced().textSelection(.enabled)
+                Button("复制公钥或证书") { model.copySecret(key.authorizedKey) }
             }
         case .ssh:
             if let key = try? SSHIdentity(entry.secret) {
@@ -892,39 +1116,6 @@ private struct AssetSummary: View {
     }
 }
 
-private struct PasswordReview: View {
-    @ObservedObject var model: OfflineWorkspace
-    @Environment(\.dismiss) private var dismiss
-    @State private var result: String?
-    @State private var selected: UUID?
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("密码审计 · " + (model.selected?.name ?? "")).font(.title2.bold())
-            let findings = PasswordAudit.findings(model.heads)
-            if findings.isEmpty { Text("未发现短密码或跨条目复用。") }
-            else {
-                List(findings) { item in
-                    LabeledContent(item.title, value: [item.short ? "少于 12 个字符" : nil, item.reused ? "重复使用" : nil].compactMap { $0 }.joined(separator: " · "))
-                }
-            }
-            Picker("联网泄露查询", selection: $selected) {
-                Text("选择登录条目").tag(nil as UUID?)
-                ForEach(model.heads.filter { $0.value?.kind == .login }) { r in Text(r.value?.title ?? "").tag(Optional(r.id)) }
-            }.onChange(of: selected) { _, _ in result = nil }
-            Button("向 Pwned Passwords 查询哈希前 5 位") {
-                guard let r = model.heads.first(where: { $0.id == selected }), let password = r.value?.secret else { return }
-                Task {
-                    do {
-                        let count = try await PasswordAudit.breachCount(password: password)
-                        if selected == r.id { result = "该密码在泄露库中出现 " + String(count) + " 次" }
-                    } catch { result = error.localizedDescription }
-                }
-            }.disabled(selected == nil)
-            if let result { Text(result) }
-            HStack { Spacer(); Button("完成") { dismiss() }.keyboardShortcut(.cancelAction) }
-        }.padding(24).frame(minWidth: 300, minHeight: 220)
-    }
-}
 #if os(macOS)
 private struct DeveloperSettings: View {
     @ObservedObject var model: OfflineWorkspace
@@ -950,3 +1141,14 @@ private struct DeveloperSettings: View {
     }
 }
 #endif
+
+private extension RestorePreview.Change.Kind {
+    var label: String {
+        switch self {
+        case .added: "新增"
+        case .updated: "更新"
+        case .deleted: "删除"
+        case .conflict: "冲突"
+        }
+    }
+}
