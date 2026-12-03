@@ -41,6 +41,28 @@ public final class DeveloperSockets: @unchecked Sendable {
         for url in bound { unlink(url.path) }
     }
 
+    /// OpenSSH generates a challenge, requests an agent signature and verifies it
+    /// with the supplied public key. Only the public identity crosses stdin.
+    public func testSignature(publicKey: String) async throws {
+        let line = try SSHPublicIdentity(publicKey).authorizedKey
+        let socket = agentURL.path
+        try await Task.detached {
+            let process = Process(), input = Pipe()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-add")
+            process.arguments = ["-T", "/dev/stdin"]
+            process.environment = ["SSH_AUTH_SOCK": socket]
+            process.standardInput = input
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            try process.run()
+            defer { try? input.fileHandleForWriting.close() }
+            try input.fileHandleForWriting.write(contentsOf: Data((line + "\n").utf8))
+            try input.fileHandleForWriting.close()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0 else { throw AssetError.signatureTest }
+        }.value
+    }
+
     private func listen(on url: URL, agent: Bool) throws {
         var addr = sockaddr_un()
         let path = Array(url.path.utf8CString)

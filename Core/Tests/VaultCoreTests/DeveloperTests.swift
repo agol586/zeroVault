@@ -179,6 +179,11 @@ final class DeveloperTests: XCTestCase {
         let (status, output) = try list()
         XCTAssertEqual(status, 0, output)
         XCTAssertTrue(try output.hasPrefix(SSHIdentity(key).authorizedKey))
+        // This fixture has no device authorization. A real OpenSSH test must fail.
+        do {
+            try await sockets.testSignature(publicKey: SSHIdentity(key).authorizedKey)
+            XCTFail("Accepted an unauthorized signing request")
+        } catch AssetError.signatureTest {}
         await store.lockAll()
         XCTAssertNotEqual(try list().0, 0)
         sockets.stop()
