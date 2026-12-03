@@ -1,7 +1,7 @@
 import Foundation
 
 public enum VaultError: LocalizedError, Equatable {
-    case name, duplicate, locked, invalid, version, changed, io, password, authentication, keychain, memory, deviceRequired
+    case name, duplicate, locked, invalid, version, changed, io, password, authentication, keychain, memory, deviceRequired, immutablePrivateKey
     public var errorDescription: String? {
         switch self {
         case .name: return "请输入有效箱名，避免斜杠和控制字符。"
@@ -13,6 +13,7 @@ public enum VaultError: LocalizedError, Equatable {
         case .io: return "无法读取或提交文件，请检查位置与可用空间。"
         case .password: return "请输入口令。"
         case .authentication: return "口令有误或数据未通过认证。"
+        case .immutablePrivateKey: return "已有条目的私钥不能替换。请为新密钥创建独立条目。"
         case .deviceRequired: return "请先为此箱启用设备生物识别。"
         case .memory: return "无法分配受保护的密钥内存，请锁定其他保险箱后重试。"
         case .keychain: return "无法访问本机保险箱目录密钥，请检查系统钥匙串。"
@@ -68,6 +69,7 @@ public struct Entry: Codable, Equatable, Sendable {
         get { favorite == true }
         set { favorite = newValue ? true : nil }
     }
+    public var hasPrivateKey: Bool { kind == .ssh || kind == .passkey }
     public var sshCertificate: String?
     public var hardware: HardwareInventory?
     public var secret: String
@@ -142,6 +144,33 @@ struct History {
         return byID.values.filter { !parents.contains($0.id) }
             .sorted { $0.id.uuidString < $1.id.uuidString }
     }
+    /// Established keys survive deletion. For legacy conflicts, an edit can select an
+    /// existing branch. An initial import preserves the source's historical revisions.
+    func validatePrivateKeyEdits(_ additions: [Revision]) throws {
+        let changes = additions.filter { $0.value != nil && byID[$0.id] == nil }
+        guard !changes.isEmpty, !byID.isEmpty else { return }
+        let items = Set(changes.map(\.item))
+        var pending = heads().filter { items.contains($0.item) }
+        var previous: [UUID: [Entry]] = [:]
+        var visited = Set<UUID>()
+        while let tip = pending.popLast() {
+            guard visited.insert(tip.id).inserted else { continue }
+            if let entry = tip.value {
+                previous[tip.item, default: []].append(entry)
+            } else {
+                pending.append(contentsOf: tip.parents.compactMap { byID[$0] })
+            }
+        }
+        for revision in changes {
+            guard let value = revision.value, let prior = previous[revision.item],
+                  value.hasPrivateKey || prior.contains(where: \.hasPrivateKey) else { continue }
+            guard value.hasPrivateKey, prior.contains(where: {
+                $0.kind == value.kind && $0.secret.utf8.elementsEqual(value.secret.utf8) &&
+                (value.kind != .passkey || $0.service == value.service)
+            }) else { throw VaultError.immutablePrivateKey }
+        }
+    }
+
     func validate() throws {
         var children: [UUID: [UUID]] = [:]
         var remaining: [UUID: Int] = [:]

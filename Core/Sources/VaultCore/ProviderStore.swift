@@ -227,6 +227,7 @@ extension OfflineStore {
         if !pending.isEmpty {
             try db.transaction {
                 var h = try history(db, s.box, vek)
+                try h.validatePrivateKeyEdits(pending)
                 for r in pending {
                     if try h.insert(r) { try encodeRevision(r, in: db, box: s.box, key: vek) }
                 }

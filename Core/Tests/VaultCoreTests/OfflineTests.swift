@@ -16,6 +16,57 @@ final class OfflineTests: XCTestCase {
         catch let received as VaultError { XCTAssertEqual(received, error, file: file, line: line) }
         catch { XCTFail("Unexpected error \(error)", file: file, line: line) }
     }
+    func testPrivateKeysAreImmutableAcrossEditsDeletionHistoryAndReplay() async throws {
+        let store = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
+        let session = try await store.createAndUnlock(name: "合成箱", password: "fixture")
+        let ssh = try Entry(kind: .ssh, title: "SSH", secret: SSHIdentity.generate(.ed25519))
+        let replacement = try Entry(kind: .ssh, title: "other", secret: SSHIdentity.generate(.ed25519))
+        let passkey = try VaultPasskey(rp: "example.test", userHandle: Data([1])).entry(user: "fixture")
+        let otherPasskey = try VaultPasskey(rp: "example.test", userHandle: Data([1])).entry(user: "other")
+        for (original, other) in [(ssh, replacement), (passkey, otherPasskey)] {
+            let item = UUID()
+            try await store.save(original, item: item, parents: [], session: session)
+            let roots = try await store.heads(session)
+            let root = try XCTUnwrap(roots.first { $0.item == item })
+            await expect(.immutablePrivateKey) { try await store.save(other, item: item, parents: [root.id], session: session) }
+            await expect(.immutablePrivateKey) { try await store.save(self.note, item: item, parents: [root.id], session: session) }
+            var renamed = original
+            renamed.title = "重命名"
+            try await store.save(renamed, item: item, parents: [root.id], session: session)
+            let edits = try await store.heads(session)
+            let edit = try XCTUnwrap(edits.first { $0.item == item })
+            try await store.save(nil, item: item, parents: [edit.id], session: session)
+            let tombstones = try await store.heads(session)
+            let deleted = try XCTUnwrap(tombstones.first { $0.item == item })
+            await expect(.immutablePrivateKey) { try await store.save(other, item: item, parents: [deleted.id], session: session) }
+            try await store.restoreVersion(root.id, of: item, currentHeads: [deleted.id], session: session)
+            let restored = try await store.heads(session)
+            XCTAssertTrue(restored.contains { $0.item == item && $0.value == original })
+        }
+
+        // Model a previously released writer that allowed replacing an SSH key.
+        let baseline = try await store.export(session, password: "backup", authorization: .masterPassword("fixture"))
+        let old = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
+        let preview = try await old.inspect(baseline, password: "backup")
+        let box = try await old.restore(preview, newPassword: "old")
+        let local = try await old.unlock(box, password: "old")
+        let heads = try await old.heads(local)
+        let parent = try XCTUnwrap(heads.first { $0.value?.kind == .ssh })
+        let changed = Revision(id: UUID(), item: parent.item, parents: [parent.id], value: replacement)
+        let db = try await Database(old.url(box.name))
+        try await old.encodeRevision(changed, in: db, box: box, key: old.key(local))
+        let archive = try await old.export(local, password: "backup", authorization: .masterPassword("old"))
+        await expect(.immutablePrivateKey) { _ = try await store.inspect(archive, password: "backup") }
+        try await store.enableSync(session, account: "fixture")
+        let offer = try await store.offer(session, account: "fixture")
+        let delta = try SyncDelta(records: [changed.id: db.read(changed.id.uuidString)], checkpoint: Data([3]))
+        await expect(.immutablePrivateKey) { try await store.commit(delta, manifest: offer.manifest, offer: offer, session: session) }
+        let after = try await store.offer(session, account: "fixture")
+        XCTAssertEqual(after.state, offer.state)
+        let final = try await store.heads(session)
+        XCTAssertTrue(final.contains(parent))
+    }
+
     func testNamesHistoryAndKnownVector() throws {
         XCTAssertEqual(VaultName.key(" Résumé "), VaultName.key("re\u{301}sume\u{301}"))
         for invalid in ["  ", "a/b", "a\\b", "x\ny"] { XCTAssertThrowsError(try VaultName.display(invalid)) }

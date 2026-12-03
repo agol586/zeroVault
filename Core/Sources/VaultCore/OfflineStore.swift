@@ -320,6 +320,7 @@ public actor OfflineStore {
             guard Set(heads.map(\.id)) == parents else { throw VaultError.changed }
             guard value != nil || !parents.isEmpty else { throw VaultError.invalid }
             let r = Revision(id: UUID(), item: item, parents: parents, value: value, createdAt: Date())
+            try graph.validatePrivateKeyEdits([r])
             try provider?.invalidate(s.box, items: [item], committed: Set(graph.byID.keys))
             try encodeRevision(r, in: db, box: s.box, key: vek)
         }
@@ -402,6 +403,7 @@ public actor OfflineStore {
         }
         let heads = Dictionary(grouping: merged.heads(), by: \.item)
         let imported = incoming.byID.values.filter { local.byID[$0.id] == nil }
+        try local.validatePrivateKeyEdits(imported)
         let changes: [RestorePreview.Change]
         if case .unlock = route {
             changes = []
