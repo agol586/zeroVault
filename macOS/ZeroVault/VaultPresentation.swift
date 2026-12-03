@@ -1,6 +1,16 @@
 import SwiftUI
 import VaultCore
 
+struct VaultTagBadge: View {
+    let name: String
+    var body: some View {
+        Text(name).font(.caption.weight(.medium)).lineLimit(1)
+            .padding(.horizontal, 7).padding(.vertical, 2)
+            .background(.quaternary, in: Capsule())
+            .accessibilityLabel("标签，" + name)
+    }
+}
+
 extension Entry.Kind {
     var symbol: String {
         switch self {

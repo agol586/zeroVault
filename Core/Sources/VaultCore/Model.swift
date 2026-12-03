@@ -63,6 +63,28 @@ public struct Entry: Codable, Equatable, Sendable {
     public var title: String
     public var username: String
     public var service: String?
+    private var labels: [String]?
+    public var tags: [String] {
+        get { labels ?? [] }
+        set {
+            let names = Self.uniqueTags(newValue)
+            labels = names.isEmpty ? nil : names
+        }
+    }
+
+    public static func uniqueTags(_ names: [String]) -> [String] {
+        var seen = Set<String>()
+        return names.compactMap { name in
+            let display = name.trimmingCharacters(in: .whitespacesAndNewlines).precomposedStringWithCanonicalMapping
+            guard !display.isEmpty, seen.insert(VaultName.key(display)).inserted else { return nil }
+            return display
+        }
+    }
+
+    public func hasTag(_ name: String) -> Bool {
+        let key = VaultName.key(name)
+        return tags.contains { VaultName.key($0) == key }
+    }
     // v1 entries written before favorites omit this key. Keep the default representation sparse.
     private var favorite: Bool?
     public var isFavorite: Bool {
@@ -88,11 +110,14 @@ public struct Revision: Identifiable, Codable, Equatable, Sendable {
     public let value: Entry?
     public var createdAt: Date? = nil
 
-    // Older v1 writers omit exactly these two fields when re-encoding a revision.
-    fileprivate var legacyRepresentation: Revision {
+    // Each previous writer drops only the fields its schema did not know.
+    fileprivate func matchesOlderWriter(_ other: Revision) -> Bool {
+        guard id == other.id, item == other.item, parents == other.parents else { return false }
         var entry = value
+        entry?.tags = []
+        if entry == other.value && createdAt == other.createdAt { return true }
         entry?.isFavorite = false
-        return Revision(id: id, item: item, parents: parents, value: entry)
+        return entry == other.value && other.createdAt == nil
     }
 }
 
@@ -111,8 +136,8 @@ struct History {
     @discardableResult
     mutating func insert(_ r: Revision) throws -> Bool {
         if let old = byID[r.id] {
-            if old == r || old.legacyRepresentation == r { return false }
-            guard r.legacyRepresentation == old else { throw VaultError.invalid }
+            if old == r || old.matchesOlderWriter(r) { return false }
+            guard r.matchesOlderWriter(old) else { throw VaultError.invalid }
         }
         byID[r.id] = r
         return true

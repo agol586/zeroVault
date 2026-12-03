@@ -45,6 +45,7 @@ struct BackupDocument: FileDocument {
     @Published var busy = false
     @Published var cloudBusy = false
     @Published var cloudStatus: String?
+    private var usesSampleStore = false
     var cloud: CloudVaultSync?
     #if os(macOS)
     @Published var sockets: DeveloperSockets?
@@ -112,6 +113,19 @@ struct BackupDocument: FileDocument {
         error = nil
         defer { loadingDirectory = false }
         do {
+            #if DEBUG && os(macOS)
+            if Bundle.main.bundleIdentifier == "local.zerovault.tagsdemo" || CommandLine.arguments.contains("--tag-sample") {
+                let (sample, session, item) = try await OfflineStore.tagSample()
+                usesSampleStore = true
+                store = sample
+                boxes = [session.box]
+                selected = session.box
+                show(try await sample.contents(session), session: session)
+                itemID = item
+                ready = true
+                return
+            }
+            #endif
             let root = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                                    appropriateFor: nil, create: true)
             let db = try OfflineStore(directory: root.appendingPathComponent("ZeroVault/Offline"))
@@ -177,7 +191,7 @@ struct BackupDocument: FileDocument {
         if contents.unreadableRevisions > 0 { notices.append("有修订未通过验证。可查看完整条目，原库已保留。") }
         if contents.credentialRefreshFailed { notices.append("系统填充索引更新失败，可继续使用离线保险箱。") }
         message = notices.isEmpty ? nil : notices.joined(separator: " ")
-        if let provider = try? ProviderStore.configured() {
+        if !usesSampleStore, let provider = try? ProviderStore.configured() {
             Task { try? await provider.updateSystemIdentities() }
         }
     }
@@ -239,6 +253,10 @@ struct BackupDocument: FileDocument {
     var groups: [(item: UUID, versions: [Revision])] {
         allGroups.filter { $0.versions.count > 1 || $0.versions.first?.value != nil }
     }
+    var availableTags: [String] {
+        Entry.uniqueTags(heads.flatMap { $0.value?.tags ?? [] })
+            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
     var allGroups: [(item: UUID, versions: [Revision])] {
         Dictionary(grouping: heads, by: \.item)
             .map { (item: $0.key, versions: $0.value) }
@@ -247,6 +265,25 @@ struct BackupDocument: FileDocument {
 }
 
 struct OfflineWindow: View {
+    private enum TagGroup: Hashable {
+        case all, untagged, named(String)
+
+        var identifier: String {
+            switch self {
+            case .all: "tagGroup.all"
+            case .untagged: "tagGroup.untagged"
+            case .named(let name): "tagGroup.name." + VaultName.key(name)
+            }
+        }
+
+        func includes(_ entry: Entry) -> Bool {
+            switch self {
+            case .all: true
+            case .untagged: entry.tags.isEmpty
+            case .named(let name): entry.hasTag(name)
+            }
+        }
+    }
     #if os(macOS)
     @ObservedObject var model: OfflineWorkspace
     init(model: OfflineWorkspace) { self.model = model }
@@ -267,6 +304,7 @@ struct OfflineWindow: View {
     @State private var deletedOnly = false
     @State private var showingVersions = false
     @State private var category: Entry.Kind?
+    @State private var tagGroup = TagGroup.all
     @State private var usingPassword = false
     @FocusState private var passwordFocused: Bool
     @State private var libraryColumn = NavigationSplitViewColumn.content
@@ -284,15 +322,15 @@ struct OfflineWindow: View {
             if deletedOnly { return deleted && (query.isEmpty || model.deletedTitles[group.item]?.localizedCaseInsensitiveContains(query) == true) }
             guard !deleted, !conflictsOnly || group.versions.count > 1 else { return false }
             let entries = group.versions.compactMap(\.value)
-            if entries.isEmpty { return category == nil && !favoritesOnly && query.isEmpty }
+            if entries.isEmpty { return category == nil && tagGroup == .all && !favoritesOnly && query.isEmpty }
             return entries.contains { entry in
-                (!favoritesOnly || entry.isFavorite) && (category == nil || category == entry.kind) &&
-                    (query.isEmpty || [entry.title, entry.username, entry.service ?? ""].contains { $0.localizedCaseInsensitiveContains(query) })
+                tagGroup.includes(entry) && (!favoritesOnly || entry.isFavorite) && (category == nil || category == entry.kind) &&
+                    (query.isEmpty || ([entry.title, entry.username, entry.service ?? ""] + entry.tags).contains { $0.localizedCaseInsensitiveContains(query) })
             }
         }
     }
     private func resetFilters() {
-        query = ""; category = nil; favoritesOnly = false; conflictsOnly = false; deletedOnly = false
+        query = ""; category = nil; favoritesOnly = false; conflictsOnly = false; deletedOnly = false; tagGroup = .all
     }
     private func entryList(box: Box) -> some View {
         let groups = visibleGroups
@@ -310,13 +348,20 @@ struct OfflineWindow: View {
                             } else {
                                 Text(value?.kind.label ?? "已删除").font(.caption).foregroundStyle(.secondary)
                             }
+                            let tags = Entry.uniqueTags(group.versions.flatMap { $0.value?.tags ?? [] })
+                            if !tags.isEmpty {
+                                HStack(spacing: 4) {
+                                    ForEach(tags.prefix(2), id: \.self) { VaultTagBadge(name: $0) }
+                                    if tags.count > 2 { Text("+\(tags.count - 2)").font(.caption).foregroundStyle(.secondary) }
+                                }
+                            }
                         }
                         Spacer()
                         if group.versions.contains(where: { $0.value?.isFavorite == true }) {
                             Image(systemName: "star.fill").foregroundStyle(.secondary).accessibilityLabel("已收藏")
                         }
                     }.padding(.vertical, 4)
-                }
+                }.accessibilityIdentifier("entryRow." + (value?.title ?? ""))
             }
         }
         .overlay {
@@ -332,7 +377,7 @@ struct OfflineWindow: View {
         .safeAreaInset(edge: .top, spacing: 0) {
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text(deletedOnly ? "已删除条目" : conflictsOnly ? (favoritesOnly ? "收藏中的冲突" : "版本冲突") : favoritesOnly ? "我的收藏" : "全部条目")
+                    Text(listTitle)
                         .font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
                     Spacer()
                     Text(groups.count.formatted()).monospacedDigit().foregroundStyle(.secondary)
@@ -341,6 +386,11 @@ struct OfflineWindow: View {
                 if !deletedOnly, let category {
                     Button { self.category = nil } label: { Label(category.label, systemImage: "xmark.circle") }
                         .buttonStyle(.borderless).accessibilityLabel("清除" + category.label + "筛选")
+                }
+                if !deletedOnly, tagGroup != .all {
+                    Button { tagGroup = .all } label: {
+                        Label(listTitle == tagGroupTitle ? "清除标签筛选" : tagGroupTitle, systemImage: "xmark.circle")
+                    }.buttonStyle(.borderless).accessibilityLabel("清除标签筛选：" + tagGroupTitle)
                 }
                 let conflictCount = model.allGroups.count { $0.versions.count > 1 }
                 if conflictCount > 0 && !conflictsOnly {
@@ -358,7 +408,7 @@ struct OfflineWindow: View {
             if let item = model.itemID, !visible.contains(item) { model.itemID = nil }
         }
         .navigationTitle(box.name)
-        .searchable(text: $query, isPresented: $searching, prompt: "搜索标题、账号或域名")
+        .searchable(text: $query, isPresented: $searching, prompt: "搜索标题、账号、域名或标签")
         .toolbar {
             Menu {
                 Picker("类型", selection: $category) {
@@ -370,11 +420,40 @@ struct OfflineWindow: View {
                 Toggle("已删除条目", isOn: $deletedOnly)
                 Button("清除筛选和搜索", action: resetFilters)
             } label: {
-                Label("筛选条目", systemImage: category != nil || favoritesOnly || conflictsOnly || deletedOnly ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                Label("筛选条目", systemImage: category != nil || tagGroup != .all || favoritesOnly || conflictsOnly || deletedOnly ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
             }
             Button { model.panel = .edit(UUID(), []) } label: { Label("新建条目", systemImage: "square.and.pencil") }
                 .keyboardShortcut("n")
         }
+    }
+    private var listTitle: String {
+        if deletedOnly { return "已删除条目" }
+        if conflictsOnly { return favoritesOnly ? "收藏中的冲突" : "版本冲突" }
+        if favoritesOnly { return "我的收藏" }
+        return tagGroup == .all ? "全部条目" : tagGroupTitle
+    }
+    private var tagGroupTitle: String {
+        switch tagGroup {
+        case .all: "全部标签"
+        case .untagged: "无标签"
+        case .named(let name): name
+        }
+    }
+    private func tagGroupButton(_ title: String, _ group: TagGroup) -> some View {
+        Button {
+            resetFilters()
+            tagGroup = group
+            libraryColumn = .content
+        } label: {
+            HStack {
+                Label(title, systemImage: group == .untagged ? "tag.slash" : "tag")
+                Spacer()
+                if tagGroup.identifier == group.identifier && !deletedOnly { Image(systemName: "checkmark").font(.caption).accessibilityHidden(true) }
+            }.vaultSidebarAction()
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(tagGroup.identifier == group.identifier && !deletedOnly ? .isSelected : [])
+        .accessibilityIdentifier(group.identifier)
     }
     private var sidebar: some View {
         List(selection: Binding(get: { model.selected?.id }, set: { id in
@@ -392,6 +471,13 @@ struct OfflineWindow: View {
                             }
                         }.padding(.vertical, 3)
                     }
+                }
+            }
+            if model.session != nil && !model.heads.isEmpty {
+                Section("标签") {
+                    tagGroupButton("全部标签", .all)
+                    ForEach(model.availableTags, id: \.self) { tagGroupButton($0, .named($0)) }
+                    tagGroupButton("无标签", .untagged)
                 }
             }
             Section("工具") {
@@ -529,6 +615,11 @@ struct OfflineWindow: View {
                                      symbol: value?.kind.symbol ?? "trash", color: value?.kind.iconColor ?? .secondary)
                             .padding(.vertical, 6)
                         if let entry = value {
+                            if !entry.tags.isEmpty {
+                                ScrollView(.horizontal) {
+                                    HStack { ForEach(entry.tags, id: \.self) { VaultTagBadge(name: $0) } }
+                                }
+                            }
                             if entry.kind == .login {
                                 if let service = entry.service, !service.isEmpty { LabeledContent("网站", value: service) }
                                 if !entry.username.isEmpty { LabeledContent("用户名", value: entry.username) }
@@ -552,7 +643,7 @@ struct OfflineWindow: View {
                                     edit(revision, among: group.versions)
                                 } label: {
                                     Label(group.versions.count > 1 ? "选择此版本…" : "编辑条目", systemImage: "pencil")
-                                }
+                                }.accessibilityIdentifier("entry.edit")
                                 if group.versions.count == 1 {
                                     Button { model.toggleFavorite(revision) } label: {
                                         Label(entry.isFavorite ? "取消收藏" : "收藏", systemImage: entry.isFavorite ? "star.fill" : "star")
@@ -724,7 +815,10 @@ struct OfflineWindow: View {
             if model.document != nil { model.exporting = true }
             Task { await model.store?.cancelRestore() }
         }) { panel in
-            OfflineForm(panel: panel, model: model, deviceEnabled: $deviceEnabled)
+            OfflineForm(panel: panel, model: model, deviceEnabled: $deviceEnabled, suggestedTag: {
+                if case .named(let name) = tagGroup { return name }
+                return nil
+            }())
         }
         .fileImporter(isPresented: $opening, allowedContentTypes: [.vaultBackup, .data]) { result in
             do {
@@ -761,6 +855,11 @@ private struct OfflineForm: View {
     let panel: OfflinePanel
     @ObservedObject var model: OfflineWorkspace
     @Binding var deviceEnabled: Bool
+    let suggestedTag: String?
+    @State private var tagText = ""
+    private var editedTags: [String] {
+        Entry.uniqueTags(tagText.components(separatedBy: CharacterSet(charactersIn: ",，")))
+    }
     @State private var name = ""
     @State private var pass = ""
     @State private var confirm = ""
@@ -791,7 +890,9 @@ private struct OfflineForm: View {
     private var dirtyEditor: Bool {
         guard loaded, case .edit(_, let revisions) = panel else { return false }
         let base = revisions.first?.value
+        let initialTags = base?.tags ?? (revisions.isEmpty ? [suggestedTag].compactMap { $0 } : [])
         return kind != (base?.kind ?? .note) || name != (base?.title ?? "") || savedSecret != (base?.secret ?? "") ||
+            editedTags != initialTags ||
             username != (base?.username ?? "") || service != (base?.service ?? "") ||
             certificate != (base?.sshCertificate ?? "") || hardware != (base?.hardware ?? HardwareInventory())
     }
@@ -885,6 +986,21 @@ private struct OfflineForm: View {
                             if kind != choice { text = ""; certificate = ""; hardware = HardwareInventory(); username = ""; service = ""; kind = choice }
                         })) { ForEach(Entry.Kind.allCases.filter { $0 != .passkey || revisions.first?.value?.kind == .passkey }, id: \.self) { Text($0.label).tag($0) } }.disabled(!revisions.isEmpty)
                         TextField("标题", text: $name)
+                        TextField("标签", text: $tagText, prompt: Text("用逗号分隔多个标签"))
+                            .accessibilityIdentifier("entry.tags")
+                        if !model.availableTags.isEmpty {
+                            Menu("选择已有标签") {
+                                ForEach(model.availableTags, id: \.self) { tag in
+                                    let selected = editedTags.contains { VaultName.key($0) == VaultName.key(tag) }
+                                    Button {
+                                        let remaining = editedTags.filter { VaultName.key($0) != VaultName.key(tag) }
+                                        tagText = (selected ? remaining : remaining + [tag]).joined(separator: "，")
+                                    } label: {
+                                        if selected { Label(tag, systemImage: "checkmark") } else { Text(tag) }
+                                    }
+                                }
+                            }
+                        }
                     }
                     Section(kind.label) {
                         switch kind {
@@ -985,7 +1101,7 @@ private struct OfflineForm: View {
                                 }
                                 LabeledContent("新增修订", value: String(preview.addedRevisions))
                                 if preview.enrichedRevisions > 0 {
-                                    LabeledContent("补全收藏或时间的修订", value: String(preview.enrichedRevisions))
+                                    LabeledContent("补全标签、收藏或时间的修订", value: String(preview.enrichedRevisions))
                                 }
                                 LabeledContent("已有修订", value: String(preview.existingRevisions))
                                 LabeledContent("新增修订中的删除记录", value: String(preview.incomingDeletions))
@@ -1022,6 +1138,7 @@ private struct OfflineForm: View {
                 Button("取消") { if dirtyEditor { discarding = true } else { model.error = nil; model.panel = nil } }.keyboardShortcut(.cancelAction).disabled(model.busy)
                 if model.busy { ProgressView().controlSize(.small) }
                 Button(actionLabel, action: submit).buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(!valid)
+                    .accessibilityIdentifier("form.save")
             }
         }
         .padding(24)
@@ -1054,8 +1171,12 @@ private struct OfflineForm: View {
             } catch { if (error as NSError).code != NSUserCancelledError { model.error = error.localizedDescription } }
         }
         .interactiveDismissDisabled(model.busy || dirtyEditor)
-        .onChange(of: [name, pass, confirm, current, username, text]) { _, _ in model.lastActivity = Date() }
+        .onChange(of: [name, pass, confirm, current, username, text, tagText]) { _, _ in model.lastActivity = Date() }
         .onAppear {
+            guard !loaded else { return }
+            if case .edit(_, let revisions) = panel {
+                tagText = revisions.isEmpty ? (suggestedTag ?? "") : (revisions.first?.value?.tags.joined(separator: "，") ?? "")
+            }
             if case .edit(_, let revisions) = panel, let value = revisions.first?.value {
                 kind = value.kind; certificate = value.sshCertificate ?? ""; hardware = value.hardware ?? HardwareInventory(); service = value.service ?? ""; name = value.title; username = value.username; text = value.hasPrivateKey ? "" : value.secret
             }
@@ -1116,6 +1237,7 @@ private struct OfflineForm: View {
                 default: break
                 }
                 var entry = Entry(kind: kind, title: name, username: [.login, .totp, .passkey].contains(kind) ? username : "", secret: kind == .hardware ? "" : savedSecret)
+                entry.tags = editedTags
                 if [.login,.totp,.passkey].contains(kind), !service.isEmpty { entry.service = try CredentialDomain.normalize(service) }
                 if case .edit(_, let versions) = panel { entry.isFavorite = versions.first?.value?.isFavorite == true }
                 if kind == .ssh && !certificate.isEmpty { entry.sshCertificate = certificate }

@@ -138,6 +138,43 @@ final class OfflineTests: XCTestCase {
         XCTAssertEqual(versions.map(\.title), ["完整条目"])
         await expect(.invalid) { _ = try await reopened.versions(of: item, session: fresh) }
     }
+    func testTagsSurviveBackupAndReplaysFromOlderWriters() async throws {
+        let store = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
+        let session = try await store.createAndUnlock(name: "合成标签库", password: "fixture")
+        var entry = note
+        entry.tags = [" 工程 ", "Release", "release", "", "工程"]
+        XCTAssertEqual(entry.tags, ["工程", "Release"])
+        XCTAssertTrue(entry.hasTag("RELEASE"))
+        entry.isFavorite = true
+        try await store.save(entry, item: UUID(), parents: [], session: session)
+        let heads = try await store.heads(session)
+        let current = try XCTUnwrap(heads.first)
+        var olderEntry = entry
+        olderEntry.tags = []
+        func replay(_ value: Entry) -> Revision {
+            Revision(id: current.id, item: current.item, parents: current.parents, value: value, createdAt: current.createdAt)
+        }
+        let older = replay(olderEntry)
+        var graph = History()
+        XCTAssertTrue(try graph.insert(older))
+        XCTAssertTrue(try graph.insert(current))
+        XCTAssertFalse(try graph.insert(older))
+        olderEntry.tags = ["另一个分组"]
+        XCTAssertThrowsError(try graph.insert(replay(olderEntry)))
+
+        let backup = try await store.export(session, password: "backup", authorization: .masterPassword("fixture"))
+        let target = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
+        let plan = try await target.inspect(backup, password: "backup")
+        let box = try await target.restore(plan, newPassword: "other")
+        let opened = try await target.unlock(box, password: "other")
+        let restored = try await target.heads(opened)
+        XCTAssertEqual(restored, [current])
+        entry.tags = []
+        try await target.save(entry, item: current.item, parents: [current.id], session: opened)
+        let cleared = try await target.heads(opened)
+        XCTAssertEqual(cleared.first?.value?.tags, [])
+    }
+
     func testFreshExportAuthorizationAndLegacyArchive() async throws {
         let store = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
         let session = try await store.createAndUnlock(name: "fixture", password: "master")
