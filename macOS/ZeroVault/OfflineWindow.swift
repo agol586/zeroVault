@@ -342,6 +342,15 @@ struct OfflineWindow: View {
                     Button { self.category = nil } label: { Label(category.label, systemImage: "xmark.circle") }
                         .buttonStyle(.borderless).accessibilityLabel("清除" + category.label + "筛选")
                 }
+                let conflictCount = model.allGroups.count { $0.versions.count > 1 }
+                if conflictCount > 0 && !conflictsOnly {
+                    Button {
+                        resetFilters()
+                        conflictsOnly = true
+                    } label: {
+                        Label("查看冲突（" + String(conflictCount) + "）", systemImage: "arrow.triangle.branch")
+                    }.buttonStyle(.borderless)
+                }
             }.padding(.horizontal, 16).padding(.vertical, 12)
                 .background(.bar)
         }
@@ -667,7 +676,13 @@ struct OfflineWindow: View {
                 }.modifier(SheetPrivacy())
             }
         }
-        .sheet(isPresented: $showingAudit) { PasswordReview(model: model) { item in resetFilters(); model.itemID = item }.modifier(SheetPrivacy()) }
+        .sheet(isPresented: $showingAudit) {
+            PasswordReview(model: model) { item in
+                resetFilters()
+                model.itemID = item
+                libraryColumn = .detail
+            }.modifier(SheetPrivacy())
+        }
         #if os(macOS)
         .sheet(isPresented: $showingDeveloper) { DeveloperSettings(model: model).modifier(SheetPrivacy()) }
         #endif
@@ -877,7 +892,10 @@ private struct OfflineForm: View {
                         case .login:
                             TextField("服务域名（可选）", text: $service)
                             TextField("用户名", text: $username)
-                            SecureField("密码", text: $text)
+                            LoginPasswordField(password: $text, copy: { model.copySecret($0) })
+                            if model.clipboardSeconds > 0 {
+                                Text("剪贴板将在 " + String(model.clipboardSeconds) + " 秒后清除").font(.caption)
+                            }
                         case .hardware:
                             TextField("序列号", text: $hardware.serial)
                             SecureField("PIN", text: $hardware.pin)
@@ -1146,6 +1164,7 @@ private struct OfflineForm: View {
                 let boxes = try await store.list()
                 return {
                     if case .merge = preview.route, !preview.hasChanges {
+                        model.select(box)
                         model.panel = nil
                         model.message = "「" + box.name + "」已是最新。"
                         return
@@ -1153,7 +1172,9 @@ private struct OfflineForm: View {
                     model.lock()
                     model.boxes = boxes
                     model.selected = box
-                    model.message = "已恢复「" + box.name + "」，解锁后可查看条目。"
+                    model.message = preview.conflicts > 0
+                        ? "已恢复「" + box.name + "」。解锁后可在条目列表查看冲突。"
+                        : "已恢复「" + box.name + "」，解锁后可查看条目。"
                 }
             }
         }

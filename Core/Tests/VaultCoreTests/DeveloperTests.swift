@@ -104,6 +104,45 @@ final class DeveloperTests: XCTestCase {
         XCTAssertEqual(results.filter(\.short).count, 1)
     }
 
+    func testAuditFlagsWholePasswordPatterns() throws {
+        func finding(_ password: String, kind: Entry.Kind = .login) -> PasswordFinding? {
+            let entry = Entry(kind: kind, title: "fixture", secret: password)
+            let row = Revision(id: UUID(), item: UUID(), parents: [], value: entry)
+            return PasswordAudit.findings([row]).first
+        }
+        for password in ["abababababab", "testtesttest", String(repeating: "词", count: 12)] {
+            let result = try XCTUnwrap(finding(password))
+            XCTAssertEqual(result.pattern, .repetition)
+            XCTAssertFalse(result.short)
+            XCTAssertFalse(result.reused)
+        }
+        for password in ["ABCDEFGHIJKL", "zyxwvutsrqpo", "123456789012", "210987654321"] {
+            XCTAssertEqual(finding(password)?.pattern, .sequence)
+        }
+        XCTAssertNil(finding("abcdefghijkL"))
+        XCTAssertNil(finding("testtesttest-with-a-suffix"))
+        XCTAssertNil(finding("abababababab", kind: .note))
+        XCTAssertEqual(finding("111111")?.short, true)
+        XCTAssertEqual(finding("111111")?.pattern, .repetition)
+    }
+
+    func testLoginPasswordGeneratorRespectsBothWebsiteFormats() {
+        let lettersAndNumbers = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+        let symbols = "!#$%&()*+,-.:=?@_"
+        for includingSymbols in [true, false] {
+            let allowed = lettersAndNumbers + (includingSymbols ? symbols : "")
+            for _ in 0..<32 {
+                let password = LoginPasswordGenerator.generate(includingSymbols: includingSymbols)
+                XCTAssertEqual(password.utf8.count, 24)
+                XCTAssertTrue(password.allSatisfy(allowed.contains))
+                XCTAssertTrue(password.contains(where: { $0.isUppercase }))
+                XCTAssertTrue(password.contains(where: { $0.isLowercase }))
+                XCTAssertTrue(password.contains(where: { $0.isNumber }))
+                XCTAssertEqual(password.contains(where: symbols.contains), includingSymbols)
+            }
+        }
+    }
+
     func testSSHSignaturesAndPublicKeyFraming() throws {
         let message = Data("synthetic ssh message".utf8)
         for algorithm in SSHAlgorithm.allCases {

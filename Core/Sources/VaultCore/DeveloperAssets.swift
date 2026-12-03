@@ -93,24 +93,69 @@ public enum EnvironmentSet {
     }
 }
 
+public enum LoginPasswordGenerator {
+    public static func generate(includingSymbols: Bool) -> String {
+        var groups = ["abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "0123456789"]
+        if includingSymbols { groups.append("!#$%&()*+,-.:=?@_") }
+        let alphabet = Array(groups.joined())
+        var random = SystemRandomNumberGenerator()
+        // Sample whole candidates to keep every allowed password equally likely.
+        while true {
+            let candidate = String((0..<24).map { _ in alphabet[Int.random(in: alphabet.indices, using: &random)] })
+            if groups.allSatisfy({ group in candidate.contains(where: group.contains) }) { return candidate }
+        }
+    }
+}
+
 public struct PasswordFinding: Identifiable {
+    public enum Pattern { case repetition, sequence }
     public let id: UUID
     public let title: String
     public let short: Bool
     public let reused: Bool
+    public let pattern: Pattern?
 }
 
 public enum PasswordAudit {
+    private static func pattern(in password: String, length: Int) -> PasswordFinding.Pattern? {
+        guard length >= 6 else { return nil }
+        let prefix = Array(password.prefix(4))
+        for width in 1...4 where length >= 3 * width && length.isMultiple(of: width) {
+            if password.enumerated().allSatisfy({ $0.element == prefix[$0.offset % width] }) { return .repetition }
+        }
+        guard let first = password.utf8.first else { return nil }
+        let alphabet: ClosedRange<UInt8>
+        switch first {
+        case 48...57: alphabet = 48...57
+        case 65...90: alphabet = 65...90
+        case 97...122: alphabet = 97...122
+        default: return nil
+        }
+        for step in [1, -1] {
+            var expected = first
+            let matches = password.utf8.allSatisfy { byte in
+                guard byte == expected else { return false }
+                if step == 1 { expected = byte == alphabet.upperBound ? alphabet.lowerBound : byte + 1 }
+                else { expected = byte == alphabet.lowerBound ? alphabet.upperBound : byte - 1 }
+                return true
+            }
+            if matches { return .sequence }
+        }
+        return nil
+    }
+
     public static func findings(_ heads: [Revision]) -> [PasswordFinding] {
         let entries = heads.compactMap { r -> (Revision, Entry, Data)? in
             guard let e = r.value, e.kind == .login else { return nil }
             return (r, e, Data(SHA256.hash(data: Data(e.secret.utf8))))
         }
-        let groups = Dictionary(grouping: entries, by: { $0.2 })
+        let groups = Dictionary(grouping: entries, by: { $0.2 }).mapValues { Set($0.map { $0.0.item }).count }
         return entries.compactMap { r, e, digest in
-            let reused = Set((groups[digest] ?? []).map { $0.0.item }).count > 1
-            guard e.secret.count < 12 || reused else { return nil }
-            return PasswordFinding(id: r.id, title: e.title, short: e.secret.count < 12, reused: reused)
+            let reused = groups[digest, default: 0] > 1
+            let length = e.secret.count
+            let pattern = pattern(in: e.secret, length: length)
+            guard length < 12 || reused || pattern != nil else { return nil }
+            return PasswordFinding(id: r.id, title: e.title, short: length < 12, reused: reused, pattern: pattern)
         }.sorted { $0.title < $1.title }
     }
 

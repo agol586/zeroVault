@@ -71,6 +71,46 @@ struct VersionHistory: View {
     }
 }
 
+struct LoginPasswordField: View {
+    @Binding var password: String
+    let copy: (String) -> Void
+    @State private var replacing = false
+    @State private var includeSymbols = true
+
+    private func requestPassword(symbols: Bool) {
+        includeSymbols = symbols
+        if password.isEmpty { password = LoginPasswordGenerator.generate(includingSymbols: symbols) }
+        else { replacing = true }
+    }
+
+    var body: some View {
+        SecureField("密码", text: $password)
+        Menu("生成随机密码") {
+            Button("24 位字母、数字和符号") { requestPassword(symbols: true) }
+            Button("24 位字母和数字") { requestPassword(symbols: false) }
+        }
+        .confirmationDialog("替换编辑框中的密码？", isPresented: $replacing) {
+            Button("生成并替换") { password = LoginPasswordGenerator.generate(includingSymbols: includeSymbols) }
+            Button("取消", role: .cancel) {}
+        } message: { Text("保存更改后才会更新保险箱条目。网站密码需在对应服务中修改。") }
+        Button("复制当前输入的密码") { copy(password) }.disabled(password.isEmpty)
+    }
+}
+
+private extension PasswordFinding {
+    var reasons: String {
+        var labels: [String] = []
+        if short { labels.append("少于 12 个字符") }
+        switch pattern {
+        case .repetition: labels.append("字符片段重复")
+        case .sequence: labels.append("连续字母或数字")
+        case nil: break
+        }
+        if reused { labels.append("跨条目复用") }
+        return labels.joined(separator: " · ")
+    }
+}
+
 struct PasswordReview: View {
     @ObservedObject var model: OfflineWorkspace
     let selectItem: (UUID) -> Void
@@ -108,14 +148,16 @@ struct PasswordReview: View {
         VStack(alignment: .leading, spacing: 14) {
             VaultHeading(title: "密码审计", subtitle: model.selected?.name ?? "", symbol: "checkmark.shield")
             let findings = PasswordAudit.findings(model.heads)
-            if findings.isEmpty { Label("未发现短密码或跨条目复用。", systemImage: "checkmark.circle") }
+            if !model.heads.contains(where: { $0.value?.kind == .login }) {
+                Text("当前保险箱没有可检查的登录条目。")
+            } else if findings.isEmpty { Label("未发现短密码、重复片段、连续序列或跨条目复用。", systemImage: "checkmark.circle") }
             else {
                 List(findings) { item in
                     Button {
                         guard let row = model.heads.first(where: { $0.id == item.id }) else { return }
                         selectItem(row.item); dismiss()
                     } label: {
-                        LabeledContent(item.title, value: [item.short ? "少于 12 个字符" : nil, item.reused ? "重复使用" : nil].compactMap { $0 }.joined(separator: " · "))
+                        LabeledContent(item.title, value: item.reasons)
                     }
                 }
             }
