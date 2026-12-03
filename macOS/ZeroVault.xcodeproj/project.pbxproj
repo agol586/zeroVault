@@ -26,19 +26,15 @@
   F10000000000000000000005 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OfflineWindow.swift; sourceTree = "<group>"; };
   F10000000000000000000006 = { isa = PBXBuildFile; fileRef = F10000000000000000000005; };
 
+  F40000000000000000000003 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultPresentation.swift; sourceTree = "<group>"; };
+  F40000000000000000000004 = { isa = PBXBuildFile; fileRef = F40000000000000000000003; };
   F40000000000000000000001 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryTools.swift; sourceTree = "<group>"; };
   F40000000000000000000002 = { isa = PBXBuildFile; fileRef = F40000000000000000000001; };
-  4EB41CA23863550FAB8B1CDC /* DemoLibrary.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DemoLibrary.swift; sourceTree = "<group>"; };
-  D94C202679175CC2A0D32436 /* build DemoLibrary.swift */ = { isa = PBXBuildFile; fileRef = 4EB41CA23863550FAB8B1CDC; };
-  01191F31EBD15494B392CCE6 /* LibraryWindow.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryWindow.swift; sourceTree = "<group>"; };
-  F23F69F2DAC25168AEB5E8F8 /* build LibraryWindow.swift */ = { isa = PBXBuildFile; fileRef = 01191F31EBD15494B392CCE6; };
-  F408F687B52D59089431DAA9 /* WorkspaceSheet.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceSheet.swift; sourceTree = "<group>"; };
-  F782224C1E4A579AA2374FFF /* build WorkspaceSheet.swift */ = { isa = PBXBuildFile; fileRef = F408F687B52D59089431DAA9; };
   3B2FCA3CD94F5B3E9DA10BFD /* ZeroVaultApp.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZeroVaultApp.swift; sourceTree = "<group>"; };
   1A4C0D37CDB559B4AAE2E0F2 /* build ZeroVaultApp.swift */ = { isa = PBXBuildFile; fileRef = 3B2FCA3CD94F5B3E9DA10BFD; };
-  80F61FC7EC1B5F15B15EA2B7 /* sources */ = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (F40000000000000000000002, F10000000000000000000006, D94C202679175CC2A0D32436, F23F69F2DAC25168AEB5E8F8, F782224C1E4A579AA2374FFF, 1A4C0D37CDB559B4AAE2E0F2, ); runOnlyForDeploymentPostprocessing = 0; };
+  80F61FC7EC1B5F15B15EA2B7 /* sources */ = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (F40000000000000000000004, F40000000000000000000002, F10000000000000000000006, 1A4C0D37CDB559B4AAE2E0F2, ); runOnlyForDeploymentPostprocessing = 0; };
   83827DF7A3AA5027B3480488 /* app */ = { isa = PBXFileReference; explicitFileType = wrapper.application; path = ZeroVault.app; sourceTree = BUILT_PRODUCTS_DIR; };
-  E387B6713C1756FF98C6ADA6 /* sources group */ = { isa = PBXGroup; path = ZeroVault; sourceTree = "<group>"; children = (F40000000000000000000001, F10000000000000000000005, 4EB41CA23863550FAB8B1CDC, 01191F31EBD15494B392CCE6, F408F687B52D59089431DAA9, 3B2FCA3CD94F5B3E9DA10BFD, ); };
+  E387B6713C1756FF98C6ADA6 /* sources group */ = { isa = PBXGroup; path = ZeroVault; sourceTree = "<group>"; children = (F40000000000000000000003, F40000000000000000000001, F10000000000000000000005, 3B2FCA3CD94F5B3E9DA10BFD, ); };
   65EE053C840152B6BD2FE9F0 /* products */ = { isa = PBXGroup; name = Products; sourceTree = "<group>"; children = (F30000000000000000000002, 83827DF7A3AA5027B3480488, ); };
   B393F72EC820521E9D35DE5E /* root group */ = { isa = PBXGroup; sourceTree = "<group>"; children = (F3000000000000000000000B, E387B6713C1756FF98C6ADA6, 65EE053C840152B6BD2FE9F0, ); };
   66D7D8E50543574F9D7545E9 /* projectDebug */ = { isa = XCBuildConfiguration; name = Debug; buildSettings = { ZV_APP_IDENTIFIER = local.zerovault.offline; ZV_MAC_IDENTITY = "-"; SDKROOT = auto; SUPPORTED_PLATFORMS = "macosx iphoneos iphonesimulator"; TARGETED_DEVICE_FAMILY = "1,2"; IPHONEOS_DEPLOYMENT_TARGET = 17.0; MACOSX_DEPLOYMENT_TARGET = 14.0; SWIFT_VERSION = 5.0; CLANG_ENABLE_MODULES = YES; SWIFT_OPTIMIZATION_LEVEL = "-Onone"; }; };

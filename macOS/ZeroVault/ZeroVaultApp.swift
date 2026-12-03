@@ -59,51 +59,19 @@ struct ZeroVaultApp: App {
     @UIApplicationDelegateAdaptor(VaultAppDelegate.self) private var appDelegate
     #endif
     #if os(macOS)
-    @StateObject private var workspace = Workspace()
     @StateObject private var offline = OfflineWorkspace()
-    @FocusedValue(\.isDemo) private var isDemo
 
     #endif
 
     var body: some Scene {
         #if os(macOS)
         Window("ZeroVault", id: "offline") { OfflineWindow(model: offline).frame(minWidth: 720, minHeight: 450) }
-            .defaultSize(width: 1000, height: 670)
+            .defaultSize(width: 1080, height: 700)
+            .commands {
+                SidebarCommands()
+                VaultCommands()
+            }
         MenuBarExtra("ZeroVault", systemImage: "lock.shield") { VaultMenu(model: offline) }
-        Window("ZeroVault 交互演示", id: "library") {
-            LibraryWindow(workspace: workspace)
-                .focusedSceneValue(\.isDemo, true)
-                .frame(minWidth: 760, minHeight: 460)
-        }
-        .defaultSize(width: 1130, height: 710)
-        .commands {
-            SidebarCommands()
-            CommandGroup(after: .newItem) {
-                if isDemo == true {
-                Button("新建笔记…") { workspace.present(.note(workspace.vaultID)) }
-                    .keyboardShortcut("n").disabled(!workspace.canUseVault || workspace.sheet != nil)
-                Button("新建保险箱…") { workspace.present(.create) }
-                    .keyboardShortcut("n", modifiers: [.command, .shift]).disabled(workspace.sheet != nil)
-                }
-            }
-            CommandMenu("交互演示") {
-                if isDemo == true {
-                Picker("切换保险箱", selection: Binding(get: { workspace.vaultID }, set: workspace.selectVault)) {
-                    ForEach(workspace.library.vaults) { vault in
-                        Text(vault.name).tag(vault.id)
-                    }
-                }.pickerStyle(.menu).disabled(workspace.sheet != nil)
-                Button("搜索当前保险箱") { workspace.searchPresented = true }
-                    .keyboardShortcut("f").disabled(!workspace.canUseVault || workspace.sheet != nil)
-                Button("锁定当前保险箱") { workspace.lock() }
-                    .keyboardShortcut("l").disabled(!workspace.canUseVault)
-                Divider()
-                Button("备份「" + workspace.vault.name + "」…") { workspace.present(.backup(workspace.vaultID)) }
-                    .disabled(!workspace.canUseVault || workspace.sheet != nil)
-                Button("按名称恢复备份…") { workspace.present(.restore) }.disabled(workspace.sheet != nil)
-                }
-            }
-        }
         #else
         WindowGroup { OfflineWindow() }
         #endif
@@ -111,83 +79,43 @@ struct ZeroVaultApp: App {
 }
 
 #if os(macOS)
-private struct DemoFocusKey: FocusedValueKey { typealias Value = Bool }
-private extension FocusedValues {
-    var isDemo: Bool? {
-        get { self[DemoFocusKey.self] }
-        set { self[DemoFocusKey.self] = newValue }
+struct VaultWindowActions {
+    let model: OfflineWorkspace
+    let search: () -> Void
+    let restore: () -> Void
+}
+
+private struct VaultActionsKey: FocusedValueKey { typealias Value = VaultWindowActions }
+extension FocusedValues {
+    var vaultActions: VaultWindowActions? {
+        get { self[VaultActionsKey.self] }
+        set { self[VaultActionsKey.self] = newValue }
     }
 }
 
-enum Panel: Identifiable {
-    case create, note(UUID), backup(UUID), restore, sign(UUID, UUID)
-    var id: String { String(describing: self) }
-}
-
-@MainActor
-final class Workspace: ObservableObject {
-    @Published var library: DemoLibrary
-    @Published var vaultID: UUID
-    @Published var itemID: UUID?
-    @Published var query = ""
-    @Published var favoritesOnly = false
-    @Published var kind: AssetKind?
-    @Published var sheet: Panel?
-    @Published var searchPresented = false
-    @Published var feedback: String?
-
-    init() {
-        let library = DemoLibrary()
-        self.library = library
-        vaultID = library.vaults[0].id
-        itemID = nil
-    }
-
-    var vaultIndex: Int { library.vaults.firstIndex { $0.id == vaultID }! }
-    var vault: Vault { library.vaults[vaultIndex] }
-    var canUseVault: Bool { !vault.locked }
-    var items: [Asset] {
-        guard canUseVault else { return [] }
-        return vault.items.filter { asset in
-            (!favoritesOnly || asset.favorite) && (kind == nil || kind == asset.kind) &&
-            (query.isEmpty || (asset.title + " " + asset.subtitle).localizedCaseInsensitiveContains(query))
+private struct VaultCommands: Commands {
+    @FocusedValue(\.vaultActions) private var actions
+    var body: some Commands {
+        CommandGroup(replacing: .newItem) {
+            Button("新建条目…") { actions?.model.panel = .edit(UUID(), []) }
+                .keyboardShortcut("n").disabled(actions?.model.session == nil)
+            Button("新建保险箱…") { actions?.model.panel = .create }
+                .keyboardShortcut("n", modifiers: [.command, .shift]).disabled(actions == nil)
+        }
+        CommandMenu("保险箱") {
+            if let actions {
+                Picker("切换保险箱", selection: Binding(get: { actions.model.selected?.id }, set: { id in
+                    if let box = actions.model.boxes.first(where: { $0.id == id }) { actions.model.select(box) }
+                })) {
+                    ForEach(actions.model.boxes) { box in Text(box.name).tag(Optional(box.id)) }
+                }.disabled(actions.model.boxes.isEmpty)
+                Button("搜索当前保险箱", action: actions.search).keyboardShortcut("f").disabled(actions.model.heads.isEmpty)
+                Button("锁定当前保险箱") { actions.model.lock() }.keyboardShortcut("l").disabled(actions.model.session == nil)
+                Divider()
+                Button("导出当前箱备份…") { actions.model.panel = .backup }.disabled(actions.model.session == nil)
+                Button("从备份恢复…", action: actions.restore)
+            }
         }
     }
-    var selected: Asset? { items.first { $0.id == itemID } }
-    func selectVault(_ id: UUID) {
-        guard id != vaultID, library.vaults.contains(where: { $0.id == id }) else { return }
-        vaultID = id
-        resetNavigation()
-    }
-    private func resetNavigation() {
-        query = ""; kind = nil; favoritesOnly = false; searchPresented = false
-        feedback = nil
-        itemID = items.first?.id
-    }
-    func showItem(_ id: UUID) {
-        resetNavigation()
-        itemID = items.first { $0.id == id }?.id
-    }
-    func lockForSleep() {
-        for i in library.vaults.indices { library.vaults[i].locked = true }
-        sheet = nil
-        resetNavigation()
-    }
-    func lock() {
-        library.vaults[vaultIndex].locked = true
-        sheet = nil
-        resetNavigation()
-    }
-    func unlockDemoVault(_ id: UUID) {
-        guard let index = library.vaults.firstIndex(where: { $0.id == id && $0.locked }) else { return }
-        library.vaults[index].locked = false
-        if vaultID == id { itemID = items.first?.id }
-    }
-    func present(_ panel: Panel) { if sheet == nil { sheet = panel } }
-    func favorite(_ id: UUID) {
-        guard canUseVault, let i = vault.items.firstIndex(where: { $0.id == id }) else { return }
-        library.vaults[vaultIndex].items[i].favorite.toggle()
-    }
 }
-
 #endif

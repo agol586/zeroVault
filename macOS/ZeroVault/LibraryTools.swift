@@ -27,7 +27,7 @@ struct VersionHistory: View {
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("版本历史 · " + session.box.name).font(.title2.bold())
+            VaultHeading(title: "版本历史", subtitle: session.box.name, symbol: "clock.arrow.circlepath")
             let hasConflict = rows.filter(\.isHead).count > 1
             List(rows) { row in
                 VStack(alignment: .leading, spacing: 4) {
@@ -106,9 +106,9 @@ struct PasswordReview: View {
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("密码审计 · " + (model.selected?.name ?? "")).font(.title2.bold())
+            VaultHeading(title: "密码审计", subtitle: model.selected?.name ?? "", symbol: "checkmark.shield")
             let findings = PasswordAudit.findings(model.heads)
-            if findings.isEmpty { Text("未发现短密码或跨条目复用。") }
+            if findings.isEmpty { Label("未发现短密码或跨条目复用。", systemImage: "checkmark.circle") }
             else {
                 List(findings) { item in
                     Button {

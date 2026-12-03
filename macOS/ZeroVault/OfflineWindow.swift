@@ -1,5 +1,6 @@
 import SwiftUI
 import Combine
+import LocalAuthentication
 import UniformTypeIdentifiers
 import VaultCore
 
@@ -56,6 +57,7 @@ struct BackupDocument: FileDocument {
         } catch { self.error = error.localizedDescription }
     }
     #endif
+    @Published private(set) var loadingDirectory = false
     @Published var ready = false
     @Published var document: BackupDocument?
     @Published var exporting = false
@@ -105,7 +107,10 @@ struct BackupDocument: FileDocument {
         #endif
     }
     func start() async {
-        guard !ready else { return }
+        guard !ready, !loadingDirectory else { return }
+        loadingDirectory = true
+        error = nil
+        defer { loadingDirectory = false }
         do {
             let root = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                                    appropriateFor: nil, create: true)
@@ -262,9 +267,12 @@ struct OfflineWindow: View {
     @State private var deletedOnly = false
     @State private var showingVersions = false
     @State private var category: Entry.Kind?
+    @State private var usingPassword = false
+    @FocusState private var passwordFocused: Bool
+    @State private var libraryColumn = NavigationSplitViewColumn.content
+    @State private var lockedColumn = NavigationSplitViewColumn.detail
     @State private var password = ""
     @Environment(\.scenePhase) private var phase
-    @Environment(\.openWindow) private var openWindow
     #if os(macOS)
     @State private var eventMonitor: Any?
     #endif
@@ -292,35 +300,50 @@ struct OfflineWindow: View {
             ForEach(groups, id: \.item) { group in
                 let value = group.versions.compactMap(\.value).first
                 NavigationLink(value: group.item) {
-                    HStack {
-                        VStack(alignment: .leading) {
+                    HStack(spacing: 10) {
+                        VaultGlyph(symbol: value?.kind.symbol ?? "trash", color: value?.kind.iconColor ?? .secondary)
+                        VStack(alignment: .leading, spacing: 3) {
                             Text(value?.title ?? model.deletedTitles[group.item] ?? "删除记录")
-                            Text(group.versions.count > 1 ? "有待处理的冲突" : value?.kind.label ?? "删除")
-                                .font(.caption).foregroundStyle(.secondary)
+                                .font(.body.weight(.semibold)).lineLimit(2)
+                            if group.versions.count > 1 {
+                                Label("版本冲突", systemImage: "arrow.triangle.branch").font(.caption)
+                            } else {
+                                Text(value?.kind.label ?? "已删除").font(.caption).foregroundStyle(.secondary)
+                            }
                         }
                         Spacer()
                         if group.versions.contains(where: { $0.value?.isFavorite == true }) {
                             Image(systemName: "star.fill").foregroundStyle(.secondary).accessibilityLabel("已收藏")
                         }
-                    }
+                    }.padding(.vertical, 4)
                 }
             }
         }
         .overlay {
             if groups.isEmpty {
-                if model.allGroups.isEmpty {
-                    ContentUnavailableView {
-                        Label("保险箱里还没有条目", systemImage: "tray")
-                    } actions: { Button("创建第一个条目") { model.panel = .edit(UUID(), []) } }
-                } else {
-                    ContentUnavailableView {
-                        Label("没有匹配的条目", systemImage: "magnifyingglass")
-                    } actions: {
-                        if model.groups.isEmpty && !deletedOnly { Button("查看已删除条目") { resetFilters(); deletedOnly = true } }
-                        else { Button("清除筛选和搜索", action: resetFilters) }
-                    }
+                ContentUnavailableView {
+                    Label("没有匹配的条目", systemImage: "magnifyingglass")
+                } actions: {
+                    if model.groups.isEmpty && !deletedOnly { Button("查看已删除条目") { resetFilters(); deletedOnly = true } }
+                    else { Button("清除筛选和搜索", action: resetFilters) }
                 }
             }
+        }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text(deletedOnly ? "已删除条目" : conflictsOnly ? (favoritesOnly ? "收藏中的冲突" : "版本冲突") : favoritesOnly ? "我的收藏" : "全部条目")
+                        .font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                    Spacer()
+                    Text(groups.count.formatted()).monospacedDigit().foregroundStyle(.secondary)
+                        .accessibilityLabel("共 " + String(groups.count) + " 个条目")
+                }
+                if !deletedOnly, let category {
+                    Button { self.category = nil } label: { Label(category.label, systemImage: "xmark.circle") }
+                        .buttonStyle(.borderless).accessibilityLabel("清除" + category.label + "筛选")
+                }
+            }.padding(.horizontal, 16).padding(.vertical, 12)
+                .background(.bar)
         }
         .onChange(of: groups.map(\.item)) { _, visible in
             if let item = model.itemID, !visible.contains(item) { model.itemID = nil }
@@ -344,115 +367,235 @@ struct OfflineWindow: View {
                 .keyboardShortcut("n")
         }
     }
-    var body: some View {
-        NavigationSplitView {
-            List(selection: Binding(get: { model.selected?.id }, set: { id in
-                if let box = model.boxes.first(where: { $0.id == id }) { model.select(box) }
-            })) {
-                Section("我的保险箱") {
-                    ForEach(model.boxes) { box in
-                        NavigationLink(value: box.id) { Label(box.name, systemImage: model.session?.box == box ? "lock.open" : "lock") }
+    private var sidebar: some View {
+        List(selection: Binding(get: { model.selected?.id }, set: { id in
+            if let box = model.boxes.first(where: { $0.id == id }) { model.select(box) }
+        })) {
+            Section("我的保险箱") {
+                ForEach(model.boxes) { box in
+                    let active = model.session?.box == box
+                    NavigationLink(value: box.id) {
+                        HStack(spacing: 10) {
+                            VaultGlyph(symbol: active ? "lock.open.fill" : "lock.fill", color: active ? .teal : .secondary, size: 30)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(box.name).font(.body.weight(.medium))
+                                Text(active ? "已解锁" : "已锁定").font(.caption).foregroundStyle(.secondary)
+                            }
+                        }.padding(.vertical, 3)
                     }
                 }
             }
-            .navigationTitle("保险箱")
-            .toolbar {
-                Button { model.panel = .create } label: { Label("新建保险箱", systemImage: "plus") }
-                    .disabled(!model.ready || model.busy)
-            }
-        } content: {
-            if let selected = model.selected {
-                if model.session == nil {
-                    VStack(spacing: 14) {
-                        Label("解锁「" + selected.name + "」", systemImage: "lock.fill").font(.title2)
-                        if deviceEnabled {
-                            Button {
-                                model.run { core in
-                                    let session = try await core.biometricUnlock(selected)
-                                    let contents = try await core.contents(session)
-                                    return { model.show(contents, session: session) }
-                                }
-                            } label: { Label("使用生物识别解锁", systemImage: "touchid") }
-                            .disabled(model.busy)
-                        }
-                        SecureField("主密码", text: $password).textFieldStyle(.roundedBorder)
-                            .onSubmit { unlock() }
-                        Button("解锁", action: unlock).buttonStyle(.borderedProminent)
-                            .disabled(password.isEmpty || model.busy)
-                    }.frame(maxWidth: 300).padding().navigationTitle(selected.name)
-                } else {
-                    entryList(box: selected)
+            Section("工具") {
+                Button { showingCloud = true } label: { Label("iCloud 同步", systemImage: "icloud") }
+                if model.session != nil {
+                    Button { showingAudit = true } label: { Label("密码审计", systemImage: "checkmark.shield") }
+                    #if os(macOS)
+                    Button { showingDeveloper = true } label: { Label("SSH 与 CLI", systemImage: "terminal") }
+                    #endif
                 }
+            }.buttonStyle(.borderless).disabled(model.busy)
+        }
+        .listStyle(.sidebar)
+        .navigationTitle("ZeroVault")
+        .navigationSplitViewColumnWidth(min: 175, ideal: 208, max: 290)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(alignment: .leading, spacing: 2) {
+                Divider()
+                Button { model.panel = .create } label: {
+                    Label("新建保险箱", systemImage: "plus.circle").vaultSidebarAction()
+                }
+                Button { opening = true } label: {
+                    Label("从备份恢复", systemImage: "arrow.counterclockwise").vaultSidebarAction()
+                }
+            }
+            .buttonStyle(.borderless).controlSize(.large)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 16).padding(.bottom, 8)
+            .disabled(!model.ready || model.busy)
+        }
+    }
+
+    private var welcome: some View {
+        VaultEntryGate(title: "欢迎使用 ZeroVault", subtitle: "创建第一个保险箱，或恢复已有的加密备份。") {
+            Button { model.panel = .create } label: {
+                Text("创建保险箱").frame(maxWidth: .infinity)
+            }.buttonStyle(.borderedProminent)
+            Button { opening = true } label: {
+                Label("从备份恢复", systemImage: "arrow.counterclockwise").frame(maxWidth: .infinity)
+            }.buttonStyle(.bordered)
+        }
+    }
+
+    private static let biometricLabel: (title: String, symbol: String) = {
+        let context = LAContext()
+        _ = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
+        switch context.biometryType {
+        case .touchID: return ("Touch ID", "touchid")
+        case .faceID: return ("Face ID", "faceid")
+        default: return ("生物识别", "person.badge.key")
+        }
+    }()
+
+    private func lockedVault(_ box: Box) -> some View {
+        let biometric = deviceEnabled ? Self.biometricLabel : nil
+        return VaultEntryGate(title: box.name, subtitle: "解锁保险箱以访问其中的条目。") {
+            if let biometric, !usingPassword {
+                Button {
+                    model.run { core in
+                        let session = try await core.biometricUnlock(box)
+                        let contents = try await core.contents(session)
+                        return { model.show(contents, session: session) }
+                    }
+                } label: {
+                    Label("使用 " + biometric.title + " 解锁", systemImage: biometric.symbol).frame(maxWidth: .infinity)
+                }.buttonStyle(.borderedProminent)
+                Button("使用主密码") { model.error = nil; usingPassword = true; passwordFocused = true }
             } else {
-                ContentUnavailableView {
-                    Label("创建第一个保险箱", systemImage: "lock.square.stack")
-                } actions: {
-                    Button("新建保险箱…") { model.panel = .create }.disabled(!model.ready)
-                    Button("从备份恢复…") { opening = true }.disabled(!model.ready)
-                    if !model.ready { Button("重新载入") { Task { await model.start() } } }
-                }
+                SecureField("主密码", text: $password).textContentType(.password)
+                    .textFieldStyle(.roundedBorder).focused($passwordFocused)
+                    .onSubmit(unlock)
+                Button(action: unlock) { Text("解锁保险箱").frame(maxWidth: .infinity) }
+                    .buttonStyle(.borderedProminent).disabled(password.isEmpty)
+                if let biometric { Button("使用 " + biometric.title) { model.error = nil; usingPassword = false; password = "" } }
             }
-        } detail: {
-            if let group = visibleGroups.first(where: { $0.item == model.itemID }) {
-                Form {
-                    Button("版本历史…") { showingVersions = true }
-                    if group.versions.count > 1 { Text("有多个修订。选择要保留的版本，再保存合并结果。") }
-                    ForEach(group.versions) { revision in
-                        Section {
+            if let error = model.error, model.panel == nil {
+                Label(error, systemImage: "exclamationmark.circle").font(.callout).foregroundStyle(.red)
+            }
+        }.disabled(model.busy).navigationTitle("解锁保险箱")
+        #if os(macOS)
+        .task(id: deviceEnabled) { if !deviceEnabled { passwordFocused = true } }
+        #endif
+    }
+
+    @ViewBuilder private var navigation: some View {
+        if !model.ready {
+            VStack(spacing: 12) {
+                if model.loadingDirectory { ProgressView("正在打开保险箱目录") }
+                else { Button("重新载入保险箱目录") { Task { await model.start() } } }
+            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if model.boxes.isEmpty {
+            NavigationStack { welcome.navigationTitle("ZeroVault") }
+        } else if let active = model.session, model.heads.isEmpty {
+            NavigationSplitView(preferredCompactColumn: $lockedColumn) {
+                sidebar
+            } detail: {
+                VaultEntryGate(title: active.box.name, subtitle: "保险箱已解锁，可以保存第一个条目。", symbol: "lock.open.fill") {
+                    Button { model.panel = .edit(UUID(), []) } label: {
+                        Label("创建第一个条目", systemImage: "plus").frame(maxWidth: .infinity)
+                    }.buttonStyle(.borderedProminent).keyboardShortcut("n")
+                    Button("从备份恢复…") { opening = true }
+                }.navigationTitle(active.box.name)
+            }
+        } else if let active = model.session {
+            NavigationSplitView(preferredCompactColumn: $libraryColumn) {
+                sidebar
+            } content: {
+                entryList(box: active.box)
+                    .navigationSplitViewColumnWidth(min: 235, ideal: 304, max: 440)
+            } detail: {
+                entryDetail
+            }.navigationSplitViewStyle(.balanced)
+        } else {
+            NavigationSplitView(preferredCompactColumn: $lockedColumn) {
+                sidebar
+            } detail: {
+                if let box = model.selected { lockedVault(box).id(box.id) }
+            }.navigationSplitViewStyle(.balanced)
+        }
+    }
+
+    @ViewBuilder private var entryDetail: some View {
+        if let group = visibleGroups.first(where: { $0.item == model.itemID }) {
+            Form {
+                if group.versions.count > 1 {
+                    Section {
+                        Label("选择要保留的版本，再保存合并结果。", systemImage: "arrow.triangle.branch")
+                    } header: { Text("版本冲突") }
+                }
+                ForEach(group.versions) { revision in
+                    let value = revision.value
+                    Section {
+                        VaultHeading(title: value?.title ?? model.deletedTitles[group.item] ?? "已删除条目",
+                                     subtitle: (model.selected?.name ?? "") + " · " + (value?.kind.label ?? "已删除"),
+                                     symbol: value?.kind.symbol ?? "trash", color: value?.kind.iconColor ?? .secondary)
+                            .padding(.vertical, 6)
+                        if let entry = value {
+                            if entry.kind == .login {
+                                if let service = entry.service, !service.isEmpty { LabeledContent("网站", value: service) }
+                                if !entry.username.isEmpty { LabeledContent("用户名", value: entry.username) }
+                                LabeledContent("密码") {
+                                    Text(revealedLogin == revision.id ? entry.secret : "•••• ••••").monospaced()
+                                        .accessibilityLabel(revealedLogin == revision.id ? entry.secret : "已隐藏")
+                                }
+                                HStack {
+                                    Button { model.copySecret(entry.secret) } label: { Label("复制密码", systemImage: "doc.on.doc") }
+                                    Button {
+                                        revealedLogin = revealedLogin == revision.id ? nil : revision.id
+                                    } label: {
+                                        Label(revealedLogin == revision.id ? "隐藏" : "显示", systemImage: revealedLogin == revision.id ? "eye.slash" : "eye")
+                                    }
+                                }
+                            } else if entry.kind == .note {
+                                MarkdownNote(entry.secret)
+                            } else { AssetSummary(entry: entry, revision: revision, model: model).id(revision.id) }
                             HStack {
-                                Text(revision.value?.title ?? "此版本已删除").font(.headline)
-                                Spacer()
-                                if group.versions.count == 1, let entry = revision.value {
+                                Button {
+                                    edit(revision, among: group.versions)
+                                } label: {
+                                    Label(group.versions.count > 1 ? "选择此版本…" : "编辑条目", systemImage: "pencil")
+                                }
+                                if group.versions.count == 1 {
                                     Button { model.toggleFavorite(revision) } label: {
                                         Label(entry.isFavorite ? "取消收藏" : "收藏", systemImage: entry.isFavorite ? "star.fill" : "star")
                                     }.disabled(model.busy)
                                 }
                             }
-                            if let entry = revision.value {
-                                if entry.kind == .login {
-                                    Text(entry.username)
-                                    HStack {
-                                        Text(revealedLogin == revision.id ? entry.secret : "•••• ••••").monospaced()
-                                        Button("复制密码") { model.copySecret(entry.secret) }
-                                        Button(revealedLogin == revision.id ? "隐藏" : "显示密码") {
-                                            revealedLogin = revealedLogin == revision.id ? nil : revision.id
-                                        }
-                                    }
-                                }
-                                else if entry.kind == .note {
-                                    MarkdownNote(entry.secret)
-                                }
-                                else { AssetSummary(entry: entry, revision: revision, model: model).id(revision.id) }
-                            }
-                            if revision.value == nil {
-                                if group.versions.count > 1 {
-                                    Button("选择删除版本…") { showingVersions = true }
-                                }
-                            } else {
-                                Button(group.versions.count > 1 ? "选择此版本…" : "编辑…") {
-                                    let edit = OfflinePanel.edit(group.item, [revision] + group.versions.filter { $0.id != revision.id })
-                                    if let kind = revision.value?.kind, [.hardware,.seed].contains(kind), let session = model.session {
-                                        model.run { core in
-                                            _ = try await core.revealProtected(revision, session: session)
-                                            return { model.panel = edit }
-                                        }
-                                    } else { model.panel = edit }
-                                }
-                            }
+                        } else if group.versions.count > 1 {
+                            Button("选择删除版本…") { showingVersions = true }
                         }
                     }
-                }.formStyle(.grouped)
-            } else {
-                ContentUnavailableView(model.session == nil ? "保险箱已锁定" : "选择一个条目",
-                                       systemImage: model.session == nil ? "lock" : "doc.text")
-            }
+                }
+                Section {
+                    Button { showingVersions = true } label: { Label("版本历史", systemImage: "clock.arrow.circlepath") }
+                }
+            }.formStyle(.grouped)
+        } else {
+            ContentUnavailableView("选择一个条目", systemImage: "doc.text",
+                                   description: Text("在条目列表中选择要查看的内容。"))
         }
+    }
+
+    private func edit(_ revision: Revision, among versions: [Revision]) {
+        let panel = OfflinePanel.edit(revision.item, [revision] + versions.filter { $0.id != revision.id })
+        if let kind = revision.value?.kind, [.hardware, .seed].contains(kind), let session = model.session {
+            model.run { core in
+                _ = try await core.revealProtected(revision, session: session)
+                return { model.panel = panel }
+            }
+        } else { model.panel = panel }
+    }
+
+    #if os(macOS)
+    private var windowActions: VaultWindowActions? {
+        guard model.ready, !model.busy, model.panel == nil, !model.exporting, !opening,
+              !showingVersions, !showingCloud, !showingAudit, !showingDeveloper else { return nil }
+        return VaultWindowActions(model: model, search: { searching = true }, restore: { opening = true })
+    }
+    #endif
+
+    private var workspace: some View {
+        ZStack { navigation }
         .toolbar {
             Menu {
+                Button { model.panel = .backup } label: { Label("导出当前箱备份…", systemImage: "square.and.arrow.up") }
+                    .disabled(model.session == nil)
+                Button { opening = true } label: { Label("从备份恢复…", systemImage: "arrow.counterclockwise") }
+            } label: { Label("备份与恢复", systemImage: "archivebox") }
+                .help("备份与恢复").disabled(!model.ready || model.busy)
+            Menu {
                 Button("新建保险箱…") { model.panel = .create }.keyboardShortcut("n", modifiers: [.command,.shift])
-                Button("搜索当前保险箱") { searching = true }.keyboardShortcut("f").disabled(model.session == nil)
-                Button("导出当前箱备份…") { model.panel = .backup }.disabled(model.session == nil)
-                Button("从备份恢复…") { opening = true }
+                Button("搜索当前保险箱") { searching = true }.keyboardShortcut("f").disabled(model.session == nil || model.heads.isEmpty)
+                Divider()
                 if let session = model.session {
                     Picker("自动锁定「" + session.box.name + "」", selection: Binding(get: { model.autoLockMinutes }, set: { model.autoLockMinutes = $0 })) {
                         ForEach(OfflineWorkspace.lockIntervals, id: \.self) { Text(String($0) + " 分钟").tag($0) }
@@ -483,7 +626,6 @@ struct OfflineWindow: View {
                 #if os(macOS)
                 Divider()
                 Button("本机 SSH 与 CLI…") { showingDeveloper = true }.disabled(model.session == nil)
-                Button("打开交互演示") { openWindow(id: "library") }
                 #endif
             } label: { Label("保险箱操作", systemImage: "ellipsis.circle") }.disabled(!model.ready || model.busy)
             Button { model.lock() } label: { Label("锁定", systemImage: "lock") }
@@ -494,6 +636,13 @@ struct OfflineWindow: View {
             else if model.clipboardSeconds > 0 { Text("已复制，" + String(model.clipboardSeconds) + " 秒后清除").font(.caption).padding(4) }
             else if let msg = model.message ?? model.cloudStatus { Text(msg).font(.caption).padding(4) }
         }
+    }
+
+    var body: some View {
+        workspace
+        #if os(macOS)
+        .focusedSceneValue(\.vaultActions, windowActions)
+        #endif
         .task { await model.start() }
         .onReceive(NotificationCenter.default.publisher(for: .zeroVaultCloudChanged)) { notice in
             guard let active = model.session, notice.object as? String == "ZeroVault1-" + active.box.id.uuidString else { return }
@@ -530,7 +679,7 @@ struct OfflineWindow: View {
             if !Task.isCancelled { deviceEnabled = hasKey }
         }
         .onChange(of: password) { _, _ in model.lastActivity = Date() }
-        .onChange(of: model.epoch) { _, _ in showingVersions = false; showingCloud = false; showingAudit = false; showingDeveloper = false; password = ""; resetFilters(); searching = false; revealedLogin = nil }
+        .onChange(of: model.epoch) { _, _ in libraryColumn = .content; lockedColumn = .detail; usingPassword = false; showingVersions = false; showingCloud = false; showingAudit = false; showingDeveloper = false; password = ""; resetFilters(); searching = false; revealedLogin = nil }
         .onChange(of: model.selected?.id) { _, _ in password = ""; resetFilters(); searching = false; revealedLogin = nil }
         .onChange(of: model.itemID) { _, _ in revealedLogin = nil }
         .onReceive(timer) { _ in model.tick() }
@@ -554,6 +703,7 @@ struct OfflineWindow: View {
         #else
         .simultaneousGesture(TapGesture().onEnded { model.lastActivity = Date() })
         #endif
+        .accessibilityHidden(phase != .active)
         .overlay { if phase != .active { Rectangle().fill(.background).overlay { Label("ZeroVault", systemImage: "lock") } } }
         .sheet(item: $model.panel, onDismiss: {
             if model.document != nil { model.exporting = true }
@@ -581,7 +731,7 @@ struct OfflineWindow: View {
             case .failure(let e): if (e as NSError).code != NSUserCancelledError { model.error = e.localizedDescription }
             }
         }
-        .alert("操作未完成", isPresented: Binding(get: { model.error != nil && model.panel == nil }, set: { if !$0 { model.error = nil } })) {
+        .alert("操作未完成", isPresented: Binding(get: { model.error != nil && model.panel == nil && (model.selected == nil || model.session != nil || !model.ready) }, set: { if !$0 { model.error = nil } })) {
             Button("好") { model.error = nil }
         } message: { Text(model.error ?? "") }
     }
@@ -617,10 +767,16 @@ private struct OfflineForm: View {
     private var duplicateName: Bool {
         model.boxes.contains { VaultName.key($0.name) == VaultName.key(name) }
     }
+    private var existingKey: Entry? {
+        guard case .edit(_, let versions) = panel, let entry = versions.first?.value, entry.hasPrivateKey else { return nil }
+        return entry
+    }
+    private var savedSecret: String { existingKey?.secret ?? text }
+
     private var dirtyEditor: Bool {
         guard loaded, case .edit(_, let revisions) = panel else { return false }
         let base = revisions.first?.value
-        return kind != (base?.kind ?? .note) || name != (base?.title ?? "") || text != (base?.secret ?? "") ||
+        return kind != (base?.kind ?? .note) || name != (base?.title ?? "") || savedSecret != (base?.secret ?? "") ||
             username != (base?.username ?? "") || service != (base?.service ?? "") ||
             certificate != (base?.sshCertificate ?? "") || hardware != (base?.hardware ?? HardwareInventory())
     }
@@ -632,8 +788,28 @@ private struct OfflineForm: View {
         case .edit(_, let versions): versions.isEmpty ? "新建条目" : "编辑条目"
         case .password: "修改主密码"
         case .biometrics: "启用本箱生物识别"
-        case .backup: "导出「" + (model.selected?.name ?? "") + "」"
-        case .restore: preview == nil ? "打开加密备份" : "恢复「" + (preview?.name ?? "") + "」"
+        case .backup: "导出加密备份"
+        case .restore: preview == nil ? "打开加密备份" : "核对恢复目标"
+        }
+    }
+    private var panelSymbol: String {
+        switch panel {
+        case .create: "lock.square.stack"
+        case .edit: kind.symbol
+        case .backup: "archivebox"
+        case .restore: "arrow.counterclockwise"
+        case .password: "key"
+        case .biometrics: "touchid"
+        }
+    }
+
+    private var panelContext: String {
+        switch panel {
+        case .restore:
+            if let preview { return "已验证备份 · " + preview.name }
+            return "输入导出时设置的备份口令"
+        case .create: return "本机保险箱"
+        default: return model.selected?.name ?? ""
         }
     }
     private var needsNewPassword: Bool {
@@ -679,7 +855,8 @@ private struct OfflineForm: View {
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text(title).font(.title2.bold())
+            VaultHeading(title: title, subtitle: panelContext, symbol: panelSymbol)
+            Divider()
             Form {
                 switch panel {
                 case .create:
@@ -688,99 +865,129 @@ private struct OfflineForm: View {
                 case .password, .biometrics:
                     SecureField("当前主密码", text: $current)
                 case .edit(_, let revisions):
-                    Text(model.selected?.name ?? "").foregroundStyle(.secondary)
-                    Picker("类型", selection: Binding(get: { kind }, set: { choice in
-                        if kind != choice { text = ""; certificate = ""; hardware = HardwareInventory(); username = ""; service = ""; kind = choice }
-                    })) { ForEach(Entry.Kind.allCases.filter { $0 != .passkey || revisions.first?.value?.kind == .passkey }, id: \.self) { Text($0.label).tag($0) } }.disabled(!revisions.isEmpty)
-                    TextField("标题", text: $name)
-                    switch kind {
-                    case .note: TextField("正文", text: $text, axis: .vertical).lineLimit(3...8)
-                    case .login:
-                        TextField("服务域名（可选）", text: $service)
-                        TextField("用户名", text: $username)
-                        SecureField("密码", text: $text)
-                    case .hardware:
-                        TextField("序列号", text: $hardware.serial)
-                        SecureField("PIN", text: $hardware.pin)
-                        SecureField("PUK", text: $hardware.puk)
-                        SecureField("恢复码", text: $hardware.recovery)
-                        TextField("已绑定服务", text: $hardware.services)
-                    case .passkey: Text("通行密钥由系统注册。私钥字段受保护。")
-                    case .totp:
-                        TextField("服务域名（可选）", text: $service)
-                        TextField("账号", text: $username)
-                        SecureField("Base32 密钥或 otpauth 地址", text: $text)
-                    case .environment:
-                        TextField("每行一个 NAME=value", text: $text, axis: .vertical).lineLimit(3...8)
-                    case .seed: SecureField("助记词", text: $text)
-                    case .token: SecureField("API Token", text: $text)
-                    case .sshPublic:
-                        TextField("OpenSSH 公钥或用户证书", text: $text, axis: .vertical)
-                        Button("从文件导入…") { importingCertificate = false; choosingSSHFile = true }
-                    case .ssh:
-                        SecureField("粘贴私钥", text: $text)
-                        Button("从文件导入私钥…") { importingCertificate = false; choosingSSHFile = true }
-                        TextField("OpenSSH 用户证书（可选）", text: $certificate)
-                        Button("从文件导入配套证书…") { importingCertificate = true; choosingSSHFile = true }.disabled(text.isEmpty)
-                        Picker("生成算法", selection: $sshAlgorithm) {
-                            ForEach(SSHAlgorithm.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    Section("条目信息") {
+                        Picker("类型", selection: Binding(get: { kind }, set: { choice in
+                            if kind != choice { text = ""; certificate = ""; hardware = HardwareInventory(); username = ""; service = ""; kind = choice }
+                        })) { ForEach(Entry.Kind.allCases.filter { $0 != .passkey || revisions.first?.value?.kind == .passkey }, id: \.self) { Text($0.label).tag($0) } }.disabled(!revisions.isEmpty)
+                        TextField("标题", text: $name)
+                    }
+                    Section(kind.label) {
+                        switch kind {
+                        case .note: TextField("正文", text: $text, axis: .vertical).lineLimit(3...8)
+                        case .login:
+                            TextField("服务域名（可选）", text: $service)
+                            TextField("用户名", text: $username)
+                            SecureField("密码", text: $text)
+                        case .hardware:
+                            TextField("序列号", text: $hardware.serial)
+                            SecureField("PIN", text: $hardware.pin)
+                            SecureField("PUK", text: $hardware.puk)
+                            SecureField("恢复码", text: $hardware.recovery)
+                            TextField("已绑定服务", text: $hardware.services)
+                        case .passkey: Text("通行密钥由系统注册。私钥字段受保护。")
+                        case .totp:
+                            TextField("服务域名（可选）", text: $service)
+                            TextField("账号", text: $username)
+                            SecureField("Base32 密钥或 otpauth 地址", text: $text)
+                        case .environment:
+                            TextField("每行一个 NAME=value", text: $text, axis: .vertical).lineLimit(3...8)
+                        case .seed: SecureField("助记词", text: $text)
+                        case .token: SecureField("API Token", text: $text)
+                        case .sshPublic:
+                            TextField("OpenSSH 公钥或用户证书", text: $text, axis: .vertical)
+                            Button("从文件导入…") { importingCertificate = false; choosingSSHFile = true }
+                        case .ssh:
+                            if let existingKey {
+                                LabeledContent("私钥", value: "只读")
+                                if let identity = try? SSHIdentity(existingKey.secret) {
+                                    Text(identity.fingerprint).font(.body.monospaced()).textSelection(.enabled)
+                                }
+                            } else {
+                                SecureField("粘贴私钥", text: $text)
+                                Button("从文件导入私钥…") { importingCertificate = false; choosingSSHFile = true }
+                                Picker("生成算法", selection: $sshAlgorithm) {
+                                    ForEach(SSHAlgorithm.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                                }
+                                Button("生成新密钥") {
+                                    do { text = try SSHIdentity.generate(sshAlgorithm) } catch { model.error = error.localizedDescription }
+                                }.disabled(!text.isEmpty)
+                            }
+                            TextField("OpenSSH 用户证书（可选）", text: $certificate)
+                            Button("从文件导入配套证书…") { importingCertificate = true; choosingSSHFile = true }.disabled(savedSecret.isEmpty)
                         }
-                        Button("生成新密钥") {
-                            do { text = try SSHIdentity.generate(sshAlgorithm) } catch { model.error = error.localizedDescription }
-                        }.disabled(!text.isEmpty)
                     }
                     if !revisions.isEmpty {
                         Button("删除条目…", role: .destructive) { deleting = true }
                     }
                 case .backup:
-                    LabeledContent("当前条目", value: String(model.groups.count))
-                    LabeledContent("建议文件名", value: (model.selected?.name ?? "ZeroVault") + ".zvbackup")
-                    if deviceEnabled { Toggle("使用当前主密码验证导出", isOn: $useMasterForBackup) }
-                    if !deviceEnabled || useMasterForBackup { SecureField("当前主密码", text: $current) }
-                    Text("备份口令用于离线恢复。文件名可在下一步修改。").font(.callout)
+                    Section("备份内容") {
+                        LabeledContent("当前条目", value: String(model.groups.count))
+                        LabeledContent("建议文件名", value: (model.selected?.name ?? "ZeroVault") + ".zvbackup")
+                    }
+                    Section("验证导出身份") {
+                        if deviceEnabled { Toggle("使用当前主密码验证导出", isOn: $useMasterForBackup) }
+                        if !deviceEnabled || useMasterForBackup {
+                            SecureField("当前主密码", text: $current)
+                        } else {
+                            Label("选择保存位置前将请求生物识别", systemImage: "touchid")
+                        }
+                    }
                 case .restore:
                     if let preview {
-                        LabeledContent("来源保险箱 ID", value: preview.sourceID.uuidString).font(.caption)
-                        if let date = preview.exportedAt { LabeledContent("备份时间", value: date.formatted()) }
-                        switch preview.route {
-                        case .new: Text("按原名新建保险箱，并设置本机主密码。")
-                        case .independent:
-                            Text("本机已有其他来源的保险箱。请为独立副本命名并设置主密码。")
-                            TextField("副本名称", text: $name)
-                            if duplicateName { Text("这个名称已被使用。").font(.caption) }
-                        case .unlock(let box): SecureField("「" + box.name + "」的主密码", text: $pass)
-                        case .merge(let box): LabeledContent("合并目标", value: box.name)
+                        Section("备份来源") {
+                            LabeledContent("箱名", value: preview.name)
+                            DisclosureGroup("保险箱 ID") { Text(preview.sourceID.uuidString).font(.caption.monospaced()).textSelection(.enabled) }
+                            if let date = preview.exportedAt { LabeledContent("备份时间", value: date.formatted()) }
+                        }
+                        Section("本机目标") {
+                            switch preview.route {
+                            case .new: Text("按原名新建保险箱，并设置本机主密码。")
+                            case .independent:
+                                Text("本机已有其他来源的保险箱。请为独立副本命名并设置主密码。")
+                                TextField("副本名称", text: $name)
+                                if duplicateName { Text("这个名称已被使用。").font(.caption) }
+                            case .unlock(let box): SecureField("「" + box.name + "」的主密码", text: $pass)
+                            case .merge(let box): LabeledContent("合并目标", value: box.name)
+                            }
                         }
                         if case .unlock = preview.route { EmptyView() }
                         else {
-                            if case .merge = preview.route, !preview.hasChanges { Label("已是最新", systemImage: "checkmark.circle") }
-                            if !preview.changes.isEmpty {
-                                DisclosureGroup("涉及的条目（" + String(preview.changes.count) + "）") {
-                                    ScrollView {
-                                        LazyVStack(alignment: .leading) {
-                                            ForEach(preview.changes) { change in
-                                                LabeledContent(change.title, value: change.kind.label)
+                            Section("恢复摘要") {
+                                if case .merge = preview.route, !preview.hasChanges { Label("已是最新", systemImage: "checkmark.circle") }
+                                if !preview.changes.isEmpty {
+                                    DisclosureGroup("涉及的条目（" + String(preview.changes.count) + "）") {
+                                        ScrollView {
+                                            LazyVStack(alignment: .leading) {
+                                                ForEach(preview.changes) { change in
+                                                    LabeledContent(change.title, value: change.kind.label)
+                                                }
                                             }
-                                        }
-                                    }.frame(maxHeight: 150)
+                                        }.frame(maxHeight: 150)
+                                    }
                                 }
+                                LabeledContent("新增修订", value: String(preview.addedRevisions))
+                                if preview.enrichedRevisions > 0 {
+                                    LabeledContent("补全收藏或时间的修订", value: String(preview.enrichedRevisions))
+                                }
+                                LabeledContent("已有修订", value: String(preview.existingRevisions))
+                                LabeledContent("新增修订中的删除记录", value: String(preview.incomingDeletions))
+                                LabeledContent("合并后待解决的冲突", value: String(preview.conflicts))
                             }
-                            LabeledContent("新增修订", value: String(preview.addedRevisions))
-                            if preview.enrichedRevisions > 0 {
-                                LabeledContent("补全收藏或时间的修订", value: String(preview.enrichedRevisions))
-                            }
-                            LabeledContent("已有修订", value: String(preview.existingRevisions))
-                            LabeledContent("新增修订中的删除记录", value: String(preview.incomingDeletions))
-                            LabeledContent("合并后待解决的冲突", value: String(preview.conflicts))
                         }
                     } else { SecureField("备份口令", text: $pass) }
                 }
                 if needsNewPassword {
-                    SecureField(passwordLabel, text: $pass)
-                    SecureField("再次输入", text: $confirm)
-                    if !confirm.isEmpty && confirm != pass { Text("两次输入的口令不同。").foregroundStyle(.red) }
+                    Section {
+                        SecureField(passwordLabel, text: $pass)
+                        SecureField("再次输入", text: $confirm)
+                        if !confirm.isEmpty && confirm != pass { Text("两次输入的口令不同。").foregroundStyle(.red) }
+                    } header: {
+                        Text(passwordLabel)
+                    } footer: {
+                        if case .backup = panel { Text("请单独保管备份口令。换机恢复时需要使用它。") }
+                    }
                 }
-            }.textFieldStyle(.roundedBorder)
+            }.formStyle(.grouped)
             if let error = model.error {
                 Text(error).foregroundStyle(.red)
                 if case .restore = panel, preview != nil {
@@ -795,15 +1002,17 @@ private struct OfflineForm: View {
             HStack {
                 Spacer()
                 Button("取消") { if dirtyEditor { discarding = true } else { model.error = nil; model.panel = nil } }.keyboardShortcut(.cancelAction).disabled(model.busy)
-                Button(actionLabel, action: submit).keyboardShortcut(.defaultAction).disabled(!valid)
+                if model.busy { ProgressView().controlSize(.small) }
+                Button(actionLabel, action: submit).buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(!valid)
             }
         }
         .padding(24)
         #if os(macOS)
-        .frame(width: 450)
+        .frame(minWidth: 440, idealWidth: 490, minHeight: 420, idealHeight: 530)
         #endif
         .fileImporter(isPresented: $choosingSSHFile, allowedContentTypes: [.data]) { result in
-            guard case .edit = panel, model.session != nil, [.ssh,.sshPublic].contains(kind) else { return }
+            guard case .edit = panel, model.session != nil, [.ssh,.sshPublic].contains(kind),
+                  existingKey == nil || importingCertificate else { return }
             do {
                 let url = try result.get()
                 let scoped = url.startAccessingSecurityScopedResource()
@@ -830,7 +1039,7 @@ private struct OfflineForm: View {
         .onChange(of: [name, pass, confirm, current, username, text]) { _, _ in model.lastActivity = Date() }
         .onAppear {
             if case .edit(_, let revisions) = panel, let value = revisions.first?.value {
-                kind = value.kind; certificate = value.sshCertificate ?? ""; hardware = value.hardware ?? HardwareInventory(); service = value.service ?? ""; name = value.title; username = value.username; text = value.secret
+                kind = value.kind; certificate = value.sshCertificate ?? ""; hardware = value.hardware ?? HardwareInventory(); service = value.service ?? ""; name = value.title; username = value.username; text = value.hasPrivateKey ? "" : value.secret
             }
             loaded = true
         }
@@ -841,7 +1050,7 @@ private struct OfflineForm: View {
         .confirmationDialog("从「" + (model.selected?.name ?? "") + "」删除「" + name + "」？", isPresented: $deleting) {
             Button("删除", role: .destructive) { save(nil) }
         }
-        .overlay { if phase != .active { Rectangle().fill(.background).overlay { Image(systemName: "lock") } } }
+        .modifier(SheetPrivacy())
     }
     private var passwordLabel: String {
         if case .backup = panel { return "备份口令" }
@@ -883,12 +1092,12 @@ private struct OfflineForm: View {
                 switch kind {
                 case .totp: _ = try TimeCode(text)
                 case .sshPublic: _ = try SSHPublicIdentity(text)
-                case .ssh: _ = try SSHIdentity(text).certificateBlob(certificate)
+                case .ssh: _ = try SSHIdentity(savedSecret).certificateBlob(certificate)
                 case .seed: _ = try Mnemonic.validate(text)
                 case .environment: _ = try EnvironmentSet.parse(text)
                 default: break
                 }
-                var entry = Entry(kind: kind, title: name, username: [.login, .totp, .passkey].contains(kind) ? username : "", secret: kind == .hardware ? "" : text)
+                var entry = Entry(kind: kind, title: name, username: [.login, .totp, .passkey].contains(kind) ? username : "", secret: kind == .hardware ? "" : savedSecret)
                 if [.login,.totp,.passkey].contains(kind), !service.isEmpty { entry.service = try CredentialDomain.normalize(service) }
                 if case .edit(_, let versions) = panel { entry.isFavorite = versions.first?.value?.isFavorite == true }
                 if kind == .ssh && !certificate.isEmpty { entry.sshCertificate = certificate }
@@ -964,7 +1173,7 @@ private struct CloudSettings: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("iCloud 同步").font(.title2.bold())
+            VaultHeading(title: "iCloud 同步", subtitle: model.selected?.name ?? "", symbol: "icloud")
             if let service = model.cloud, let store = model.store {
                 Form {
                     if let session = model.session {
@@ -1005,7 +1214,7 @@ private struct CloudSettings: View {
                             }
                         }.disabled(password.isEmpty || name.isEmpty)
                     }
-                }.disabled(working || model.cloudBusy)
+                }.formStyle(.grouped).disabled(working || model.cloudBusy)
                 if let status = problem ?? model.cloudStatus { Text(status).font(.callout) }
             } else {
                 Text("此构建未配置 iCloud 容器。离线保险箱与文件备份可正常使用。")
@@ -1017,7 +1226,7 @@ private struct CloudSettings: View {
             }
         }.padding(24)
         #if os(macOS)
-        .frame(width: 450)
+        .frame(width: 480, height: model.cloud == nil ? 230 : 490)
         #endif
         .onDisappear { transfer?.cancel() }
         .interactiveDismissDisabled(working)
@@ -1105,6 +1314,19 @@ private struct AssetSummary: View {
             if let key = try? SSHIdentity(entry.secret) {
                 Text(key.fingerprint).monospaced().textSelection(.enabled)
                 Text(key.authorizedKey).monospaced().textSelection(.enabled)
+                #if os(macOS)
+                if let sockets = model.sockets {
+                    Button("测试 SSH 签名…") {
+                        let publicKey = key.authorizedKey
+                        model.run { _ in
+                            try await sockets.testSignature(publicKey: publicKey)
+                            return { model.message = "「" + entry.title + "」已通过 OpenSSH 签名验证。" }
+                        }
+                    }.disabled(model.busy)
+                } else {
+                    Button("启动本箱 SSH Agent") { model.startSockets() }
+                }
+                #endif
             }
         case .environment: Text((try? EnvironmentSet.parse(entry.secret).keys.sorted().joined(separator: "、")) ?? "")
         case .passkey: LabeledContent("服务", value: entry.service ?? ""); LabeledContent("账号", value: entry.username)
@@ -1125,7 +1347,8 @@ private struct DeveloperSettings: View {
     @Environment(\.dismiss) private var dismiss
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("本机代理 · " + (model.selected?.name ?? "")).font(.title2.bold())
+            VaultHeading(title: "本机 SSH 与 CLI", subtitle: model.selected?.name ?? "", symbol: "terminal", color: .indigo)
+            Divider()
             if let sockets = model.sockets {
                 Text("SSH_AUTH_SOCK").font(.headline)
                 Text(sockets.agentURL.path).monospaced().textSelection(.enabled)

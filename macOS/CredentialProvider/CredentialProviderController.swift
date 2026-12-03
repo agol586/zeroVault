@@ -10,17 +10,29 @@ private struct Selection {
 private struct ProviderPicker: View {
     let title: String
     let choices: [Selection]
+    let authenticating: Bool
     let cancel: () -> Void
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(title).font(.headline)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(choices.indices, id: \.self) { i in Button(choices[i].title, action: choices[i].action) }
+        VStack(alignment: .leading, spacing: 12) {
+            Label("ZeroVault", systemImage: "lock.shield").font(.subheadline).foregroundStyle(.secondary)
+            Text(title).font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
+            if authenticating { ProgressView("正在验证身份") }
+            if !choices.isEmpty {
+                List(choices.indices, id: \.self) { index in
+                    Button(action: choices[index].action) {
+                        HStack(spacing: 10) {
+                            Image(systemName: "key").foregroundStyle(.tint).accessibilityHidden(true)
+                            Text(choices[index].title).multilineTextAlignment(.leading)
+                            Spacer()
+                            Image(systemName: "chevron.forward").font(.caption).foregroundStyle(.secondary).accessibilityHidden(true)
+                        }.frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
+                    }.buttonStyle(.plain)
                 }
             }
+            Spacer(minLength: 0)
+            Divider()
             HStack { Spacer(); Button("取消", action: cancel).keyboardShortcut(.cancelAction) }
-        }.padding()
+        }.padding(20)
     }
 }
 
@@ -38,8 +50,8 @@ private struct ProviderPicker: View {
         self.view = UIView()
         #endif
     }
-    private func show(_ title: String, _ choices: [Selection]) {
-        let picker = ProviderPicker(title: title, choices: choices, cancel: { [weak self] in self?.cancel(.userCanceled) })
+    private func show(_ title: String, _ choices: [Selection], authenticating: Bool = false) {
+        let picker = ProviderPicker(title: title, choices: choices, authenticating: authenticating, cancel: { [weak self] in self?.cancel(.userCanceled) })
         #if os(macOS)
         view.subviews.forEach { $0.removeFromSuperview() }
         let content = NSHostingView(rootView: picker)
@@ -87,7 +99,7 @@ private struct ProviderPicker: View {
         context.localizedReason = reason
         authentication = context
         generation = token
-        show(reason, [])
+        show(reason, [], authenticating: true)
         Task {
             defer { context.invalidate() }
             do {

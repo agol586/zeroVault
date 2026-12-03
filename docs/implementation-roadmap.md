@@ -25,14 +25,9 @@
 
 实现入口为 [离线核心](../Core/Sources/VaultCore/OfflineStore.swift)、[共享界面](../macOS/ZeroVault/OfflineWindow.swift)和[回归测试](../Core/Tests/VaultCoreTests/OfflineTests.swift)。磁盘格式与信任边界见[离线格式说明](offline-format.md)。
 
-## 初始内存原型的审查记录
+## 原型入口替换
 
-| 优先级 | 现有证据与风险 | 计划调整 |
-| --- | --- | --- |
-| 首版阻塞 | 解锁当前只改内存中的锁定标志，主密码路径校验固定演示值。窗口遮罩和休眠通知已接入，但还没有可撤销的解密会话。[工作区](../macOS/ZeroVault/ZeroVaultApp.swift) · [解锁界面](../macOS/ZeroVault/LibraryWindow.swift) | 阶段 1B 将读写权限绑定到指定保险箱的真实会话，锁定后在核心层验证旧会话失效。阶段 2 再接入设备解锁。 |
-| 首版阻塞 | 备份保存在数组中；恢复按条目 ID 补入缺项。当同一笔记在两端分别编辑时，现有算法只保留本机内容，无法呈现备份里的另一版本。[快照与合并](../macOS/ZeroVault/DemoLibrary.swift) · [恢复预览](../macOS/ZeroVault/WorkspaceSheet.swift) | 阶段 1A 定义修订与来源，1C 将真实文件、冲突保留和事务回滚放在同一次验收。 |
-| 首版阻塞 | 原型启动总有示例箱，工作区默认存在有效选中项。用户在空目录首次恢复或取消恢复时也需要可用的窗口。[工作区初始化](../macOS/ZeroVault/ZeroVaultApp.swift) | 阶段 1B 增加「无保险箱」状态，提供创建与从文件恢复两个入口；1C 在空目录上演练。 |
-| 跨端风险 | 目前只有 macOS 工程。原计划把三端工程放在起点，却没有给移动端首次打开、解锁、恢复分配交付点。 | 阶段 0 共用名称与格式夹具，1C 先验收 Mac 到 Mac，1D 再验收 Mac 与移动端双向恢复。 |
+正式客户端通过同一工作区执行新建、切箱、锁定和具名文件备份恢复。SSH 签名测试使用系统 ssh-add，经当前箱的 Agent 请求真实授权，并使用公钥验证签名。
 
 ## 阶段 0 · 确定名称、身份与格式
 
