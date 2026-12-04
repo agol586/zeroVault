@@ -393,6 +393,7 @@ struct AssetDomainBadge: View {
         }
     }
     let domain: Domain
+    var showsSymbol = true
     @Environment(\.colorScheme) private var colorScheme
 
     private var foreground: Color {
@@ -404,12 +405,9 @@ struct AssetDomainBadge: View {
     }
 
     var body: some View {
-        Label(domain.rawValue, systemImage: domain.symbol)
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(foreground)
-            .padding(.horizontal, 6).padding(.vertical, 3)
-            .background(domain.color.opacity(0.13), in: Capsule())
-            .overlay { Capsule().strokeBorder(domain.color.opacity(0.25)) }
+        VaultBadge(title: domain.rawValue, symbol: showsSymbol ? domain.symbol : nil,
+                   foreground: foreground, tint: domain.color)
+            .accessibilityElement(children: .ignore)
             .accessibilityLabel(domain == .enclave ? "SEP Secure Enclave 硬件密钥" : domain.rawValue)
     }
 }
@@ -457,19 +455,21 @@ struct WalletAddressRows: View {
     var body: some View {
         ForEach(WalletAddresses.Chain.allCases, id: \.self) { chain in
             let address = addresses[chain]
-            HStack(alignment: .top, spacing: 10) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(chain.rawValue + " · " + chain.path).font(.caption).foregroundStyle(.secondary)
-                    Text(copy == nil ? String(address.prefix(9)) + "…" + String(address.suffix(5)) : address)
-                        .font(.callout.monospaced())
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 8) {
+                    Text(chain.rawValue).font(.caption.weight(.semibold)).fixedSize()
+                    Text(chain.path).font(.caption.monospaced()).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    if let copy {
+                        Button { copy(address) } label: { Image(systemName: "doc.on.doc") }
+                            .buttonStyle(.borderless).accessibilityLabel("复制 " + chain.rawValue + " 收款地址")
+                    }
                 }
-                Spacer(minLength: 0)
-                if let copy {
-                    Button { copy(address) } label: { Image(systemName: "doc.on.doc") }
-                        .buttonStyle(.borderless).accessibilityLabel("复制 " + chain.rawValue + " 收款地址")
-                }
-            }.padding(.vertical, 3)
+                Text(copy == nil ? String(address.prefix(9)) + "…" + String(address.suffix(5)) : address)
+                    .font(.callout.monospaced())
+                    .fixedSize(horizontal: false, vertical: true)
+            }.padding(.vertical, 4)
         }
     }
 }

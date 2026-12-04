@@ -18,8 +18,8 @@ final class TagUITests: XCTestCase {
         let production = element("tagGroup.name.生产")
         XCTAssertTrue(production.waitForExistence(timeout: 12))
         production.click()
+        XCTAssertTrue(element("entryRow.本地开发环境").waitForNonExistence(timeout: 4))
         XCTAssertTrue(element("entryRow.服务上线清单").exists)
-        XCTAssertFalse(element("entryRow.本地开发环境").exists)
         element("entryRow.代码托管").click()
         let screenshot = XCTAttachment(screenshot: app.windows.firstMatch.screenshot())
         screenshot.name = "生产分组"
@@ -36,10 +36,10 @@ final class TagUITests: XCTestCase {
         XCTAssertTrue(review.waitForExistence(timeout: 5))
         XCTAssertFalse(element("entryRow.代码托管").exists)
         review.click()
-        XCTAssertTrue(element("entryRow.代码托管").exists)
+        XCTAssertTrue(element("entryRow.代码托管").waitForExistence(timeout: 4))
         XCTAssertFalse(element("entryRow.服务上线清单").exists)
         element("tagGroup.untagged").click()
-        XCTAssertTrue(element("entryRow.交接备忘").exists)
+        XCTAssertTrue(element("entryRow.交接备忘").waitForExistence(timeout: 4))
         XCTAssertFalse(element("entryRow.代码托管").exists)
         app.typeKey("l", modifierFlags: .command)
         XCTAssertFalse(production.waitForExistence(timeout: 1))
@@ -137,5 +137,48 @@ final class TagUITests: XCTestCase {
             XCTAssertTrue(sheet.staticTexts["启用本箱生物识别"].waitForExistence(timeout: 4))
             XCTAssertTrue(sheet.secureTextFields.firstMatch.exists)
         }
+    }
+
+    func testDetailBadgesWrapAndKeepEditingReachable() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["--tag-sample"]
+        app.launch()
+        func element(_ id: String) -> XCUIElement {
+            app.descendants(matching: .any).matching(identifier: id).firstMatch
+        }
+        let row = element("entryRow.代码托管")
+        XCTAssertTrue(row.waitForExistence(timeout: 12))
+        row.click()
+        let edit = element("entry.edit")
+        edit.click()
+        let field = app.textFields["entry.tags"]
+        XCTAssertTrue(field.waitForExistence(timeout: 4))
+        let tags = ["release readiness alpha", "infra access review", "incident response beta",
+                    "developer docs gamma", "access renewal delta"]
+        let tagInput = tags.joined(separator: ",")
+        field.click()
+        field.typeKey("a", modifierFlags: .command)
+        field.typeText(tagInput)
+        XCTAssertEqual(field.value as? String, tagInput)
+        element("form.save").click()
+
+        XCTAssertTrue(field.waitForNonExistence(timeout: 5))
+        let window = app.windows.firstMatch
+        let screenshot = XCTAttachment(screenshot: window.screenshot())
+        screenshot.name = "工作区徽章排版"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+
+        var frames: [CGRect] = []
+        for tag in tags {
+            let badge = element("entry.detail.tag." + tag)
+            XCTAssertTrue(badge.exists)
+            XCTAssertGreaterThan(badge.frame.width, 0)
+            XCTAssertLessThanOrEqual(badge.frame.maxX, window.frame.maxX)
+            frames.append(badge.frame)
+        }
+        XCTAssertGreaterThan(try XCTUnwrap(frames.last).minY, try XCTUnwrap(frames.first).minY)
+        XCTAssertTrue(edit.isHittable)
     }
 }

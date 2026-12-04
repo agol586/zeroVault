@@ -1,13 +1,102 @@
 import SwiftUI
 import VaultCore
 
+struct VaultBadge: View {
+    let title: String
+    var symbol: String? = nil
+    var foreground: Color = .secondary
+    var tint: Color? = nil
+    var wrap: Bool = false
+
+    var body: some View {
+        HStack(spacing: 4) {
+            if let symbol { Image(systemName: symbol).accessibilityHidden(true) }
+            Text(title).lineLimit(wrap ? nil : 1)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.caption.weight(.medium))
+        .foregroundStyle(foreground)
+        .padding(.horizontal, 7).padding(.vertical, 3)
+        .background {
+            if let tint {
+                Capsule().fill(tint.opacity(0.13))
+                    .overlay { Capsule().strokeBorder(tint.opacity(0.24)) }
+            }
+            else { Capsule().fill(.quaternary) }
+        }
+    }
+}
+
 struct VaultTagBadge: View {
     let name: String
+    var wrap: Bool = false
+
     var body: some View {
-        Text(name).font(.caption.weight(.medium)).lineLimit(1)
-            .padding(.horizontal, 7).padding(.vertical, 2)
-            .background(.quaternary, in: Capsule())
+        VaultBadge(title: name, wrap: wrap)
+            .accessibilityElement(children: .ignore)
             .accessibilityLabel("标签，" + name)
+            .help(name)
+    }
+}
+
+struct VaultTagPreview: View {
+    let tags: [String]
+
+    var body: some View {
+        if !tags.isEmpty {
+            ViewThatFits(in: .horizontal) {
+                if tags.count > 1 { badges(2).fixedSize(horizontal: true, vertical: false) }
+                badges(1)
+            }
+        }
+    }
+
+    private func badges(_ count: Int) -> some View {
+        HStack(spacing: 4) {
+            ForEach(tags.prefix(count), id: \.self) { VaultTagBadge(name: $0) }
+            if tags.count > count {
+                let remaining = tags.count - count
+                Text("+\(remaining)").font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                    .fixedSize().accessibilityLabel("另有 \(remaining) 个标签")
+            }
+        }
+    }
+}
+
+struct VaultBadgeFlow: Layout {
+    private let spacing: CGFloat = 6
+
+    private func arrangement(_ subviews: Subviews, width: CGFloat) -> (size: CGSize, frames: [CGRect]) {
+        var frames: [CGRect] = []
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var requiredWidth: CGFloat = 0
+        for subview in subviews {
+            let ideal = subview.sizeThatFits(.unspecified)
+            let size = ideal.width <= width ? ideal : subview.sizeThatFits(ProposedViewSize(width: width, height: nil))
+            if x > 0, x + size.width > width {
+                x = 0
+                y += rowHeight + spacing
+                rowHeight = 0
+            }
+            frames.append(CGRect(origin: CGPoint(x: x, y: y), size: size))
+            requiredWidth = max(requiredWidth, x + size.width)
+            rowHeight = max(rowHeight, size.height)
+            x += size.width + spacing
+        }
+        return (CGSize(width: requiredWidth, height: y + rowHeight), frames)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        arrangement(subviews, width: proposal.width ?? .infinity).size
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        for (subview, frame) in zip(subviews, arrangement(subviews, width: bounds.width).frames) {
+            subview.place(at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY),
+                          anchor: .topLeading, proposal: ProposedViewSize(frame.size))
+        }
     }
 }
 
@@ -57,12 +146,14 @@ struct VaultHeading: View {
     let symbol: String
     var color: Color = .accentColor
     var body: some View {
-        HStack(alignment: .center, spacing: 12) {
+        HStack(alignment: .top, spacing: 12) {
             VaultGlyph(symbol: symbol, color: color, size: 44)
             VStack(alignment: .leading, spacing: 3) {
                 Text(title).font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
                 if !subtitle.isEmpty { Text(subtitle).font(.subheadline).foregroundStyle(.secondary) }
             }
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(minHeight: 44, alignment: .leading)
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
 }
@@ -125,8 +216,10 @@ extension View {
     @ViewBuilder func vaultSidebarAction() -> some View {
         #if os(macOS)
         self.frame(maxWidth: .infinity, minHeight: 27, alignment: .leading)
+            .contentShape(Rectangle())
         #else
         self.frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
         #endif
     }
 }

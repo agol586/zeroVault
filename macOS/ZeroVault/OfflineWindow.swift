@@ -390,26 +390,37 @@ struct OfflineWindow: View {
 
     private func newEntry() { model.panel = .edit(UUID(), []) }
 
-    private func domainButton(_ domain: AssetDomainBadge.Domain, title: String) -> some View {
+    private func domainButton(_ domain: AssetDomainBadge.Domain) -> some View {
         let count = model.groups.count { group in
             group.versions.contains { $0.value.map { self.domain(for: $0) == domain } == true }
         }
         let selected = domainFilter == domain
+        let title = domain == .enclave ? "硬件隔区" : domain.rawValue
         return Button {
             resetFilters()
             if !selected { domainFilter = domain }
             libraryColumn = .content
         } label: {
-            HStack(spacing: 6) {
-                if domain != .enclave { Image(systemName: domain.symbol).foregroundStyle(domain.color) }
-                Text(title).lineLimit(1)
-                if domain == .enclave { AssetDomainBadge(domain: .enclave) }
+            HStack(spacing: 7) {
+                Image(systemName: domain.symbol).foregroundStyle(domain.color)
+                    .frame(width: 17).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(domain == .cloud ? "iCloud" : title).lineLimit(2)
+                    if domain == .cloud {
+                        Text("CloudKit E2EE").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                }
+                .layoutPriority(1)
                 Spacer(minLength: 0)
-                Text(count.formatted()).monospacedDigit().foregroundStyle(.secondary)
-                if selected { Image(systemName: "checkmark").foregroundStyle(.tint) }
-            }
+                if domain == .enclave { AssetDomainBadge(domain: .enclave, showsSymbol: false).fixedSize() }
+                Text(count.formatted()).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    .fixedSize()
+                sidebarSelectionMark(selected)
+            }.vaultSidebarAction()
         }
         .buttonStyle(.borderless)
+        .accessibilityLabel(domain == .enclave ? "硬件隔区，SEP Secure Enclave" : title)
+        .accessibilityValue("\(count) 个条目")
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
@@ -419,30 +430,22 @@ struct OfflineWindow: View {
             ForEach(groups, id: \.item) { group in
                 let value = group.versions.compactMap(\.value).first
                 NavigationLink(value: group.item) {
-                    HStack(spacing: 10) {
-                        VaultGlyph(symbol: value?.kind.symbol ?? "trash", color: value?.kind.iconColor ?? .secondary)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(value?.title ?? model.deletedTitles[group.item] ?? "删除记录")
-                                .font(.body.weight(.semibold)).lineLimit(2)
-                            if group.versions.count > 1 {
-                                Label("版本冲突", systemImage: "arrow.triangle.branch").font(.caption)
-                            } else {
-                                Text(value?.kind.label ?? "已删除").font(.caption).foregroundStyle(.secondary)
-                            }
-                            if let value { AssetDomainBadge(domain: domain(for: value)) }
-                            let tags = Entry.uniqueTags(group.versions.flatMap { $0.value?.tags ?? [] })
-                            if !tags.isEmpty {
-                                HStack(spacing: 4) {
-                                    ForEach(tags.prefix(2), id: \.self) { VaultTagBadge(name: $0) }
-                                    if tags.count > 2 { Text("+\(tags.count - 2)").font(.caption).foregroundStyle(.secondary) }
+                    HStack(alignment: .top, spacing: 10) {
+                        VaultGlyph(symbol: value?.kind.symbol ?? "trash", color: value?.kind.iconColor ?? .secondary, size: 32)
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                Text(value?.title ?? model.deletedTitles[group.item] ?? "删除记录")
+                                    .font(.body.weight(.semibold)).lineLimit(2)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                if group.versions.contains(where: { $0.value?.isFavorite == true }) {
+                                    Image(systemName: "star.fill").font(.caption).foregroundStyle(.secondary)
+                                        .accessibilityLabel("已收藏")
                                 }
                             }
+                            entryRowMetadata(value, conflicted: group.versions.count > 1)
+                            VaultTagPreview(tags: Entry.uniqueTags(group.versions.flatMap { $0.value?.tags ?? [] }))
                         }
-                        Spacer()
-                        if group.versions.contains(where: { $0.value?.isFavorite == true }) {
-                            Image(systemName: "star.fill").foregroundStyle(.secondary).accessibilityLabel("已收藏")
-                        }
-                    }.padding(.vertical, 4)
+                    }.padding(.vertical, 5).contentShape(Rectangle())
                 }.accessibilityIdentifier("entryRow." + (value?.title ?? ""))
             }
         }
@@ -458,11 +461,11 @@ struct OfflineWindow: View {
         }
         .safeAreaInset(edge: .top, spacing: 0) {
             VStack(alignment: .leading, spacing: 6) {
-                HStack {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Text(listTitle)
-                        .font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
-                    Spacer()
-                    Text(groups.count.formatted()).monospacedDigit().foregroundStyle(.secondary)
+                        .font(.title2.weight(.semibold)).lineLimit(2).accessibilityAddTraits(.isHeader)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Text(groups.count.formatted()).font(.subheadline.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
                         .accessibilityLabel("共 " + String(groups.count) + " 个条目")
                 }
                 if !deletedOnly, let category {
@@ -506,11 +509,37 @@ struct OfflineWindow: View {
             }
         }
     }
+    @ViewBuilder private func entryRowMetadata(_ entry: Entry?, conflicted: Bool) -> some View {
+        let context = conflicted ? "版本冲突" : (entry?.kind.label ?? "已删除")
+        let text = HStack(spacing: 4) {
+            if conflicted { Image(systemName: "arrow.triangle.branch").accessibilityHidden(true) }
+            Text(context).lineLimit(1)
+        }.font(.caption).foregroundStyle(.secondary)
+        if let entry {
+            let badge = AssetDomainBadge(domain: domain(for: entry))
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 4) {
+                    text.fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: 4)
+                    badge.fixedSize(horizontal: true, vertical: false)
+                }
+                VStack(alignment: .leading, spacing: 4) { text; badge }
+            }
+        } else {
+            text
+        }
+    }
+
+    private func sidebarSelectionMark(_ selected: Bool) -> some View {
+        Image(systemName: "checkmark").font(.caption.weight(.semibold)).foregroundStyle(.tint)
+            .opacity(selected ? 1 : 0).accessibilityHidden(true)
+    }
+
     private var listTitle: String {
         if deletedOnly { return "已删除条目" }
         if conflictsOnly { return favoritesOnly ? "收藏中的冲突" : "版本冲突" }
         if favoritesOnly { return "我的收藏" }
-        if let domainFilter { return domainFilter == .enclave ? "Secure Enclave" : domainFilter.rawValue }
+        if let domainFilter { return domainFilter == .enclave ? "硬件隔区" : domainFilter.rawValue }
         return tagGroup == .all ? "全部条目" : tagGroupTitle
     }
     private var tagGroupTitle: String {
@@ -526,13 +555,15 @@ struct OfflineWindow: View {
             tagGroup = group
             libraryColumn = .content
         } label: {
-            HStack {
-                Label(title, systemImage: group == .untagged ? "tag.slash" : "tag")
-                Spacer()
-                if tagGroup.identifier == group.identifier && !deletedOnly { Image(systemName: "checkmark").font(.caption).accessibilityHidden(true) }
+            HStack(spacing: 7) {
+                Image(systemName: group == .untagged ? "tag.slash" : "tag")
+                    .frame(width: 17).accessibilityHidden(true)
+                Text(title).lineLimit(2)
+                Spacer(minLength: 0)
+                sidebarSelectionMark(tagGroup.identifier == group.identifier && !deletedOnly)
             }.vaultSidebarAction()
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.borderless)
         .accessibilityAddTraits(tagGroup.identifier == group.identifier && !deletedOnly ? .isSelected : [])
         .accessibilityIdentifier(group.identifier)
     }
@@ -556,9 +587,8 @@ struct OfflineWindow: View {
             }
             if model.session != nil {
                 Section("安全域") {
-                    domainButton(.enclave, title: "Secure Enclave")
-                    if model.cloudDomainEnabled { domainButton(.cloud, title: "iCloud CloudKit E2EE") }
-                    else { domainButton(.local, title: "本机加密") }
+                    domainButton(.enclave)
+                    domainButton(model.cloudDomainEnabled ? .cloud : .local)
                 }
             }
             if model.session != nil && !model.heads.isEmpty {
@@ -714,25 +744,8 @@ struct OfflineWindow: View {
                 ForEach(group.versions) { revision in
                     let value = revision.value
                     Section {
-                        VaultHeading(title: value?.title ?? model.deletedTitles[group.item] ?? "已删除条目",
-                                     subtitle: (model.selected?.name ?? "") + " · " + (value?.kind.label ?? "已删除"),
-                                     symbol: value?.kind.symbol ?? "trash", color: value?.kind.iconColor ?? .secondary)
-                            .padding(.vertical, 6)
+                        detailHeading(value, item: group.item, singleVersion: group.versions.count == 1)
                         if let entry = value {
-                            HStack {
-                                AssetDomainBadge(domain: domain(for: entry))
-                                Spacer()
-                                #if os(macOS)
-                                if entry.kind == .ssh, group.versions.count == 1, let key = try? SSHIdentity(entry.secret) {
-                                    SSHSignatureAction(key: key, title: entry.title, deviceEnabled: deviceEnabled, model: model)
-                                }
-                                #endif
-                            }
-                            if !entry.tags.isEmpty {
-                                ScrollView(.horizontal) {
-                                    HStack { ForEach(entry.tags, id: \.self) { VaultTagBadge(name: $0) } }
-                                }
-                            }
                             if entry.kind == .login {
                                 if let service = entry.service, !service.isEmpty { LabeledContent("网站", value: service) }
                                 if !entry.username.isEmpty { LabeledContent("用户名", value: entry.username) }
@@ -740,18 +753,18 @@ struct OfflineWindow: View {
                                     Text(revealedLogin == revision.id ? entry.secret : "•••• ••••").monospaced()
                                         .accessibilityLabel(revealedLogin == revision.id ? entry.secret : "已隐藏")
                                 }
-                                HStack {
+                                HStack(spacing: 12) {
                                     Button { model.copySecret(entry.secret) } label: { Label("复制密码", systemImage: "doc.on.doc") }
                                     Button {
                                         revealedLogin = revealedLogin == revision.id ? nil : revision.id
                                     } label: {
                                         Label(revealedLogin == revision.id ? "隐藏" : "显示", systemImage: revealedLogin == revision.id ? "eye.slash" : "eye")
                                     }
-                                }
+                                }.buttonStyle(.borderless)
                             } else if entry.kind == .note {
                                 MarkdownNote(entry.secret)
                             } else { AssetSummary(entry: entry, revision: revision, model: model, deviceEnabled: deviceEnabled).id(revision.id) }
-                            HStack {
+                            HStack(spacing: 12) {
                                 Button {
                                     edit(revision, among: group.versions)
                                 } label: {
@@ -762,7 +775,7 @@ struct OfflineWindow: View {
                                         Label(entry.isFavorite ? "取消收藏" : "收藏", systemImage: entry.isFavorite ? "star.fill" : "star")
                                     }.disabled(model.busy)
                                 }
-                            }
+                            }.buttonStyle(.borderless)
                         } else if group.versions.count > 1 {
                             Button("选择删除版本…") { showingVersions = true }
                         }
@@ -781,6 +794,42 @@ struct OfflineWindow: View {
             ContentUnavailableView("选择一个条目", systemImage: "doc.text",
                                    description: Text("在条目列表中选择要查看的内容。"))
         }
+    }
+
+    private func detailHeading(_ entry: Entry?, item: UUID, singleVersion: Bool) -> some View {
+        let heading = VaultHeading(title: entry?.title ?? model.deletedTitles[item] ?? "已删除条目",
+                                   subtitle: (model.selected?.name ?? "") + " · " + (entry?.kind.label ?? "已删除"),
+                                   symbol: entry?.kind.symbol ?? "trash", color: entry?.kind.iconColor ?? .secondary)
+        return VStack(alignment: .leading, spacing: 10) {
+            #if os(macOS)
+            if let entry, entry.kind == .ssh, singleVersion, let key = try? SSHIdentity(entry.secret) {
+                let signature = SSHSignatureAction(key: key, title: entry.title, deviceEnabled: deviceEnabled, model: model)
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .center, spacing: 16) {
+                        heading.fixedSize(horizontal: true, vertical: false)
+                        Spacer(minLength: 0)
+                        signature.fixedSize(horizontal: true, vertical: false)
+                    }
+                    VStack(alignment: .leading, spacing: 8) { heading; signature }
+                }
+            } else {
+                heading
+            }
+            #else
+            heading
+            #endif
+            if let entry {
+                VaultBadgeFlow {
+                    AssetDomainBadge(domain: domain(for: entry))
+                    ForEach(entry.tags, id: \.self) { tag in
+                        VaultTagBadge(name: tag, wrap: true)
+                            .accessibilityIdentifier("entry.detail.tag." + tag)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 6)
     }
 
     private func edit(_ revision: Revision, among versions: [Revision]) {
@@ -1890,6 +1939,17 @@ private struct AssetSummary: View {
         }
     }
 
+    private func codeField(_ label: String, value: String, identifier: String) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(label).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+            Text(value).font(.callout.monospaced()).textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier(identifier)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 4)
+    }
+
     var body: some View {
         switch entry.kind {
         case .hardware:
@@ -1925,15 +1985,15 @@ private struct AssetSummary: View {
         case .sshPublic:
             if let key = try? SSHPublicIdentity(entry.secret) {
                 LabeledContent("格式", value: key.algorithm)
-                Text(key.fingerprint).monospaced().textSelection(.enabled)
+                codeField("指纹", value: key.fingerprint, identifier: "ssh.fingerprint")
+                codeField(key.isCertificate ? "证书" : "公钥", value: key.authorizedKey, identifier: "ssh.publicKey")
                 Button("复制公钥或证书") { model.copySecret(key.authorizedKey) }
             }
         case .ssh:
             if let key = try? SSHIdentity(entry.secret) {
                 let publicKey = key.authorizedKey(comment: entry.sshComment ?? key.importedComment)
-                Text(key.fingerprint).monospaced().textSelection(.enabled)
-                Text(publicKey).monospaced().textSelection(.enabled)
-                    .accessibilityIdentifier("ssh.publicKey")
+                codeField("指纹", value: key.fingerprint, identifier: "ssh.fingerprint")
+                codeField("公钥", value: publicKey, identifier: "ssh.publicKey")
                 Button("复制公钥") { model.copySecret(publicKey) }
                 if key.isDeviceBound {
                     Label("Secure Enclave 持有私钥", systemImage: "cpu").foregroundStyle(.secondary)
