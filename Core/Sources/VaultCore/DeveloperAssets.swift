@@ -158,19 +158,33 @@ public struct PasswordFinding: Identifiable {
 }
 
 public enum PasswordAudit {
+    private struct Account: Hashable {
+        let domain: String
+        let username: String
+        init?(_ entry: Entry) {
+            guard let domain = entry.service.flatMap({ try? CredentialDomain.normalize($0) }) else { return nil }
+            let username = entry.username.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !username.isEmpty else { return nil }
+            self.domain = domain
+            self.username = username
+        }
+    }
+
+    public static func linkedTimeCode(for login: Revision, in heads: [Revision]) -> TimeCode? {
+        guard let entry = login.value, entry.kind == .login, let account = Account(entry) else { return nil }
+        let groups = Dictionary(grouping: heads, by: \.item)
+        guard groups[login.item]?.map(\.id) == [login.id] else { return nil }
+        let matches = groups.values.compactMap { revisions -> Entry? in
+            guard revisions.count == 1, let token = revisions.first?.value,
+                  token.kind == .totp, Account(token) == account else { return nil }
+            return token
+        }
+        guard matches.count == 1, let token = matches.first else { return nil }
+        return try? TimeCode(token.secret)
+    }
+
     /// An exact account match keeps another user's authenticator on the same host from satisfying the check.
     public static func loginsWithoutSavedMFA(_ heads: [Revision]) -> [Revision] {
-        struct Account: Hashable {
-            let domain: String
-            let username: String
-            init?(_ entry: Entry) {
-                guard let domain = entry.service.flatMap({ try? CredentialDomain.normalize($0) }) else { return nil }
-                let username = entry.username.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !username.isEmpty else { return nil }
-                self.domain = domain
-                self.username = username
-            }
-        }
         let usable = Dictionary(grouping: heads, by: \.item).values.compactMap { $0.count == 1 ? $0.first : nil }
         let factors = Set(usable.compactMap { revision -> Account? in
             guard let value = revision.value, value.kind == .totp || value.kind == .passkey else { return nil }

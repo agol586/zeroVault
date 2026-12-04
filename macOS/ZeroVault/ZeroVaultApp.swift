@@ -66,7 +66,7 @@ struct ZeroVaultApp: App {
     var body: some Scene {
         #if os(macOS)
         Window("ZeroVault", id: "offline") { OfflineWindow(model: offline).frame(minWidth: 720, minHeight: 450) }
-            .defaultSize(width: 1080, height: 700)
+            .defaultSize(width: 1400, height: 806)
             .commands {
                 SidebarCommands()
                 VaultCommands()

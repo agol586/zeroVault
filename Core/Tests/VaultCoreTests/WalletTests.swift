@@ -125,5 +125,12 @@ final class WalletTests: XCTestCase {
         let factor = row(kind: .totp, user: "alex", host: "example.test", secret: "JBSWY3DPEHPK3PXP")
         let bad = row(kind: .totp, user: "blair", host: "example.test", secret: "!")
         XCTAssertEqual(PasswordAudit.loginsWithoutSavedMFA([login, other, factor, bad]), [other])
+        let heads = [login, other, factor, bad]
+        XCTAssertNotNil(PasswordAudit.linkedTimeCode(for: login, in: heads))
+        XCTAssertNil(PasswordAudit.linkedTimeCode(for: other, in: heads))
+        let duplicate = Revision(id: UUID(), item: UUID(), parents: [], value: factor.value)
+        XCTAssertNil(PasswordAudit.linkedTimeCode(for: login, in: heads + [duplicate]))
+        let conflict = Revision(id: UUID(), item: factor.item, parents: [], value: factor.value)
+        XCTAssertNil(PasswordAudit.linkedTimeCode(for: login, in: heads + [conflict]))
     }
 }

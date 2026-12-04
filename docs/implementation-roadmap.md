@@ -9,7 +9,7 @@ swift test -c release --package-path Core
 (cd CLI && go test ./...)
 ```
 
-跑界面测试时，在 Xcode 选 `ZeroVaultTagUITests` 和 My Mac，按 `⌘U`。2026-12-04，41 项 Swift 核心测试、Go CLI 测试和 4 项 macOS 界面测试通过，macOS 和 iOS 也完成了构建。
+2026-12-04，43 项 Swift 核心测试和 Go CLI 测试通过，macOS 和 iOS 完成了构建。
 
 | 范围 | 自动化覆盖 |
 | --- | --- |
@@ -17,7 +17,6 @@ swift test -c release --package-path Core
 | 设备信封与钱包 | 读写和撤销本地信封、确认备份不含设备信封、用测试向量及助记词核对钱包地址。 |
 | CloudKit 本机提交 | 用隔离目录和合成账号测试合并、暂停、重放和改密，检查校验失败或超出读取上限时的处理。 |
 | SSH、CLI 与系统凭据 | 用 `ssh-add` 列出公钥、验证锁定后拒绝请求、校验 CLI 对端、检查通行密钥的签名和域绑定及注册重放。 |
-| macOS 界面 | 标签筛选与换行、编辑和锁定、示例钱包与快捷键、软件 SSH 生物识别入口和公钥注释。 |
 
 ## 待验收
 

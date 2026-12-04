@@ -84,7 +84,14 @@ struct LoginPasswordField: View {
     }
 
     var body: some View {
-        SecureField("密码", text: $password)
+        LabeledContent("密码") {
+            HStack(spacing: 8) {
+                SecureField("密码", text: $password)
+                    .labelsHidden()
+                VaultIconAction("复制当前输入的密码", systemImage: "doc.on.doc") { copy(password) }
+                    .disabled(password.isEmpty)
+            }
+        }
         Menu("生成随机密码") {
             Button("24 位字母、数字和符号") { requestPassword(symbols: true) }
             Button("24 位字母和数字") { requestPassword(symbols: false) }
@@ -93,7 +100,6 @@ struct LoginPasswordField: View {
             Button("生成并替换") { password = LoginPasswordGenerator.generate(includingSymbols: includeSymbols) }
             Button("取消", role: .cancel) {}
         } message: { Text("保存更改后才会更新保险箱条目。网站密码需在对应服务中修改。") }
-        Button("复制当前输入的密码") { copy(password) }.disabled(password.isEmpty)
     }
 }
 
@@ -113,6 +119,7 @@ private extension PasswordFinding {
 
 struct PasswordReview: View {
     @ObservedObject var model: OfflineWorkspace
+    var embedded = false
     let repairPassword: (UUID) -> Void
     let addMFA: (Entry) -> Void
     @Environment(\.dismiss) private var dismiss
@@ -145,41 +152,53 @@ struct PasswordReview: View {
             if requestID == token { job = nil }
         }
     }
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            VaultHeading(title: "安全健康度", subtitle: model.selected?.name ?? "", symbol: "checkmark.shield")
-            let findings = PasswordAudit.findings(model.heads)
-            let missingMFA = PasswordAudit.loginsWithoutSavedMFA(model.heads)
-            List {
-                Section("密码风险 · " + String(findings.count)) {
-                    if findings.isEmpty { Label("未发现弱密码或跨条目复用", systemImage: "checkmark.circle") }
-                    ForEach(findings) { finding in
-                        Button {
-                            dismiss()
-                            repairPassword(finding.id)
-                        } label: {
-                            LabeledContent(finding.title, value: finding.reasons)
-                        }.accessibilityHint("前往编辑或处理冲突")
+    @ViewBuilder private func passwordRows(_ findings: [PasswordFinding]) -> some View {
+        if findings.isEmpty { Label("未发现弱密码或跨条目复用", systemImage: "checkmark.circle") }
+        ForEach(findings) { finding in
+            if embedded {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(finding.title).font(.callout.weight(.medium))
+                        Text(finding.reasons).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                    Button("前往修复") { repairPassword(finding.id) }.buttonStyle(.bordered)
+                }.padding(.vertical, 6)
+            } else {
+                Button {
+                    dismiss()
+                    repairPassword(finding.id)
+                } label: {
+                    LabeledContent(finding.title, value: finding.reasons)
+                }.accessibilityHint("前往编辑或处理冲突")
+            }
+        }
+    }
+
+    @ViewBuilder private func mfaRows(_ missing: [Revision]) -> some View {
+        if missing.isEmpty { Label("未发现缺少 MFA 记录的登录条目", systemImage: "checkmark.circle") }
+        ForEach(missing) { row in
+            if let entry = row.value {
+                if embedded {
+                    HStack(spacing: 12) {
+                        Label(entry.title, systemImage: "shield")
+                        Spacer(minLength: 0)
+                        Button("添加动态验证码") { addMFA(entry) }.buttonStyle(.bordered)
+                    }.padding(.vertical, 6)
+                } else {
+                    Button {
+                        dismiss()
+                        addMFA(entry)
+                    } label: {
+                        LabeledContent(entry.title, value: "添加动态验证码")
                     }
                 }
-                Section {
-                    if missingMFA.isEmpty { Label("未发现缺少 MFA 记录的登录条目", systemImage: "checkmark.circle") }
-                    ForEach(missingMFA) { row in
-                        if let entry = row.value {
-                            Button {
-                                dismiss()
-                                addMFA(entry)
-                            } label: {
-                                LabeledContent(entry.title, value: "添加动态验证码")
-                            }
-                        }
-                    }
-                } header: {
-                    Text("缺少 MFA 记录 · " + String(missingMFA.count))
-                } footer: {
-                    Text("按服务域名和账号匹配本箱的动态验证码或通行密钥。服务的 MFA 设置以网站为准。")
-                }
-            }.frame(minHeight: 160)
+            }
+        }
+    }
+
+    private var breachLookup: some View {
+        VStack(alignment: .leading, spacing: 8) {
             Picker("检查泄露记录", selection: $selected) {
                 Text("选择登录条目").tag(nil as UUID?)
                 ForEach(model.heads.filter { $0.value?.kind == .login }) { r in Text(r.value?.title ?? "").tag(Optional(r.id)) }
@@ -188,13 +207,85 @@ struct PasswordReview: View {
             Button("向 Pwned Passwords 查询哈希前 5 位") { lookup(directory: nil) }.disabled(selected == nil || job != nil)
             if job != nil { ProgressView().controlSize(.small) }
             if let result { Text(result) }
-            HStack { Spacer(); Button("完成") { dismiss() }.keyboardShortcut(.cancelAction) }
+        }
+    }
+
+    #if os(macOS)
+    private func auditMetric(_ title: String, count: Int, symbol: String, tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label(title, systemImage: symbol).font(.caption.weight(.medium))
+            Text(count.formatted()).font(.title2.monospacedDigit().weight(.semibold))
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12).vaultInsetPanel(tint: tint)
+    }
+    #endif
+
+    var body: some View {
+        let findings = PasswordAudit.findings(model.heads)
+        let missingMFA = PasswordAudit.loginsWithoutSavedMFA(model.heads)
+        let heading = VaultHeading(title: "安全健康度", subtitle: model.selected?.name ?? "", symbol: "checkmark.shield")
+        return Group {
+            #if os(macOS)
+            if embedded {
+                let entries = model.groups.compactMap { $0.versions.compactMap(\.value).first }
+                let sepCount = entries.count(where: \.isDeviceBound)
+                VaultDetailSurface {
+                    HStack(alignment: .top, spacing: 10) {
+                        auditMetric("待处理问题", count: findings.count + missingMFA.count, symbol: "exclamationmark.shield", tint: .teal)
+                        auditMetric("SEP 硬件密钥", count: sepCount, symbol: "cpu", tint: .orange)
+                        auditMetric(model.cloudDomainEnabled ? "CloudKit E2EE" : "本机加密", count: entries.count - sepCount,
+                                    symbol: model.cloudDomainEnabled ? "icloud" : "lock", tint: .blue)
+                    }
+                    VaultDetailSection(title: "密码风险 · \(findings.count)") {
+                        VStack(alignment: .leading, spacing: 0) { passwordRows(findings) }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(12).vaultInsetPanel().buttonStyle(.borderless)
+                    }
+                    VaultDetailSection(title: "缺少 MFA 记录 · \(missingMFA.count)") {
+                        VStack(alignment: .leading, spacing: 0) { mfaRows(missingMFA) }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(12).vaultInsetPanel().buttonStyle(.borderless)
+                        Text("按本箱的域名和账号匹配。服务的 MFA 设置以网站为准。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    VaultDetailSection(title: "检查密码泄露记录") { breachLookup }
+                }
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    heading.padding(.horizontal, 24).padding(.vertical, 13)
+                        .background(Color(nsColor: .textBackgroundColor))
+                        .overlay(alignment: .bottom) { Divider() }
+                }
+            } else {
+                reviewSheet(heading: heading, findings: findings, missingMFA: missingMFA)
+            }
+            #else
+            reviewSheet(heading: heading, findings: findings, missingMFA: missingMFA)
+            #endif
         }
         .fileImporter(isPresented: $pickingDirectory, allowedContentTypes: [.folder]) { response in
             do { lookup(directory: try response.get()) }
             catch { if (error as NSError).code != NSUserCancelledError { result = error.localizedDescription } }
         }
         .onDisappear { cancelQuery() }
+    }
+
+    private func reviewSheet(heading: VaultHeading, findings: [PasswordFinding], missingMFA: [Revision]) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            heading
+            List {
+                Section("密码风险 · \(findings.count)") { passwordRows(findings) }
+                Section {
+                    mfaRows(missingMFA)
+                } header: {
+                    Text("缺少 MFA 记录 · \(missingMFA.count)")
+                } footer: {
+                    Text("按服务域名和账号匹配本箱的动态验证码或通行密钥。服务的 MFA 设置以网站为准。")
+                }
+            }.frame(minHeight: 160)
+            breachLookup
+            HStack { Spacer(); Button("完成") { dismiss() }.keyboardShortcut(.cancelAction) }
+        }
         .padding(24)
         #if os(macOS)
         .frame(minWidth: 450, minHeight: 440)
@@ -213,6 +304,7 @@ struct VaultSecretGenerator: View {
         var symbols = true
     }
     @ObservedObject var model: OfflineWorkspace
+    var embedded = false
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var phase
     @State private var options = Options()
@@ -241,36 +333,93 @@ struct VaultSecretGenerator: View {
         }
     }
 
+    private var modePicker: some View {
+        Picker("类型", selection: $options.mode) {
+            ForEach(Mode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+        }.pickerStyle(.segmented)
+    }
+
+    @ViewBuilder private var generatorOptions: some View {
+        switch options.mode {
+        case .password:
+            if embedded {
+                LabeledContent("密码长度", value: "\(options.length) 字符")
+                Slider(value: Binding(get: { Double(options.length) }, set: { options.length = Int($0) }), in: 12...64, step: 1) {
+                    Text("密码长度")
+                }.labelsHidden()
+            } else {
+                Stepper("长度 · \(options.length) 字符", value: $options.length, in: 12...64)
+            }
+            Toggle("包含符号", isOn: $options.symbols)
+        case .phrase: Stepper("词数 · \(options.words)", value: $options.words, in: 3...12)
+        case .apiKey: Stepper("随机字节 · \(options.bytes)", value: $options.bytes, in: 16...64)
+        }
+    }
+
+    private var generatorResult: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 8) {
+                Text(output.isEmpty ? "点击重新生成" : output)
+                    .font(embedded ? .title3.monospaced().weight(.medium) : .body.monospaced())
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                VaultIconAction("重新生成", systemImage: "arrow.clockwise") { regenerate() }
+                VaultIconAction("复制生成结果", systemImage: "doc.on.doc") { model.copySecret(output) }
+                    .disabled(output.isEmpty)
+            }
+            if let error { Text(error).foregroundStyle(.red) }
+            if model.clipboardSeconds > 0 {
+                Text("已复制").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var entropyLabel: some View {
+        LabeledContent("生成熵", value: entropy.formatted(.number.precision(.fractionLength(1))) + " bit")
+    }
+
     var body: some View {
+        let heading = VaultHeading(title: "密码与密钥生成器", subtitle: "在本机随机生成", symbol: "wand.and.stars", color: .indigo)
+        return Group {
+            #if os(macOS)
+            if embedded {
+                VaultDetailSurface {
+                    modePicker.labelsHidden()
+                    VStack(alignment: .leading, spacing: 8) {
+                        generatorResult
+                        entropyLabel
+                    }.padding(14).vaultInsetPanel()
+                    VStack(alignment: .leading, spacing: 10) {
+                        generatorOptions
+                    }.padding(14).vaultInsetPanel()
+                }
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    heading.padding(.horizontal, 24).padding(.vertical, 13)
+                        .background(Color(nsColor: .textBackgroundColor))
+                        .overlay(alignment: .bottom) { Divider() }
+                }
+            } else {
+                generatorSheet(heading)
+            }
+            #else
+            generatorSheet(heading)
+            #endif
+        }
+        .onAppear { regenerate() }
+        .onChange(of: options) { _, _ in regenerate() }
+        .onChange(of: phase) { _, phase in if phase != .active { output = "" } }
+    }
+
+    private func generatorSheet(_ heading: VaultHeading) -> some View {
         VStack(alignment: .leading, spacing: 16) {
-            VaultHeading(title: "密码与密钥生成器", subtitle: "在本机随机生成", symbol: "wand.and.stars", color: .indigo)
+            heading
             Form {
-                Picker("类型", selection: $options.mode) {
-                    ForEach(Mode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                }.pickerStyle(.segmented)
+                modePicker
                 Section("生成选项") {
-                    switch options.mode {
-                    case .password:
-                        Stepper("长度 · \(options.length) 字符", value: $options.length, in: 12...64)
-                        Toggle("包含符号", isOn: $options.symbols)
-                    case .phrase: Stepper("词数 · \(options.words)", value: $options.words, in: 3...12)
-                    case .apiKey: Stepper("随机字节 · \(options.bytes)", value: $options.bytes, in: 16...64)
-                    }
-                    LabeledContent("生成熵", value: entropy.formatted(.number.precision(.fractionLength(1))) + " bit")
+                    generatorOptions
+                    entropyLabel
                 }
-                Section("结果") {
-                    Text(output.isEmpty ? "点击重新生成" : output)
-                        .font(.body.monospaced())
-                    if let error { Text(error).foregroundStyle(.red) }
-                    HStack {
-                        Button { regenerate() } label: { Label("重新生成", systemImage: "arrow.clockwise") }
-                        Button { model.copySecret(output) } label: { Label("复制", systemImage: "doc.on.doc") }
-                            .disabled(output.isEmpty)
-                        if model.clipboardSeconds > 0 {
-                            Text("已复制").font(.caption).foregroundStyle(.secondary)
-                        }
-                    }.buttonStyle(.borderless)
-                }
+                Section("结果") { generatorResult }
             }.formStyle(.grouped)
             HStack { Spacer(); Button("完成") { dismiss() }.keyboardShortcut(.cancelAction) }
         }
@@ -278,9 +427,6 @@ struct VaultSecretGenerator: View {
         #if os(macOS)
         .frame(minWidth: 460, minHeight: 410)
         #endif
-        .onAppear { regenerate() }
-        .onChange(of: options) { _, _ in regenerate() }
-        .onChange(of: phase) { _, phase in if phase != .active { output = "" } }
     }
 }
 
@@ -294,6 +440,7 @@ struct VaultCommandPalette: View {
 
     let commands: [Command]
     let entries: [Revision]
+    let verifiedWalletAddresses: [UUID: WalletAddresses]
     let open: (UUID) -> Void
     @Environment(\.dismiss) private var dismiss
     @FocusState private var searchFocused: Bool
@@ -308,10 +455,9 @@ struct VaultCommandPalette: View {
         var seen = Set<UUID>()
         let matching = entries.compactMap { row -> Command? in
             guard let entry = row.value,
-                  needle.isEmpty || ([entry.title, entry.username, entry.service ?? "", entry.kind.label] + entry.tags)
-                    .contains(where: { $0.localizedCaseInsensitiveContains(needle) }),
+                  entry.matchesLibrarySearch(needle, verifiedAddresses: verifiedWalletAddresses[row.id]),
                   seen.insert(row.item).inserted else { return nil }
-            return Command(title: entry.title, symbol: entry.kind.symbol, keywords: row.item.uuidString) { open(row.item) }
+            return Command(title: entry.title, symbol: entry.librarySymbol, keywords: row.item.uuidString) { open(row.item) }
         }
         return actions + matching.prefix(12)
     }
@@ -411,10 +557,14 @@ struct AssetDomainBadge: View {
     }
     let domain: Domain
     var showsSymbol = true
+    var compact = false
+    var expanded = false
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.backgroundProminence) private var backgroundProminence
 
     private var foreground: Color {
-        switch domain {
+        if backgroundProminence == .increased { return .primary }
+        return switch domain {
         case .enclave: colorScheme == .dark ? .orange : Color(red: 0.53, green: 0.30, blue: 0.05)
         case .cloud: colorScheme == .dark ? .cyan : Color(red: 0.12, green: 0.33, blue: 0.62)
         case .local: .secondary
@@ -422,10 +572,84 @@ struct AssetDomainBadge: View {
     }
 
     var body: some View {
-        VaultBadge(title: domain.rawValue, symbol: showsSymbol ? domain.symbol : nil,
-                   foreground: foreground, tint: domain.color)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(domain == .enclave ? "SEP Secure Enclave 硬件密钥" : domain.rawValue)
+        Group {
+            if compact && domain != .enclave {
+                Image(systemName: domain.symbol)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(foreground)
+                    .help(domain.rawValue)
+            } else {
+                VaultBadge(title: expanded && domain == .enclave ? "Secure Enclave 硬件隔离（不可导出）" : domain.rawValue, symbol: showsSymbol && !compact ? domain.symbol : nil,
+                           foreground: foreground, tint: domain.color)
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(domain == .enclave ? "SEP Secure Enclave 硬件密钥" : domain.rawValue)
+    }
+}
+
+#if os(macOS)
+struct LoginTimeCodeCard: View {
+    let token: TimeCode
+    let copy: (String, Int) -> Void
+
+    private func formatted(_ code: String) -> String {
+        let split = code.index(code.startIndex, offsetBy: code.count / 2)
+        return String(code[..<split]) + " " + String(code[split...])
+    }
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { tick in
+            let remaining = token.period - Int(tick.date.timeIntervalSince1970) % token.period
+            let heading = Label("内置 MFA 动态令牌 (TOTP)", systemImage: "clock.arrow.circlepath")
+                .font(.headline).foregroundStyle(.indigo)
+            let codes = HStack(spacing: 16) {
+                VStack(alignment: .trailing) {
+                    Text("下一周期预览").font(.caption)
+                    Text(formatted(token.code(at: tick.date.addingTimeInterval(Double(token.period))))).monospaced()
+                }.foregroundStyle(.secondary)
+                VStack(alignment: .trailing) {
+                    Button {
+                        let now = Date()
+                        copy(token.code(at: now), token.period - Int(now.timeIntervalSince1970) % token.period)
+                    } label: {
+                        Text(formatted(token.code(at: tick.date))).font(.title2.monospaced().bold())
+                    }
+                    .buttonStyle(.plain).foregroundStyle(.blue)
+                    .accessibilityLabel("复制当前验证码").help("复制当前验证码")
+                    Text("剩余 " + String(remaining) + " 秒").font(.caption).monospacedDigit()
+                }
+            }
+            ViewThatFits(in: .horizontal) {
+                HStack { heading.fixedSize(); Spacer(); codes.fixedSize() }
+                VStack(alignment: .leading, spacing: 8) { heading; codes }
+            }
+            .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+            .background(.indigo.opacity(0.055)).privacySensitive()
+        }
+    }
+}
+#endif
+
+struct MnemonicGrid: View {
+    let count: Int
+    var words: [Substring] = []
+
+    var body: some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 144, maximum: 240), spacing: 8)], spacing: 8) {
+            ForEach(0..<count, id: \.self) { i in
+                HStack(spacing: 7) {
+                    Text(String(i + 1) + ".").foregroundStyle(.secondary)
+                    Text(words.indices.contains(i) ? String(words[i]) : "••••••")
+                }
+                .font(.callout.monospaced())
+                .padding(8).frame(maxWidth: .infinity, alignment: .leading)
+                .background(.background, in: RoundedRectangle(cornerRadius: 7))
+                .overlay { RoundedRectangle(cornerRadius: 7).stroke(.quaternary) }
+            }
+        }
+        .accessibilityHidden(words.isEmpty)
+        .privacySensitive()
     }
 }
 
@@ -433,6 +657,7 @@ struct HoldToRevealSecret: View {
     let secret: String
     var title = "按住查看明文"
     var hiddenLabel = "助记词已隐藏"
+    var wordCount: Int? = nil
     @State private var pressing = false
     @FocusState private var focused: Bool
     @Environment(\.scenePhase) private var phase
@@ -454,7 +679,9 @@ struct HoldToRevealSecret: View {
                 .onLongPressGesture(minimumDuration: 60, maximumDistance: 14, perform: {}) { started in
                     pressing = started && phase == .active
                 }
-            if pressing && phase == .active {
+            if let wordCount {
+                MnemonicGrid(count: wordCount, words: pressing && phase == .active ? secret.split(whereSeparator: \.isWhitespace) : [])
+            } else if pressing && phase == .active {
                 Text(secret).monospaced().privacySensitive()
                     .fixedSize(horizontal: false, vertical: true)
             } else {
@@ -467,6 +694,36 @@ struct HoldToRevealSecret: View {
     }
 }
 
+struct WalletAddressRow: View {
+    let chain: WalletAddresses.Chain
+    let address: String
+    var copy: (() -> Void)? = nil
+
+    private var network: String {
+        switch chain {
+        case .eth: "Ethereum / EVM"
+        case .sol: "Solana Mainnet"
+        case .btc: "Bitcoin Native SegWit"
+        }
+    }
+
+    var body: some View {
+        LabeledContent {
+            HStack(spacing: 5) {
+                Text(address).font(.callout.monospaced()).fixedSize(horizontal: false, vertical: true)
+                if let copy {
+                    VaultIconAction("复制 " + chain.rawValue + " 收款地址", systemImage: "doc.on.doc", action: copy)
+                }
+            }
+        } label: {
+            HStack(spacing: 8) {
+                VaultBadge(title: chain.rawValue, foreground: .purple, tint: .purple)
+                Text(network).font(.callout.weight(.medium))
+            }.help(chain.path)
+        }
+    }
+}
+
 struct WalletAddressRows: View {
     let addresses: WalletAddresses
     var copy: ((String) -> Void)? = nil
@@ -474,21 +731,9 @@ struct WalletAddressRows: View {
     var body: some View {
         ForEach(WalletAddresses.Chain.allCases, id: \.self) { chain in
             let address = addresses[chain]
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 8) {
-                    Text(chain.rawValue).font(.caption.weight(.semibold)).fixedSize()
-                    Text(chain.path).font(.caption.monospaced()).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
-                    if let copy {
-                        Button { copy(address) } label: { Image(systemName: "doc.on.doc") }
-                            .buttonStyle(.borderless).accessibilityLabel("复制 " + chain.rawValue + " 收款地址")
-                    }
-                }
-                Text(copy == nil ? String(address.prefix(9)) + "…" + String(address.suffix(5)) : address)
-                    .font(.callout.monospaced())
-                    .fixedSize(horizontal: false, vertical: true)
-            }.padding(.vertical, 4)
+            WalletAddressRow(chain: chain,
+                             address: copy == nil ? String(address.prefix(9)) + "…" + String(address.suffix(5)) : address,
+                             copy: copy.map { action in { action(address) } })
         }
     }
 }

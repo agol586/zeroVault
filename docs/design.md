@@ -4,11 +4,14 @@
 
 ## 工作区
 
-- Mac 上用三栏。左边选箱和筛选，中间浏览条目，右边看详情。iPhone 逐页进入，iPad 的布局随窗口宽度切换。[NavigationSplitView](https://developer.apple.com/documentation/swiftui/navigationsplitview)
-- Mac 列表与详情用平面底色和细分隔线。macOS 26 起，系统工具栏、侧栏操作区、确认按钮和操作反馈使用 Liquid Glass。旧版和启用降低透明度时使用系统材质或不透明控件。[Apple Liquid Glass 指南](https://developer.apple.com/documentation/technologyoverviews/adopting-liquid-glass)
+- Mac 上用三栏。左边的下拉菜单列出保险箱，并标记当前箱。新建箱使用「保险箱操作」，恢复使用「备份与恢复」。选中另一箱后才锁定当前箱。中间栏顶部放搜索和新建条目，右边固定条目标题和常用图标。打开生成器或安全健康度时，工具占用右侧工作区。iPhone 逐页进入，iPad 的布局随窗口宽度切换。[NavigationSplitView](https://developer.apple.com/documentation/swiftui/navigationsplitview)
+- Mac 列表与详情用平面底色和细分隔线。macOS 26 起，系统工具栏、确认按钮和操作反馈使用 Liquid Glass。旧版和启用降低透明度时使用系统材质或不透明控件。[Apple Liquid Glass 指南](https://developer.apple.com/documentation/technologyoverviews/adopting-liquid-glass)
 - 第一次打开时可以新建箱或恢复备份。锁定页只显示当前箱的解锁入口。空箱提供新建入口，搜不到结果时可以清除筛选。搜索、标签、类型和收藏都限于当前箱。
-- 条目先显示标题。宽列的安全徽章靠右，窄列把徽章放到类型下方。侧栏的图标、文字和计数各自对齐，整行可点。详情标签可以换行，签名按钮在窄列移到标题下面。
+- 条目先显示标题和安全域，第二行显示类型或账号等摘要。侧栏分组可以独立滚动，连接状态固定在底部。详情标签可以换行，SSH 签名、密钥字段和审计记录各有独立区域。
 - `SEP` 对应本机硬件密钥。软件条目随当前箱的状态显示「本机加密」或 `iCloud CloudKit E2EE`。侧栏保留密码生成器和安全健康度入口。
+
+- Mac 侧栏把硬件 SSH 和软件 SSH 分开，把环境变量和 API Token 汇总在「.env & API 机密」。外观菜单可以跟随系统或指定浅色、深色。列表搜索和命令面板支持按硬件序列号及已验证钱包的地址查找。
+- 登录详情按当前箱内的域名和账号匹配独立的 TOTP 条目。唯一匹配时显示本周期与下一周期验证码，点当前码复制，到期清理剪贴板。钱包详情按链显示地址，助记词按词数显示编号格；授权后按住查看，松开恢复遮蔽。
 
 Mac 上按 `⌘N` 新建条目、`⇧⌘N` 新建保险箱、`⌘F` 搜索、`⌘K` 打开命令面板、`⌘L` 锁定。表单里用 `Return` 确认，`Esc` 取消。
 

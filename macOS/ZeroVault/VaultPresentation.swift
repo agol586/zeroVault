@@ -1,6 +1,21 @@
 import SwiftUI
 import VaultCore
 
+#if os(macOS)
+enum WorkspaceColor {
+    static let sidebar = adaptive(gray: 0.935, dark: 0.12)
+    static let detail = adaptive(gray: 0.975, dark: 0.10)
+    static let card = adaptive(gray: 1.0, dark: 0.15)
+
+    private static func adaptive(gray: CGFloat, dark: CGFloat) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            return NSColor(white: isDark ? dark : gray, alpha: 1)
+        })
+    }
+}
+#endif
+
 struct VaultBadge: View {
     let title: String
     var symbol: String? = nil
@@ -104,25 +119,58 @@ extension Entry.Kind {
     var symbol: String {
         switch self {
         case .note: "note.text"
-        case .login: "person.crop.rectangle"
+        case .login: "globe"
         case .ssh: "terminal"
         case .sshPublic: "doc.badge.key"
         case .environment: "curlybraces"
         case .token: "key.horizontal"
-        case .seed: "list.number"
-        case .hardware: "externaldrive"
-        case .totp: "timer"
-        case .passkey: "person.badge.key"
+        case .seed: "wallet.bifold.fill"
+        case .hardware: "key.fill"
+        case .totp: "shield.lefthalf.filled"
+        case .passkey: "touchid"
         }
     }
 
     var iconColor: Color {
         switch self {
-        case .note, .seed: .orange
-        case .login, .passkey: .blue
-        case .ssh, .sshPublic, .environment: .indigo
-        case .token, .hardware, .totp: .teal
+        case .note: .secondary
+        case .seed: .purple
+        case .hardware: .orange
+        case .login: .blue
+        case .passkey: .green
+        case .ssh, .sshPublic: .teal
+        case .token, .environment: .pink
+        case .totp: .indigo
         }
+    }
+}
+
+extension Entry {
+    var librarySymbol: String { kind == .ssh && isDeviceBound ? "cpu" : kind.symbol }
+    var libraryColor: Color { kind == .ssh && isDeviceBound ? .orange : kind.iconColor }
+
+    var libraryOrder: Int {
+        switch kind {
+        case .ssh: isDeviceBound ? 0 : 1
+        case .sshPublic: 2
+        case .login: 3
+        case .totp: 4
+        case .passkey: 5
+        case .seed: 6
+        case .hardware: 7
+        case .environment, .token: 8
+        case .note: 9
+        }
+    }
+
+    func matchesLibrarySearch(_ query: String, verifiedAddresses: WalletAddresses?) -> Bool {
+        guard !query.isEmpty else { return true }
+        var fields = [title, username, service ?? "", kind.label, sshComment ?? ""] + tags
+        if let hardware { fields.append(hardware.serial) }
+        if let verifiedAddresses {
+            fields += [verifiedAddresses.eth, verifiedAddresses.sol, verifiedAddresses.btc]
+        }
+        return fields.contains { $0.localizedCaseInsensitiveContains(query) }
     }
 }
 
@@ -146,11 +194,28 @@ struct VaultHeading: View {
     let symbol: String
     var color: Color = .accentColor
     var titleFont: Font = .title2.weight(.semibold)
+    var domain: AssetDomainBadge.Domain? = nil
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
             VaultGlyph(symbol: symbol, color: color, size: 44)
             VStack(alignment: .leading, spacing: 3) {
-                Text(title).font(titleFont).accessibilityAddTraits(.isHeader)
+                let name = Text(title).font(titleFont).lineLimit(domain == nil ? nil : 2)
+                    .accessibilityAddTraits(.isHeader)
+                if let domain {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 8) {
+                            name.fixedSize(horizontal: true, vertical: false)
+                            AssetDomainBadge(domain: domain, expanded: true)
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            name
+                            AssetDomainBadge(domain: domain, expanded: true)
+                        }
+                    }
+                    .help(title)
+                } else {
+                    name
+                }
                 if !subtitle.isEmpty { Text(subtitle).font(.subheadline).foregroundStyle(.secondary) }
             }
             .fixedSize(horizontal: false, vertical: true)
@@ -165,7 +230,7 @@ struct VaultDetailSurface<Content: View>: View {
     var body: some View {
         #if os(macOS)
         ScrollView {
-            VStack(alignment: .leading, spacing: 22) { content }
+            VStack(alignment: .leading, spacing: 18) { content }
                 .labeledContentStyle(VaultDetailFieldStyle())
                 .frame(maxWidth: 720, alignment: .leading)
                 .padding(.horizontal, 24)
@@ -173,7 +238,7 @@ struct VaultDetailSurface<Content: View>: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .scrollBounceBehavior(.basedOnSize)
-        .background(Color(nsColor: .textBackgroundColor))
+        .background(WorkspaceColor.detail)
         #else
         Form { content }.formStyle(.grouped)
         #endif
@@ -275,6 +340,50 @@ private struct VaultActionStyle: ViewModifier {
     }
 }
 
+struct VaultIconAction: View {
+    let title: String
+    let systemImage: String
+    var color: Color = .secondary
+    let action: () -> Void
+    @Environment(\.isEnabled) private var isEnabled
+    #if os(macOS)
+    @State private var hovering = false
+    #endif
+
+    init(_ title: String, systemImage: String, color: Color = .secondary, action: @escaping () -> Void) {
+        self.title = title
+        self.systemImage = systemImage
+        self.color = color
+        self.action = action
+    }
+
+    var body: some View {
+        Button(action: action) {
+            Label(title, systemImage: systemImage)
+                .labelStyle(.iconOnly)
+                .foregroundStyle(isEnabled ? color : .secondary.opacity(0.5))
+                #if os(macOS)
+                .font(.system(size: 14, weight: .medium))
+                .frame(width: 28, height: 28)
+                .background {
+                    if hovering && isEnabled {
+                        RoundedRectangle(cornerRadius: 6).fill(.quaternary)
+                    }
+                }
+                #else
+                .frame(minWidth: 44, minHeight: 44)
+                #endif
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .accessibilityLabel(title)
+        #if os(macOS)
+        .help(title)
+        .onHover { hovering = $0 }
+        #endif
+    }
+}
+
 // A combination dial identifies the vault even when its contents are hidden.
 struct VaultDial: View {
     var symbol = "lock.fill"
@@ -330,6 +439,20 @@ struct VaultEntryGate<Actions: View>: View {
 }
 
 extension View {
+    #if os(macOS)
+    func vaultInsetPanel(tint: Color? = nil) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 10)
+        return background {
+            shape.fill(WorkspaceColor.card)
+            if let tint { shape.fill(tint.opacity(0.07)) }
+        }
+        .overlay {
+            shape.strokeBorder(tint?.opacity(0.28) ?? Color(nsColor: .separatorColor))
+                .allowsHitTesting(false)
+        }
+    }
+    #endif
+
     func vaultAction(prominent: Bool = false) -> some View {
         modifier(VaultActionStyle(prominent: prominent))
     }
