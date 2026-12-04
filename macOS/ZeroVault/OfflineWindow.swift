@@ -1,5 +1,6 @@
 import SwiftUI
 import Combine
+import CryptoKit
 import LocalAuthentication
 import UniformTypeIdentifiers
 import VaultCore
@@ -253,6 +254,22 @@ struct BackupDocument: FileDocument {
             Task { await synchronize(session, queueIfBusy: true) }
         }
     }
+    func unlockDevice(_ box: Box, gate: UnlockGate,
+                      biometricsAvailable: @escaping () -> Bool = { OfflineStore.biometricsAvailable },
+                      updateGate: @escaping (UnlockGate) -> Void) {
+        run { core in
+            let session: Session
+            do {
+                session = try await core.unlockDevice(box, allowMacPassword: gate.allowsMacPassword)
+            } catch {
+                var updated = gate
+                try updated.handle(error, biometricsAvailable: biometricsAvailable())
+                return { updateGate(updated) }
+            }
+            let contents = try await core.contents(session)
+            return { self.show(contents, session: session) }
+        }
+    }
     func unlock(password: String) {
         guard let box = selected else { return }
         run { core in
@@ -347,6 +364,45 @@ struct BackupDocument: FileDocument {
     }
 }
 
+struct UnlockGate {
+    enum Page: Equatable { case loading, shortcut, password }
+    var checkedBoxID: UUID?
+    var biometricsAvailable = false
+    var allowsMacPassword = false
+    var needsMasterConfirmation = false
+    var usingPassword = false
+
+    func shortcut(deviceEnabled: Bool, biometric: @autoclosure () -> (title: String, symbol: String)) -> (title: String, symbol: String)? {
+        if allowsMacPassword { return (biometricsAvailable ? "Touch ID 或 Mac 登录密码" : "Mac 登录密码", "macbook") }
+        return deviceEnabled && biometricsAvailable ? biometric() : nil
+    }
+
+    func page(for id: UUID, deviceEnabled: Bool) -> Page {
+        guard checkedBoxID == id else { return .loading }
+        return !usingPassword && !needsMasterConfirmation && (allowsMacPassword || deviceEnabled && biometricsAvailable)
+            ? .shortcut : .password
+    }
+
+    mutating func activate(hasTypedPassword: Bool, biometricsAvailable: Bool) {
+        if hasTypedPassword { usingPassword = true }
+        self.biometricsAvailable = biometricsAvailable
+    }
+
+    mutating func handle(_ error: Error, biometricsAvailable: Bool) throws {
+        if error as? VaultError == .masterConfirmationRequired { needsMasterConfirmation = true }
+        else if !biometricsAvailable && !allowsMacPassword {
+            self.biometricsAvailable = false
+            usingPassword = true
+        } else if (error as? LAError)?.code != .userCancel { throw error }
+    }
+}
+
+private struct UnlockSelection: Equatable {
+    let box: UUID?
+    let epoch: UUID
+    let session: Session?
+}
+
 private struct MFAEditorContext {
     let item: UUID
     let title: String
@@ -356,11 +412,14 @@ private struct MFAEditorContext {
 
 private enum SecurityTool: String, Identifiable {
     case command, generator, audit
+    #if os(macOS)
+    case localUnlock
+    #endif
     var id: String { rawValue }
 }
 
 #if os(macOS)
-private enum LibraryCollection: Hashable {
+enum LibraryCollection: Hashable {
     case kind(Entry.Kind), enclaveSSH, softwareSSH, developerSecrets
 
     var kind: Entry.Kind {
@@ -418,7 +477,10 @@ struct OfflineWindow: View {
     }
     #if os(macOS)
     @ObservedObject var model: OfflineWorkspace
-    init(model: OfflineWorkspace) { self.model = model }
+    init(model: OfflineWorkspace, appearanceStore: UserDefaults? = nil) {
+        self.model = model
+        _appearance = AppStorage(wrappedValue: "system", "workspaceAppearance", store: appearanceStore)
+    }
     #else
     @StateObject private var model = OfflineWorkspace()
     #endif
@@ -430,6 +492,8 @@ struct OfflineWindow: View {
     @State private var domainFilter: AssetDomainBadge.Domain?
     @State private var showingCloud = false
     @State private var deviceEnabled = false
+    @State private var allowsSSHPrivateKeyPassword = false
+    @State private var unlockGate = UnlockGate()
     @State private var opening = false
     @State private var revealedLogin: UUID?
     @State private var query = ""
@@ -440,7 +504,6 @@ struct OfflineWindow: View {
     @State private var showingVersions = false
     @State private var category: Entry.Kind?
     @State private var tagGroup = TagGroup.all
-    @State private var usingPassword = false
     @FocusState private var passwordFocused: Bool
     @State private var libraryColumn = NavigationSplitViewColumn.content
     @State private var lockedColumn = NavigationSplitViewColumn.detail
@@ -528,7 +591,7 @@ struct OfflineWindow: View {
 
     private func openTool(_ tool: SecurityTool) {
         #if os(macOS)
-        if tool != .command {
+        if tool == .audit || tool == .generator {
             workspaceTool = tool
             return
         }
@@ -941,15 +1004,6 @@ struct OfflineWindow: View {
             Spacer(minLength: 0)
             if model.session != nil {
                 VaultIconAction("命令面板", systemImage: "magnifyingglass") { openTool(.command) }
-                Menu {
-                    Picker("外观", selection: $appearance) {
-                        Text("跟随系统").tag("system")
-                        Text("浅色").tag("light")
-                        Text("深色").tag("dark")
-                    }
-                } label: { Image(systemName: "circle.lefthalf.filled") }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                .accessibilityLabel("切换外观").help("切换外观")
                 VaultIconAction("锁定", systemImage: "lock.fill") { model.lock() }
             }
         }
@@ -1063,7 +1117,7 @@ struct OfflineWindow: View {
         }
     }
 
-    private var sidebarBoxMenu: some View {
+    var sidebarBoxMenu: some View {
         Menu {
             ForEach(model.boxes) { box in
                 Button { model.select(box) } label: {
@@ -1215,34 +1269,51 @@ struct OfflineWindow: View {
     }()
 
     private func lockedVault(_ box: Box) -> some View {
-        let biometric = deviceEnabled ? Self.biometricLabel : nil
+        let shortcut = unlockGate.shortcut(deviceEnabled: deviceEnabled, biometric: Self.biometricLabel)
+        let page = unlockGate.page(for: box.id, deviceEnabled: deviceEnabled)
         return VaultEntryGate(title: box.name, subtitle: "解锁保险箱以访问其中的条目。") {
-            if let biometric, !usingPassword {
+            if page == .loading {
+                ProgressView().accessibilityLabel("正在载入解锁方式")
+            } else if page == .shortcut, let shortcut {
                 Button {
-                    model.run { core in
-                        let session = try await core.biometricUnlock(box)
-                        let contents = try await core.contents(session)
-                        return { model.show(contents, session: session) }
-                    }
+                    model.unlockDevice(box, gate: unlockGate) { unlockGate = $0 }
                 } label: {
-                    Label("使用 " + biometric.title + " 解锁", systemImage: biometric.symbol).frame(maxWidth: .infinity)
+                    Label("使用 " + shortcut.title + " 解锁", systemImage: shortcut.symbol).frame(maxWidth: .infinity)
                 }.vaultAction(prominent: true)
-                Button("使用主密码") { model.error = nil; usingPassword = true; passwordFocused = true }
+                Button("使用主密码") {
+                    model.error = nil
+                    unlockGate.usingPassword = true
+                }
             } else {
+                if unlockGate.needsMasterConfirmation {
+                    Text("本次需要确认保险箱主密码。").font(.callout).foregroundStyle(.secondary)
+                } else if deviceEnabled && !unlockGate.biometricsAvailable && !unlockGate.allowsMacPassword {
+                    Text("当前无法使用生物识别，请输入保险箱主密码。")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
                 SecureField("主密码", text: $password).textContentType(.password)
                     .textFieldStyle(.roundedBorder).focused($passwordFocused)
                     .onSubmit(unlock)
+                    .task {
+                        #if os(macOS)
+                        passwordFocused = true
+                        #else
+                        if unlockGate.usingPassword { passwordFocused = true }
+                        #endif
+                    }
                 Button(action: unlock) { Text("解锁保险箱").frame(maxWidth: .infinity) }
                     .vaultAction(prominent: true).disabled(password.isEmpty)
-                if let biometric { Button("使用 " + biometric.title) { model.error = nil; usingPassword = false; password = "" } }
+                if let shortcut, !unlockGate.needsMasterConfirmation { Button("使用 " + shortcut.title) { model.error = nil; unlockGate.usingPassword = false; password = "" } }
             }
             if let error = model.error, model.panel == nil {
                 Label(error, systemImage: "exclamationmark.circle").font(.callout).foregroundStyle(.red)
             }
         }.disabled(model.busy).navigationTitle("解锁保险箱")
-        #if os(macOS)
-        .task(id: deviceEnabled) { if !deviceEnabled { passwordFocused = true } }
-        #endif
+        .onChange(of: phase, initial: true) { _, phase in
+            if phase == .active {
+                unlockGate.activate(hasTypedPassword: !password.isEmpty, biometricsAvailable: OfflineStore.biometricsAvailable)
+            }
+        }
     }
 
     @ViewBuilder private var navigation: some View {
@@ -1342,7 +1413,7 @@ struct OfflineWindow: View {
                                 MarkdownNote(entry.secret)
                             } else {
                                 AssetSummary(entry: entry, revision: revision, model: model,
-                                             deviceEnabled: $deviceEnabled, singleVersion: singleVersion)
+                                             deviceEnabled: $deviceEnabled, allowsSSHPrivateKeyPassword: allowsSSHPrivateKeyPassword, singleVersion: singleVersion)
                                     .id(revision.id)
                             }
                             if !singleVersion {
@@ -1534,8 +1605,79 @@ struct OfflineWindow: View {
     }
     #endif
 
+    #if os(macOS)
+    var preferredAppearance: ColorScheme? {
+        appearance == "system" ? nil : (appearance == "dark" ? .dark : .light)
+    }
+
+    var appearanceMenu: some View {
+        Menu {
+            Picker("外观", selection: $appearance) {
+                Text("跟随系统").tag("system")
+                Text("浅色").tag("light")
+                Text("深色").tag("dark")
+            }
+        } label: { Label("切换外观", systemImage: "circle.lefthalf.filled").labelStyle(.iconOnly) }
+        .help("切换外观")
+    }
+    #endif
+
+    var operationsMenu: some View {
+        Menu {
+            Button("新建保险箱…") { model.panel = .create }.keyboardShortcut("n", modifiers: [.command,.shift])
+            Button("搜索当前保险箱", action: findEntries).keyboardShortcut("f").disabled(model.session == nil || model.heads.isEmpty)
+            Divider()
+            if let session = model.session {
+                Picker("自动锁定「" + session.box.name + "」", selection: Binding(get: { model.autoLockMinutes }, set: { model.autoLockMinutes = $0 })) {
+                    ForEach(OfflineWorkspace.lockIntervals, id: \.self) { Text(String($0) + " 分钟").tag($0) }
+                }
+                Button(credentialEnabled ? "停用本箱系统填充" : "启用本箱系统填充…") {
+                    let enable = !credentialEnabled
+                    model.run { core in
+                        let updated = try await core.setCredentials(session, enabled: enable)
+                        return { credentialEnabled = enable; if !updated { model.message = "本箱设置已保存，系统填充建议将在下次解锁时重试更新。" } }
+                    }
+                }.disabled((Bundle.main.object(forInfoDictionaryKey: "ZeroVaultAppGroup") as? String ?? "").isEmpty)
+            }
+            Button("安全健康度…") { openTool(.audit) }.disabled(model.session == nil)
+            Button("iCloud 同步…") { showingCloud = true }
+            if let session = model.session, OfflineStore.biometricsAvailable {
+                if deviceEnabled {
+                    Button("重新设置本箱生物识别…") { model.panel = .biometrics }
+                    Button("关闭本箱生物识别") {
+                        model.run { core in
+                            try await core.disableBiometrics(session)
+                            return { deviceEnabled = false }
+                        }
+                    }
+                } else {
+                    Button("启用本箱生物识别…") { model.panel = .biometrics }
+                }
+            }
+            Button("修改主密码…") { model.panel = .password }.disabled(model.session == nil)
+            #if os(macOS)
+            Divider()
+            Button("本机解锁设置…") { openTool(.localUnlock) }.disabled(model.session == nil)
+            Button("本机 SSH 与 CLI…") { showingDeveloper = true }.disabled(model.session == nil)
+            #endif
+            Section("备份与恢复") {
+                Button { model.panel = .backup } label: { Label("导出当前箱备份…", systemImage: "square.and.arrow.up") }
+                    .disabled(model.session == nil)
+                Button { opening = true } label: { Label("从备份恢复…", systemImage: "arrow.counterclockwise") }
+            }
+        } label: { Label("保险箱操作", systemImage: "ellipsis.circle").labelStyle(.iconOnly) }
+            .help("保险箱操作").disabled(!model.ready || model.busy)
+    }
+
     private var workspace: some View {
         ZStack { navigation }
+        #if os(macOS)
+        .toolbar {
+            ToolbarItem(placement: .navigation) {
+                appearanceMenu
+            }
+        }
+        #endif
         .toolbar {
             #if !os(macOS)
             if model.session != nil {
@@ -1545,50 +1687,7 @@ struct OfflineWindow: View {
                     .help("命令面板").disabled(model.busy)
             }
             #endif
-            Menu {
-                Button { model.panel = .backup } label: { Label("导出当前箱备份…", systemImage: "square.and.arrow.up") }
-                    .disabled(model.session == nil)
-                Button { opening = true } label: { Label("从备份恢复…", systemImage: "arrow.counterclockwise") }
-            } label: { Label("备份与恢复", systemImage: "archivebox").labelStyle(.iconOnly) }
-                .help("备份与恢复").disabled(!model.ready || model.busy)
-            Menu {
-                Button("新建保险箱…") { model.panel = .create }.keyboardShortcut("n", modifiers: [.command,.shift])
-                Button("搜索当前保险箱", action: findEntries).keyboardShortcut("f").disabled(model.session == nil || model.heads.isEmpty)
-                Divider()
-                if let session = model.session {
-                    Picker("自动锁定「" + session.box.name + "」", selection: Binding(get: { model.autoLockMinutes }, set: { model.autoLockMinutes = $0 })) {
-                        ForEach(OfflineWorkspace.lockIntervals, id: \.self) { Text(String($0) + " 分钟").tag($0) }
-                    }
-                    Button(credentialEnabled ? "停用本箱系统填充" : "启用本箱系统填充…") {
-                        let enable = !credentialEnabled
-                        model.run { core in
-                            let updated = try await core.setCredentials(session, enabled: enable)
-                            return { credentialEnabled = enable; if !updated { model.message = "本箱设置已保存，系统填充建议将在下次解锁时重试更新。" } }
-                        }
-                    }.disabled((Bundle.main.object(forInfoDictionaryKey: "ZeroVaultAppGroup") as? String ?? "").isEmpty)
-                }
-                Button("安全健康度…") { openTool(.audit) }.disabled(model.session == nil)
-                Button("iCloud 同步…") { showingCloud = true }
-                if OfflineStore.biometricsAvailable, let session = model.session {
-                    if deviceEnabled {
-                        Button("重新设置本箱生物识别…") { model.panel = .biometrics }
-                        Button("关闭本箱生物识别") {
-                            model.run { core in
-                                try await core.disableBiometrics(session)
-                                return { deviceEnabled = false }
-                            }
-                        }
-                    } else {
-                        Button("启用本箱生物识别…") { model.panel = .biometrics }
-                    }
-                }
-                Button("修改主密码…") { model.panel = .password }.disabled(model.session == nil)
-                #if os(macOS)
-                Divider()
-                Button("本机 SSH 与 CLI…") { showingDeveloper = true }.disabled(model.session == nil)
-                #endif
-            } label: { Label("保险箱操作", systemImage: "ellipsis.circle").labelStyle(.iconOnly) }
-                .help("保险箱操作").disabled(!model.ready || model.busy)
+            operationsMenu
             #if !os(macOS)
             Button { model.lock() } label: { Label("锁定", systemImage: "lock").labelStyle(.iconOnly) }
                 .help("锁定")
@@ -1620,7 +1719,7 @@ struct OfflineWindow: View {
     var body: some View {
         presentedWorkspace
             #if os(macOS)
-            .preferredColorScheme(appearance == "system" ? nil : (appearance == "dark" ? .dark : .light))
+            .preferredColorScheme(preferredAppearance)
             .confirmationDialog("移到已删除条目？", isPresented: Binding(
                 get: { deletingEntry != nil },
                 set: { if !$0 { deletingEntry = nil } }
@@ -1672,14 +1771,25 @@ struct OfflineWindow: View {
                 do { try await Task.sleep(for: .seconds(60)) } catch { return }
             }
         }
-        .task(id: model.selected?.id) {
+        .task(id: UnlockSelection(box: model.selected?.id, epoch: model.epoch, session: model.session)) {
+            unlockGate.checkedBoxID = nil
+            allowsSSHPrivateKeyPassword = false
             deviceEnabled = false
             guard let box = model.selected else { return }
             let hasKey = await model.store?.hasDeviceEnvelope(box) ?? false
-            if !Task.isCancelled { deviceEnabled = hasKey }
+            guard !Task.isCancelled, box.id == model.selected?.id else { return }
+            #if os(macOS)
+            let status = try? await model.store?.localUnlockStatus(box)
+            guard !Task.isCancelled, box.id == model.selected?.id else { return }
+            allowsSSHPrivateKeyPassword = status?.allowsSSHPrivateKeyPassword == true
+            unlockGate.allowsMacPassword = status?.allowsMacPassword == true
+            unlockGate.needsMasterConfirmation = status?.requiresMasterPassword ?? true
+            #endif
+            deviceEnabled = hasKey
+            unlockGate.checkedBoxID = box.id
         }
         .onChange(of: password) { _, _ in model.lastActivity = Date() }
-        .onChange(of: model.epoch) { _, _ in libraryColumn = .content; lockedColumn = .detail; usingPassword = false; showingVersions = false; showingCloud = false; securityTool = nil; nextToolAction = nil; mfaEditor = nil; showingDeveloper = false; password = ""; resetFilters(); searching = false; revealedLogin = nil }
+        .onChange(of: model.epoch) { _, _ in libraryColumn = .content; lockedColumn = .detail; unlockGate.usingPassword = false; showingVersions = false; showingCloud = false; securityTool = nil; nextToolAction = nil; mfaEditor = nil; showingDeveloper = false; password = ""; resetFilters(); searching = false; revealedLogin = nil }
         .onChange(of: model.selected?.id) { _, _ in password = ""; resetFilters(); searching = false; revealedLogin = nil }
         .onChange(of: model.itemID, initial: true) { _, item in
             revealedLogin = nil
@@ -1757,6 +1867,12 @@ struct OfflineWindow: View {
             passwordReview(embedded: false).modifier(SheetPrivacy())
         case .generator:
             VaultSecretGenerator(model: model).modifier(SheetPrivacy())
+        #if os(macOS)
+        case .localUnlock:
+            if let session = model.session {
+                MacUnlockSettings(model: model, session: session) { allowsSSHPrivateKeyPassword = $0 }.modifier(SheetPrivacy())
+            }
+        #endif
         case .command:
             VaultCommandPalette(commands: [
                 .init(title: "新建条目", symbol: "plus", keywords: "new 钱包 wallet SSH") { nextToolAction = newEntry },
@@ -1847,6 +1963,99 @@ struct OfflineWindow: View {
     }
 }
 
+#if os(macOS)
+@MainActor @Observable
+final class MacUnlockForm {
+    var allowsPassword = false
+    var allowsSSHPrivateKeyPassword = false
+    var interval = MasterConfirmationInterval.never
+    var masterPassword = ""
+    private(set) var loaded = false
+    private(set) var failure: String?
+
+    func load(model: OfflineWorkspace, session: Session) async {
+        do {
+            guard let store = model.store else { throw VaultError.locked }
+            let status = try await store.localUnlockStatus(session.box)
+            allowsSSHPrivateKeyPassword = status.allowsSSHPrivateKeyPassword
+            allowsPassword = status.allowsMacPassword
+            interval = status.interval
+            loaded = true
+        } catch { failure = error.localizedDescription }
+    }
+
+    func canSave(busy: Bool) -> Bool { loaded && !masterPassword.isEmpty && !busy }
+
+    func save(model: OfflineWorkspace, session: Session, onSaved: @escaping @MainActor () -> Void) {
+        guard canSave(busy: model.busy) else { return }
+        let password = masterPassword
+        let allowPrivateKey = allowsSSHPrivateKeyPassword
+        let allow = allowsPassword
+        let period = interval
+        masterPassword = ""
+        failure = nil
+        model.run { core in
+            do {
+                try await core.configureLocalUnlock(session, password: password, allowMacPassword: allow, interval: period, allowSSHPrivateKeyPassword: allowPrivateKey)
+                return onSaved
+            } catch {
+                return { self.failure = error.localizedDescription }
+            }
+        }
+    }
+}
+
+private struct MacUnlockSettings: View {
+    @ObservedObject var model: OfflineWorkspace
+    let session: Session
+    let onSaved: (Bool) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var form = MacUnlockForm()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("「" + session.box.name + "」的本机解锁").font(.title2.bold())
+            Toggle("允许用 Mac 登录密码解锁", isOn: $form.allowsPassword)
+            Text("知道这台 Mac 登录密码的人也能打开这个保险箱。此设置只适用于这台 Mac。")
+                .font(.callout).foregroundStyle(.secondary)
+            Toggle("允许用 Mac 登录密码查看或复制软件 SSH 私钥", isOn: $form.allowsSSHPrivateKeyPassword)
+            Picker("再次要求保险箱主密码", selection: $form.interval) {
+                Text("每 14 天").tag(MasterConfirmationInterval.twoWeeks)
+                Text("每 30 天").tag(MasterConfirmationInterval.thirtyDays)
+                Text("不定期要求").tag(MasterConfirmationInterval.never)
+            }
+            Text("周期从上次验证主密码开始计算，到期后的下一次解锁需要主密码。")
+                .font(.callout).foregroundStyle(.secondary)
+            SecureField("当前保险箱主密码", text: $form.masterPassword).onSubmit(save)
+            if let failure = form.failure { Text(failure).foregroundStyle(.red) }
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("保存", action: save).keyboardShortcut(.defaultAction)
+                    .disabled(!form.canSave(busy: model.busy))
+            }
+        }
+        .padding(24).frame(width: 440)
+        .disabled(model.busy)
+        .task { await form.load(model: model, session: session) }
+    }
+
+    private func save() { form.save(model: model, session: session) { onSaved(form.allowsSSHPrivateKeyPassword); dismiss() } }
+}
+#endif
+
+struct SSHStoragePicker: View {
+    @Binding var hardware: Bool
+
+    var body: some View {
+        Picker("密钥存储", selection: $hardware) {
+            Text("软件密钥").tag(false)
+            Text("SEP 硬件密钥").tag(true)
+        }
+        .accessibilityIdentifier("ssh.storage")
+    }
+}
+
 private struct OfflineForm: View {
     private enum SSHKeySource { case generate, importKey }
 
@@ -1875,6 +2084,7 @@ private struct OfflineForm: View {
     @State private var sshKeySource = SSHKeySource.generate
     @State private var sshAlgorithm = SSHAlgorithm.ed25519
     @State private var hardwareSSH = false
+    @State private var signingPolicy = SSHSigningPolicy.biometrics
     @State private var generateWallet = true
     @State private var walletWordCount = 24
     @State private var walletDraft: WalletDraft?
@@ -1925,20 +2135,36 @@ private struct OfflineForm: View {
 
         switch sshKeySource {
         case .generate:
-            Picker("密钥存储", selection: Binding(get: { hardwareSSH }, set: { hardware in
+            SSHStoragePicker(hardware: Binding(get: { hardwareSSH }, set: { hardware in
                 guard hardware != hardwareSSH else { return }
                 clearSSHKeyDraft()
                 hardwareSSH = hardware
-            })) {
-                Text("软件密钥").tag(false)
-                if OfflineStore.biometricsAvailable { Text("SEP 硬件密钥").tag(true) }
-            }
-            .accessibilityIdentifier("ssh.storage")
+            }))
 
             if generatesHardwareSSH {
                 Label("保存时在 Secure Enclave 生成 P-256 密钥", systemImage: "cpu")
-                Text("需要在本机通过生物识别签名。")
-                    .font(.caption).foregroundStyle(.secondary)
+                #if os(macOS)
+                Picker("每次签名授权", selection: $signingPolicy) {
+                    Text("仅 Touch ID").tag(SSHSigningPolicy.biometrics)
+                    Text("Touch ID 或 Mac 登录密码").tag(SSHSigningPolicy.deviceOwner)
+                }
+                #endif
+                if !SecureEnclave.isAvailable {
+                    Text("当前设备或运行环境无法使用 Secure Enclave，暂时无法创建硬件密钥。")
+                } else if !signingPolicy.isAvailable {
+                    #if os(macOS)
+                    Text(signingPolicy == .biometrics ? "Touch ID 当前不可用。打开盖子，或选择「Touch ID 或 Mac 登录密码」。" : "macOS 当前无法验证设备所有者，暂时无法创建密钥。")
+                    #else
+                    Text("当前无法使用生物识别，暂时无法创建硬件密钥。")
+                    #endif
+                } else {
+                    #if os(macOS)
+                    Text("授权方式随新密钥固定。需要合盖使用时，选择允许 Mac 登录密码。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    #else
+                    Text("每次签名需要本机生物识别。")
+                    #endif
+                }
             } else {
                 LabeledContent("生成算法") {
                     HStack(spacing: 12) {
@@ -2197,7 +2423,7 @@ private struct OfflineForm: View {
         case .edit:
             let titled = !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             if kind == .ssh, existingKey == nil {
-                return titled && (generatesHardwareSSH || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                return titled && (generatesHardwareSSH ? signingPolicy.isAvailable : !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             if kind == .seed, model.usesSampleStore { return false }
             if kind == .seed, existingSeed == nil, generateWallet {
@@ -2234,6 +2460,7 @@ private struct OfflineForm: View {
                                 if kind == .seed { walletDraft = nil; walletDraftAuthorized = false; current = "" }
                                 if choice == .ssh {
                                     sshKeySource = .generate
+                                    signingPolicy = .biometrics
                                     hardwareSSH = OfflineStore.biometricsAvailable
                                 }
                                 kind = choice
@@ -2564,7 +2791,7 @@ private struct OfflineForm: View {
                 }
                 if kind == .ssh, generatesHardwareSSH {
                     model.run { store in
-                        let key = try await store.generateHardwareSSHKey(session, title: title)
+                        let key = try await store.generateHardwareSSHKey(session, title: title, policy: signingPolicy)
                         var entry = Entry(kind: .ssh, title: title, secret: key)
                         entry.tags = tags
                         entry.sshComment = comment
@@ -2757,7 +2984,9 @@ private struct AssetSummary: View {
     let revision: Revision
     @ObservedObject var model: OfflineWorkspace
     @Binding var deviceEnabled: Bool
+    let allowsSSHPrivateKeyPassword: Bool
     let singleVersion: Bool
+    private var canAccessSSHPrivateKey: Bool { deviceEnabled || allowsSSHPrivateKeyPassword }
     @State private var revealed: Entry?
     @State private var privateKeyPreview: String?
     @State private var receivingAddresses: WalletAddresses?
@@ -2820,7 +3049,7 @@ private struct AssetSummary: View {
             if entry.kind == .ssh, entry.isDeviceBound {
                 LabeledContent("私钥存储", value: "Apple Secure Enclave")
                 LabeledContent("签名策略") {
-                    VaultBadge(title: "每次签名均需生物识别", foreground: .green, tint: .green)
+                    VaultBadge(title: (try? SSHIdentity(entry.secret).enclaveSigningPolicy) == .deviceOwner ? "Touch ID 或 Mac 登录密码" : "每次签名均需生物识别", foreground: .green, tint: .green)
                 }
             }
             LabeledContent("SHA256 指纹") {
@@ -2841,11 +3070,17 @@ private struct AssetSummary: View {
     }
 
     private func accessSSHPrivateKey(copy: Bool) {
-        guard deviceEnabled, singleVersion, let session = model.session else { return }
+        guard canAccessSSHPrivateKey, singleVersion, let session = model.session else { return }
+        #if os(macOS)
+        if !allowsSSHPrivateKeyPassword && !OfflineStore.biometricsAvailable {
+            model.error = "当前无法使用 Touch ID。请在「保险箱操作 → 本机解锁设置」中允许用 Mac 登录密码访问软件 SSH 私钥，再重试。"
+            return
+        }
+        #endif
         model.run { core in
             let material = try await core.revealSSHPrivateKey(revision, session: session)
             return {
-                guard deviceEnabled, model.itemID == revision.item,
+                guard canAccessSSHPrivateKey, model.itemID == revision.item,
                       model.heads.filter({ $0.item == revision.item }) == [revision] else { return }
                 if copy {
                     model.copySecret(material)
@@ -2864,7 +3099,7 @@ private struct AssetSummary: View {
             if !singleVersion {
                 Label("解决冲突后可查看或复制私钥", systemImage: "lock")
                     .foregroundStyle(.secondary)
-            } else if deviceEnabled {
+            } else if canAccessSSHPrivateKey {
                 HStack {
                     Button(privateKeyPreview == nil ? "验证并查看私钥…" : "结束查看") {
                         if privateKeyPreview == nil {
@@ -2877,14 +3112,23 @@ private struct AssetSummary: View {
                 }
                 .disabled(model.busy)
 
+                #if os(macOS)
+                if !allowsSSHPrivateKeyPassword {
+                    Text("合盖查看请在「保险箱操作 → 本机解锁设置」中允许用 Mac 登录密码访问软件 SSH 私钥。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                #endif
                 if let privateKeyPreview {
                     HoldToRevealSecret(secret: privateKeyPreview, title: "按住查看私钥", hiddenLabel: "私钥已隐藏")
                 }
             } else if OfflineStore.biometricsAvailable {
                 Button("启用生物识别以访问私钥…") { model.panel = .biometrics }
             } else {
-                Label("查看和复制私钥需要支持生物识别的设备", systemImage: "lock")
-                    .foregroundStyle(.secondary)
+                #if os(macOS)
+                Text("请在「保险箱操作 → 本机解锁设置」中允许用 Mac 登录密码访问软件 SSH 私钥。")
+                #else
+                Label("查看和复制私钥需要支持生物识别的设备", systemImage: "lock").foregroundStyle(.secondary)
+                #endif
             }
         }
         .task(id: privateKeyPreview != nil) {
@@ -2892,9 +3136,7 @@ private struct AssetSummary: View {
             do { try await Task.sleep(for: .seconds(20)) } catch { return }
             privateKeyPreview = nil
         }
-        .onChange(of: deviceEnabled && singleVersion) { _, available in
-            if !available { privateKeyPreview = nil }
-        }
+        .onChange(of: [deviceEnabled, allowsSSHPrivateKeyPassword, singleVersion]) { _, _ in privateKeyPreview = nil }
         .onChange(of: phase) { _, phase in if phase != .active { privateKeyPreview = nil } }
         .onDisappear { privateKeyPreview = nil }
         #if os(macOS)
@@ -2957,16 +3199,15 @@ private struct AssetSummary: View {
         case .totp:
             if let token = try? TimeCode(entry.secret) {
                 TimelineView(.periodic(from: .now, by: 1)) { tick in
-                    let code = token.code(at: tick.date)
+                    let (code, remaining) = token.current(at: tick.date)
                     HStack(spacing: 8) {
                         Text(code.count == 6 ? String(code.prefix(3)) + " " + code.suffix(3) : code)
                             .monospacedDigit().font(.title2)
                         VaultIconAction("复制验证码", systemImage: "doc.on.doc") {
-                            let now = Date()
-                            model.copySecret(token.code(at: now), lifetime: token.period - Int(now.timeIntervalSince1970) % token.period)
+                            let current = token.current()
+                            model.copySecret(current.code, lifetime: current.remaining)
                         }
                     }
-                    let remaining = token.period - Int(tick.date.timeIntervalSince1970) % token.period
                     HStack {
                         ZStack {
                             Circle().stroke(.quaternary, lineWidth: 2)
@@ -3057,11 +3298,16 @@ private struct SSHSignatureBanner: View {
     @ObservedObject var model: OfflineWorkspace
 
     var body: some View {
+        let signingHelp: String = switch key.enclaveSigningPolicy {
+        case .biometrics: "此密钥只接受原设备的 Touch ID。合盖时可使用已配对的 Touch ID 键盘，或新建允许 Mac 登录密码的 SEP 密钥并登记新公钥。"
+        case .deviceOwner: "每次签名由原设备确认，合盖时可使用 Mac 登录密码。"
+        case nil: "通过 OpenSSH 验证这把密钥的本机签名。"
+        }
         let explanation = VStack(alignment: .leading, spacing: 4) {
             Label(key.isDeviceBound ? "私钥由 Apple Secure Enclave 硬件隔离" : "SSH 签名验证",
                   systemImage: key.isDeviceBound ? "cpu" : "terminal")
                 .font(.callout.weight(.semibold))
-            Text(key.isDeviceBound ? "SSH Agent 将签名请求交给原设备，通过生物识别后由芯片完成签名。" : "通过 OpenSSH 验证这把密钥的本机签名。")
+            Text(signingHelp)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -3096,6 +3342,10 @@ private struct SSHSignatureAction: View {
 
     var body: some View {
         Button {
+            if key.enclaveSigningPolicy == .biometrics && !SSHSigningPolicy.biometrics.isAvailable {
+                model.error = "这把 SEP 密钥需要原设备的 Touch ID。请打开盖子或使用已配对的 Touch ID 键盘后重试。"
+                return
+            }
             if setupRequired { model.panel = .biometrics; return }
             if model.sockets == nil { model.startSockets() }
             guard let sockets = model.sockets else { return }
@@ -3116,7 +3366,7 @@ private struct SSHSignatureAction: View {
         .accessibilityIdentifier("ssh.sign")
         .disabled(model.busy || !key.isAvailableOnThisDevice || (setupRequired && !OfflineStore.biometricsAvailable))
         .help(setupRequired ? "软件密钥签名需要先为此保险箱启用生物识别。" :
-              key.isAvailableOnThisDevice ? "使用 ssh-add -T 进行本机签名验证" : "此硬件密钥需要原设备及其生物识别")
+              key.isAvailableOnThisDevice ? "使用 ssh-add -T 进行本机签名验证" : "此硬件密钥需要在创建它的设备上使用")
     }
 }
 

@@ -64,7 +64,7 @@ public enum VaultPasswordPolicy {
     }
 }
 
-struct Envelope: Codable {
+struct Envelope: Codable, Equatable {
     let version: Int
     struct Parameters: Codable, Equatable {
         let algorithm: String

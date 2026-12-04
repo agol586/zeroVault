@@ -12,7 +12,7 @@
 ## 密钥与授权
 
 - 每个箱有自己的根密钥（VEK）。主密码经 Argon2id 派生后用于包裹 VEK。改主密码时更新信封，条目修订仍由原 VEK 通过 AES-256-GCM 加密。[离线格式](offline-format.md)
-- Secure Enclave 用当前录入的指纹或面容保护设备信封（`.biometryCurrentSet`）。录入信息变更后，用主密码解锁，然后重新启用生物识别。[Apple Secure Enclave 指南](https://developer.apple.com/documentation/Security/protecting-keys-with-the-secure-enclave)
+- 快捷解锁、查看软件 SSH 私钥和 SEP 签名分别授权。SSH 查看权限只核对已解锁会话中的专用验证值。SEP 签名使用密钥创建时的访问约束。[设备信封](offline-format.md#设备信封) · [SSH 授权](adr/pro-asset-storage.md#ssh-授权)
 - 手动锁定、锁屏、睡眠或空闲超时会结束会话，取消挂起的授权，并清零存放在锁页中的 VEK。内存审计还需覆盖 SwiftUI 字符串和系统框架创建的临时副本。
 - 每次授权对应一个会话和一个请求。进程间只传递签名或获批的数据。禁止在日志或诊断记录里写入秘密。[开发者资产与系统填充](developer-assets.md)
 

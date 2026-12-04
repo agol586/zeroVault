@@ -1,0 +1,232 @@
+import CryptoKit
+import LocalAuthentication
+import SwiftUI
+import XCTest
+import os
+@testable import VaultCore
+@testable import ZeroVaultWorkspace
+
+final class UnlockPageTests: XCTestCase {
+    let box = UUID()
+    let biometric = (title: "Touch ID", symbol: "touchid")
+
+    func testWaitsForSettingsForSelectedBoxAndSwitchesToPassword() {
+        var gate = UnlockGate()
+        XCTAssertEqual(gate.page(for: box, deviceEnabled: false), .loading)
+        gate.checkedBoxID = box
+        XCTAssertEqual(gate.page(for: box, deviceEnabled: false), .password)
+        gate.activate(hasTypedPassword: false, biometricsAvailable: true)
+        XCTAssertEqual(gate.page(for: box, deviceEnabled: true), .shortcut)
+        XCTAssertEqual(gate.shortcut(deviceEnabled: true, biometric: biometric)?.title, "Touch ID")
+        XCTAssertEqual(gate.page(for: UUID(), deviceEnabled: true), .loading)
+        gate.usingPassword = true
+        XCTAssertEqual(gate.page(for: box, deviceEnabled: true), .password)
+        gate.usingPassword = false
+        XCTAssertEqual(gate.page(for: box, deviceEnabled: true), .shortcut)
+    }
+
+    func testClosedLidWithAndWithoutMacPasswordAndTypedInputOnActivation() throws {
+        var gate = UnlockGate(checkedBoxID: box, biometricsAvailable: true)
+        try gate.handle(LAError(.systemCancel), biometricsAvailable: false)
+        XCTAssertEqual(gate.page(for: box, deviceEnabled: true), .password)
+        XCTAssertNil(gate.shortcut(deviceEnabled: true, biometric: biometric))
+        gate.allowsMacPassword = true
+        gate.usingPassword = false
+        XCTAssertEqual(gate.page(for: box, deviceEnabled: false), .shortcut)
+        XCTAssertEqual(gate.shortcut(deviceEnabled: false, biometric: biometric)?.title, "Mac 登录密码")
+        gate.activate(hasTypedPassword: true, biometricsAvailable: true)
+        XCTAssertEqual(gate.page(for: box, deviceEnabled: true), .password)
+        XCTAssertEqual(gate.shortcut(deviceEnabled: true, biometric: biometric)?.title, "Touch ID 或 Mac 登录密码")
+    }
+
+    func testCancelKeepsRetryOtherErrorsPropagateAndExpiryRequiresPassword() throws {
+        var gate = UnlockGate(checkedBoxID: box, biometricsAvailable: true, allowsMacPassword: true)
+        try gate.handle(LAError(.userCancel), biometricsAvailable: false)
+        XCTAssertEqual(gate.page(for: box, deviceEnabled: true), .shortcut)
+        XCTAssertThrowsError(try gate.handle(VaultError.changed, biometricsAvailable: true)) {
+            XCTAssertEqual($0 as? VaultError, .changed)
+        }
+        try gate.handle(VaultError.masterConfirmationRequired, biometricsAvailable: true)
+        XCTAssertEqual(gate.page(for: box, deviceEnabled: true), .password)
+    }
+}
+
+@MainActor
+final class WorkspaceIntegrationTests: XCTestCase {
+    private let password = "Synthetic workspace regression phrase"
+
+    private func fixture(deviceUnlock: DeviceUnlockOperations = .init()) async throws -> (OfflineWorkspace, OfflineStore, Session) {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+        let store = try OfflineStore(directory: url, directoryKey: .init(size: .bits256), deviceUnlock: deviceUnlock)
+        let session = try await store.createAndUnlock(name: "Workspace fixture", password: password)
+        try await store.saveDeviceEnvelope(nil, for: session.box)
+        let model = OfflineWorkspace()
+        model.store = store
+        model.ready = true
+        model.boxes = [session.box]
+        model.selected = session.box
+        model.session = session
+        return (model, store, session)
+    }
+
+    private func waitForOperation(_ model: OfflineWorkspace) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+        while model.busy && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertFalse(model.busy, "The workspace must release its busy state so the user can retry")
+    }
+
+    func testPasswordFieldMountsAfterLockedVaultSettingsLoad() async throws {
+        _ = NSApplication.shared
+        let (model, _, session) = try await fixture()
+        model.lock()
+        let root = NSHostingController(rootView: OfflineWindow(model: model).environment(\.scenePhase, .active))
+        let window = NSWindow(contentViewController: root)
+        window.setContentSize(NSSize(width: 1050, height: 640))
+        defer { window.contentViewController = nil }
+        func hasSecureField(_ view: NSView) -> Bool {
+            view is NSSecureTextField || view.subviews.contains(where: hasSecureField)
+        }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while !hasSecureField(root.view), ContinuousClock.now < deadline {
+            root.view.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(model.selected, session.box)
+        XCTAssertNil(model.session)
+        XCTAssertTrue(hasSecureField(root.view), "A locked vault without a shortcut must mount its password field")
+        let toolbar = try XCTUnwrap(window.toolbar)
+        XCTAssertEqual(toolbar.items.filter { $0.label == "保险箱操作" }.count, 1)
+        let appearance = try XCTUnwrap(toolbar.items.first { $0.label == "切换外观" })
+        XCTAssertTrue(appearance.isEnabled)
+        XCTAssertFalse(window.isVisible)
+    }
+
+    func testMasterPasswordErrorThenRetryShowsActualContents() async throws {
+        let (model, store, session) = try await fixture()
+        try await store.save(Entry(kind: .note, title: "Test", secret: "Synthetic"), item: UUID(), parents: [], session: session)
+        model.lock()
+        model.unlock(password: "incorrect")
+        try await waitForOperation(model)
+        XCTAssertNil(model.session)
+        XCTAssertNotNil(model.error)
+        model.unlock(password: password)
+        try await waitForOperation(model)
+        XCTAssertEqual(model.session?.box, session.box)
+        XCTAssertEqual(model.heads.first?.value?.title, "Test")
+        XCTAssertNil(model.error)
+    }
+
+    func testCancelledTouchIDThenSuccessfulRetryLoadsSelectedVault() async throws {
+        let attempts = OSAllocatedUnfairLock(initialState: 0)
+        let testKey = OSAllocatedUnfairLock(initialState: SymmetricKey(size: .bits256))
+        let operations = DeviceUnlockOperations(evaluate: { _, policy in
+            XCTAssertEqual(policy, .deviceOwnerAuthenticationWithBiometrics)
+            let first = attempts.withLock { count in count += 1; return count == 1 }
+            if first { throw LAError(.userCancel) }
+            return true
+        }, unwrap: { _, _, _ in testKey.withLock { $0 } }, enrollmentState: { nil })
+        let (model, store, session) = try await fixture(deviceUnlock: operations)
+        let key = try await store.key(session)
+        testKey.withLock { $0 = key }
+        let box = session.box
+        let envelope = DeviceEnvelope(version: 1, boxID: box.id, protectedKey: Data(), peer: Data(), wrapped: Data())
+        try await store.saveDeviceEnvelope(envelope, for: box)
+        let entry = Entry(kind: .note, title: "Retry fixture", secret: "Synthetic text")
+        try await store.save(entry, item: UUID(), parents: [], session: session)
+        model.lock()
+        var gate = UnlockGate(checkedBoxID: box.id, biometricsAvailable: true)
+        model.unlockDevice(box, gate: gate, biometricsAvailable: { true }) { gate = $0 }
+        try await waitForOperation(model)
+        XCTAssertNil(model.session)
+        XCTAssertTrue(model.heads.isEmpty)
+        XCTAssertNil(model.error)
+        XCTAssertEqual(gate.page(for: box.id, deviceEnabled: true), .shortcut)
+        model.unlockDevice(box, gate: gate, biometricsAvailable: { true }) { gate = $0 }
+        try await waitForOperation(model)
+        XCTAssertEqual(attempts.withLock { $0 }, 2)
+        XCTAssertEqual(model.session?.box, box)
+        XCTAssertEqual(model.heads.compactMap(\.value), [entry])
+        XCTAssertNil(model.error)
+    }
+
+    func testFavoritePersistsAndLockClearsThePreviousVaultStatus() async throws {
+        let (model, store, session) = try await fixture()
+        var login = Entry(kind: .login, title: "Test account", secret: "test")
+        login.tags = ["Engineering"]
+        let item = UUID()
+        try await store.save(login, item: item, parents: [], session: session)
+        model.show(try await store.contents(session), session: session)
+        XCTAssertEqual(model.availableTags, ["Engineering"])
+        let first = try XCTUnwrap(model.heads.first)
+        XCTAssertNotNil(model.passwordWarnings[first.id])
+        model.toggleFavorite(first)
+        try await waitForOperation(model)
+        XCTAssertEqual(model.heads.first?.value?.isFavorite, true)
+        model.cloudStatus = "Prior session"
+        model.lock()
+        XCTAssertTrue(model.availableTags.isEmpty)
+        XCTAssertTrue(model.passwordWarnings.isEmpty)
+        XCTAssertNil(model.cloudStatus)
+        XCTAssertFalse(model.cloudDomainEnabled)
+        model.unlock(password: password)
+        try await waitForOperation(model)
+        let restored = try XCTUnwrap(model.heads.first)
+        XCTAssertTrue(restored.value?.isFavorite == true)
+        model.toggleFavorite(restored)
+        try await waitForOperation(model)
+        XCTAssertEqual(model.heads.first?.value?.isFavorite, false)
+    }
+
+    func testPrivateKeySettingCanBeSavedWithoutEnablingVaultPasswordUnlock() async throws {
+        let device = DeviceUnlockOperations(evaluate: { _, policy in
+            XCTAssertEqual(policy, .deviceOwnerAuthentication)
+            return true
+        }, wrap: { box, _, _, acl in
+            XCTAssertEqual(acl, .userPresence)
+            return DeviceEnvelope(version: 1, boxID: box.id, protectedKey: Data(), peer: Data(), wrapped: Data())
+        }, enrollmentState: { nil })
+        let (model, _, session) = try await fixture(deviceUnlock: device)
+        let form = MacUnlockForm()
+        await form.load(model: model, session: session)
+        XCTAssertFalse(form.allowsSSHPrivateKeyPassword)
+        form.allowsSSHPrivateKeyPassword = true
+        form.masterPassword = password
+        var saved = false
+        form.save(model: model, session: session) { saved = true }
+        try await waitForOperation(model)
+        XCTAssertTrue(saved)
+        let restored = MacUnlockForm()
+        await restored.load(model: model, session: session)
+        XCTAssertTrue(restored.allowsSSHPrivateKeyPassword)
+        XCTAssertFalse(restored.allowsPassword)
+    }
+
+    func testSettingsRequireConfirmationAndRecoverFromFailure() async throws {
+        let (model, store, session) = try await fixture()
+        let form = MacUnlockForm()
+        form.masterPassword = "incorrect"
+        XCTAssertFalse(form.canSave(busy: false))
+        await form.load(model: model, session: session)
+        XCTAssertTrue(form.canSave(busy: false))
+        XCTAssertFalse(form.canSave(busy: true))
+        form.interval = .thirtyDays
+        var saved = false
+        form.save(model: model, session: session) { saved = true }
+        XCTAssertEqual(form.masterPassword, "")
+        try await waitForOperation(model)
+        XCTAssertFalse(saved)
+        XCTAssertNotNil(form.failure)
+        let unchanged = try await store.localUnlockStatus(session.box)
+        XCTAssertEqual(unchanged.interval, .never)
+        form.masterPassword = password
+        form.save(model: model, session: session) { saved = true }
+        try await waitForOperation(model)
+        XCTAssertTrue(saved)
+        XCTAssertNil(form.failure)
+        let reopened = MacUnlockForm()
+        await reopened.load(model: model, session: session)
+        XCTAssertEqual(reopened.interval, .thirtyDays)
+        XCTAssertFalse(reopened.allowsPassword)
+    }
+}

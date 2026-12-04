@@ -16,6 +16,16 @@ final class DeveloperTests: XCTestCase {
         }
     }
 
+    func testCurrentCodeUsesConfiguredPeriodAcrossRollover() throws {
+        let token = try TimeCode("otpauth://totp/Fixture?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=8&period=45")
+        let before = token.current(at: Date(timeIntervalSince1970: 89.9))
+        let after = token.current(at: Date(timeIntervalSince1970: 90))
+        XCTAssertEqual(before.code, "94287082")
+        XCTAssertEqual(before.remaining, 1)
+        XCTAssertEqual(after.code, "37359152")
+        XCTAssertEqual(after.remaining, 45)
+    }
+
     func testOfflineBreachRangeValidatesTheSelectedFile() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -141,6 +151,29 @@ final class DeveloperTests: XCTestCase {
                 XCTAssertEqual(password.contains(where: symbols.contains), includingSymbols)
             }
         }
+    }
+
+    func testGeneratorLengthEntropyAndAlternativeFormats() throws {
+        for length in [12, 64] {
+            XCTAssertEqual(LoginPasswordGenerator.generate(includingSymbols: false, length: length).count, length)
+        }
+        // Three positions require one uppercase, one lowercase and one digit in any order.
+        XCTAssertEqual(LoginPasswordGenerator.entropy(includingSymbols: false, length: 3),
+                       log2(6.0 * 26 * 26 * 10), accuracy: 1e-10)
+        for count in [3, 12] {
+            let phrase = try SecretGenerator.passphrase(wordCount: count).split(separator: "-")
+            XCTAssertEqual(phrase.count, count)
+            XCTAssertTrue(phrase.allSatisfy { Mnemonic.englishWords.contains(String($0)) })
+        }
+        for count in [16, 64] {
+            let key = try SecretGenerator.apiKey(byteCount: count)
+            XCTAssertTrue(key.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "-_".contains($0)) })
+            let raw = key.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+            let padding = String(repeating: "=", count: (4 - raw.count % 4) % 4)
+            XCTAssertEqual(Data(base64Encoded: raw + padding)?.count, count)
+        }
+        XCTAssertThrowsError(try SecretGenerator.passphrase(wordCount: 2))
+        XCTAssertThrowsError(try SecretGenerator.apiKey(byteCount: 65))
     }
 
     func testSSHSignaturesAndPublicKeyFraming() throws {

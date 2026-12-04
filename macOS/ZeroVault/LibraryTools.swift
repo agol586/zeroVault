@@ -447,7 +447,9 @@ struct VaultCommandPalette: View {
     @State private var query = ""
     @State private var highlighted = 0
 
-    private var results: [Command] {
+    private var results: [Command] { results(for: query) }
+
+    func results(for query: String) -> [Command] {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let actions = commands.filter {
             needle.isEmpty || ($0.title + " " + $0.keywords).localizedCaseInsensitiveContains(needle)
@@ -598,9 +600,14 @@ struct LoginTimeCodeCard: View {
         return String(code[..<split]) + " " + String(code[split...])
     }
 
+    func copyCurrent(at date: Date = Date()) {
+        let current = token.current(at: date)
+        copy(current.code, current.remaining)
+    }
+
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { tick in
-            let remaining = token.period - Int(tick.date.timeIntervalSince1970) % token.period
+            let current = token.current(at: tick.date)
             let heading = Label("内置 MFA 动态令牌 (TOTP)", systemImage: "clock.arrow.circlepath")
                 .font(.headline).foregroundStyle(.indigo)
             let codes = HStack(spacing: 16) {
@@ -610,14 +617,13 @@ struct LoginTimeCodeCard: View {
                 }.foregroundStyle(.secondary)
                 VStack(alignment: .trailing) {
                     Button {
-                        let now = Date()
-                        copy(token.code(at: now), token.period - Int(now.timeIntervalSince1970) % token.period)
+                        copyCurrent()
                     } label: {
-                        Text(formatted(token.code(at: tick.date))).font(.title2.monospaced().bold())
+                        Text(formatted(current.code)).font(.title2.monospaced().bold())
                     }
                     .buttonStyle(.plain).foregroundStyle(.blue)
                     .accessibilityLabel("复制当前验证码").help("复制当前验证码")
-                    Text("剩余 " + String(remaining) + " 秒").font(.caption).monospacedDigit()
+                    Text("剩余 " + String(current.remaining) + " 秒").font(.caption).monospacedDigit()
                 }
             }
             ViewThatFits(in: .horizontal) {
@@ -633,7 +639,12 @@ struct LoginTimeCodeCard: View {
 
 struct MnemonicGrid: View {
     let count: Int
-    var words: [Substring] = []
+    let words: [Substring]
+
+    init(count: Int, secret: String = "", pressing: Bool = false, phase: ScenePhase = .inactive) {
+        self.count = count
+        words = pressing && phase == .active ? secret.split(whereSeparator: \.isWhitespace) : []
+    }
 
     var body: some View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 144, maximum: 240), spacing: 8)], spacing: 8) {
@@ -680,7 +691,7 @@ struct HoldToRevealSecret: View {
                     pressing = started && phase == .active
                 }
             if let wordCount {
-                MnemonicGrid(count: wordCount, words: pressing && phase == .active ? secret.split(whereSeparator: \.isWhitespace) : [])
+                MnemonicGrid(count: wordCount, secret: secret, pressing: pressing, phase: phase)
             } else if pressing && phase == .active {
                 Text(secret).monospaced().privacySensitive()
                     .fixedSize(horizontal: false, vertical: true)
@@ -741,6 +752,7 @@ struct WalletAddressRows: View {
 #if os(macOS)
 struct VaultMenu: View {
     @ObservedObject var model: OfflineWorkspace
+    var quit: () -> Void = { NSApp.terminate(nil) }
     @Environment(\.openWindow) private var openWindow
     private func showWindow() {
         openWindow(id: "offline")
@@ -759,6 +771,8 @@ struct VaultMenu: View {
             }.disabled(model.busy || model.panel != nil || model.exporting)
         }
         if let session = model.session { Button("锁定「" + session.box.name + "」") { model.lock() } }
+        Divider()
+        Button("退出 ZeroVault", action: quit)
     }
 }
 #endif

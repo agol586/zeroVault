@@ -1,0 +1,15 @@
+// swift-tools-version: 5.9
+import PackageDescription
+
+// Compile the same window and menu sources for unhosted tests, without starting the app.
+let package = Package(
+    name: "ZeroVaultWorkspace",
+    platforms: [.macOS(.v14)],
+    dependencies: [.package(path: "../Core")],
+    targets: [
+        .executableTarget(name: "ZeroVaultWorkspace", dependencies: [.product(name: "VaultCore", package: "Core")],
+                          path: ".", exclude: ["Tests", "CredentialProvider", "Signing", "ZeroVault.xcodeproj", "ZeroVault/Info.plist"],
+                          sources: ["ZeroVault", "TestSupport/BundledCLIIdentity.swift"]),
+        .testTarget(name: "WorkspaceTests", dependencies: ["ZeroVaultWorkspace", .product(name: "VaultCore", package: "Core")])
+    ]
+)

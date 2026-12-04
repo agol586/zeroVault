@@ -225,7 +225,7 @@ extension OfflineStore {
             let projectionKey = SymmetricKey(size: .bits256)
             let reason = "允许系统凭据扩展使用「" + session.box.name + "」中匹配服务的凭据？"
             let device = try await withSensitiveContext(session, reason: reason) { context in
-                try DeviceEnvelope.make(box: session.box, vek: projectionKey, context: context)
+                try DeviceEnvelope.make(box: session.box, keyMaterial: projectionKey, context: context)
             }
             fresh = (projectionKey, device)
         }

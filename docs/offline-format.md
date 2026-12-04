@@ -10,9 +10,17 @@ AES-GCM 使用 CryptoKit 的随机 nonce 和 combined 表示。主密码信封�
 
 ## 设备信封
 
-Secure Enclave 密钥受 `.biometryCurrentSet` 和 `.privateKeyUsage` 约束。先用它做 ECDH，再用 HKDF-SHA256 按箱派生包裹密钥。硬件封装、对端公钥和 VEK 密文一起组成设备信封。新记录用目录密钥和箱 ID 再做一层认证加密，写入本机 `device_authorization` 表。这张表只留在本机。
+本机信封使用 Secure Enclave P-256 密钥协商与 HKDF-SHA256。授权记录用目录密钥和箱 ID 认证加密，保存在 SQLite 的 `device_authorization` 表中。备份与同步均排除这张表。所有设备私钥都要求 `.privateKeyUsage`。
 
-如果表里没有对应记录，读取应用有权访问的旧 Data Protection Keychain 信封。关闭生物识别时，先取消待批准的操作，写入禁用状态，再尝试清理旧记录。旧版可以用主密码打开同一个箱。
+| 设备授权 | 访问约束 | 封装内容与用途 |
+| --- | --- | --- |
+| 生物识别 | `.biometryCurrentSet` | VEK，用于快捷解锁和逐次授权的敏感操作。 |
+| Mac 登录密码解锁 | `.userPresence` | VEK，逐箱启用，可打开该箱。 |
+| Mac 登录密码查看或复制软件 SSH 私钥 | `.userPresence` | 从 VEK 按箱 ID 和 SSH 专用用途派生的验证值。仅在已有解锁会话中核对。 |
+
+主密码确认周期从上次用主密码解锁或确认设置算起。周期届满、时钟早于确认时间、主信封盐更换，或检测到登录密码授权所关联的指纹集合变化时，下次快捷解锁或通过 Mac 登录密码访问私钥需要先确认主密码。
+
+旧箱缺少本机记录时仍可读取原钥匙串生物识别信封。关闭生物识别先写禁用记录，再清理钥匙串。早期开发版的 SSH 查看信封封装了 VEK，新版忽略该字段，下一次写入本机记录时将其移除。升级后需重新开启这项权限。已有 SSH 密钥和其他授权独立保留。
 
 ## 修订与兼容
 

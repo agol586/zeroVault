@@ -16,9 +16,9 @@ public struct SSHSigningEvent: Identifiable, Sendable {
 }
 
 extension OfflineStore {
-    public func generateHardwareSSHKey(_ session: Session, title: String) async throws -> String {
+    public func generateHardwareSSHKey(_ session: Session, title: String, policy: SSHSigningPolicy = .biometrics) async throws -> String {
         try await withSensitiveContext(session, reason: "生成 SEP 密钥「\(title)」") { context in
-            try SSHIdentity.generateEnclave(context: context)
+            try SSHIdentity.generateEnclave(context: context, policy: policy)
         }
     }
 
@@ -69,9 +69,10 @@ extension OfflineStore {
             let reason = Self.sshSigningReason(peer: peer, box: session.box.name, title: entry.title,
                                                fingerprint: identity.fingerprint, packet: packet)
             let signature: Data
-            if identity.isDeviceBound {
-                signature = try await withSensitiveContext(session, reason: reason) { context in
-                    try SSHIdentity.enclaveSignature(secret: entry.secret, message: message, flags: flags, context: context)
+            if let policy = identity.enclaveSigningPolicy {
+                signature = try await withSensitiveContext(session, reason: reason) { [deviceUnlock] context in
+                    try await deviceUnlock.authenticate(context, policy: policy.authentication)
+                    return try deviceUnlock.signSSH(entry.secret, message, flags, context)
                 }
             } else {
                 try await approveSensitiveUse(session, reason: reason, promptForBiometrics: true)
@@ -102,7 +103,7 @@ extension OfflineStore {
         let identity = try SSHIdentity(entry.secret)
         guard !identity.isDeviceBound else { throw VaultError.invalid }
         let reason = "访问「\(session.box.name) / \(entry.title)」的 SSH 私钥？"
-        try await approveSensitiveUse(session, reason: reason, promptForBiometrics: true)
+        try await approveSSHPrivateKeyAccess(session, reason: reason)
         guard try usable(.ssh, session).contains(revision) else { throw VaultError.changed }
         return try identity.exportPrivateKey(source: entry.secret, comment: entry.sshComment)
     }

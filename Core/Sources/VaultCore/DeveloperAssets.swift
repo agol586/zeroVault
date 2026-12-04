@@ -15,7 +15,7 @@ public enum AssetError: LocalizedError {
     case seed, environment, key, service, breach, sshComment, signatureTest
     public var errorDescription: String? {
         switch self {
-        case .signatureTest: "签名验证未完成。请检查此箱的生物识别设置、代理状态和本次系统授权。"
+        case .signatureTest: "签名验证未完成。请检查本机代理、密钥的签名授权方式和本次系统认证。"
         case .sshComment: "公钥注释请填写一行文字，避免使用控制字符。"
         case .seed: "请输入有效的 Base32 密钥或 otpauth://totp 地址。"
         case .environment: "请每行输入唯一的 NAME=value；变量名仅使用 ASCII 字母、数字和下划线，首字符不能是数字。"
@@ -64,6 +64,11 @@ public struct TimeCode {
         guard buffer == 0 else { throw AssetError.seed }
         key = SymmetricKey(data: bytes)
     }
+    public func current(at date: Date = Date()) -> (code: String, remaining: Int) {
+        let elapsed = Int(max(0, date.timeIntervalSince1970)) % period
+        return (code(at: date), period - elapsed)
+    }
+
     public func code(at date: Date) -> String {
         var counter = UInt64(max(0, date.timeIntervalSince1970) / Double(period)).bigEndian
         let data = withUnsafeBytes(of: &counter) { Data($0) }

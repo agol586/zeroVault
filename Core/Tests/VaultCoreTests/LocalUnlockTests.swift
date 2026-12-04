@@ -1,0 +1,436 @@
+#if os(macOS)
+import CryptoKit
+import LocalAuthentication
+import XCTest
+import os
+@testable import VaultCore
+
+final class MasterConfirmationTests: XCTestCase {
+    let confirmed = Date(timeIntervalSince1970: 1_700_000_000)
+    let salt = Data([1])
+
+    func testIntervalBoundaries() {
+        for interval in [MasterConfirmationInterval.twoWeeks, .thirtyDays] {
+            let policy = MacUnlockPolicy(interval: interval, confirmedAt: confirmed, masterSalt: salt)
+            let limit = TimeInterval(interval.rawValue * 86_400)
+            XCTAssertFalse(policy.requiresPassword(masterSalt: salt, now: confirmed.addingTimeInterval(limit - 1), enrollment: nil))
+            XCTAssertTrue(policy.requiresPassword(masterSalt: salt, now: confirmed.addingTimeInterval(limit), enrollment: nil))
+        }
+    }
+
+    func testNeverStillRequiresConfirmationAfterClockRollbackOrNewMasterEnvelope() {
+        let policy = MacUnlockPolicy(interval: .never, confirmedAt: confirmed, masterSalt: salt)
+        XCTAssertFalse(policy.requiresPassword(masterSalt: salt, now: confirmed.addingTimeInterval(400 * 86_400), enrollment: nil))
+        XCTAssertTrue(policy.requiresPassword(masterSalt: salt, now: confirmed.addingTimeInterval(-1), enrollment: nil))
+        XCTAssertTrue(policy.requiresPassword(masterSalt: Data([2]), now: confirmed, enrollment: nil))
+    }
+
+    func testEnrollmentChangeAndUnavailableSensor() {
+        let envelope = DeviceEnvelope(version: 1, boxID: UUID(), protectedKey: Data(), peer: Data(), wrapped: Data())
+        let enrolled = Data([7])
+        let policy = MacUnlockPolicy(loginEnvelope: envelope, interval: .never, confirmedAt: confirmed,
+                                     masterSalt: salt, biometryState: enrolled)
+        XCTAssertFalse(policy.requiresPassword(masterSalt: salt, now: confirmed, enrollment: nil))
+        XCTAssertFalse(policy.requiresPassword(masterSalt: salt, now: confirmed, enrollment: enrolled))
+        XCTAssertTrue(policy.requiresPassword(masterSalt: salt, now: confirmed, enrollment: Data([8])))
+    }
+}
+
+private actor AuthenticationPrompt {
+    var policies: [LAPolicy] = []
+    private var nextAction: (@Sendable () async throws -> Void)?
+
+    func next(_ action: @escaping @Sendable () async throws -> Void) { nextAction = action }
+
+    func evaluate(_ policy: LAPolicy) async throws -> Bool {
+        policies.append(policy)
+        let action = nextAction
+        nextAction = nil
+        try await action?()
+        return true
+    }
+}
+
+final class LocalUnlockIntegrationTests: XCTestCase {
+    private let password = "Synthetic local unlock fixture password"
+    private let directoryKey = SymmetricKey(size: .bits256)
+    private let wrappingKey = SymmetricKey(size: .bits256)
+    private let clock = OSAllocatedUnfairLock(initialState: Date(timeIntervalSince1970: 1_700_000_000))
+    private let prompt = AuthenticationPrompt()
+
+    private func directory() -> URL {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+        return url
+    }
+
+    private func store(at url: URL, access expectedAccess: SecAccessControlCreateFlags = .userPresence,
+                       beforeWrap: @escaping @Sendable () async throws -> Void = {},
+                       beforeUnwrap: @escaping @Sendable () async throws -> Void = {}) throws -> OfflineStore {
+        let operations = DeviceUnlockOperations(
+            evaluate: { [prompt] _, policy in try await prompt.evaluate(policy) },
+            wrap: { [wrappingKey] box, key, _, access in
+                XCTAssertEqual(access, expectedAccess)
+                try await beforeWrap()
+                let wrapped = try key.withUnsafeBytes { try Cipher.seal(Data($0), key: wrappingKey, domain: box.id.uuidString) }
+                return DeviceEnvelope(version: 1, boxID: box.id, protectedKey: Data(), peer: Data(), wrapped: wrapped)
+            },
+            unwrap: { [wrappingKey] envelope, box, _ in
+                XCTAssertEqual(envelope.boxID, box.id)
+                try await beforeUnwrap()
+                return try SymmetricKey(data: Cipher.open(envelope.wrapped, key: wrappingKey, domain: box.id.uuidString))
+            },
+            enrollmentState: { nil }
+        )
+        return try OfflineStore(directory: url, directoryKey: directoryKey, deviceUnlock: operations,
+                                now: { [clock] in clock.withLock { $0 } })
+    }
+
+    private func fixture(_ store: OfflineStore, name: String = "Fixture") async throws -> Session {
+        let session = try await store.createAndUnlock(name: name, password: password)
+        // Write the pre-feature local format explicitly, avoiding the legacy system Keychain.
+        let db = try Database(await store.url(name))
+        let sealed = try Cipher.seal(Data("{}".utf8), key: directoryKey,
+                                     domain: "local-device-envelope/1/" + session.box.id.uuidString)
+        try db.setDeviceAuthorization(sealed)
+        return session
+    }
+
+    private func expect(_ error: VaultError, file: StaticString = #filePath, line: UInt = #line,
+                        _ operation: () async throws -> Void) async {
+        do { try await operation(); XCTFail("Expected \(error)", file: file, line: line) }
+        catch let received as VaultError { XCTAssertEqual(received, error, file: file, line: line) }
+        catch { XCTFail("Unexpected error: \(error)", file: file, line: line) }
+    }
+
+    func testLegacyVaultRequiresExplicitOptInAndMacUnlockCannotAuthorizeSensitiveUse() async throws {
+        let url = directory()
+        let original = try store(at: url)
+        let session = try await fixture(original)
+        let box = session.box
+        let status = try await original.localUnlockStatus(box)
+        XCTAssertFalse(status.allowsMacPassword)
+        XCTAssertEqual(status.interval, .never)
+        await expect(.deviceRequired) { _ = try await original.unlockDevice(box, allowMacPassword: true) }
+        await expect(.authentication) {
+            try await original.configureLocalUnlock(session, password: "wrong", allowMacPassword: true, interval: .twoWeeks)
+        }
+        let attempts = await prompt.policies
+        XCTAssertTrue(attempts.isEmpty)
+        let value = Entry(kind: .note, title: "Test", secret: "Synthetic note")
+        try await original.save(value, item: UUID(), parents: [], session: session)
+        try await original.configureLocalUnlock(session, password: password, allowMacPassword: true, interval: .twoWeeks)
+        await original.lockAll()
+        let reopened = try store(at: url)
+        let unlocked = try await reopened.unlockDevice(box, allowMacPassword: true)
+        let contents = try await reopened.contents(unlocked)
+        XCTAssertEqual(contents.heads.first?.value?.secret, value.secret)
+        await expect(.deviceRequired) { try await reopened.approveSensitiveUse(unlocked, reason: "Synthetic test") }
+        await expect(.deviceRequired) { _ = try await reopened.biometricUnlock(box) }
+        try await reopened.configureLocalUnlock(unlocked, password: password, allowMacPassword: false, interval: .never)
+        await reopened.lockAll()
+        await expect(.deviceRequired) { _ = try await reopened.unlockDevice(box, allowMacPassword: true) }
+        let policies = await prompt.policies
+        XCTAssertEqual(policies, [.deviceOwnerAuthentication, .deviceOwnerAuthentication])
+    }
+
+    func testShortcutDoesNotExtendPeriodAndExpiryDuringAuthenticationRejectsSession() async throws {
+        let store = try store(at: directory())
+        let session = try await fixture(store)
+        let box = session.box
+        try await store.configureLocalUnlock(session, password: password, allowMacPassword: true, interval: .twoWeeks)
+        await store.lockAll()
+        clock.withLock { $0.addTimeInterval(14 * 86_400 - 1) }
+        _ = try await store.unlockDevice(box, allowMacPassword: true)
+        await store.lockAll()
+        await prompt.next { [clock] in clock.withLock { $0.addTimeInterval(1) } }
+        await expect(.masterConfirmationRequired) { _ = try await store.unlockDevice(box, allowMacPassword: true) }
+        await expect(.authentication) { _ = try await store.unlock(box, password: "incorrect") }
+        await expect(.masterConfirmationRequired) { _ = try await store.biometricUnlock(box) }
+        let promptsAtExpiry = await prompt.policies.count
+        XCTAssertEqual(promptsAtExpiry, 3)
+        _ = try await store.unlock(box, password: password)
+        await store.lockAll()
+        _ = try await store.unlockDevice(box, allowMacPassword: true)
+    }
+
+    func testCancelledUnlockAndLockDuringAuthenticationAllowFreshRetry() async throws {
+        let store = try store(at: directory())
+        let session = try await fixture(store)
+        let box = session.box
+        try await store.configureLocalUnlock(session, password: password, allowMacPassword: true, interval: .never)
+        await store.lockAll()
+        await prompt.next { throw LAError(.userCancel) }
+        do {
+            _ = try await store.unlockDevice(box, allowMacPassword: true)
+            XCTFail("Cancelled authentication opened the vault")
+        } catch let error as LAError { XCTAssertEqual(error.code, .userCancel) }
+        await prompt.next { await store.lock(box) }
+        await expect(.locked) { _ = try await store.unlockDevice(box, allowMacPassword: true) }
+        let fresh = try await store.unlockDevice(box, allowMacPassword: true)
+        _ = try await store.contents(fresh)
+    }
+
+    func testExistingBiometricEnvelopeSurvivesMacPasswordSetupCancellationAndOptOut() async throws {
+        let store = try store(at: directory())
+        let session = try await fixture(store)
+        let box = session.box
+        let key = try await store.key(session)
+        let wrapped = try key.withUnsafeBytes { try Cipher.seal(Data($0), key: wrappingKey, domain: box.id.uuidString) }
+        let legacy = DeviceEnvelope(version: 1, boxID: box.id, protectedKey: Data(), peer: Data(), wrapped: wrapped)
+        let db = try Database(await store.url(box.name))
+        let oldRecord = try JSONEncoder().encode(["envelope": legacy])
+        try db.setDeviceAuthorization(Cipher.seal(oldRecord, key: directoryKey, domain: "local-device-envelope/1/" + box.id.uuidString))
+        await prompt.next { throw LAError(.userCancel) }
+        do {
+            try await store.configureLocalUnlock(session, password: password, allowMacPassword: true, interval: .twoWeeks)
+            XCTFail("Cancelled enrollment changed settings")
+        } catch let error as LAError { XCTAssertEqual(error.code, .userCancel) }
+        let unchanged = try await store.localUnlockStatus(box)
+        XCTAssertFalse(unchanged.allowsMacPassword)
+        XCTAssertEqual(unchanged.interval, .never)
+        try await store.configureLocalUnlock(session, password: password, allowMacPassword: true, interval: .twoWeeks)
+        try await store.configureLocalUnlock(session, password: password, allowMacPassword: false, interval: .twoWeeks)
+        await store.lockAll()
+        let biometricSession = try await store.biometricUnlock(box)
+        let reopenedKey = try await store.key(biometricSession)
+        XCTAssertTrue(reopenedKey == key)
+        let policies = await prompt.policies
+        XCTAssertEqual(policies, [.deviceOwnerAuthentication, .deviceOwnerAuthentication, .deviceOwnerAuthenticationWithBiometrics])
+    }
+
+    func testBackupDoesNotTransferMacUnlockAndDamagedSettingsAllowMasterRecovery() async throws {
+        let source = try store(at: directory())
+        let session = try await fixture(source)
+        let box = session.box
+        try await source.configureLocalUnlock(session, password: password, allowMacPassword: true, interval: .thirtyDays,
+                                              allowSSHPrivateKeyPassword: true)
+        let backup = try await source.export(session, password: password, authorization: .masterPassword(password))
+        let target = try store(at: directory())
+        let preview = try await target.inspect(backup, password: password)
+        let restored = try await target.restore(preview, newPassword: password)
+        let restoredStatus = try await target.localUnlockStatus(restored)
+        XCTAssertFalse(restoredStatus.allowsMacPassword)
+        XCTAssertFalse(restoredStatus.allowsSSHPrivateKeyPassword)
+        XCTAssertEqual(restoredStatus.interval, .never)
+        await expect(.deviceRequired) { _ = try await target.unlockDevice(restored, allowMacPassword: true) }
+
+        let database = try Database(await source.url(box.name))
+        try database.setDeviceAuthorization(Data([0]))
+        await source.lockAll()
+        await expect(.authentication) { _ = try await source.unlockDevice(box, allowMacPassword: true) }
+        let recovered = try await source.unlock(box, password: password)
+        _ = try await source.contents(recovered)
+    }
+
+    func testDisablingMacUnlockDuringAnOutstandingRequestRevokesThatRequest() async throws {
+        let url = directory()
+        let settings = try store(at: url)
+        let session = try await fixture(settings)
+        try await settings.configureLocalUnlock(session, password: password, allowMacPassword: true, interval: .never)
+        let requester = try store(at: url)
+        await prompt.next { [password] in
+            try await settings.configureLocalUnlock(session, password: password, allowMacPassword: false, interval: .never)
+        }
+        await expect(.changed) { _ = try await requester.unlockDevice(session.box, allowMacPassword: true) }
+        await expect(.deviceRequired) { _ = try await requester.unlockDevice(session.box, allowMacPassword: true) }
+    }
+
+    func testPendingEnrollmentPreservesNewerSettingsFromAnotherWindow() async throws {
+        let url = directory()
+        let settings = try store(at: url)
+        let session = try await fixture(settings)
+        let other = try store(at: url)
+        let otherSession = try await other.unlock(session.box, password: password)
+        await prompt.next { [password] in
+            try await other.configureLocalUnlock(otherSession, password: password, allowMacPassword: false, interval: .twoWeeks)
+        }
+        await expect(.changed) {
+            try await settings.configureLocalUnlock(session, password: password, allowMacPassword: true, interval: .never)
+        }
+        let status = try await settings.localUnlockStatus(session.box)
+        XCTAssertFalse(status.allowsMacPassword)
+        XCTAssertEqual(status.interval, .twoWeeks)
+    }
+
+    func testBiometricEnrollmentRequiresTheMasterPasswordThatIsStillCurrent() async throws {
+        let url = directory()
+        let other = try store(at: url)
+        let session = try await fixture(other)
+        let replacement = "A replacement synthetic vault password"
+        let settings = try store(at: url, access: .biometryCurrentSet, beforeWrap: { [password] in
+            try await other.changePassword(session, current: password, new: replacement)
+        })
+        let enrolling = try await settings.unlock(session.box, password: password)
+        await expect(.changed) { try await settings.enableBiometrics(enrolling, password: password) }
+        let device = try await settings.readDeviceEnvelope(session.box)
+        XCTAssertNil(device)
+        _ = try await settings.unlock(session.box, password: replacement)
+    }
+
+    func testCancellingBiometricSetupLeavesEnrollmentAvailableForRetry() async throws {
+        let url = directory()
+        let settings = try store(at: url, access: .biometryCurrentSet, beforeWrap: {
+            withUnsafeCurrentTask { $0?.cancel() }
+        })
+        let session = try await fixture(settings)
+        let setup = Task { try await settings.enableBiometrics(session, password: password) }
+        do {
+            try await setup.value
+            XCTFail("Cancelled enrollment must not commit")
+        } catch is CancellationError {}
+        let previous = try await settings.readDeviceEnvelope(session.box)
+        XCTAssertNil(previous)
+        let reopened = try store(at: url, access: .biometryCurrentSet)
+        let fresh = try await reopened.unlock(session.box, password: password)
+        try await reopened.enableBiometrics(fresh, password: password)
+        await reopened.lockAll()
+        _ = try await reopened.biometricUnlock(session.box)
+    }
+
+    func testBiometricBackupChecksForRevocationBeforeReturningArchive() async throws {
+        let url = directory()
+        let settings = try store(at: url, access: .biometryCurrentSet)
+        let session = try await fixture(settings)
+        try await settings.enableBiometrics(session, password: password)
+        let exporting = try store(at: url, beforeUnwrap: {
+            try await settings.disableBiometrics(session)
+        })
+        let active = try await exporting.unlock(session.box, password: password)
+        await expect(.changed) { _ = try await exporting.export(active, password: password, authorization: .biometrics) }
+        await expect(.deviceRequired) { _ = try await exporting.export(active, password: password, authorization: .biometrics) }
+        let backup = try await exporting.export(active, password: password, authorization: .masterPassword(password))
+        XCTAssertFalse(backup.isEmpty)
+    }
+
+    func testPrivateKeyAccessWithoutTouchIDRequiresFreshConsentAndLeavesAgentUnchanged() async throws {
+        let url = directory()
+        let store = try store(at: url)
+        let session = try await fixture(store)
+        let source = try SSHIdentity.generate(.ed25519)
+        let identity = try SSHIdentity(source)
+        let item = UUID()
+        try await store.save(Entry(kind: .ssh, title: "Test software key", secret: source),
+                             item: item, parents: [], session: session)
+        let rows = try await store.heads(session)
+        let revision = try XCTUnwrap(rows.first)
+        try await store.configureLocalUnlock(session, password: password, allowMacPassword: false,
+                                             interval: .never, allowSSHPrivateKeyPassword: true)
+        let proof = try await store.sshPrivateKeyEnvelope(session.box)
+        let wrapped = try XCTUnwrap(proof).wrapped
+        let material = try Cipher.open(wrapped, key: wrappingKey, domain: session.box.id.uuidString)
+        let root = try await store.key(session)
+        XCTAssertFalse(SymmetricKey(data: material) == root, "SSH-only authorization must never wrap the vault key")
+        let packet = Data([13]) + SSHWire.field(identity.publicBlob) + SSHWire.field(Data([1])) + SSHWire.word(0)
+        await expect(.deviceRequired) { _ = try await store.agentReply(packet, session: session, peer: "com.apple.ssh-add") }
+        await prompt.next { throw LAError(.userCancel) }
+        do {
+            _ = try await store.revealSSHPrivateKey(revision, session: session)
+            XCTFail("Cancelled consent must not reveal a software key")
+        } catch let error as LAError { XCTAssertEqual(error.code, .userCancel) }
+        let exported = try await store.revealSSHPrivateKey(revision, session: session)
+        XCTAssertEqual(try SSHIdentity(exported).publicBlob, identity.publicBlob)
+        let policies = await prompt.policies
+        XCTAssertEqual(policies, Array(repeating: .deviceOwnerAuthentication, count: 3))
+        await expect(.deviceRequired) { _ = try await store.export(session, password: password, authorization: .biometrics) }
+        await expect(.deviceRequired) { _ = try await store.unlockDevice(session.box, allowMacPassword: true) }
+    }
+
+    func testRevokingPrivateKeyPermissionDuringConsentKeepsLoginOnly() async throws {
+        let url = directory()
+        let settings = try store(at: url)
+        let session = try await fixture(settings)
+        let requester = try store(at: url)
+        let active = try await requester.unlock(session.box, password: password)
+        let entry = try Entry(kind: .ssh, title: "Fixture", secret: SSHIdentity.generate(.ed25519))
+        try await settings.save(entry, item: UUID(), parents: [], session: session)
+        let rows = try await requester.heads(active)
+        let revision = try XCTUnwrap(rows.first)
+        try await settings.configureLocalUnlock(session, password: password, allowMacPassword: true, interval: .never,
+                                                allowSSHPrivateKeyPassword: true)
+        await prompt.next { [password] in
+            try await settings.configureLocalUnlock(session, password: password, allowMacPassword: true,
+                                                    interval: .never, allowSSHPrivateKeyPassword: false)
+        }
+        await expect(.changed) { _ = try await requester.revealSSHPrivateKey(revision, session: active) }
+        await expect(.deviceRequired) { _ = try await requester.revealSSHPrivateKey(revision, session: active) }
+        let status = try await settings.localUnlockStatus(session.box)
+        XCTAssertTrue(status.allowsMacPassword)
+        XCTAssertFalse(status.allowsSSHPrivateKeyPassword)
+    }
+
+    func testLegacySSHEnvelopeIsRetiredWithoutChangingLoginOrVaultContents() async throws {
+        let store = try store(at: directory())
+        let session = try await fixture(store)
+        let box = session.box
+        let entry = Entry(kind: .note, title: "Migration fixture", secret: "Synthetic note")
+        try await store.save(entry, item: UUID(), parents: [], session: session)
+        try await store.configureLocalUnlock(session, password: password, allowMacPassword: true, interval: .twoWeeks)
+
+        let db = try Database(await store.url(box.name))
+        let domain = "local-device-envelope/1/" + box.id.uuidString
+        func readRecord() throws -> [String: Any] {
+            let clear = try Cipher.open(XCTUnwrap(db.deviceAuthorization()), key: directoryKey, domain: domain)
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: clear) as? [String: Any])
+        }
+        var record = try readRecord()
+        var policy = try XCTUnwrap(record["macUnlock"] as? [String: Any])
+        // Even a valid login envelope cannot serve as the proof expected for SSH access.
+        policy["sshProofEnvelope"] = try XCTUnwrap(policy["loginEnvelope"])
+        record["macUnlock"] = policy
+        try db.setDeviceAuthorization(Cipher.seal(JSONSerialization.data(withJSONObject: record), key: directoryKey, domain: domain))
+        await expect(.authentication) { try await store.approveSSHPrivateKeyAccess(session, reason: "Synthetic access") }
+        policy["sshProofEnvelope"] = nil
+        policy["sshPrivateKeyEnvelope"] = try XCTUnwrap(policy["loginEnvelope"])
+        record["macUnlock"] = policy
+        try db.setDeviceAuthorization(Cipher.seal(JSONSerialization.data(withJSONObject: record), key: directoryKey, domain: domain))
+
+        await store.lockAll()
+        let status = try await store.localUnlockStatus(box)
+        XCTAssertFalse(status.allowsSSHPrivateKeyPassword)
+        XCTAssertTrue(status.allowsMacPassword)
+        XCTAssertEqual(status.interval, .twoWeeks)
+        let login = try await store.unlockDevice(box, allowMacPassword: true)
+        let heads = try await store.heads(login)
+        XCTAssertEqual(heads.compactMap(\.value), [entry])
+        await expect(.deviceRequired) { try await store.approveSSHPrivateKeyAccess(login, reason: "Synthetic access") }
+        let fresh = try await store.unlock(box, password: password)
+        let rewritten = try XCTUnwrap(readRecord()["macUnlock"] as? [String: Any])
+        XCTAssertNil(rewritten["sshPrivateKeyEnvelope"])
+        try await store.configureLocalUnlock(fresh, password: password, allowMacPassword: true, interval: .twoWeeks,
+                                             allowSSHPrivateKeyPassword: true)
+        try await store.approveSSHPrivateKeyAccess(fresh, reason: "Synthetic access")
+    }
+
+    func testPasswordUnlockSupersedesPendingDeviceUnlock() async throws {
+        let store = try store(at: directory())
+        let session = try await fixture(store)
+        try await store.configureLocalUnlock(session, password: password, allowMacPassword: true, interval: .never)
+        await store.lockAll()
+        let passwordSession = OSAllocatedUnfairLock<Session?>(initialState: nil)
+        await prompt.next { [password] in
+            let fresh = try await store.unlock(session.box, password: password)
+            passwordSession.withLock { $0 = fresh }
+        }
+        await expect(.locked) { _ = try await store.unlockDevice(session.box, allowMacPassword: true) }
+        let current = try XCTUnwrap(passwordSession.withLock { $0 })
+        _ = try await store.contents(current)
+    }
+
+    func testPolicyIsPerVaultAndChangingMasterPasswordRequiresNewConfirmation() async throws {
+        let store = try store(at: directory())
+        let session = try await fixture(store)
+        try await store.configureLocalUnlock(session, password: password, allowMacPassword: true, interval: .never)
+        let changed = "Synthetic replacement unlock fixture passphrase"
+        try await store.changePassword(session, current: password, new: changed)
+        let other = try await fixture(store, name: "Second")
+        let unrelated = try await store.localUnlockStatus(other.box)
+        XCTAssertFalse(unrelated.allowsMacPassword)
+        await expect(.masterConfirmationRequired) { _ = try await store.unlockDevice(session.box, allowMacPassword: true) }
+        await expect(.authentication) { _ = try await store.unlock(session.box, password: password) }
+        _ = try await store.unlock(session.box, password: changed)
+        await store.lockAll()
+        _ = try await store.unlockDevice(session.box, allowMacPassword: true)
+    }
+}
+#endif

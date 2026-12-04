@@ -10,7 +10,7 @@ public enum DeviceBiometricsStatus: Equatable, Sendable {
     case unavailable
 }
 
-struct DeviceEnvelope: Codable {
+struct DeviceEnvelope: Codable, Equatable {
     let version: Int
     let boxID: UUID
     let protectedKey: Data
@@ -32,15 +32,16 @@ struct DeviceEnvelope: Codable {
         shared.hkdfDerivedSymmetricKey(using: SHA256.self, salt: Data(id.uuidString.utf8),
                                        sharedInfo: Data("ZeroVault/device/1".utf8), outputByteCount: 32)
     }
-    static func make(box: Box, vek: SymmetricKey, context: LAContext) throws -> Self {
+    static func make(box: Box, keyMaterial: SymmetricKey, context: LAContext,
+                     access: SecAccessControlCreateFlags = .biometryCurrentSet) throws -> Self {
         guard let acl = SecAccessControlCreateWithFlags(nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-                                                       [.privateKeyUsage, .biometryCurrentSet], nil)
+                                                       [.privateKeyUsage, access], nil)
         else { throw VaultError.authentication }
         let key = try SecureEnclave.P256.KeyAgreement.PrivateKey(accessControl: acl, authenticationContext: context)
         let ephemeral = P256.KeyAgreement.PrivateKey()
         let peer = ephemeral.publicKey
         let shared = try key.sharedSecretFromKeyAgreement(with: peer)
-        let sealed = try Cipher.seal(vek.withUnsafeBytes { Data($0) }, key: wrappingKey(shared, id: box.id),
+        let sealed = try Cipher.seal(keyMaterial.withUnsafeBytes { Data($0) }, key: wrappingKey(shared, id: box.id),
                                      domain: "device/1/" + box.id.uuidString)
         return DeviceEnvelope(version: 1, boxID: box.id, protectedKey: key.dataRepresentation,
                               peer: peer.x963Representation, wrapped: sealed)
@@ -74,27 +75,213 @@ struct DeviceEnvelope: Codable {
     }
 }
 
-extension OfflineStore {
-    private struct DeviceAuthorization: Codable {
-        let envelope: DeviceEnvelope?
+public enum MasterConfirmationInterval: Int, Codable, CaseIterable, Sendable {
+    case never = 0, twoWeeks = 14, thirtyDays = 30
+}
+
+public struct LocalUnlockStatus: Sendable {
+    public let allowsMacPassword: Bool
+    public let allowsSSHPrivateKeyPassword: Bool
+    public let interval: MasterConfirmationInterval
+    public let requiresMasterPassword: Bool
+}
+
+// The store chooses the policy and envelope. Only the system authentication and
+// hardware operations cross this boundary.
+struct DeviceUnlockOperations: Sendable {
+    var evaluate: @Sendable (LAContext, LAPolicy) async throws -> Bool = { context, policy in
+        try await context.evaluatePolicy(policy, localizedReason: context.localizedReason)
+    }
+    func authenticate(_ context: LAContext, policy: LAPolicy) async throws {
+        if policy == .deviceOwnerAuthenticationWithBiometrics { context.localizedFallbackTitle = "" }
+        guard try await evaluate(context, policy) else { throw VaultError.authentication }
     }
 
-    private func deviceAuthorizationDomain(_ box: Box) -> String {
-        "local-device-envelope/1/" + box.id.uuidString
+    var wrap: @Sendable (Box, SymmetricKey, LAContext, SecAccessControlCreateFlags) async throws -> DeviceEnvelope = { box, key, context, access in
+        try await Task.detached { try DeviceEnvelope.make(box: box, keyMaterial: key, context: context, access: access) }.value
+    }
+    var unwrap: @Sendable (DeviceEnvelope, Box, LAContext) async throws -> SymmetricKey = { envelope, box, context in
+        try await Task.detached { try envelope.unwrap(for: box, context: context) }.value
+    }
+    var signSSH: @Sendable (String, Data, UInt32, LAContext) throws -> Data = { secret, message, flags, context in
+        try SSHIdentity.enclaveSignature(secret: secret, message: message, flags: flags, context: context)
+    }
+    #if os(macOS)
+    var enrollmentState: @Sendable () -> Data? = {
+        let context = LAContext()
+        if #available(macOS 15, *) { return context.domainState.biometry.stateHash }
+        _ = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
+        return context.evaluatedPolicyDomainState
+    }
+    #endif
+}
+
+struct MacUnlockPolicy: Codable {
+    var loginEnvelope: DeviceEnvelope?
+    // The older sshPrivateKeyEnvelope contained a VEK. Ignore it on read and omit it on write.
+    var sshProofEnvelope: DeviceEnvelope?
+    var interval: MasterConfirmationInterval
+    var confirmedAt: Date
+    var masterSalt: Data
+    var biometryState: Data?
+
+    func requiresPassword(masterSalt currentSalt: Data, now: Date, enrollment: Data?) -> Bool {
+        if loginEnvelope != nil || sshProofEnvelope != nil, let enrollment, enrollment != biometryState { return true }
+        let age = now.timeIntervalSince(confirmedAt)
+        return masterSalt != currentSalt || age < 0 ||
+            (interval != .never && age >= Double(interval.rawValue) * 86_400)
+    }
+}
+
+private struct DeviceAuthorization: Codable {
+    var envelope: DeviceEnvelope?
+    var macUnlock: MacUnlockPolicy?
+}
+
+extension OfflineStore {
+    private func localAuthorization(_ box: Box, in db: Database) throws -> DeviceAuthorization? {
+        try decodeAuthorization(db.deviceAuthorization(), for: box)
+    }
+
+    private func decodeAuthorization(_ data: Data?, for box: Box) throws -> DeviceAuthorization? {
+        guard let sealed = data else { return nil }
+        let clear = try Cipher.open(sealed, key: directoryKey, domain: "local-device-envelope/1/" + box.id.uuidString)
+        return try JSONDecoder().decode(DeviceAuthorization.self, from: clear)
+    }
+
+    private func writeAuthorization(_ record: DeviceAuthorization, for box: Box, in db: Database) throws {
+        let clear = try JSONEncoder().encode(record)
+        let sealed = try Cipher.seal(clear, key: directoryKey, domain: "local-device-envelope/1/" + box.id.uuidString)
+        try db.setDeviceAuthorization(sealed)
     }
 
     func readDeviceEnvelope(_ box: Box) throws -> DeviceEnvelope? {
-        let db = try Database(url(box.name))
-        guard let sealed = try db.deviceAuthorization() else { return try DeviceEnvelope.readLegacy(box) }
-        let clear = try Cipher.open(sealed, key: directoryKey, domain: deviceAuthorizationDomain(box))
-        return try JSONDecoder().decode(DeviceAuthorization.self, from: clear).envelope
+        if let record = try localAuthorization(box, in: Database(url(box.name))) { return record.envelope }
+        return try DeviceEnvelope.readLegacy(box)
     }
 
     func saveDeviceEnvelope(_ envelope: DeviceEnvelope?, for box: Box) throws {
         let db = try Database(url(box.name))
-        _ = try readHeader(db, box: box)
-        let clear = try JSONEncoder().encode(DeviceAuthorization(envelope: envelope))
-        let sealed = try Cipher.seal(clear, key: directoryKey, domain: deviceAuthorizationDomain(box))
-        try db.setDeviceAuthorization(sealed)
+        try db.transaction {
+            _ = try readHeader(db, box: box)
+            var record = try localAuthorization(box, in: db) ?? DeviceAuthorization()
+            record.envelope = envelope
+            try writeAuthorization(record, for: box, in: db)
+        }
     }
+
+    #if os(macOS)
+    private func macUnlockInfo(_ box: Box) throws -> (record: DeviceAuthorization?, status: LocalUnlockStatus) {
+        let db = try Database(url(box.name))
+        return try db.transaction {
+            let record = try localAuthorization(box, in: db)
+            let policy = record?.macUnlock
+            let master = try readHeader(db, box: box).master
+            let due = policy?.requiresPassword(masterSalt: master.salt, now: now(),
+                                               enrollment: deviceUnlock.enrollmentState()) ?? false
+            return (record, LocalUnlockStatus(allowsMacPassword: policy?.loginEnvelope != nil,
+                                              allowsSSHPrivateKeyPassword: policy?.sshProofEnvelope != nil,
+                                              interval: policy?.interval ?? .never, requiresMasterPassword: due))
+        }
+    }
+
+    public func localUnlockStatus(_ box: Box) throws -> LocalUnlockStatus {
+        try macUnlockInfo(box).status
+    }
+
+    static func sshAccessProof(for box: Box, key: SymmetricKey) -> SymmetricKey {
+        HKDF<SHA256>.deriveKey(inputKeyMaterial: key, salt: Data(box.id.uuidString.utf8),
+                               info: Data("ZeroVault/ssh-private-key-access/1".utf8), outputByteCount: 32)
+    }
+
+    func sshPrivateKeyEnvelope(_ box: Box) throws -> DeviceEnvelope? {
+        let (record, status) = try macUnlockInfo(box)
+        guard let device = record?.macUnlock?.sshProofEnvelope else { return nil }
+        guard !status.requiresMasterPassword else { throw VaultError.masterConfirmationRequired }
+        return device
+    }
+
+    func recordMasterConfirmation(_ box: Box, master: Envelope, in db: Database) throws {
+        try db.transaction {
+            guard var record = try localAuthorization(box, in: db), record.macUnlock != nil else { return }
+            record.macUnlock?.confirmedAt = now()
+            record.macUnlock?.masterSalt = master.salt
+            if let enrolled = deviceUnlock.enrollmentState() { record.macUnlock?.biometryState = enrolled }
+            try writeAuthorization(record, for: box, in: db)
+        }
+    }
+    #endif
+
+    func currentUnlockEnvelope(_ box: Box, allowMacPassword: Bool) throws -> DeviceEnvelope? {
+        #if os(macOS)
+        let (record, status) = try macUnlockInfo(box)
+        guard !status.requiresMasterPassword else { throw VaultError.masterConfirmationRequired }
+        if allowMacPassword { return record?.macUnlock?.loginEnvelope }
+        if let record { return record.envelope }
+        return try DeviceEnvelope.readLegacy(box)
+        #else
+        return try readDeviceEnvelope(box)
+        #endif
+    }
+
+    // Do not hold a database transaction while the system is asking for consent.
+    private func updateUnlockSettings(_ session: Session, password: String,
+                                      edit: (DeviceAuthorization?, SymmetricKey, Envelope, LAContext) async throws -> DeviceAuthorization) async throws {
+        let box = session.box
+        let vek = try key(session)
+        let db = try Database(url(box.name))
+        let master = try readHeader(db, box: box).master
+        guard try masterKey(master, for: box, password: password) == vek else { throw VaultError.authentication }
+        let previous = try db.deviceAuthorization()
+        let record = try decodeAuthorization(previous, for: box)
+        let context = context(for: box)
+        defer { finishContext(context, for: box) }
+        let updated = try await withTaskCancellationHandler {
+            try await edit(record, vek, master, context)
+        } onCancel: { context.invalidate() }
+        try Task.checkCancellation()
+        guard isCurrentContext(context, for: box) else { throw VaultError.locked }
+        _ = try key(session)
+        try db.transaction {
+            guard try readHeader(db, box: box).master == master, try db.deviceAuthorization() == previous else {
+                throw VaultError.changed
+            }
+            try writeAuthorization(updated, for: box, in: db)
+        }
+    }
+
+    public func enableBiometrics(_ session: Session, password: String) async throws {
+        try await updateUnlockSettings(session, password: password) { previous, vek, _, context in
+            var record = previous ?? DeviceAuthorization()
+            record.envelope = try await deviceUnlock.wrap(session.box, vek, context, .biometryCurrentSet)
+            return record
+        }
+    }
+
+    #if os(macOS)
+    public func configureLocalUnlock(_ session: Session, password: String, allowMacPassword: Bool,
+                                     interval: MasterConfirmationInterval, allowSSHPrivateKeyPassword: Bool = false) async throws {
+        let box = session.box
+        try await updateUnlockSettings(session, password: password) { previous, vek, master, context in
+            var record = try previous ?? DeviceAuthorization(envelope: DeviceEnvelope.readLegacy(box))
+            var loginEnvelope = allowMacPassword ? record.macUnlock?.loginEnvelope : nil
+            var sshEnvelope = allowSSHPrivateKeyPassword ? record.macUnlock?.sshProofEnvelope : nil
+            let addLogin = allowMacPassword && loginEnvelope == nil
+            let addSSH = allowSSHPrivateKeyPassword && sshEnvelope == nil
+            if addLogin || addSSH {
+                let permissions = [addLogin ? "解锁保险箱" : nil, addSSH ? "查看或复制软件 SSH 私钥" : nil].compactMap { $0 }
+                context.localizedReason = "允许这台 Mac 使用登录密码为「" + box.name + "」" + permissions.joined(separator: "、")
+                try await deviceUnlock.authenticate(context, policy: .deviceOwnerAuthentication)
+                if addLogin { loginEnvelope = try await deviceUnlock.wrap(box, vek, context, .userPresence) }
+                if addSSH {
+                    sshEnvelope = try await deviceUnlock.wrap(box, Self.sshAccessProof(for: box, key: vek), context, .userPresence)
+                }
+            }
+            record.macUnlock = MacUnlockPolicy(loginEnvelope: loginEnvelope, sshProofEnvelope: sshEnvelope, interval: interval,
+                                               confirmedAt: now(), masterSalt: master.salt,
+                                               biometryState: deviceUnlock.enrollmentState())
+            return record
+        }
+    }
+    #endif
 }

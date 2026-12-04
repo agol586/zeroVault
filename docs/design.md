@@ -1,26 +1,23 @@
 # ZeroVault 设计基线
 
-沿用系统控件、导航和 SF Symbols。少做动效，列表留出扫读所需的间距。用 UI UX Pro Max 核对原生布局和无障碍，用 Taste Skill 看 Web 原型。[Apple macOS 设计指南](https://developer.apple.com/design/human-interface-guidelines/designing-for-macos)
+采用系统控件、导航和 SF Symbols，支持键盘、VoiceOver 和降低透明度。[Apple macOS 设计指南](https://developer.apple.com/design/human-interface-guidelines/designing-for-macos)
 
 ## 工作区
 
-- Mac 上用三栏。左边的下拉菜单列出保险箱，并标记当前箱。新建箱使用「保险箱操作」，恢复使用「备份与恢复」。选中另一箱后才锁定当前箱。中间栏顶部放搜索和新建条目，右边固定条目标题和常用图标。打开生成器或安全健康度时，工具占用右侧工作区。iPhone 逐页进入，iPad 的布局随窗口宽度切换。[NavigationSplitView](https://developer.apple.com/documentation/swiftui/navigationsplitview)
-- Mac 列表与详情用平面底色和细分隔线。macOS 26 起，系统工具栏、确认按钮和操作反馈使用 Liquid Glass。旧版和启用降低透明度时使用系统材质或不透明控件。[Apple Liquid Glass 指南](https://developer.apple.com/documentation/technologyoverviews/adopting-liquid-glass)
-- 第一次打开时可以新建箱或恢复备份。锁定页只显示当前箱的解锁入口。空箱提供新建入口，搜不到结果时可以清除筛选。搜索、标签、类型和收藏都限于当前箱。
-- 条目先显示标题和安全域，第二行显示类型或账号等摘要。侧栏分组可以独立滚动，连接状态固定在底部。详情标签可以换行，SSH 签名、密钥字段和审计记录各有独立区域。
-- `SEP` 对应本机硬件密钥。软件条目随当前箱的状态显示「本机加密」或 `iCloud CloudKit E2EE`。侧栏保留密码生成器和安全健康度入口。
+- Mac 使用三栏，左侧切箱和筛选，中栏搜索和新建条目，右侧查看详情。切换保险箱会锁定原箱。iPhone 逐页导航，iPad 随窗口宽度切换布局。[NavigationSplitView](https://developer.apple.com/documentation/swiftui/navigationsplitview)
+- 欢迎页可以新建或恢复。工具栏的「保险箱操作」提供新建入口，并单列「备份与恢复」。外观选择适用于所有箱，在欢迎页和锁定页也可使用。
+- 搜索、标签和收藏限于当前箱。搜索框和命令面板可匹配硬件序列号及已验证的钱包地址。侧栏区分硬件与软件 SSH，合并显示环境变量与 API Token，底部固定连接状态。
+- 详情先显示标题和安全域。硬件密钥标记为 SEP，软件条目按本箱同步状态标记。SSH 详情展示公钥、指纹、签名和审计。密码生成器和健康度审计在右侧打开。
+- 列表与详情使用平面底色和细分隔线。macOS 26 的工具栏、确认按钮和操作反馈使用 Liquid Glass。旧版或降低透明度时使用系统材质或不透明控件。[Apple Liquid Glass 指南](https://developer.apple.com/documentation/technologyoverviews/adopting-liquid-glass)
 
-- Mac 侧栏把硬件 SSH 和软件 SSH 分开，把环境变量和 API Token 汇总在「.env & API 机密」。外观菜单可以跟随系统或指定浅色、深色。列表搜索和命令面板支持按硬件序列号及已验证钱包的地址查找。
-- 登录详情按当前箱内的域名和账号匹配独立的 TOTP 条目。唯一匹配时显示本周期与下一周期验证码，点当前码复制，到期清理剪贴板。钱包详情按链显示地址，助记词按词数显示编号格；授权后按住查看，松开恢复遮蔽。
-
-Mac 上按 `⌘N` 新建条目、`⇧⌘N` 新建保险箱、`⌘F` 搜索、`⌘K` 打开命令面板、`⌘L` 锁定。表单里用 `Return` 确认，`Esc` 取消。
+Mac 上用 `⌘N` 新建条目，`⇧⌘N` 新建保险箱，`⌘F` 搜索，`⌘K` 命令面板，`⌘L` 锁定。表单用 `Return` 确认，`Esc` 取消。
 
 ## 表单与敏感操作
 
-- 编辑或授权时显示箱名和条目。保存前重新检查会话和修订。关掉未保存的表单时，询问是继续编辑还是放弃。
-- 密码、PIN 和助记词默认遮蔽。锁定时关掉这些视图并撤销等待中的授权。默认空闲 5 分钟锁定，可逐箱调整。
-- 恢复时先验证备份口令，再显示真实箱名和将要恢复的内容。预览中写明要合并还是另建箱，并说明遇到的冲突和怎么处理。[备份与恢复](offline-format.md#备份与恢复)
-- SSH 详情显示公钥、指纹和签名按钮。钱包地址核对后可以复制。查看助记词时先通过生物识别，再按住按钮或空格键，松开就遮蔽。[Pro 资产授权](adr/pro-asset-storage.md)
+- 在「保险箱操作 → 本机解锁设置」里逐箱开启 Mac 登录密码，需确认主密码和系统身份。主密码确认周期可选 14 天、30 天或不定期，默认不定期。空闲锁定默认 5 分钟，可单独调整。[设备信封](offline-format.md#设备信封)
+- 编辑和授权时显示箱名与条目，保存时核对会话和修订，放弃未保存的编辑前提示确认。恢复备份先验证口令，再预览合并或新建结果。[备份与恢复](offline-format.md#备份与恢复)
+- 密码、PIN 和助记词默认遮蔽。钱包地址核对后可复制，助记词通过生物识别后按住查看，松开隐藏。锁定时关闭敏感视图并撤销待批准请求。[Pro 资产授权](adr/pro-asset-storage.md)
+- 同箱内的登录条目按域名和账号匹配 TOTP。唯一匹配时显示当期及下期验证码，复制的当期码到期后清理。
 
 ## 界面验收
 

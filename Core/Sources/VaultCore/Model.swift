@@ -1,9 +1,11 @@
 import Foundation
 
 public enum VaultError: LocalizedError, Equatable {
+    case masterConfirmationRequired
     case name, duplicate, copyName, locked, invalid, version, changed, io, password, weakPassword, authentication, keychain, deviceEnvelopeKeychain, memory, deviceRequired, immutablePrivateKey
     public var errorDescription: String? {
         switch self {
+        case .masterConfirmationRequired: return "请重新输入保险箱主密码以继续使用本机解锁。"
         case .name: return "请输入有效箱名，避免斜杠和控制字符。"
         case .duplicate: return "这个保险箱名称已被使用。"
         case .copyName: return "请为独立副本选择与来源箱不同的名称。"

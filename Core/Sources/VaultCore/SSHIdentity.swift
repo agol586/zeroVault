@@ -62,13 +62,17 @@ public struct SSHIdentity {
         if case .enclave = key { return true }
         return false
     }
+    public var enclaveSigningPolicy: SSHSigningPolicy? {
+        if case .enclave(let reference) = key { return reference.signingPolicy }
+        return nil
+    }
     public var isAvailableOnThisDevice: Bool {
         if case .enclave(let reference) = key { return reference.isAvailableOnThisDevice }
         return true
     }
 
-    static func generateEnclave(context: LAContext) throws -> String {
-        let reference = try EnclaveSigningKey(context: context)
+    static func generateEnclave(context: LAContext, policy: SSHSigningPolicy) throws -> String {
+        let reference = try EnclaveSigningKey(context: context, policy: policy)
         return enclavePrefix + (try JSONEncoder().encode(reference)).base64EncodedString()
     }
 

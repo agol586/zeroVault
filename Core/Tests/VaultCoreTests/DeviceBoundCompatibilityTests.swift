@@ -1,5 +1,6 @@
 import CryptoKit
 import XCTest
+import LocalAuthentication
 @testable import VaultCore
 
 final class DeviceBoundCompatibilityTests: XCTestCase {
@@ -31,6 +32,65 @@ final class DeviceBoundCompatibilityTests: XCTestCase {
     private struct LegacyPasskey: Decodable {
         let privateScalar: Data
     }
+
+    #if os(macOS)
+    func testSEPSigningUsesThePolicyRecordedAtGenerationForEveryRequest() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        for allowsPassword in [false, true] {
+            let operations = DeviceUnlockOperations(evaluate: { _, policy in
+                XCTAssertEqual(policy, allowsPassword ? .deviceOwnerAuthentication : .deviceOwnerAuthenticationWithBiometrics)
+                throw LAError(.userCancel)
+            })
+            let store = try OfflineStore(directory: directory, directoryKey: .init(size: .bits256), deviceUnlock: operations)
+            let session = try await store.createAndUnlock(name: "Fixture", password: "A synthetic SEP signing phrase")
+            let point = P256.Signing.PrivateKey().publicKey.x963Representation
+            var fields: [String: Any] = ["sealed": Data([1]).base64EncodedString(), "publicPoint": point.base64EncodedString()]
+            if allowsPassword { fields["allowsDevicePassword"] = true }
+            let secret = "sep-p256:" + (try JSONSerialization.data(withJSONObject: fields)).base64EncodedString()
+            let item = UUID()
+            try await store.save(Entry(kind: .ssh, title: "Test SEP", secret: secret), item: item, parents: [], session: session)
+            let identity = try SSHIdentity(secret)
+            let packet = Data([13]) + SSHWire.field(identity.publicBlob) + SSHWire.field(Data([1])) + SSHWire.word(0)
+            do {
+                _ = try await store.agentReply(packet, session: session, peer: "com.apple.ssh-add")
+                XCTFail("Cancelled consent must not sign")
+            } catch let error as LAError { XCTAssertEqual(error.code, .userCancel) }
+            let events = try await store.sshAudit(session, item: item)
+            XCTAssertTrue(events.isEmpty)
+        }
+    }
+
+    func testOpenSSHVerifiesTheOwnerAuthorizedSEPSigningPath() async throws {
+        let directory = URL(fileURLWithPath: "/private/tmp").appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let fixture = P256.Signing.PrivateKey()
+        let fields: [String: Any] = ["sealed": Data([1]).base64EncodedString(),
+                                     "publicPoint": fixture.publicKey.x963Representation.base64EncodedString(),
+                                     "allowsDevicePassword": true]
+        let secret = "sep-p256:" + (try JSONSerialization.data(withJSONObject: fields)).base64EncodedString()
+        let operations = DeviceUnlockOperations(evaluate: { context, policy in
+            XCTAssertEqual(policy, .deviceOwnerAuthentication)
+            XCTAssertTrue(context.localizedReason.contains("请求"))
+            return true
+        }, signSSH: { reference, message, flags, _ in
+            XCTAssertEqual(reference, secret)
+            return try SSHIdentity(fixture.pemRepresentation).signature(for: message, flags: flags)
+        })
+        XCTAssertEqual(SSHSigningPolicy.deviceOwner.access, .userPresence)
+        XCTAssertEqual(SSHSigningPolicy.biometrics.access, .biometryCurrentSet)
+        let store = try OfflineStore(directory: directory.appendingPathComponent("vault"), directoryKey: .init(size: .bits256),
+                                     deviceUnlock: operations)
+        let session = try await store.createAndUnlock(name: "Fixture", password: "A synthetic owner signing phrase")
+        let item = UUID()
+        try await store.save(Entry(kind: .ssh, title: "Test SEP", secret: secret), item: item, parents: [], session: session)
+        let sockets = try DeveloperSockets(directory: directory.appendingPathComponent("s"), store: store, session: session)
+        defer { sockets.stop() }
+        try await sockets.testSignature(publicKey: SSHIdentity(secret).authorizedKey)
+        let events = try await store.sshAudit(session, item: item)
+        XCTAssertEqual(events.map(\.process), ["com.apple.ssh-add"])
+    }
+    #endif
 
     func testMixedVaultKeepsLegacySSHAndAutofillUsable() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

@@ -8,7 +8,7 @@ ZeroVault 是一个还在开发中的本地加密保险箱，可以存密码、S
 
 1. 在 Xcode 打开工程，选 `ZeroVault` scheme 和目标设备，按 `⌘R`。[ZeroVault.xcodeproj](macOS/ZeroVault.xcodeproj)
 2. 创建保险箱并设置主密码。解锁后点「新建条目」，先保存一条登录凭据或笔记。
-3. 要导出或恢复 `.zvbackup`，打开「备份与恢复」。[合并和独立恢复](docs/offline-format.md#备份与恢复)
+3. 要导出或恢复 `.zvbackup`，打开右上角的「保险箱操作」，在「备份与恢复」分组中选择操作。[合并和独立恢复](docs/offline-format.md#备份与恢复)
 
 在 Mac 上试界面时，可给 Debug 版加 `--tag-sample` 或 `--pro-sample`。这两个示例箱的密码分别是 `tag-demo-passphrase` 和 `pro-demo-passphrase`，示例钱包使用占位地址。
 

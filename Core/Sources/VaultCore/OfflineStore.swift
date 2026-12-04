@@ -58,6 +58,8 @@ public actor OfflineStore {
     private let directory: URL
     let provider: ProviderStore?
     let directoryKey: SymmetricKey
+    let deviceUnlock: DeviceUnlockOperations
+    let now: @Sendable () -> Date
     private var sessions: [UUID: (Session, SessionKey)] = [:]
     var sshSigningEvents: [Session: [SSHSigningEvent]] = [:]
     private var authentication: [UUID: LAContext] = [:]
@@ -68,7 +70,10 @@ public actor OfflineStore {
     public init(directory: URL) throws {
         try self.init(directory: directory, directoryKey: DirectoryKey.load(), provider: ProviderStore.configured())
     }
-    init(directory: URL, directoryKey: SymmetricKey, provider: ProviderStore? = nil) throws {
+    init(directory: URL, directoryKey: SymmetricKey, provider: ProviderStore? = nil,
+         deviceUnlock: DeviceUnlockOperations = .init(), now: @escaping @Sendable () -> Date = { Date() }) throws {
+        self.deviceUnlock = deviceUnlock
+        self.now = now
         self.provider = provider
         self.directory = directory
         self.directoryKey = directoryKey
@@ -98,6 +103,13 @@ public actor OfflineStore {
         return header
     }
     func masterDomain(_ box: Box) -> String { "master/1/" + box.id.uuidString + "/" + VaultName.key(box.name) }
+    func masterKey(_ master: Envelope, for box: Box, password: String) throws -> SymmetricKey {
+        var clear = try master.open(password: password, domain: masterDomain(box))
+        defer { clear.resetBytes(in: 0..<clear.count) }
+        guard clear.count == 32 else { throw VaultError.invalid }
+        return SymmetricKey(data: clear)
+    }
+
     private func revisionDomain(_ id: String, box: Box) -> String {
         "revision/1/" + box.id.uuidString + "/" + id
     }
@@ -175,12 +187,22 @@ public actor OfflineStore {
         return session
     }
     public func unlock(_ box: Box, password: String) throws -> Session {
-        let header = try readHeader(Database(url(box.name)), box: box)
-        var clear = try header.master.open(password: password, domain: masterDomain(box))
-        defer { clear.resetBytes(in: 0..<clear.count) }
-        guard clear.count == 32 else { throw VaultError.invalid }
+        let db = try Database(url(box.name))
+        let header = try readHeader(db, box: box)
+        let vek = try masterKey(header.master, for: box, password: password)
+        #if os(macOS)
+        // Local shortcut metadata must never prevent recovery with the verified master password.
+        try? recordMasterConfirmation(box, master: header.master, in: db)
+        #endif
+        return try startSession(box, key: vek)
+    }
+    private func startSession(_ box: Box, key: SymmetricKey) throws -> Session {
+        let protectedKey = try SessionKey(key)
+        authentication.removeValue(forKey: box.id)?.invalidate()
         let session = Session(token: UUID(), box: box)
-        sessions[box.id] = (session, try SessionKey(SymmetricKey(data: clear)))
+        if let old = sessions.updateValue((session, protectedKey), forKey: box.id) {
+            sshSigningEvents[old.0] = nil
+        }
         return session
     }
     func key(_ s: Session) throws -> SymmetricKey {
@@ -200,31 +222,31 @@ public actor OfflineStore {
     public nonisolated static var biometricsAvailable: Bool { DeviceEnvelope.available }
     public nonisolated static var biometricStatus: DeviceBiometricsStatus { DeviceEnvelope.biometricStatus }
     public func hasDeviceEnvelope(_ box: Box) -> Bool { (try? readDeviceEnvelope(box)) != nil }
-    public func enableBiometrics(_ s: Session, password: String) async throws {
-        let vek = try key(s)
-        let header = try readHeader(Database(url(s.box.name)), box: s.box)
-        do {
-            var clear = try header.master.open(password: password, domain: masterDomain(s.box))
-            defer { clear.resetBytes(in: 0..<clear.count) }
-            guard SymmetricKey(data: clear) == vek else { throw VaultError.authentication }
-        }
-        let context = context(for: s.box)
-        defer { finishContext(context, for: s.box) }
-        let envelope = try await Task.detached { try DeviceEnvelope.make(box: s.box, vek: vek, context: context) }.value
-        guard isCurrentContext(context, for: s.box), sessions[s.box.id]?.0 == s else { throw VaultError.locked }
-        try saveDeviceEnvelope(envelope, for: s.box)
-    }
     func approveSensitiveUse(_ session: Session, reason: String, promptForBiometrics: Bool = false) async throws {
-        let original = try key(session)
+        let vek = try key(session)
         guard let device = try readDeviceEnvelope(session.box) else { throw VaultError.deviceRequired }
-        try await withSensitiveContext(session, reason: reason) { context in
-            if promptForBiometrics {
-                context.localizedFallbackTitle = ""
-                guard try await context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: reason) else {
-                    throw VaultError.authentication
-                }
-            }
-            guard try device.unwrap(for: session.box, context: context) == original else { throw VaultError.authentication }
+        try await authorize(device, expected: vek, session: session, reason: reason,
+                            policy: promptForBiometrics ? .deviceOwnerAuthenticationWithBiometrics : nil)
+        guard try readDeviceEnvelope(session.box) == device else { throw VaultError.changed }
+    }
+
+    func approveSSHPrivateKeyAccess(_ session: Session, reason: String) async throws {
+        #if os(macOS)
+        if let device = try sshPrivateKeyEnvelope(session.box) {
+            let proof = try Self.sshAccessProof(for: session.box, key: key(session))
+            try await authorize(device, expected: proof, session: session, reason: reason, policy: .deviceOwnerAuthentication)
+            guard try sshPrivateKeyEnvelope(session.box) == device else { throw VaultError.changed }
+            return
+        }
+        #endif
+        try await approveSensitiveUse(session, reason: reason, promptForBiometrics: true)
+    }
+
+    private func authorize(_ device: DeviceEnvelope, expected: SymmetricKey, session: Session,
+                           reason: String, policy: LAPolicy?) async throws {
+        try await withSensitiveContext(session, reason: reason) { [deviceUnlock] context in
+            if let policy { try await deviceUnlock.authenticate(context, policy: policy) }
+            guard try await deviceUnlock.unwrap(device, session.box, context) == expected else { throw VaultError.authentication }
         }
     }
 
@@ -259,14 +281,28 @@ public actor OfflineStore {
         if isCurrentContext(context, for: box) { authentication[box.id] = nil }
     }
     public func biometricUnlock(_ box: Box) async throws -> Session {
-        guard let device = try readDeviceEnvelope(box) else { throw VaultError.authentication }
+        try await unlockDevice(box, allowMacPassword: false)
+    }
+
+    public func unlockDevice(_ box: Box, allowMacPassword: Bool) async throws -> Session {
+        let policy: LAPolicy
+        #if os(macOS)
+        policy = allowMacPassword ? .deviceOwnerAuthentication : .deviceOwnerAuthenticationWithBiometrics
+        #else
+        policy = .deviceOwnerAuthenticationWithBiometrics
+        #endif
+        guard let device = try currentUnlockEnvelope(box, allowMacPassword: allowMacPassword) else { throw VaultError.deviceRequired }
         let context = context(for: box)
         defer { finishContext(context, for: box) }
-        let vek = try await Task.detached { try device.unwrap(for: box, context: context) }.value
+        let vek = try await withTaskCancellationHandler {
+            try await deviceUnlock.authenticate(context, policy: policy)
+            guard isCurrentContext(context, for: box) else { throw VaultError.locked }
+            return try await deviceUnlock.unwrap(device, box, context)
+        } onCancel: { context.invalidate() }
+        try Task.checkCancellation()
         guard isCurrentContext(context, for: box) else { throw VaultError.locked }
-        let session = Session(token: UUID(), box: box)
-        sessions[box.id] = (session, try SessionKey(vek))
-        return session
+        guard try currentUnlockEnvelope(box, allowMacPassword: allowMacPassword) == device else { throw VaultError.changed }
+        return try startSession(box, key: vek)
     }
     public func lock(_ box: Box) {
         authentication.removeValue(forKey: box.id)?.invalidate()
@@ -383,9 +419,8 @@ public actor OfflineStore {
         try db.transaction {
             var h = try readHeader(db, box: s.box)
             let domain = masterDomain(s.box)
-            let old = try h.master.open(password: current, domain: domain)
-            guard SymmetricKey(data: old) == vek else { throw VaultError.authentication }
-            h.master = try Envelope(old, password: new, domain: domain)
+            guard try masterKey(h.master, for: s.box, password: current) == vek else { throw VaultError.authentication }
+            h.master = try Envelope(vek.withUnsafeBytes { Data($0) }, password: new, domain: domain)
             try db.put("header", JSONEncoder().encode(h))
         }
     }
@@ -395,9 +430,7 @@ public actor OfflineStore {
         case .masterPassword(let current):
             let sessionKey = try key(s)
             let header = try readHeader(Database(url(s.box.name)), box: s.box)
-            var clear = try header.master.open(password: current, domain: masterDomain(s.box))
-            defer { clear.resetBytes(in: 0..<clear.count) }
-            guard SymmetricKey(data: clear) == sessionKey else { throw VaultError.authentication }
+            guard try masterKey(header.master, for: s.box, password: current) == sessionKey else { throw VaultError.authentication }
         case .biometrics:
             try await approveSensitiveUse(s, reason: "导出「" + s.box.name + "」的完整加密备份")
         }
