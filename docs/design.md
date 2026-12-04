@@ -5,6 +5,7 @@
 ## 工作区
 
 - Mac 上用三栏。左边选箱和筛选，中间浏览条目，右边看详情。iPhone 逐页进入，iPad 的布局随窗口宽度切换。[NavigationSplitView](https://developer.apple.com/documentation/swiftui/navigationsplitview)
+- Mac 列表与详情用平面底色和细分隔线。macOS 26 起，系统工具栏、侧栏操作区、确认按钮和操作反馈使用 Liquid Glass。旧版和启用降低透明度时使用系统材质或不透明控件。[Apple Liquid Glass 指南](https://developer.apple.com/documentation/technologyoverviews/adopting-liquid-glass)
 - 第一次打开时可以新建箱或恢复备份。锁定页只显示当前箱的解锁入口。空箱提供新建入口，搜不到结果时可以清除筛选。搜索、标签、类型和收藏都限于当前箱。
 - 条目先显示标题。宽列的安全徽章靠右，窄列把徽章放到类型下方。侧栏的图标、文字和计数各自对齐，整行可点。详情标签可以换行，签名按钮在窄列移到标题下面。
 - `SEP` 对应本机硬件密钥。软件条目随当前箱的状态显示「本机加密」或 `iCloud CloudKit E2EE`。侧栏保留密码生成器和安全健康度入口。

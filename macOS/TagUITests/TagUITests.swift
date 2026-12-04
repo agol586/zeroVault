@@ -103,17 +103,57 @@ final class TagUITests: XCTestCase {
         app.menuItems["SSH 私钥"].firstMatch.click()
         title.click()
         title.typeText("SSH Fixture")
+        XCTAssertEqual(title.value as? String, "SSH Fixture")
+        let source = element("ssh.source")
+        let importTab = source.radioButtons["导入"]
+        let generateTab = source.radioButtons["生成"]
+        let importField = app.secureTextFields["ssh.import.privateKey"]
+        let save = element("form.save")
+        let generate = app.buttons["生成新密钥"]
+        let form = app.sheets.firstMatch.scrollViews.firstMatch
+        let certificate = app.buttons["从文件导入配套证书…"]
+        XCTAssertTrue(source.exists)
+        XCTAssertTrue(element("ssh.storage").exists)
+        XCTAssertFalse(importField.exists)
+        importTab.click()
+        XCTAssertTrue(importField.waitForExistence(timeout: 4))
+        XCTAssertTrue(form.frame.contains(importField.frame))
+        XCTAssertTrue(form.frame.contains(certificate.frame))
+        XCTAssertTrue(app.buttons["从文件导入私钥…"].isHittable)
+        XCTAssertFalse(element("ssh.storage").exists)
+        XCTAssertFalse(generate.exists)
+        XCTAssertFalse(save.isEnabled)
+
+        generateTab.click()
         if !app.buttons["生成新密钥"].exists {
             element("ssh.storage").click()
             app.menuItems["软件密钥"].firstMatch.click()
         }
-        app.buttons["生成新密钥"].click()
+        XCTAssertFalse(save.isEnabled)
+        XCTAssertTrue(generate.isHittable, app.sheets.firstMatch.debugDescription)
+        generate.click()
+        XCTAssertTrue(save.isEnabled, app.sheets.firstMatch.debugDescription)
+        importTab.click()
+        XCTAssertTrue(importField.waitForExistence(timeout: 4))
+        XCTAssertFalse(save.isEnabled)
+        importField.click()
+        importField.typeText("ed25519:" + Data(repeating: 1, count: 32).base64EncodedString())
+        XCTAssertTrue(save.isEnabled)
+
+        generateTab.click()
+        XCTAssertTrue(generate.waitForExistence(timeout: 4))
+        XCTAssertFalse(importField.exists)
+        XCTAssertFalse(save.isEnabled)
+        generate.click()
         let comment = app.textFields["ssh.comment"]
         XCTAssertTrue(comment.exists)
+        XCTAssertTrue(form.frame.contains(comment.frame))
+        XCTAssertTrue(form.frame.contains(certificate.frame))
+        XCTAssertTrue(certificate.isHittable)
         comment.click()
         comment.typeText("Fixture Name")
         XCTAssertEqual(comment.value as? String, "Fixture Name")
-        element("form.save").click()
+        save.click()
         let publicKey = app.staticTexts["ssh.publicKey"]
         XCTAssertTrue(publicKey.waitForExistence(timeout: 5))
         let publicLine = publicKey.value as? String ?? publicKey.label
@@ -132,10 +172,12 @@ final class TagUITests: XCTestCase {
         XCTAssertEqual(XCTWaiter.wait(for: [updated], timeout: 5), .completed)
         let setup = element("ssh.sign")
         if setup.isEnabled {
-            setup.click()
+            app.buttons["启用生物识别以访问私钥…"].click()
             let sheet = app.sheets.firstMatch
             XCTAssertTrue(sheet.staticTexts["启用本箱生物识别"].waitForExistence(timeout: 4))
             XCTAssertTrue(sheet.secureTextFields.firstMatch.exists)
+        } else {
+            XCTAssertTrue(app.staticTexts["查看和复制私钥需要支持生物识别的设备"].exists)
         }
     }
 

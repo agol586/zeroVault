@@ -449,6 +449,12 @@ struct OfflineWindow: View {
                 }.accessibilityIdentifier("entryRow." + (value?.title ?? ""))
             }
         }
+        #if os(macOS)
+        .listStyle(.inset)
+        .alternatingRowBackgrounds(.disabled)
+        .scrollContentBackground(.hidden)
+        .background(Color(nsColor: .windowBackgroundColor))
+        #endif
         .overlay {
             if groups.isEmpty {
                 ContentUnavailableView {
@@ -487,7 +493,11 @@ struct OfflineWindow: View {
                     }.buttonStyle(.borderless)
                 }
             }.padding(.horizontal, 16).padding(.vertical, 12)
+                #if os(macOS)
+                .background(Color(nsColor: .windowBackgroundColor))
+                #else
                 .background(.bar)
+                #endif
         }
         .onChange(of: groups.map(\.item)) { _, visible in
             if let item = model.itemID, !visible.contains(item) { model.itemID = nil }
@@ -612,17 +622,19 @@ struct OfflineWindow: View {
         .navigationSplitViewColumnWidth(min: 175, ideal: 208, max: 290)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(alignment: .leading, spacing: 2) {
+                #if !os(macOS)
                 Divider()
+                #endif
                 if model.session != nil {
                     Text("安全工具与审计").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                        .padding(.top, 6).accessibilityAddTraits(.isHeader)
+                        .padding(.bottom, 2).accessibilityAddTraits(.isHeader)
                     Button { securityTool = .generator } label: {
                         Label("密码与密钥生成器", systemImage: "wand.and.stars").vaultSidebarAction()
                     }
                     Button { securityTool = .audit } label: {
                         Label("安全健康度", systemImage: "checkmark.shield").vaultSidebarAction()
                     }
-                    Divider()
+                    Divider().padding(.vertical, 3)
                 }
                 Button { model.panel = .create } label: {
                     Label("新建保险箱", systemImage: "plus.circle").vaultSidebarAction()
@@ -633,8 +645,14 @@ struct OfflineWindow: View {
             }
             .buttonStyle(.borderless).controlSize(.large)
             .frame(maxWidth: .infinity, alignment: .leading)
+            #if os(macOS)
+            .padding(.horizontal, 10).padding(.vertical, 8)
+            .modifier(VaultFloatingSurface(shape: RoundedRectangle(cornerRadius: 16)))
+            .padding(.horizontal, 10).padding(.vertical, 8)
+            #else
             .padding(.horizontal, 16).padding(.bottom, 8)
             .background(.bar)
+            #endif
             .disabled(!model.ready || model.busy)
         }
     }
@@ -643,14 +661,14 @@ struct OfflineWindow: View {
         VaultEntryGate(title: "欢迎使用 ZeroVault", subtitle: "创建第一个保险箱，或恢复已有的加密备份。") {
             Button { model.panel = .create } label: {
                 Text("创建保险箱").frame(maxWidth: .infinity)
-            }.buttonStyle(.borderedProminent)
+            }.vaultAction(prominent: true)
             Button { opening = true } label: {
                 Label("从备份恢复", systemImage: "arrow.counterclockwise").frame(maxWidth: .infinity)
-            }.buttonStyle(.bordered)
+            }.vaultAction()
             if model.cloud != nil {
                 Button { showingCloud = true } label: {
                     Label("从 iCloud 下载保险箱", systemImage: "icloud.and.arrow.down").frame(maxWidth: .infinity)
-                }.buttonStyle(.bordered)
+                }.vaultAction()
             }
         }
     }
@@ -677,14 +695,14 @@ struct OfflineWindow: View {
                     }
                 } label: {
                     Label("使用 " + biometric.title + " 解锁", systemImage: biometric.symbol).frame(maxWidth: .infinity)
-                }.buttonStyle(.borderedProminent)
+                }.vaultAction(prominent: true)
                 Button("使用主密码") { model.error = nil; usingPassword = true; passwordFocused = true }
             } else {
                 SecureField("主密码", text: $password).textContentType(.password)
                     .textFieldStyle(.roundedBorder).focused($passwordFocused)
                     .onSubmit(unlock)
                 Button(action: unlock) { Text("解锁保险箱").frame(maxWidth: .infinity) }
-                    .buttonStyle(.borderedProminent).disabled(password.isEmpty)
+                    .vaultAction(prominent: true).disabled(password.isEmpty)
                 if let biometric { Button("使用 " + biometric.title) { model.error = nil; usingPassword = false; password = "" } }
             }
             if let error = model.error, model.panel == nil {
@@ -711,7 +729,7 @@ struct OfflineWindow: View {
                 VaultEntryGate(title: active.box.name, subtitle: "保险箱已解锁，可以保存第一个条目。", symbol: "lock.open.fill") {
                     Button(action: newEntry) {
                         Label("创建第一个条目", systemImage: "plus").frame(maxWidth: .infinity)
-                    }.buttonStyle(.borderedProminent)
+                    }.vaultAction(prominent: true)
                     Button("从备份恢复…") { opening = true }
                 }.navigationTitle(active.box.name)
             }
@@ -735,17 +753,21 @@ struct OfflineWindow: View {
 
     @ViewBuilder private var entryDetail: some View {
         if let group = visibleGroups.first(where: { $0.item == model.itemID }) {
-            Form {
+            VaultDetailSurface {
                 if group.versions.count > 1 {
-                    Section {
+                    VaultDetailSection(title: "版本冲突") {
                         Label("选择要保留的版本，再保存合并结果。", systemImage: "arrow.triangle.branch")
-                    } header: { Text("版本冲突") }
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 ForEach(group.versions) { revision in
                     let value = revision.value
-                    Section {
+                    VaultDetailSection {
                         detailHeading(value, item: group.item, singleVersion: group.versions.count == 1)
                         if let entry = value {
+                            #if os(macOS)
+                            Divider().padding(.vertical, 3)
+                            #endif
                             if entry.kind == .login {
                                 if let service = entry.service, !service.isEmpty { LabeledContent("网站", value: service) }
                                 if !entry.username.isEmpty { LabeledContent("用户名", value: entry.username) }
@@ -763,7 +785,11 @@ struct OfflineWindow: View {
                                 }.buttonStyle(.borderless)
                             } else if entry.kind == .note {
                                 MarkdownNote(entry.secret)
-                            } else { AssetSummary(entry: entry, revision: revision, model: model, deviceEnabled: deviceEnabled).id(revision.id) }
+                            } else {
+                                AssetSummary(entry: entry, revision: revision, model: model,
+                                             deviceEnabled: $deviceEnabled, singleVersion: group.versions.count == 1)
+                                    .id(revision.id)
+                            }
                             HStack(spacing: 12) {
                                 Button {
                                     edit(revision, among: group.versions)
@@ -775,7 +801,12 @@ struct OfflineWindow: View {
                                         Label(entry.isFavorite ? "取消收藏" : "收藏", systemImage: entry.isFavorite ? "star.fill" : "star")
                                     }.disabled(model.busy)
                                 }
-                            }.buttonStyle(.borderless)
+                            }
+                            #if os(macOS)
+                            .vaultAction().padding(.top, 4)
+                            #else
+                            .buttonStyle(.borderless)
+                            #endif
                         } else if group.versions.count > 1 {
                             Button("选择删除版本…") { showingVersions = true }
                         }
@@ -786,10 +817,16 @@ struct OfflineWindow: View {
                     SSHSigningAudit(session: session, item: group.item, model: model).id(group.item)
                 }
                 #endif
-                Section {
+                VaultDetailSection {
+                    #if os(macOS)
+                    Divider()
+                    #endif
                     Button { showingVersions = true } label: { Label("版本历史", systemImage: "clock.arrow.circlepath") }
+                        #if os(macOS)
+                        .buttonStyle(.borderless)
+                        #endif
                 }
-            }.formStyle(.grouped)
+            }
         } else {
             ContentUnavailableView("选择一个条目", systemImage: "doc.text",
                                    description: Text("在条目列表中选择要查看的内容。"))
@@ -797,9 +834,15 @@ struct OfflineWindow: View {
     }
 
     private func detailHeading(_ entry: Entry?, item: UUID, singleVersion: Bool) -> some View {
+        #if os(macOS)
+        let titleFont = Font.largeTitle.weight(.semibold)
+        #else
+        let titleFont = Font.title2.weight(.semibold)
+        #endif
         let heading = VaultHeading(title: entry?.title ?? model.deletedTitles[item] ?? "已删除条目",
                                    subtitle: (model.selected?.name ?? "") + " · " + (entry?.kind.label ?? "已删除"),
-                                   symbol: entry?.kind.symbol ?? "trash", color: entry?.kind.iconColor ?? .secondary)
+                                   symbol: entry?.kind.symbol ?? "trash", color: entry?.kind.iconColor ?? .secondary,
+                                   titleFont: titleFont)
         return VStack(alignment: .leading, spacing: 10) {
             #if os(macOS)
             if let entry, entry.kind == .ssh, singleVersion, let key = try? SSHIdentity(entry.secret) {
@@ -908,11 +951,26 @@ struct OfflineWindow: View {
             Button { model.lock() } label: { Label("锁定", systemImage: "lock") }
                 .keyboardShortcut("l").disabled(model.session == nil && !model.busy)
         }
-        .safeAreaInset(edge: .bottom) {
-            if model.busy { ProgressView().controlSize(.small).padding(4) }
-            else if model.clipboardSeconds > 0 { Text("已复制，" + String(model.clipboardSeconds) + " 秒后清除").font(.caption).padding(4) }
-            else if let msg = model.message ?? model.cloudStatus { Text(msg).font(.caption).padding(4) }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if model.busy {
+                workspaceFeedback { ProgressView().controlSize(.small).accessibilityLabel("正在处理") }
+            } else if model.clipboardSeconds > 0 {
+                workspaceFeedback { Label("已复制，\(model.clipboardSeconds) 秒后清除", systemImage: "doc.on.doc") }
+            } else if let message = model.message ?? model.cloudStatus {
+                workspaceFeedback { Text(message) }
+            }
         }
+    }
+
+    @ViewBuilder private func workspaceFeedback<Feedback: View>(@ViewBuilder _ feedback: () -> Feedback) -> some View {
+        #if os(macOS)
+        feedback().font(.callout)
+            .padding(.horizontal, 14).padding(.vertical, 8)
+            .modifier(VaultFloatingSurface(shape: Capsule()))
+            .padding(.horizontal, 16).padding(.bottom, 10)
+        #else
+        feedback().font(.caption).padding(4)
+        #endif
     }
 
     var body: some View {
@@ -1101,6 +1159,8 @@ struct OfflineWindow: View {
 }
 
 private struct OfflineForm: View {
+    private enum SSHKeySource { case generate, importKey }
+
     let panel: OfflinePanel
     @ObservedObject var model: OfflineWorkspace
     @Binding var deviceEnabled: Bool
@@ -1123,6 +1183,7 @@ private struct OfflineForm: View {
     @State private var sshComment: String?
     @State private var choosingSSHFile = false
     @State private var importingCertificate = false
+    @State private var sshKeySource = SSHKeySource.generate
     @State private var sshAlgorithm = SSHAlgorithm.ed25519
     @State private var hardwareSSH = false
     @State private var generateWallet = true
@@ -1153,6 +1214,103 @@ private struct OfflineForm: View {
         return entry
     }
     private var savedSecret: String { existingKey?.secret ?? existingSeed?.secret ?? text }
+    private var generatesHardwareSSH: Bool { sshKeySource == .generate && hardwareSSH }
+
+    private func clearSSHKeyDraft() {
+        text = ""
+        certificate = ""
+        model.error = nil
+    }
+
+    @ViewBuilder private var newSSHKeyFields: some View {
+        Picker("密钥来源", selection: Binding(get: { sshKeySource }, set: { source in
+            guard source != sshKeySource else { return }
+            clearSSHKeyDraft()
+            sshKeySource = source
+        })) {
+            Text("生成").tag(SSHKeySource.generate)
+            Text("导入").tag(SSHKeySource.importKey)
+        }
+        .pickerStyle(.segmented)
+        .accessibilityIdentifier("ssh.source")
+
+        switch sshKeySource {
+        case .generate:
+            Picker("密钥存储", selection: Binding(get: { hardwareSSH }, set: { hardware in
+                guard hardware != hardwareSSH else { return }
+                clearSSHKeyDraft()
+                hardwareSSH = hardware
+            })) {
+                Text("软件密钥").tag(false)
+                if OfflineStore.biometricsAvailable { Text("SEP 硬件密钥").tag(true) }
+            }
+            .accessibilityIdentifier("ssh.storage")
+
+            if generatesHardwareSSH {
+                Label("保存时在 Secure Enclave 生成 P-256 密钥", systemImage: "cpu")
+                Text("需要在本机通过生物识别签名。")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else {
+                LabeledContent("生成算法") {
+                    HStack(spacing: 12) {
+                        Picker("生成算法", selection: $sshAlgorithm) {
+                            ForEach(SSHAlgorithm.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                        }
+                        .labelsHidden()
+                        .disabled(!text.isEmpty)
+                        if text.isEmpty {
+                            Button("生成新密钥") {
+                                do { text = try SSHIdentity.generate(sshAlgorithm) }
+                                catch { model.error = error.localizedDescription }
+                            }
+                            .buttonStyle(.borderless)
+                        } else {
+                            Label("密钥已生成", systemImage: "checkmark.circle").foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+        case .importKey:
+            let field = SecureField("私钥", text: $text, prompt: Text("粘贴私钥"))
+                .accessibilityIdentifier("ssh.import.privateKey")
+            let importButton = Button("从文件导入私钥…") { importingCertificate = false; choosingSSHFile = true }
+                .buttonStyle(.borderless)
+            #if os(macOS)
+            LabeledContent("私钥") {
+                HStack(spacing: 12) {
+                    field.labelsHidden().frame(maxWidth: .infinity)
+                    importButton.fixedSize()
+                }
+            }
+            #else
+            field
+            importButton
+            #endif
+        }
+    }
+
+    @ViewBuilder private var sshCertificateFields: some View {
+        let label = "OpenSSH 用户证书（可选）"
+        let field = TextField(label, text: $certificate)
+        let importButton = Button("从文件导入配套证书…") { importingCertificate = true; choosingSSHFile = true }
+            .disabled(savedSecret.isEmpty)
+        #if os(macOS)
+        if isNewEntry {
+            LabeledContent(label) {
+                HStack(spacing: 12) {
+                    field.labelsHidden().frame(maxWidth: .infinity)
+                    importButton.buttonStyle(.borderless).fixedSize()
+                }
+            }
+        } else {
+            field
+            importButton
+        }
+        #else
+        field
+        importButton
+        #endif
+    }
 
     private var sshCommentField: Binding<String> {
         Binding {
@@ -1230,7 +1388,7 @@ private struct OfflineForm: View {
                         Button(action: refreshWallet) { Label("重新生成", systemImage: "arrow.clockwise") }.disabled(model.busy)
                         if let walletDraft {
                             if walletDraftAuthorized {
-                                HoldToRevealPhrase(phrase: walletDraft.phrase).id(walletDraftID)
+                                HoldToRevealSecret(secret: walletDraft.phrase).id(walletDraftID)
                             } else if let session = model.session {
                                 Button("验证后可按住查看助记词…") {
                                     let draftID = walletDraftID
@@ -1279,6 +1437,11 @@ private struct OfflineForm: View {
             (existingSeed != nil && !text.isEmpty)
     }
     @Environment(\.scenePhase) private var phase
+
+    private var isNewEntry: Bool {
+        if case .edit(_, let revisions) = panel { return revisions.isEmpty }
+        return false
+    }
 
     private var title: String {
         switch panel {
@@ -1344,6 +1507,9 @@ private struct OfflineForm: View {
         case .create: return !duplicateName && (try? VaultName.display(name)) != nil
         case .edit:
             let titled = !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if kind == .ssh, existingKey == nil {
+                return titled && (generatesHardwareSSH || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
             if kind == .seed, model.usesSampleStore { return false }
             if kind == .seed, existingSeed == nil, generateWallet {
                 return titled && walletBiometricsReady && walletDraft != nil
@@ -1377,14 +1543,18 @@ private struct OfflineForm: View {
                             if kind != choice {
                                 text = ""; certificate = ""; sshComment = nil; hardware = HardwareInventory(); username = ""; service = ""
                                 if kind == .seed { walletDraft = nil; walletDraftAuthorized = false; current = "" }
-                                if choice == .ssh { hardwareSSH = OfflineStore.biometricsAvailable }
+                                if choice == .ssh {
+                                    sshKeySource = .generate
+                                    hardwareSSH = OfflineStore.biometricsAvailable
+                                }
                                 kind = choice
                             }
                         })) {
                             ForEach(Entry.Kind.allCases.filter { $0 != .passkey || revisions.first?.value?.kind == .passkey }, id: \.self) {
                                 Text($0 == .seed && revisions.isEmpty ? "离线 BIP-39 钱包" : $0.label).tag($0)
                             }
-                        }.disabled(!revisions.isEmpty || model.busy)
+                        }
+                        .disabled(!revisions.isEmpty || model.busy)
                         .accessibilityIdentifier("entry.kind")
                         TextField("标题", text: $name).accessibilityIdentifier("entry.title")
                         TextField("标签", text: $tagText, prompt: Text("用逗号分隔多个标签"))
@@ -1446,32 +1616,12 @@ private struct OfflineForm: View {
                                     Text(identity.fingerprint).font(.body.monospaced()).textSelection(.enabled)
                                 }
                             } else {
-                                Picker("密钥存储", selection: $hardwareSSH) {
-                                    Text("软件密钥").tag(false)
-                                    if OfflineStore.biometricsAvailable { Text("SEP 硬件密钥").tag(true) }
-                                }
-                                .accessibilityIdentifier("ssh.storage")
-                                .onChange(of: hardwareSSH) { _, _ in text = ""; certificate = "" }
-                                if hardwareSSH {
-                                    Label("保存时在 Secure Enclave 生成 P-256 密钥", systemImage: "cpu")
-                                    Text("需要在本机通过生物识别签名。")
-                                        .font(.caption).foregroundStyle(.secondary)
-                                } else {
-                                    SecureField("粘贴私钥", text: $text)
-                                    Button("从文件导入私钥…") { importingCertificate = false; choosingSSHFile = true }
-                                    Picker("生成算法", selection: $sshAlgorithm) {
-                                        ForEach(SSHAlgorithm.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                                    }
-                                    Button("生成新密钥") {
-                                        do { text = try SSHIdentity.generate(sshAlgorithm) } catch { model.error = error.localizedDescription }
-                                    }.disabled(!text.isEmpty)
-                                }
+                                newSSHKeyFields
                             }
                             TextField("公钥注释（邮箱或名字）", text: sshCommentField)
                                 .accessibilityIdentifier("ssh.comment")
-                            if existingKey != nil || !hardwareSSH {
-                                TextField("OpenSSH 用户证书（可选）", text: $certificate)
-                                Button("从文件导入配套证书…") { importingCertificate = true; choosingSSHFile = true }.disabled(savedSecret.isEmpty)
+                            if existingKey != nil || !generatesHardwareSSH {
+                                sshCertificateFields
                             }
                         }
                     }
@@ -1564,7 +1714,11 @@ private struct OfflineForm: View {
                         if case .backup = panel { Text("请单独保管备份口令。换机恢复时需要使用它。") }
                     }
                 }
-            }.formStyle(.grouped)
+            }
+            .formStyle(.grouped)
+            #if os(macOS)
+            .scrollIndicators(isNewEntry ? .never : .automatic)
+            #endif
             if let error = model.error {
                 Text(error).foregroundStyle(.red)
                 if case .restore = panel, preview != nil {
@@ -1580,17 +1734,22 @@ private struct OfflineForm: View {
                 Spacer()
                 Button("取消") { if dirtyEditor { discarding = true } else { model.error = nil; model.panel = nil } }.keyboardShortcut(.cancelAction).disabled(model.busy)
                 if model.busy { ProgressView().controlSize(.small) }
-                Button(actionLabel, action: submit).buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(!valid)
+                Button(actionLabel, action: submit).vaultAction(prominent: true).keyboardShortcut(.defaultAction).disabled(!valid)
                     .accessibilityIdentifier("form.save")
             }
         }
         .padding(24)
         #if os(macOS)
-        .frame(minWidth: 440, idealWidth: 490, minHeight: 420, idealHeight: 530)
+        .frame(minWidth: isNewEntry ? 620 : 440, idealWidth: isNewEntry ? 680 : 490,
+               minHeight: isNewEntry ? 660 : 420, idealHeight: isNewEntry ? 700 : 530)
         #endif
         .fileImporter(isPresented: $choosingSSHFile, allowedContentTypes: [.data]) { result in
-            guard case .edit = panel, model.session != nil, [.ssh,.sshPublic].contains(kind),
-                  existingKey == nil || importingCertificate else { return }
+            guard case .edit = panel, model.session != nil, [.ssh, .sshPublic].contains(kind) else { return }
+            if importingCertificate {
+                guard kind == .ssh, existingKey != nil || !generatesHardwareSSH, !savedSecret.isEmpty else { return }
+            } else if kind == .ssh {
+                guard existingKey == nil, sshKeySource == .importKey else { return }
+            }
             do {
                 let url = try result.get()
                 let scoped = url.startAccessingSecurityScopedResource()
@@ -1714,7 +1873,7 @@ private struct OfflineForm: View {
                     }
                     return
                 }
-                if kind == .ssh, hardwareSSH {
+                if kind == .ssh, generatesHardwareSSH {
                     model.run { store in
                         let key = try await store.generateHardwareSSHKey(session, title: title)
                         var entry = Entry(kind: .ssh, title: title, secret: key)
@@ -1907,8 +2066,10 @@ private struct AssetSummary: View {
     let entry: Entry
     let revision: Revision
     @ObservedObject var model: OfflineWorkspace
-    let deviceEnabled: Bool
+    @Binding var deviceEnabled: Bool
+    let singleVersion: Bool
     @State private var revealed: Entry?
+    @State private var privateKeyPreview: String?
     @State private var receivingAddresses: WalletAddresses?
     @State private var invalidAddresses = false
     @Environment(\.scenePhase) private var phase
@@ -1948,6 +2109,62 @@ private struct AssetSummary: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, 4)
+    }
+
+    private func accessSSHPrivateKey(copy: Bool) {
+        guard deviceEnabled, singleVersion, let session = model.session else { return }
+        model.run { core in
+            let material = try await core.revealSSHPrivateKey(revision, session: session)
+            return {
+                guard deviceEnabled, model.itemID == revision.item,
+                      model.heads.filter({ $0.item == revision.item }) == [revision] else { return }
+                if copy {
+                    model.copySecret(material)
+                } else {
+                    privateKeyPreview = material
+                }
+            }
+        }
+    }
+
+    private var softwareSSHPrivateKey: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !singleVersion {
+                Label("解决冲突后可查看或复制私钥", systemImage: "lock")
+                    .foregroundStyle(.secondary)
+            } else if deviceEnabled {
+                HStack {
+                    Button(privateKeyPreview == nil ? "验证并查看私钥…" : "结束查看") {
+                        if privateKeyPreview == nil {
+                            accessSSHPrivateKey(copy: false)
+                        } else {
+                            privateKeyPreview = nil
+                        }
+                    }
+                    Button("验证并复制私钥…") { accessSSHPrivateKey(copy: true) }
+                }
+                .disabled(model.busy)
+
+                if let privateKeyPreview {
+                    HoldToRevealSecret(secret: privateKeyPreview, title: "按住查看私钥", hiddenLabel: "私钥已隐藏")
+                }
+            } else if OfflineStore.biometricsAvailable {
+                Button("启用生物识别以访问私钥…") { model.panel = .biometrics }
+            } else {
+                Label("查看和复制私钥需要支持生物识别的设备", systemImage: "lock")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .task(id: privateKeyPreview != nil) {
+            guard privateKeyPreview != nil else { return }
+            do { try await Task.sleep(for: .seconds(20)) } catch { return }
+            privateKeyPreview = nil
+        }
+        .onChange(of: deviceEnabled && singleVersion) { _, available in
+            if !available { privateKeyPreview = nil }
+        }
+        .onChange(of: phase) { _, phase in if phase != .active { privateKeyPreview = nil } }
+        .onDisappear { privateKeyPreview = nil }
     }
 
     var body: some View {
@@ -1997,6 +2214,8 @@ private struct AssetSummary: View {
                 Button("复制公钥") { model.copySecret(publicKey) }
                 if key.isDeviceBound {
                     Label("Secure Enclave 持有私钥", systemImage: "cpu").foregroundStyle(.secondary)
+                } else {
+                    softwareSSHPrivateKey
                 }
             }
         case .environment: Text((try? EnvironmentSet.parse(entry.secret).keys.sorted().joined(separator: "、")) ?? "")
@@ -2033,7 +2252,7 @@ private struct AssetSummary: View {
                     .task(id: entry.hasWalletRecoveryVerification) { await checkReceivingAddresses() }
                 if deviceEnabled {
                     reveal
-                    if let value = revealed { HoldToRevealPhrase(phrase: value.secret) }
+                    if let value = revealed { HoldToRevealSecret(secret: value.secret) }
                 } else if OfflineStore.biometricsAvailable {
                     Button("启用生物识别以查看助记词…") { model.panel = .biometrics }
                 } else {
@@ -2072,7 +2291,7 @@ private struct SSHSignatureAction: View {
                 Label("模拟 git push / SSH 签名", systemImage: "terminal")
             }
         }
-        .buttonStyle(.borderedProminent)
+        .vaultAction(prominent: true)
         .accessibilityIdentifier("ssh.sign")
         .disabled(model.busy || !key.isAvailableOnThisDevice || (setupRequired && !OfflineStore.biometricsAvailable))
         .help(setupRequired ? "软件密钥签名需要先为此保险箱启用生物识别。" :
@@ -2087,7 +2306,7 @@ private struct SSHSigningAudit: View {
     @State private var events: [SSHSigningEvent] = []
 
     var body: some View {
-        Section("SSH Agent 实时签名审计日志") {
+        VaultDetailSection(title: "SSH Agent 实时签名审计日志") {
             if events.isEmpty {
                 Label("当前会话暂无成功签名记录", systemImage: "clock")
                     .foregroundStyle(.secondary)

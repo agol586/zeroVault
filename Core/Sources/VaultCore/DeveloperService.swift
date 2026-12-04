@@ -17,7 +17,7 @@ public struct SSHSigningEvent: Identifiable, Sendable {
 
 extension OfflineStore {
     public func generateHardwareSSHKey(_ session: Session, title: String) async throws -> String {
-        try await withSensitiveContext(session, reason: "为「" + title + "」生成本机 Secure Enclave SSH 密钥") { context in
+        try await withSensitiveContext(session, reason: "生成 SEP 密钥「\(title)」") { context in
             try SSHIdentity.generateEnclave(context: context)
         }
     }
@@ -25,6 +25,13 @@ extension OfflineStore {
     public func sshAudit(_ session: Session, item: UUID) throws -> [SSHSigningEvent] {
         _ = try key(session)
         return sshSigningEvents[session, default: []].filter { $0.item == item }
+    }
+
+    static func sshSigningReason(peer: String, box: String, title: String, fingerprint: String, packet: Data) -> String {
+        let process = peer.hasPrefix("com.apple.") ? String(peer.dropFirst("com.apple.".count)) : peer
+        let keyID = fingerprint.dropFirst("SHA256:".count).prefix(12)
+        let requestID = Data(SHA256.hash(data: packet)).base64EncodedString().prefix(12)
+        return "允许 \(process) 用「\(box) / \(title)」签名一次？\n指纹 \(keyID) · 请求 \(requestID)"
     }
 
     private func usable(_ kind: Entry.Kind, _ session: Session) throws -> [Revision] {
@@ -59,8 +66,8 @@ extension OfflineStore {
             }
             guard matches.count == 1, let selected = matches.first, let entry = selected.value else { throw AssetError.key }
             let identity = try SSHIdentity(entry.secret)
-            let digest = Data(SHA256.hash(data: message)).base64EncodedString()
-            let reason = "允许 " + peer + " 使用「" + session.box.name + " / " + entry.title + "」签名一次？\n" + identity.fingerprint + "\n请求 SHA256:" + digest
+            let reason = Self.sshSigningReason(peer: peer, box: session.box.name, title: entry.title,
+                                               fingerprint: identity.fingerprint, packet: packet)
             let signature: Data
             if identity.isDeviceBound {
                 signature = try await withSensitiveContext(session, reason: reason) { context in
@@ -81,10 +88,25 @@ extension OfflineStore {
 
     public func revealProtected(_ revision: Revision, session: Session) async throws -> Entry {
         guard let entry = revision.value, [.hardware, .seed].contains(entry.kind) else { throw VaultError.invalid }
-        try await approveSensitiveUse(session, reason: "显示「" + session.box.name + " / " + entry.title + "」的受保护字段")
+        let fields = entry.kind == .seed ? "助记词" : "恢复信息"
+        try await approveSensitiveUse(session, reason: "查看「\(session.box.name) / \(entry.title)」的\(fields)")
         guard try heads(session).contains(revision) else { throw VaultError.changed }
         return entry
     }
+
+    public func revealSSHPrivateKey(_ revision: Revision, session: Session) async throws -> String {
+        guard let entry = revision.value, entry.kind == .ssh, !entry.isDeviceBound else {
+            throw VaultError.invalid
+        }
+        guard try usable(.ssh, session).contains(revision) else { throw VaultError.changed }
+        let identity = try SSHIdentity(entry.secret)
+        guard !identity.isDeviceBound else { throw VaultError.invalid }
+        let reason = "访问「\(session.box.name) / \(entry.title)」的 SSH 私钥？"
+        try await approveSensitiveUse(session, reason: reason, promptForBiometrics: true)
+        guard try usable(.ssh, session).contains(revision) else { throw VaultError.changed }
+        return try identity.exportPrivateKey(source: entry.secret, comment: entry.sshComment)
+    }
+
     public func releaseEnvironment(_ request: RunRequest, session: Session) async throws -> [String:String] {
         guard request.version == 1, VaultName.key(request.vault) == VaultName.key(session.box.name),
               let executable = request.argv.first, executable.hasPrefix("/"), request.cwd.hasPrefix("/"),

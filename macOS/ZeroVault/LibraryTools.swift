@@ -321,26 +321,43 @@ struct VaultCommandPalette: View {
         command.call()
     }
 
+    private var commandSearch: some View {
+        TextField("搜索条目或输入命令", text: $query)
+            .focused($searchFocused)
+            .accessibilityIdentifier("commands.search")
+            .onChange(of: query) { _, _ in highlighted = 0 }
+            .onKeyPress(.downArrow) {
+                if highlighted + 1 < results.count { highlighted += 1 }
+                return .handled
+            }
+            .onKeyPress(.upArrow) {
+                if highlighted > 0 { highlighted -= 1 }
+                return .handled
+            }
+            .onSubmit {
+                let matches = results
+                if matches.indices.contains(highlighted) { run(matches[highlighted]) }
+            }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
+            #if os(macOS)
+            Text("命令面板").font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
+            HStack(spacing: 9) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
+                commandSearch.textFieldStyle(.plain)
+            }
+            .padding(.horizontal, 12).padding(.vertical, 9)
+            .background(.quaternary, in: RoundedRectangle(cornerRadius: 9))
+            .overlay {
+                RoundedRectangle(cornerRadius: 9).strokeBorder(searchFocused ? Color.accentColor : .clear, lineWidth: 1.5)
+                    .allowsHitTesting(false)
+            }
+            #else
             VaultHeading(title: "命令面板", subtitle: "", symbol: "command", color: .indigo)
-            TextField("搜索条目或输入命令", text: $query)
-                .textFieldStyle(.roundedBorder)
-                .focused($searchFocused)
-                .accessibilityIdentifier("commands.search")
-                .onChange(of: query) { _, _ in highlighted = 0 }
-                .onKeyPress(.downArrow) {
-                    if highlighted + 1 < results.count { highlighted += 1 }
-                    return .handled
-                }
-                .onKeyPress(.upArrow) {
-                    if highlighted > 0 { highlighted -= 1 }
-                    return .handled
-                }
-                .onSubmit {
-                    let matches = results
-                    if matches.indices.contains(highlighted) { run(matches[highlighted]) }
-                }
+            commandSearch.textFieldStyle(.roundedBorder)
+            #endif
             if results.isEmpty {
                 ContentUnavailableView.search(text: query)
             } else {
@@ -412,15 +429,17 @@ struct AssetDomainBadge: View {
     }
 }
 
-struct HoldToRevealPhrase: View {
-    let phrase: String
+struct HoldToRevealSecret: View {
+    let secret: String
+    var title = "按住查看明文"
+    var hiddenLabel = "助记词已隐藏"
     @State private var pressing = false
     @FocusState private var focused: Bool
     @Environment(\.scenePhase) private var phase
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Label("按住查看明文", systemImage: "eye")
+            Label(title, systemImage: "eye")
                 .font(.callout.weight(.medium))
                 .frame(minHeight: 36)
                 .padding(.horizontal, 12)
@@ -436,11 +455,11 @@ struct HoldToRevealPhrase: View {
                     pressing = started && phase == .active
                 }
             if pressing && phase == .active {
-                Text(phrase).monospaced().privacySensitive()
+                Text(secret).monospaced().privacySensitive()
                     .fixedSize(horizontal: false, vertical: true)
             } else {
                 Text("•••• •••• •••• ••••").monospaced().foregroundStyle(.secondary)
-                    .accessibilityLabel("助记词已隐藏")
+                    .accessibilityLabel(hiddenLabel)
             }
         }
         .onChange(of: focused) { _, value in if !value { pressing = false } }

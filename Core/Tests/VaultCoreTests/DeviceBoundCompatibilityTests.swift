@@ -104,6 +104,13 @@ final class DeviceBoundCompatibilityTests: XCTestCase {
         let oldEdit = LegacyRevision(id: UUID(), item: oldRow.item, parents: [oldRow.id], value: oldValue, createdAt: Date())
         let titleEdit = try JSONDecoder().decode(Revision.self, from: JSONEncoder().encode(oldEdit))
         let original = try XCTUnwrap(restored.first { $0.id == earlySSH.id })
+        let sepIdentity = try SSHIdentity(secret)
+        XCTAssertThrowsError(try sepIdentity.exportPrivateKey(source: secret, comment: nil))
+        do {
+            _ = try await store.revealSSHPrivateKey(original, session: session)
+            XCTFail("Exported a Secure Enclave key reference as a private key")
+        } catch VaultError.invalid {}
+
         var history = History()
         try history.insert(original)
         XCTAssertNoThrow(try history.validatePrivateKeyEdits([titleEdit]))

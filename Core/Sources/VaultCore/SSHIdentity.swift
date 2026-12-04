@@ -83,6 +83,31 @@ public struct SSHIdentity {
             return "-----BEGIN RSA PRIVATE KEY-----\n" + bytes.base64EncodedString(options: .lineLength64Characters) + "\n-----END RSA PRIVATE KEY-----"
         }
     }
+
+    func exportPrivateKey(source: String, comment: String?) throws -> String {
+        guard !isDeviceBound else { throw AssetError.key }
+        let source = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        if source.hasPrefix("-----BEGIN OPENSSH PRIVATE KEY-----") {
+            return source.split(whereSeparator: \.isNewline).joined(separator: "\n") + "\n"
+        }
+        guard case .ed(let key) = key else { return source + "\n" }
+
+        let check = try Cipher.random(4)
+        let publicKey = key.publicKey.rawRepresentation
+        var fields = check + check + SSHWire.text(algorithm) + SSHWire.field(publicKey)
+        fields += SSHWire.field(key.rawRepresentation + publicKey)
+        fields += SSHWire.text(Self.normalizedComment(comment) ?? "")
+        let padding = (8 - fields.count % 8) % 8
+        fields += Data((0..<padding).map { UInt8($0 + 1) })
+        defer { fields.resetBytes(in: fields.startIndex..<fields.endIndex) }
+
+        var payload = Data("openssh-key-v1\0".utf8) + SSHWire.text("none") + SSHWire.text("none")
+        payload += SSHWire.field(Data()) + SSHWire.word(1) + SSHWire.field(publicBlob) + SSHWire.field(fields)
+        defer { payload.resetBytes(in: payload.startIndex..<payload.endIndex) }
+        let encoded = payload.base64EncodedString(options: [.lineLength64Characters, .endLineWithLineFeed])
+        return "-----BEGIN OPENSSH PRIVATE KEY-----\n" + encoded + "\n-----END OPENSSH PRIVATE KEY-----\n"
+    }
+
     public init(_ source: String) throws {
         let value = source.trimmingCharacters(in: .whitespacesAndNewlines)
         var comment: String?

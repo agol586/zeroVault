@@ -179,6 +179,61 @@ final class DeveloperTests: XCTestCase {
         }
     }
 
+    func testSSHSigningPromptDistinguishesKeyAndRequest() throws {
+        let first = try SSHIdentity(SSHIdentity.generate(.ed25519))
+        let second = try SSHIdentity(SSHIdentity.generate(.ed25519))
+        func prompt(_ identity: SSHIdentity, packet: Data) -> String {
+            OfflineStore.sshSigningReason(peer: "com.apple.ssh", box: "Fixture", title: "SSH",
+                                          fingerprint: identity.fingerprint, packet: packet)
+        }
+        let packet = Data([13, 1])
+        let reason = prompt(first, packet: packet)
+        XCTAssertTrue(reason.hasPrefix("允许 ssh 用「Fixture / SSH」签名一次？"))
+        XCTAssertNotEqual(reason, prompt(second, packet: packet))
+        XCTAssertNotEqual(reason, prompt(first, packet: Data([13, 2])))
+    }
+
+    func testSoftwareSSHPrivateKeyExportPreservesKeyIdentity() throws {
+        let comment = "Fixture Name <fixture@example.test>"
+        for algorithm in SSHAlgorithm.allCases {
+            let source = try SSHIdentity.generate(algorithm)
+            let original = try SSHIdentity(source)
+            var exported = try original.exportPrivateKey(source: source, comment: comment)
+            let restored = try SSHIdentity(exported)
+            XCTAssertEqual(restored.publicBlob, original.publicBlob)
+            XCTAssertTrue(exported.hasSuffix("\n"))
+            if algorithm == .ed25519 {
+                XCTAssertTrue(exported.hasPrefix("-----BEGIN OPENSSH PRIVATE KEY-----\n"))
+                XCTAssertEqual(restored.importedComment, comment)
+                let importedSource = exported.replacingOccurrences(of: "\n", with: "\r\n")
+                let imported = try SSHIdentity(importedSource)
+                let normalized = try imported.exportPrivateKey(source: importedSource, comment: nil)
+                XCTAssertTrue(normalized == exported)
+                exported = normalized
+            }
+            #if os(macOS)
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let fifo = directory.appendingPathComponent("fixture")
+            XCTAssertEqual(mkfifo(fifo.path, 0o600), 0)
+            let reader = Process(), output = Pipe()
+            reader.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-keygen")
+            reader.arguments = ["-y", "-f", fifo.path]
+            reader.standardOutput = output
+            try reader.run()
+            let writer = try FileHandle(forWritingTo: fifo)
+            try writer.write(contentsOf: Data(exported.utf8))
+            try writer.close()
+            let publicLine = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            reader.waitUntilExit()
+            XCTAssertEqual(reader.terminationStatus, 0)
+            let publicIdentity = try SSHPublicIdentity(publicLine)
+            XCTAssertEqual(publicIdentity.keyBlob, original.publicBlob)
+            #endif
+        }
+    }
+
     func testOpenSSHCommentsRoundTripWithoutChangingKeyIdentity() throws {
         let privateKey = Curve25519.Signing.PrivateKey()
         let publicKey = privateKey.publicKey.rawRepresentation
@@ -246,6 +301,13 @@ final class DeveloperTests: XCTestCase {
         entry.sshComment = "Fixture Name <fixture@example.test>"
         let item = UUID()
         try await store.save(entry, item: item, parents: [], session: session)
+        let heads = try await store.heads(session)
+        let revision = try XCTUnwrap(heads.first { $0.item == item })
+        do {
+            _ = try await store.revealSSHPrivateKey(revision, session: session)
+            XCTFail("Exported a private key without device authorization")
+        } catch VaultError.deviceRequired {}
+
         let sockets = try DeveloperSockets(directory: root.appendingPathComponent("s"), store: store, session: session)
         defer { sockets.stop() }
         func list() throws -> (Int32, String) {
@@ -269,6 +331,10 @@ final class DeveloperTests: XCTestCase {
         let events = try await store.sshAudit(session, item: item)
         XCTAssertTrue(events.isEmpty)
         await store.lockAll()
+        do {
+            _ = try await store.revealSSHPrivateKey(revision, session: session)
+            XCTFail("Exported a private key after locking the vault")
+        } catch VaultError.locked {}
         XCTAssertNotEqual(try list().0, 0)
         sockets.stop()
         XCTAssertFalse(FileManager.default.fileExists(atPath: sockets.agentURL.path))

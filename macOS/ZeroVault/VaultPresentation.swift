@@ -145,16 +145,133 @@ struct VaultHeading: View {
     let subtitle: String
     let symbol: String
     var color: Color = .accentColor
+    var titleFont: Font = .title2.weight(.semibold)
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
             VaultGlyph(symbol: symbol, color: color, size: 44)
             VStack(alignment: .leading, spacing: 3) {
-                Text(title).font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                Text(title).font(titleFont).accessibilityAddTraits(.isHeader)
                 if !subtitle.isEmpty { Text(subtitle).font(.subheadline).foregroundStyle(.secondary) }
             }
             .fixedSize(horizontal: false, vertical: true)
             .frame(minHeight: 44, alignment: .leading)
         }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+struct VaultDetailSurface<Content: View>: View {
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        #if os(macOS)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 22) { content }
+                .labeledContentStyle(VaultDetailFieldStyle())
+                .frame(maxWidth: 720, alignment: .leading)
+                .padding(.horizontal, 24)
+                .padding(.vertical, 24)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .background(Color(nsColor: .textBackgroundColor))
+        #else
+        Form { content }.formStyle(.grouped)
+        #endif
+    }
+}
+
+struct VaultDetailSection<Content: View>: View {
+    var title: String? = nil
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        #if os(macOS)
+        VStack(alignment: .leading, spacing: 10) {
+            if let title { Text(title).font(.headline).accessibilityAddTraits(.isHeader) }
+            content
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        #else
+        Section { content } header: {
+            if let title { Text(title) }
+        }
+        #endif
+    }
+}
+
+#if os(macOS)
+private struct VaultDetailFieldStyle: LabeledContentStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        let label = configuration.label.foregroundStyle(.secondary)
+        let value = configuration.content
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                label.fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: 0)
+                value.fixedSize(horizontal: true, vertical: false)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                label
+                value.fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .font(.callout)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 7)
+        .overlay(alignment: .bottom) { Divider() }
+    }
+}
+
+struct VaultFloatingSurface<Surface: Shape>: ViewModifier {
+    let shape: Surface
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    func body(content: Content) -> some View {
+        if reduceTransparency || contrast == .increased {
+            content.background(Color(nsColor: .windowBackgroundColor), in: shape)
+                .overlay { shape.stroke(Color(nsColor: .separatorColor)) }
+        } else {
+            #if compiler(>=6.2)
+            if #available(macOS 26.0, *) {
+                content.glassEffect(.regular, in: shape)
+            } else {
+                material(content)
+            }
+            #else
+            material(content)
+            #endif
+        }
+    }
+
+    private func material(_ content: Content) -> some View {
+        content.background(.regularMaterial, in: shape)
+            .overlay { shape.stroke(Color(nsColor: .separatorColor)) }
+    }
+}
+#endif
+
+private struct VaultActionStyle: ViewModifier {
+    let prominent: Bool
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    @ViewBuilder func body(content: Content) -> some View {
+        #if os(macOS) && compiler(>=6.2)
+        if #available(macOS 26.0, *), !reduceTransparency, contrast != .increased {
+            if prominent { content.buttonStyle(.glassProminent).buttonBorderShape(.capsule) }
+            else { content.buttonStyle(.glass).buttonBorderShape(.capsule) }
+        } else {
+            standard(content)
+        }
+        #else
+        standard(content)
+        #endif
+    }
+
+    @ViewBuilder private func standard(_ content: Content) -> some View {
+        if prominent { content.buttonStyle(.borderedProminent) }
+        else { content.buttonStyle(.bordered) }
     }
 }
 
@@ -213,6 +330,10 @@ struct VaultEntryGate<Actions: View>: View {
 }
 
 extension View {
+    func vaultAction(prominent: Bool = false) -> some View {
+        modifier(VaultActionStyle(prominent: prominent))
+    }
+
     @ViewBuilder func vaultSidebarAction() -> some View {
         #if os(macOS)
         self.frame(maxWidth: .infinity, minHeight: 27, alignment: .leading)
