@@ -1,42 +1,39 @@
-# 使用开发者资产和系统填充
+# 开发者资产与系统填充
 
-## 从 macOS 试用
+## SSH 与 CLI
 
-1. 解锁「工作」，新建「SSH 私钥」，选择「软件密钥」和 Ed25519。生成后可填写邮箱或名字作为公钥注释。导入带注释的 OpenSSH 密钥时会带入已有注释。注释可随时编辑，显示、复制公钥及 `/usr/bin/ssh-add -L` 都会带上已填写的注释。另建「环境变量集」并命名为「开发」，输入一行 `APP_MODE=fixture`。
-2. 在软件 SSH 密钥详情点击「启用生物识别以签名」，输入主密码完成本箱设置。随后点击「模拟 git push / SSH 签名」，由系统 ssh-add 发起挑战并验签。每次软件密钥签名会请求生物识别并验证本箱设备信封。录入信息变化导致信封失效时，可在「保险箱操作」中重新设置本箱生物识别。
-3. 要从终端调用代理，打开「本机 SSH 与 CLI」查看两条套接字路径及所附 `zv` 的路径。把 `SSH_AUTH_SOCK` 设为窗口所示的值，运行 `/usr/bin/ssh-add -L` 查看公钥。使用系统 SSH 连接自己的服务时，在本机核对箱名、条目和签名请求。用户证书可作为同一条 SSH 私钥的可选字段保存。已保存的私钥只读，轮换密钥时新建条目。
-4. 把 `ZV_SOCKET` 设为窗口所示的 CLI 套接字，把应用内的 `zv` 所在目录加入当前终端的 PATH，再运行下面的示例。若已设置 `ZV_VAULT`、`ZV_SET`，可以使用简写 `zv run -- 命令`。
+1. 新建「SSH 私钥」，选软件密钥或 SEP。公钥注释可填邮箱或名字。导入带注释的 OpenSSH 密钥时，会带入原来的注释。换私钥时另建条目。
+2. 如果用软件密钥，先按详情里的提示启用本箱生物识别。点「模拟 git push / SSH 签名」，系统 `ssh-add -T` 会向本机代理请求签名并验签。换过指纹或面容后，可在「保险箱操作」里重新设置。
+3. 要从终端使用，在「本机 SSH 与 CLI」启动代理，把窗口里的路径设为 `SSH_AUTH_SOCK`。运行 `/usr/bin/ssh-add -L` 查看公钥和注释。授权窗口显示的是发出请求的本地进程，远端是哪台机器要在 SSH 客户端里核对。
+
+可以生成 Ed25519、ECDSA P-256 和 RSA 3072 软件密钥。导入支持 Ed25519 种子、未加密的 OpenSSH Ed25519/P-256、P-256 PEM、PKCS#1 RSA，以及未加密的 PKCS#8 Ed25519/RSA/P-256。用户证书可附在对应的私钥条目上，公钥和证书也可单独保存。RSA 签名用 SHA-256 或 SHA-512。
+
+用 `zv` 时，把 `ZV_SOCKET` 设为 CLI 套接字路径，把应用里的 `zv` 所在目录加到 `PATH`。试下面的命令前，在「工作」箱中建一个叫「开发」的环境变量集，填入 `APP_MODE=fixture`。也可以用 `ZV_VAULT` 和 `ZV_SET` 传箱名和变量集名。
 
 ```sh
 zv run --vault 工作 --set 开发 -- /bin/sh -c 'test "$APP_MODE" = fixture'
 ```
 
-命令成功时以 0 退出。授权面板显示解析后的可执行文件、参数、目录、保险箱、变量集和变量名。变量值进入所批准进程的环境，该进程及其后代可以读取或自行记录这些值。锁箱或切箱会关闭代理并撤销未完成的授权；已启动的外部进程拥有自己的环境。
+批准前可以核对命令、参数、工作目录、箱名、变量集和变量名。获批的进程和它启动的子进程都能读到这些变量。锁箱或切箱会关掉代理并取消待确认的请求，已启动进程的环境仍由该进程持有。
 
-| 资产 | 当前行为 |
-| --- | --- |
-| SSH | 生成 Ed25519、ECDSA P-256、RSA 3072。导入 Ed25519 种子、未加密 OpenSSH Ed25519/P-256、P-256 PEM、PKCS#1 RSA PEM，以及未加密的 PKCS#8 Ed25519、RSA 和 P-256 私钥。可通过文件面板导入私钥和配套用户证书。选择「SSH 公钥或用户证书」可独立保存公开材料并查看指纹。SSH Agent 只列出有私钥的身份。RSA 签名使用 SHA-256/512。套接字校验本机 UID 和进程签名，接受系统 ssh、ssh-add，CLI 则验证宿主二进制中固定的已签名 `zv` 身份，并在交付前重新校验对端。签名授权显示本地请求进程，不能据此识别远端主机。 |
-| TOTP | 输入 Base32 或 otpauth TOTP 地址，支持 SHA-1/256/512。复制使用本机剪贴板，最长 30 秒，验证码临近到期时缩短有效期。 |
-| 安全笔记、API Token | 笔记支持 Markdown 标题、列表、引用、行内样式和等宽代码块。Token 输入时遮挡，可单独复制。 |
-| 实体安全密钥、助记词 | 记录序列号、绑定服务、PIN、PUK 与恢复码。查看受保护字段时逐次授权。助记词按 BIP-39 校验词数与校验和，每次显示一个词，支持英文、简体中文、繁体中文。词表及许可证随 Swift 包分发。[上游词表](https://github.com/trezor/python-mnemonic/tree/d4b106cdec196202d44628026fcb8fedc8ea50c1/src/mnemonic/wordlist) |
-| 登录密码 | 在条目编辑器的「生成随机密码」中选择 24 位字母数字，或加入符号。密码通过系统随机源在本机生成，使用大写字母、小写字母和数字。复制后可到网站设置新密码，再保存条目。取消编辑可保留原密码。 |
-| 密码审计 | 在本机识别少于 12 个字符、跨条目复用，以及整串由重复片段或连续字母、数字构成的密码。重复检查识别长度 1 至 4 的片段至少重复 3 次，序列支持顺序、逆序和循环，两种检查均从 6 个字符开始。点选审计结果可打开对应条目。本地泄露检查使用用户选定的 SHA-1 前缀目录，只读取对应的五位大写十六进制文件（如 `ABCDE.txt`），支持后缀或完整哈希加出现次数。文件缺失、损坏或超过 4 MiB 时提示未完成。选择联网查询时，客户端将 SHA-1 的前五位发送到启用响应填充的范围接口，在本地匹配余下部分。服务可见请求来源与前缀。[Pwned Passwords API](https://haveibeenpwned.com/API/v3#PwnedPasswords) |
+宿主在编译时记录随应用交付的 `zv` 签名摘要，给出变量前再核验对端。CLI 会验证宿主和嵌套代码的签名，并核对运行中的进程和签名团队。CLI 也会复核命令文件的身份、大小、权限和修改时间，发现变化就退出。
 
-宿主在编译时固定所附 `zv` 各架构的签名摘要。CLI 校验服务端 bundle 的签名与嵌套代码，并核对运行中的对端及签名团队。命令文件在审批期间发生可观察的变化时，CLI 取消执行。仍应仅为信任的命令和工作目录授权。
+## 密码与其他资产
+
+- **密码审计**会标出短于 12 字符、重复使用，或整串由重复片段或连续序列组成的密码。离线泄露检查按 SHA-1 的前五位找本地文件，单文件最多 4 MiB。选联网检查时，应用只把哈希前缀发给查询服务，在本机匹配后缀。[Pwned Passwords API](https://haveibeenpwned.com/API/v3#PwnedPasswords)
+- **TOTP** 支持 Base32 或 `otpauth://totp`，可用 SHA-1、SHA-256 或 SHA-512。复制的验证码最长保留 30 秒，临近过期时会缩短。
+- **其他资产**包括 Markdown 笔记、API Token、实体密钥档案和 BIP-39 助记词。实体密钥的 PIN 与恢复码、钱包助记词需要逐次授权。[Pro 资产授权](adr/pro-asset-storage.md)
 
 ## 配置 Apple 系统能力
 
-默认构建使用本地开发标识。连接系统填充与 iCloud 时，在开发团队注册宿主 App ID 及其 `.credentials` 扩展 App ID，使两者的描述文件都包含 AutoFill Credential Provider、同一 App Group 和共享 Keychain Group。为宿主另外配置 CloudKit 私有容器与推送。用项目级构建设置或本地 xcconfig 给两个目标传入团队真实标识。
+给宿主和 `.credentials` 扩展各注册一个 App ID。启用 AutoFill Credential Provider，把两个目标加入同一个 App Group 和 Keychain Group。默认开发标识可用于离线试用。要用 iCloud，再配宿主的同步权限。[iCloud 签名](cloud-sync.md#签名构建)
 
-| 构建设置 | 取值 |
+| 构建设置 | 用途 |
 | --- | --- |
-| DEVELOPMENT_TEAM、ZV_MAC_IDENTITY | 开发团队 ID 与 macOS 开发签名身份（例如 Apple Development） |
-| ZV_APP_IDENTIFIER | 宿主 App ID 的 Bundle Identifier |
-| ZV_APP_GROUP、ZV_KEYCHAIN_GROUP | 已注册的 App Group 标识、含团队前缀的共享钥匙串组全名 |
-| ZV_CLOUD_CONTAINER、ZV_PUSH_ENVIRONMENT | iCloud 容器标识，以及与描述文件匹配的 development 或 production |
-| ZV_HOST_ENTITLEMENTS | macOS 填 Signing/Host.entitlements；iOS 用按 SDK 区分的设置填 Signing/Host-iOS.entitlements |
-| ZV_PROVIDER_ENTITLEMENTS | Signing/CredentialProvider.entitlements |
+| `DEVELOPMENT_TEAM`、`ZV_MAC_IDENTITY` | 开发团队和 macOS 签名身份 |
+| `ZV_APP_IDENTIFIER` | 宿主 Bundle ID，扩展在其后追加 `.credentials` |
+| `ZV_APP_GROUP`、`ZV_KEYCHAIN_GROUP` | App Group 和含团队前缀的 Keychain Group |
+| `ZV_HOST_ENTITLEMENTS` | 仅配置填充时，使用 `Signing/Host.entitlements`（macOS）或 `Signing/Host-iOS.entitlements`（iOS） |
+| `ZV_PROVIDER_ENTITLEMENTS` | `Signing/CredentialProvider.entitlements` |
 
-系统设置中启用 ZeroVault 为自动填充提供者，再在解锁的箱中选择「启用本箱系统填充」。登录与验证码条目需填写服务域名。系统获得匹配所需的域名、账号和凭据标识；扩展中的秘密副本使用逐箱设备授权加密。扩展仅发布无冲突的匹配条目。通行密钥支持 ES256 注册和断言，注册先持久化到共享加密目录，再回传给系统；宿主解锁后导入该修订。可跨设备同步的软件通行密钥使用 none attestation。依赖物理安全密钥证明或特定认证器的服务有独立要求。
-
-在签名设备上按顺序验收密码填充、取消、注册通行密钥、宿主退出后登录、删除凭据以及跨箱同域选择。系统验证码填充需要 macOS 15 或 iOS/iPadOS 18 及以上。开发版的命令行回归只覆盖本地协议、加密和持久化；浏览器与系统设置里的完整交互需要已签名的设备。[Apple 凭据扩展](https://developer.apple.com/documentation/authenticationservices/ascredentialproviderviewcontroller)
+先在系统设置里启用 ZeroVault 自动填充，再在解锁的箱里点「启用本箱系统填充」。给登录和 TOTP 条目填上对应的域名。系统只能看到匹配且没有冲突的条目，扩展里的秘密副本受本箱设备授权保护。通行密钥支持 ES256。系统验证码填充需要 macOS 15 或 iOS/iPadOS 18 及以上。[真机验收](implementation-roadmap.md#待验收)

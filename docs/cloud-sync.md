@@ -1,16 +1,10 @@
-# 阶段 3 · 逐箱同步规格
+# iCloud 逐箱同步
 
-开启同步时绑定 CloudKit 容器、当前账号与箱 ID。自定义区名只包含随机箱 ID。每个修订有独立、不可变的记录，墓碑沿用修订格式。多个末端保留为冲突，继续使用现有版本选择器处理。数据面使用 CKSyncEngine；本地保存已确认上传的 ID 及增量游标。只有在整个批次通过认证、修订图完整且数据库事务提交后，才能推进游标。载荷按 16 MiB 每条、64 MiB 和 16,384 条每轮限制。后台暂存与随后前台收到的数据共用读取预算，重传同一条记录只计算一次。超限时保留本机数据和原有游标。
+## 签名构建
 
-云端清单包含可移植的主密码信封和经 VEK 认证加密的箱名及信封指纹。新设备输入箱名及主密码打开同一份清单。清单更新使用 CloudKit 变更标签进行条件写入。两台设备同时改密时保留各自信封，提示用户选取要使用的版本。账号切换、停用或会话撤销后，旧轮次不得提交到本机。
+给宿主 App ID 关联已注册的 CloudKit 容器，并启用 Push Notifications。两端用同一个开发团队、容器和 CloudKit 环境。[Apple CloudKit 配置说明](https://developer.apple.com/documentation/cloudkit/enabling-cloudkit-in-your-app)
 
-先验收两个隔离的本地目录，覆盖首次下载、离线分支、删除对编辑、重复投递、错账号、坏密文及改密。再用已配置容器的签名构建和两台同账号设备验收网络、重开与账号切换。
-
-## 签名构建与试用
-
-在 Xcode 为宿主 App ID 关联已注册的 CloudKit 容器与 Push Notifications，并让两端使用同一个团队、容器和 CloudKit 环境。开发构建需要有效的 Apple Development 签名。内嵌扩展的标识为宿主 Bundle ID 加 `.credentials`。[Apple 的 CloudKit 配置说明](https://developer.apple.com/documentation/cloudkit/enabling-cloudkit-in-your-app)
-
-工程会读取本机的 `macOS/Signing/Cloud.local.xcconfig`。取得标识后创建该文件，将下面两处示例值换为团队实际值，再用 ZeroVault scheme 运行。
+在本机建 `macOS/Signing/Cloud.local.xcconfig`，换成自己的 Team ID 和 Bundle ID，再用 Xcode 的 `ZeroVault` scheme 运行。
 
 ```xcconfig
 #include "CloudKit.xcconfig"
@@ -18,6 +12,20 @@ DEVELOPMENT_TEAM = YOUR_TEAM_ID
 ZV_APP_IDENTIFIER = com.example.ZeroVault
 ```
 
-配置默认使用 `iCloud.$(ZV_APP_IDENTIFIER)`。若已注册的容器名称不同，在同一文件里设置 `ZV_CLOUD_CONTAINER`。此配置为宿主选择对应平台的 CloudKit 和开发推送权限，提供自动填充的完整配置另见[系统能力签名](developer-assets.md#配置-apple-系统能力)。分发构建的推送环境应与分发描述文件匹配。使用本机配置文件前创建的离线开发箱可通过加密文件备份迁移至团队签名应用。
+默认容器是 `iCloud.$(ZV_APP_IDENTIFIER)`，要换容器就设 `ZV_CLOUD_CONTAINER`。发布前把 schema 部署到生产环境，核对 `ZV_PUSH_ENVIRONMENT` 与分发描述文件。以前用本地开发版建的箱，可以导出备份，再用团队签名版恢复。[AutoFill 签名](developer-assets.md#配置-apple-系统能力)
 
-在「保险箱操作 → iCloud 同步」为已解锁的箱开启同步。另一台设备可在首次启动页选择「从 iCloud 下载保险箱」，或在同步面板输入原箱名和主密码。新增、编辑、删除、收藏或恢复历史版本后会请求同步，正在传输时会合并后续请求。解锁期间每分钟补查，也可点「立即同步」。暂停只停止本机传输。账号不符时暂停提交，切回原账号后重试。应用为已同步的箱注册区域静默订阅。系统投递后可暂存该区密文；只有再次解锁、核对账号并验证整批修订后才推进正式游标。系统钥匙串在锁屏时可能不可用，此时由下次解锁同步补取。推送投递和跨设备传播仍需签名真机验收。CloudKit 开发环境使用 ZVManifest / payload (Bytes)、ZVRevision / payload (Bytes) 或 asset (Asset)，发布前部署相同 schema 到生产环境。
+## 开启与下载
+
+1. 解锁保险箱，在「保险箱操作 → iCloud 同步」点「为本箱开启同步」。编辑后会发起同步，解锁期间也会定期检查。要手动触发就点「立即同步」。
+2. 在另一台设备上登录同一 iCloud 账号，选「从 iCloud 下载保险箱」，输入原箱名和主密码。
+3. 暂停后可以继续在本机用这个箱。如果同步提示账号不符，切回原账号再试。
+
+## 提交与兼容
+
+每个箱的同步状态绑定 iCloud 账号、容器和箱 ID。CloudKit 私有区每条修订存一份密文，删除也写成修订。两端同时改同一条目时，保留两个版本。清单包含主密码信封，箱名和信封指纹由 VEK 认证加密。两端同时改主密码时，由用户选保留哪份信封。
+
+`CKSyncEngine` 可以先在后台暂存密文。箱解锁后再核对账号、验证整批修订，最后用同一个事务写入修订和游标。切账号、停用同步或撤销会话后，这一轮不能提交。
+
+每条最多 16 MiB，每轮最多 64 MiB 和 16,384 条。后台暂存和前台拉取共用上限，重复记录只算一次。超过上限时，当前箱的数据和游标照旧。
+
+开发 schema 用 `ZVManifest.payload`（Bytes），修订用 `ZVRevision.payload`（Bytes）或 `ZVRevision.asset`（Asset）。[推送与跨设备验收](implementation-roadmap.md#待验收)
