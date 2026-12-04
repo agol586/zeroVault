@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import LocalAuthentication
 import Security
 
 struct SSHReader {
@@ -31,13 +32,28 @@ public enum SSHAlgorithm: String, CaseIterable { case ed25519 = "Ed25519", ecdsa
 
 public struct SSHIdentity {
     private enum Key {
-        case ed(Curve25519.Signing.PrivateKey), ec(P256.Signing.PrivateKey), rsa(SecKey)
+        case ed(Curve25519.Signing.PrivateKey), ec(P256.Signing.PrivateKey), rsa(SecKey), enclave(EnclaveSigningKey)
     }
     private let key: Key
     public let publicBlob: Data
     public let algorithm: String
     public var authorizedKey: String { algorithm + " " + publicBlob.base64EncodedString() }
     public var fingerprint: String { "SHA256:" + Data(SHA256.hash(data: publicBlob)).base64EncodedString().replacingOccurrences(of: "=", with: "") }
+
+    static let enclavePrefix = "sep-p256:"
+    public var isDeviceBound: Bool {
+        if case .enclave = key { return true }
+        return false
+    }
+    public var isAvailableOnThisDevice: Bool {
+        if case .enclave(let reference) = key { return reference.isAvailableOnThisDevice }
+        return true
+    }
+
+    static func generateEnclave(context: LAContext) throws -> String {
+        let reference = try EnclaveSigningKey(context: context)
+        return enclavePrefix + (try JSONEncoder().encode(reference)).base64EncodedString()
+    }
 
     public static func generate(_ algorithm: SSHAlgorithm) throws -> String {
         switch algorithm {
@@ -52,7 +68,10 @@ public struct SSHIdentity {
     }
     public init(_ source: String) throws {
         let value = source.trimmingCharacters(in: .whitespacesAndNewlines)
-        if value.hasPrefix("ed25519:"), let seed = Data(base64Encoded: String(value.dropFirst(8))) {
+        if value.hasPrefix(Self.enclavePrefix) {
+            guard let data = Data(base64Encoded: String(value.dropFirst(Self.enclavePrefix.count))) else { throw AssetError.key }
+            key = try .enclave(JSONDecoder().decode(EnclaveSigningKey.self, from: data))
+        } else if value.hasPrefix("ed25519:"), let seed = Data(base64Encoded: String(value.dropFirst(8))) {
             key = try .ed(Curve25519.Signing.PrivateKey(rawRepresentation: seed))
         } else if value.hasPrefix("-----BEGIN OPENSSH PRIVATE KEY-----") {
             let binary = try Self.pem(value, name: "OPENSSH PRIVATE KEY")
@@ -140,8 +159,10 @@ public struct SSHIdentity {
         case .ed(let k):
             return ("ssh-ed25519", SSHWire.text("ssh-ed25519") + SSHWire.field(k.publicKey.rawRepresentation))
         case .ec(let k):
-            let name = "ecdsa-sha2-nistp256"
-            return (name, SSHWire.text(name) + SSHWire.text("nistp256") + SSHWire.field(k.publicKey.x963Representation))
+            return ecdsaPublicPart(k.publicKey.x963Representation)
+        case .enclave(let reference):
+            let publicKey = try P256.Signing.PublicKey(x963Representation: reference.publicPoint)
+            return ecdsaPublicPart(publicKey.x963Representation)
         case .rsa(let k):
             guard let pub = SecKeyCopyPublicKey(k), let der = SecKeyCopyExternalRepresentation(pub, nil) as Data? else { throw AssetError.key }
             var r = SSHReader(data: der)
@@ -150,6 +171,21 @@ public struct SSHIdentity {
             return ("ssh-rsa", SSHWire.text("ssh-rsa") + SSHWire.field(exponent) + SSHWire.field(modulus))
         }
     }
+    private static func ecdsaPublicPart(_ point: Data) -> (String, Data) {
+        let name = "ecdsa-sha2-nistp256"
+        return (name, SSHWire.text(name) + SSHWire.text("nistp256") + SSHWire.field(point))
+    }
+    private static func ecdsaSignature(_ raw: Data) -> Data {
+        SSHWire.field(SSHWire.positive(raw.prefix(32))) + SSHWire.field(SSHWire.positive(raw.suffix(32)))
+    }
+
+    static func enclaveSignature(secret: String, message: Data, flags: UInt32, context: LAContext) throws -> Data {
+        let identity = try Self(secret)
+        guard flags == 0, case .enclave(let reference) = identity.key else { throw AssetError.key }
+        let signature = try reference.sign(message, context: context)
+        return SSHWire.text(identity.algorithm) + SSHWire.field(ecdsaSignature(signature.rawRepresentation))
+    }
+
     public func signature(for message: Data, flags: UInt32) throws -> Data {
         let type: String, signature: Data
         switch key {
@@ -160,7 +196,8 @@ public struct SSHIdentity {
             guard flags == 0 else { throw AssetError.key }
             let raw = try k.signature(for: message).rawRepresentation
             type = algorithm
-            signature = SSHWire.field(SSHWire.positive(raw.prefix(32))) + SSHWire.field(SSHWire.positive(raw.suffix(32)))
+            signature = Self.ecdsaSignature(raw)
+        case .enclave: throw VaultError.authentication
         case .rsa(let k):
             guard flags == 2 || flags == 4 else { throw AssetError.key }
             let alg: SecKeyAlgorithm = flags == 4 ? .rsaSignatureMessagePKCS1v15SHA512 : .rsaSignatureMessagePKCS1v15SHA256

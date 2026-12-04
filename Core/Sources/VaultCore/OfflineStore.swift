@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 import LocalAuthentication
 
-public struct Session: Equatable, Sendable {
+public struct Session: Hashable, Sendable {
     fileprivate let token: UUID
     public let box: Box
 }
@@ -59,8 +59,9 @@ public actor OfflineStore {
     let provider: ProviderStore?
     let directoryKey: SymmetricKey
     private var sessions: [UUID: (Session, SessionKey)] = [:]
+    var sshSigningEvents: [Session: [SSHSigningEvent]] = [:]
     private var authentication: [UUID: LAContext] = [:]
-    private var pending: (UUID, Archive, History)?
+    private var pending: (id: UUID, archive: Archive, history: History, asCopy: Bool)?
     private var restoreAuthorization: Session?
     public static let archiveLimit = 64 * 1024 * 1024
 
@@ -97,9 +98,14 @@ public actor OfflineStore {
         return header
     }
     func masterDomain(_ box: Box) -> String { "master/1/" + box.id.uuidString + "/" + VaultName.key(box.name) }
+    private func revisionDomain(_ id: String, box: Box) -> String {
+        "revision/1/" + box.id.uuidString + "/" + id
+    }
+    private func sealRevision(_ revision: Revision, box: Box, key: SymmetricKey) throws -> Data {
+        try Cipher.seal(JSONEncoder().encode(revision), key: key, domain: revisionDomain(revision.id.uuidString, box: box))
+    }
     func encodeRevision(_ r: Revision, in db: Database, box: Box, key: SymmetricKey) throws {
-        let clear = try JSONEncoder().encode(r)
-        try db.put(r.id.uuidString, Cipher.seal(clear, key: key, domain: "revision/1/" + box.id.uuidString + "/" + r.id.uuidString))
+        try db.put(r.id.uuidString, sealRevision(r, box: box, key: key))
     }
     func history(_ db: Database, _ box: Box, _ key: SymmetricKey) throws -> History {
         var history = History()
@@ -109,11 +115,24 @@ public actor OfflineStore {
         try history.validate()
         return history
     }
-    func decodeRevision(_ id: String, _ data: Data, box: Box, key: SymmetricKey) throws -> Revision {
-        let clear = try Cipher.open(data, key: key, domain: "revision/1/" + box.id.uuidString + "/" + id)
+    private func decodeRevision(_ id: String, clear: Data) throws -> Revision {
         let revision = try JSONDecoder().decode(Revision.self, from: clear)
         guard revision.id.uuidString == id else { throw VaultError.invalid }
         return revision
+    }
+    func decodeRevision(_ id: String, _ data: Data, box: Box, key: SymmetricKey) throws -> Revision {
+        try decodeRevision(id, clear: Cipher.open(data, key: key, domain: revisionDomain(id, box: box)))
+    }
+    func cloudCompatibleRevision(_ id: String, _ data: Data, box: Box, key: SymmetricKey) throws -> Data {
+        struct WireRevision: Decodable {
+            struct Value: Decodable { let kind: Entry.Kind }
+            let value: Value?
+        }
+        let clear = try Cipher.open(data, key: key, domain: revisionDomain(id, box: box))
+        let revision = try decodeRevision(id, clear: clear)
+        guard revision.value?.isDeviceBound == true,
+              try JSONDecoder().decode(WireRevision.self, from: clear).value?.kind != .hardware else { return data }
+        return try sealRevision(revision, box: box, key: key)
     }
     func publish(_ box: Box, password: String, key: SymmetricKey, revisions: [Revision], importedMaster: Envelope? = nil, sync: SyncState? = nil) throws {
         let final = url(box.name)
@@ -175,6 +194,7 @@ public actor OfflineStore {
         return context
     }
     public nonisolated static var biometricsAvailable: Bool { DeviceEnvelope.available }
+    public nonisolated static var biometricStatus: DeviceBiometricsStatus { DeviceEnvelope.biometricStatus }
     public func hasDeviceEnvelope(_ box: Box) -> Bool { (try? DeviceEnvelope.read(box)) != nil }
     public func enableBiometrics(_ s: Session, password: String) async throws {
         let vek = try key(s)
@@ -190,16 +210,27 @@ public actor OfflineStore {
     func approveSensitiveUse(_ session: Session, reason: String) async throws {
         let original = try key(session)
         guard let device = try DeviceEnvelope.read(session.box) else { throw VaultError.deviceRequired }
-        // A separate authorization is required for each immutable operation.
+        try await withSensitiveContext(session, reason: reason) { context in
+            guard try device.unwrap(for: session.box, context: context) == original else { throw VaultError.authentication }
+        }
+    }
+
+    func withSensitiveContext<T: Sendable>(_ session: Session, reason: String,
+                                           operation: @escaping @Sendable (LAContext) throws -> T) async throws -> T {
+        _ = try key(session)
         let context = context(for: session.box)
         context.localizedReason = reason
         defer { finishContext(context, for: session.box) }
         let deadline = ContinuousClock.now.advanced(by: .seconds(45))
         let timeout = Task { try await Task.sleep(for: .seconds(45)); context.invalidate() }
         defer { timeout.cancel() }
-        let verified = try await Task.detached { try device.unwrap(for: session.box, context: context) }.value
-        guard ContinuousClock.now < deadline, authentication[session.box.id] === context,
-              try key(session) == original, verified == original else { throw VaultError.locked }
+        let value = try await withTaskCancellationHandler {
+            try await Task.detached { try operation(context) }.value
+        } onCancel: { context.invalidate() }
+        try Task.checkCancellation()
+        guard ContinuousClock.now < deadline, authentication[session.box.id] === context else { throw VaultError.locked }
+        _ = try key(session)
+        return value
     }
     public func disableBiometrics(_ s: Session) throws {
         _ = try key(s)
@@ -222,12 +253,14 @@ public actor OfflineStore {
     public func lock(_ box: Box) {
         authentication.removeValue(forKey: box.id)?.invalidate()
         sessions[box.id] = nil
+        sshSigningEvents = sshSigningEvents.filter { $0.key.box.id != box.id }
         cancelRestore()
     }
     public func lockAll() {
         for context in authentication.values { context.invalidate() }
         authentication.removeAll()
         sessions.removeAll()
+        sshSigningEvents.removeAll()
         cancelRestore()
     }
     public func heads(_ s: Session) throws -> [Revision] {
@@ -357,7 +390,7 @@ public actor OfflineStore {
         guard data.count <= Self.archiveLimit else { throw VaultError.invalid }
         return data
     }
-    public func inspect(_ data: Data, password: String) throws -> RestorePreview {
+    public func inspect(_ data: Data, password: String, asCopy: Bool = false) throws -> RestorePreview {
         cancelRestore()
         guard data.count <= Self.archiveLimit else { throw VaultError.invalid }
         let envelope = try JSONDecoder().decode(Envelope.self, from: data)
@@ -368,23 +401,36 @@ public actor OfflineStore {
         var history = History()
         for r in archive.revisions { try history.insert(r) }
         try history.validate()
-        pending = (UUID(), archive, history)
-        return try preview()
+        pending = (UUID(), archive, history, asCopy)
+        do { return try preview() }
+        catch { cancelRestore(); throw error }
     }
     public func unlockForRestore(_ approved: RestorePreview, password: String) throws -> RestorePreview {
         guard case .unlock(let box) = approved.route, try preview() == approved else { throw VaultError.changed }
         restoreAuthorization = try unlock(box, password: password)
-        return try preview()
+        do { return try preview() }
+        catch { releaseRestoreSession(); throw error }
     }
-    public func cancelRestore() {
+    private func releaseRestoreSession() {
         if let token = restoreAuthorization, sessions[token.box.id]?.0 == token {
             sessions[token.box.id] = nil
         }
         restoreAuthorization = nil
+    }
+    public func cancelRestore() {
+        releaseRestoreSession()
         pending = nil
     }
+    public func previewIndependentCopy(insteadOf approved: RestorePreview) throws -> RestorePreview {
+        guard let current = pending, current.id == approved.archive else { throw VaultError.changed }
+        releaseRestoreSession()
+        pending = (UUID(), current.archive, current.history, true)
+        return try preview()
+    }
     public func preview() throws -> RestorePreview {
-        guard let (_, archive, _) = pending else { throw VaultError.changed }
+        guard let pending else { throw VaultError.changed }
+        if pending.asCopy { return try plan(.independent) }
+        let archive = pending.archive
         let boxes = try list()
         guard let target = boxes.first(where: { VaultName.key($0.name) == VaultName.key(archive.box.name) })
         else { return try plan(boxes.contains(where: { $0.id == archive.box.id }) ? .independent : .new) }
@@ -395,7 +441,7 @@ public actor OfflineStore {
         return try plan(.merge(target), local: history(Database(url(target.name)), target, vek), session: session)
     }
     private func plan(_ route: RestorePreview.Route, local: History = History(), session: Session? = nil) throws -> RestorePreview {
-        guard let (id, archive, incoming) = pending else { throw VaultError.changed }
+        guard let (id, archive, incoming, _) = pending else { throw VaultError.changed }
         var merged = local
         var enrichedIDs = Set<UUID>()
         for r in incoming.byID.values {
@@ -429,12 +475,13 @@ public actor OfflineStore {
                               archive: id, localRevisionIDs: Set(local.byID.keys), session: session?.token)
     }
     public func restore(_ approved: RestorePreview, alias: String = "", newPassword: String = "") throws -> Box {
-        guard let (_, archive, incoming) = pending, try preview() == approved else { throw VaultError.changed }
+        guard let (_, archive, incoming, asCopy) = pending, try preview() == approved else { throw VaultError.changed }
         let box: Box
         switch approved.route {
         case .unlock: throw VaultError.locked
         case .new, .independent:
             let independent = approved.route == .independent
+            if asCopy && VaultName.key(alias) == VaultName.key(archive.box.name) { throw VaultError.copyName }
             box = independent ? try Box(id: UUID(), name: VaultName.display(alias)) : archive.box
             let vek = independent ? SymmetricKey(size: .bits256) : SymmetricKey(data: archive.vek)
             try publish(box, password: newPassword, key: vek, revisions: Array(incoming.byID.values))

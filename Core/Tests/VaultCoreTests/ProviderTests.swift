@@ -8,7 +8,7 @@ final class ProviderTests: XCTestCase {
         let key = try VaultPasskey(rp: rp, userHandle: handle)
         let hash = Data(repeating: 7, count: 32)
         let result = try key.assertion(rp: rp, clientDataHash: hash)
-        let publicKey = try P256.Signing.PrivateKey(rawRepresentation: key.privateScalar).publicKey
+        let publicKey = try P256.Signing.PrivateKey(rawRepresentation: XCTUnwrap(key.privateScalar)).publicKey
         let signature = try P256.Signing.ECDSASignature(derRepresentation: result.signature)
         XCTAssertTrue(publicKey.isValidSignature(signature, for: result.authData + hash))
         XCTAssertFalse(publicKey.isValidSignature(signature, for: result.authData + Data(repeating: 0, count: 32)))
@@ -49,7 +49,7 @@ final class ProviderTests: XCTestCase {
         let reopened = try ProviderStore(file: file, catalogKey: catalog)
         XCTAssertEqual(try reopened.identities().map(\.user), [user])
         let raw = try Data(contentsOf: file)
-        for marker in [Data(rp.utf8),Data(user.utf8),key.privateScalar] { XCTAssertNil(raw.range(of: marker)) }
+        for marker in [Data(rp.utf8),Data(user.utf8),try XCTUnwrap(key.privateScalar)] { XCTAssertNil(raw.range(of: marker)) }
         let active = try await vault.unlock(a.box, password: "fixture")
         for _ in 0..<2 {
             let contents = try await vault.contents(active)

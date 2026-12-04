@@ -65,6 +65,7 @@ public final class ProviderStore: Sendable {
     private func projected(_ r: Revision, box: Box, key: SymmetricKey, pending: Bool) throws -> ProviderEntry? {
         guard let entry = r.value, [.login,.totp,.passkey].contains(entry.kind), let service = entry.service else { return nil }
         let passkey = try entry.kind == .passkey ? VaultPasskey(entry: entry) : nil
+        guard passkey?.isAvailableOnThisDevice != false else { return nil }
         let identity = try ProviderIdentity(box: box, item: r.item, revision: r.id, kind: entry.kind,
                                             domain: CredentialDomain.normalize(service), user: entry.username,
                                             credentialID: passkey?.credentialID, userHandle: passkey?.userHandle)
@@ -84,17 +85,31 @@ public final class ProviderStore: Sendable {
             return try decrypt(row, key: key)
         }
     }
-    public func register(box: Box, rp: String, user: String, handle: Data, excluding: Set<Data>, context: LAContext) throws -> VaultPasskey {
-        try register(box: box, rp: rp, user: user, handle: handle, excluding: excluding) { device in
+    public func assertion(_ identity: ProviderIdentity, clientDataHash: Data, context: LAContext) throws -> (authData: Data, signature: Data) {
+        guard identity.kind == .passkey else { throw VaultError.invalid }
+        let passkey = try VaultPasskey(entry: value(identity, context: context))
+        let result = try passkey.assertion(rp: identity.domain, clientDataHash: clientDataHash, context: context)
+        guard try load(identity.box, db: Database(file))?.entries.contains(where: { $0.identity == identity }) == true else {
+            throw VaultError.changed
+        }
+        return result
+    }
+
+    public func register(box: Box, rp: String, user: String, handle: Data, excluding: Set<Data>,
+                         context: LAContext, hardwareBound: Bool = false) throws -> VaultPasskey {
+        try register(box: box, rp: rp, user: user, handle: handle, excluding: excluding,
+                     hardwareContext: hardwareBound ? context : nil) { device in
             try device.unwrap(for: box, context: context)
         }
     }
     func register(box: Box, rp: String, user: String, handle: Data, excluding: Set<Data>,
-                  unlock: (DeviceEnvelope) throws -> SymmetricKey) throws -> VaultPasskey {
+                  hardwareContext: LAContext? = nil, unlock: (DeviceEnvelope) throws -> SymmetricKey) throws -> VaultPasskey {
         let db = try Database(file)
         guard let snapshot = try load(box, db: db) else { throw VaultError.changed }
         let key = try unlock(snapshot.device)
-        let passkey = try VaultPasskey(rp: rp, userHandle: handle)
+        let passkey: VaultPasskey
+        if let hardwareContext { passkey = try VaultPasskey(rp: rp, userHandle: handle, hardwareContext: hardwareContext) }
+        else { passkey = try VaultPasskey(rp: rp, userHandle: handle) }
         try db.transaction {
             guard var current = try load(box, db: db), current.generation == snapshot.generation else { throw VaultError.changed }
             // Check exclusions across all enabled boxes in the same index transaction.
@@ -131,6 +146,7 @@ public final class ProviderStore: Sendable {
         let candidates = groups.values.compactMap { group -> UUID? in
             guard group.count == 1, let value = group[0].value, value.service != nil,
                   [.login,.totp,.passkey].contains(value.kind) else { return nil }
+            if value.kind == .passkey, (try? VaultPasskey(entry: value).isAvailableOnThisDevice) == false { return nil }
             return group[0].id
         }
         if let old, !old.entries.contains(where: \.pending), Set(candidates) == Set(old.entries.map { $0.identity.revision }) { return }

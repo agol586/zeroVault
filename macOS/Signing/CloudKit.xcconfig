@@ -1,0 +1,6 @@
+// Include from Cloud.local.xcconfig after registering your app and container.
+ZV_MAC_IDENTITY = Apple Development
+ZV_CLOUD_CONTAINER = iCloud.$(ZV_APP_IDENTIFIER)
+ZV_HOST_ENTITLEMENTS = Signing/Cloud-iOS.entitlements
+ZV_HOST_ENTITLEMENTS[sdk=macosx*] = Signing/Cloud.entitlements
+ZV_PUSH_ENVIRONMENT = development

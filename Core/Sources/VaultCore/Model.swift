@@ -1,11 +1,12 @@
 import Foundation
 
 public enum VaultError: LocalizedError, Equatable {
-    case name, duplicate, locked, invalid, version, changed, io, password, authentication, keychain, memory, deviceRequired, immutablePrivateKey
+    case name, duplicate, copyName, locked, invalid, version, changed, io, password, authentication, keychain, memory, deviceRequired, immutablePrivateKey
     public var errorDescription: String? {
         switch self {
         case .name: return "请输入有效箱名，避免斜杠和控制字符。"
         case .duplicate: return "这个保险箱名称已被使用。"
+        case .copyName: return "请为独立副本选择与来源箱不同的名称。"
         case .locked: return "请先解锁目标保险箱。"
         case .invalid: return "保险箱内容或修订历史无效。"
         case .version: return "此版本的格式暂不受支持。"
@@ -36,7 +37,7 @@ public enum VaultName {
     }
 }
 
-public struct Box: Identifiable, Codable, Equatable, Sendable {
+public struct Box: Identifiable, Codable, Hashable, Sendable {
     public let id: UUID
     public let name: String
 }
@@ -92,7 +93,18 @@ public struct Entry: Codable, Equatable, Sendable {
         set { favorite = newValue ? true : nil }
     }
     public var hasPrivateKey: Bool { kind == .ssh || kind == .passkey }
+    public var isDeviceBound: Bool {
+        switch kind {
+        case .ssh: secret.hasPrefix(SSHIdentity.enclavePrefix)
+        case .passkey: (try? VaultPasskey(entry: self).isDeviceBound) == true
+        default: false
+        }
+    }
+
     public var sshCertificate: String?
+    public internal(set) var walletAddresses: WalletAddresses?
+    var walletRecoveryVerified: Bool?
+    public var canCopyWalletAddresses: Bool { walletAddresses != nil && walletRecoveryVerified == true }
     public var hardware: HardwareInventory?
     public var secret: String
     public init(kind: Kind, title: String, username: String = "", secret: String) {
@@ -100,6 +112,97 @@ public struct Entry: Codable, Equatable, Sendable {
         self.title = title
         self.username = username
         self.secret = secret
+    }
+}
+
+extension Entry {
+    private enum CodingKeys: String, CodingKey {
+        case kind, title, username, service, labels, favorite, sshCertificate, walletAddresses, walletRecoveryVerified, hardware, secret
+    }
+
+    /// The v1 readers already skip hardware inventory in SSH and credential-provider queries.
+    /// Keep the opaque SEP representation in a field that those readers preserve in archives and metadata edits.
+    private struct DeviceBoundPayload: Codable {
+        private static let prefix = "zerovault-sep-v1:"
+        let kind: Kind
+        let secret: String
+        let username: String
+        let service: String?
+        let sshCertificate: String?
+
+        init(_ value: Entry) {
+            kind = value.kind
+            secret = value.secret
+            username = value.username
+            service = value.service
+            sshCertificate = value.sshCertificate
+        }
+
+        func inventory() throws -> HardwareInventory {
+            var inventory = HardwareInventory()
+            inventory.serial = "SEP"
+            inventory.services = "在新版 ZeroVault 中管理此 Secure Enclave 档案"
+            // Legacy readers compare this string when reconciling equal revision IDs.
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .sortedKeys
+            inventory.recovery = Self.prefix + (try encoder.encode(self)).base64EncodedString()
+            return inventory
+        }
+
+        static func decodeInventory(_ inventory: HardwareInventory) throws -> Self? {
+            guard inventory.serial == "SEP", inventory.recovery.hasPrefix(prefix) else { return nil }
+            guard let data = Data(base64Encoded: String(inventory.recovery.dropFirst(prefix.count))) else { throw VaultError.invalid }
+            let payload = try JSONDecoder().decode(Self.self, from: data)
+            guard payload.kind == .ssh || payload.kind == .passkey else { throw VaultError.invalid }
+            return payload
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        kind = try values.decode(Kind.self, forKey: .kind)
+        title = try values.decode(String.self, forKey: .title)
+        username = try values.decode(String.self, forKey: .username)
+        service = try values.decodeIfPresent(String.self, forKey: .service)
+        labels = try values.decodeIfPresent([String].self, forKey: .labels)
+        favorite = try values.decodeIfPresent(Bool.self, forKey: .favorite)
+        sshCertificate = try values.decodeIfPresent(String.self, forKey: .sshCertificate)
+        walletAddresses = try values.decodeIfPresent(WalletAddresses.self, forKey: .walletAddresses)
+        walletRecoveryVerified = try values.decodeIfPresent(Bool.self, forKey: .walletRecoveryVerified)
+        hardware = try values.decodeIfPresent(HardwareInventory.self, forKey: .hardware)
+        secret = try values.decode(String.self, forKey: .secret)
+
+        if kind == .hardware, let hardware, let payload = try DeviceBoundPayload.decodeInventory(hardware) {
+            kind = payload.kind
+            secret = payload.secret
+            username = payload.username
+            service = payload.service
+            sshCertificate = payload.sshCertificate
+            self.hardware = nil
+            guard isDeviceBound else { throw VaultError.invalid }
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(title, forKey: .title)
+        try values.encodeIfPresent(labels, forKey: .labels)
+        try values.encodeIfPresent(favorite, forKey: .favorite)
+        if isDeviceBound {
+            try values.encode(Kind.hardware, forKey: .kind)
+            try values.encode("", forKey: .username)
+            try values.encode("", forKey: .secret)
+            try values.encode(DeviceBoundPayload(self).inventory(), forKey: .hardware)
+        } else {
+            try values.encode(kind, forKey: .kind)
+            try values.encode(username, forKey: .username)
+            try values.encode(secret, forKey: .secret)
+            try values.encodeIfPresent(service, forKey: .service)
+            try values.encodeIfPresent(hardware, forKey: .hardware)
+            try values.encodeIfPresent(sshCertificate, forKey: .sshCertificate)
+            try values.encodeIfPresent(walletAddresses, forKey: .walletAddresses)
+            try values.encodeIfPresent(walletRecoveryVerified, forKey: .walletRecoveryVerified)
+        }
     }
 }
 
@@ -114,6 +217,10 @@ public struct Revision: Identifiable, Codable, Equatable, Sendable {
     fileprivate func matchesOlderWriter(_ other: Revision) -> Bool {
         guard id == other.id, item == other.item, parents == other.parents else { return false }
         var entry = value
+        entry?.walletRecoveryVerified = nil
+        if entry == other.value && createdAt == other.createdAt { return true }
+        entry?.walletAddresses = nil
+        if entry == other.value && createdAt == other.createdAt { return true }
         entry?.tags = []
         if entry == other.value && createdAt == other.createdAt { return true }
         entry?.isFavorite = false

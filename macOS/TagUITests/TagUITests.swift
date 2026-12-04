@@ -1,6 +1,12 @@
 import XCTest
 
 final class TagUITests: XCTestCase {
+    private func enterASCII(_ text: String, in field: XCUIElement) {
+        for character in text {
+            field.typeKey(character.lowercased(), modifierFlags: character.isUppercase ? .shift : [])
+        }
+    }
+
     func testFilterEditSaveAndLock() throws {
         continueAfterFailure = false
         let app = XCUIApplication()
@@ -24,7 +30,7 @@ final class TagUITests: XCTestCase {
         XCTAssertTrue(field.waitForExistence(timeout: 4))
         field.click()
         field.typeKey("a", modifierFlags: .command)
-        field.typeText("review,Review")
+        enterASCII("review,Review", in: field)
         element("form.save").click()
         let review = element("tagGroup.name.review")
         XCTAssertTrue(review.waitForExistence(timeout: 5))
@@ -37,5 +43,49 @@ final class TagUITests: XCTestCase {
         XCTAssertFalse(element("entryRow.代码托管").exists)
         app.typeKey("l", modifierFlags: .command)
         XCTAssertFalse(production.waitForExistence(timeout: 1))
+    }
+
+    func testProWalletAndGlobalShortcuts() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["--pro-sample"]
+        app.launch()
+        let title = "Main Cold Treasury (24-Word BIP-39)"
+        let wallet = app.descendants(matching: .any).matching(identifier: "entryRow." + title).firstMatch
+        XCTAssertTrue(wallet.waitForExistence(timeout: 12))
+
+        app.typeKey("k", modifierFlags: .command)
+        let search = app.textFields["commands.search"]
+        XCTAssertTrue(search.waitForExistence(timeout: 4))
+        search.typeText("Main Cold Treasury")
+        search.typeKey(.return, modifierFlags: [])
+        let copyETH = app.buttons["复制 ETH 收款地址"]
+        XCTAssertTrue(copyETH.waitForExistence(timeout: 4))
+        copyETH.click()
+        XCTAssertTrue(app.buttons["复制 SOL 收款地址"].exists)
+        XCTAssertTrue(app.buttons["复制 BTC 收款地址"].exists)
+        let screenshot = XCTAttachment(screenshot: app.windows.firstMatch.screenshot())
+        screenshot.name = "ZeroVault Pro 钱包"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+
+        app.typeKey("n", modifierFlags: .command)
+        let titleField = app.textFields["entry.title"]
+        XCTAssertTrue(titleField.waitForExistence(timeout: 4))
+        let kind = app.descendants(matching: .any).matching(identifier: "entry.kind").firstMatch
+        kind.click()
+        app.menuItems["离线 BIP-39 钱包"].firstMatch.click()
+        let unavailable = app.descendants(matching: .any).matching(identifier: "wallet.recoveryUnavailable").firstMatch
+        let setup = app.descendants(matching: .any).matching(identifier: "wallet.recoverySetup").firstMatch
+        XCTAssertTrue(unavailable.exists || setup.exists)
+        titleField.click()
+        titleField.typeText("Wallet Fixture")
+        let save = app.descendants(matching: .any).matching(identifier: "form.save").firstMatch
+        XCTAssertFalse(save.isEnabled)
+        XCTAssertFalse(app.sheets.firstMatch.buttons["复制 BTC 收款地址"].exists)
+
+        app.typeKey("l", modifierFlags: .command)
+        XCTAssertFalse(wallet.waitForExistence(timeout: 1))
+        XCTAssertFalse(app.textFields["entry.title"].exists)
     }
 }

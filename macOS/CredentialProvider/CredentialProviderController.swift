@@ -171,8 +171,18 @@ private struct ProviderPicker: View {
         } catch { cancel(.credentialIdentityNotFound) }
     }
     private func provide(_ row: ProviderIdentity, store: ProviderStore, hash: Data?) {
-        perform(reason: "为 " + row.domain + " 使用「" + row.box.name + "」中的 " + row.user,
-                operation: { try store.value(row, context: $0) }) { entry in
+        let reason = "为 " + row.domain + " 使用「" + row.box.name + "」中的 " + row.user
+        if row.kind == .passkey {
+            guard let hash, let userHandle = row.userHandle, let credentialID = row.credentialID else {
+                cancel(.failed); return
+            }
+            perform(reason: reason, operation: { try store.assertion(row, clientDataHash: hash, context: $0) }) { assertion in
+                self.extensionContext.completeAssertionRequest(using: .init(userHandle: userHandle, relyingParty: row.domain,
+                    signature: assertion.signature, clientDataHash: hash, authenticatorData: assertion.authData, credentialID: credentialID), completionHandler: nil)
+            }
+            return
+        }
+        perform(reason: reason, operation: { try store.value(row, context: $0) }) { entry in
             do {
                 switch row.kind {
                 case .login: self.extensionContext.completeRequest(withSelectedCredential: ASPasswordCredential(user: entry.username, password: entry.secret), completionHandler: nil)
@@ -181,12 +191,6 @@ private struct ProviderPicker: View {
                         let code = try TimeCode(entry.secret).code(at: .now)
                         self.extensionContext.completeOneTimeCodeRequest(using: .init(code: code), completionHandler: nil)
                     } else { self.cancel(.failed) }
-                case .passkey:
-                    guard let hash else { throw VaultError.invalid }
-                    let passkey = try VaultPasskey(entry: entry)
-                    let assertion = try passkey.assertion(rp: row.domain, clientDataHash: hash)
-                    self.extensionContext.completeAssertionRequest(using: .init(userHandle: passkey.userHandle, relyingParty: row.domain,
-                        signature: assertion.signature, clientDataHash: hash, authenticatorData: assertion.authData, credentialID: passkey.credentialID), completionHandler: nil)
                 default: self.cancel(.failed)
                 }
             } catch { self.cancel(.failed) }
@@ -201,21 +205,25 @@ private struct ProviderPicker: View {
             var excluded = Set<Data>()
             if #available(macOS 15, iOS 18, *) { excluded = Set((request.excludedCredentials ?? []).map(\.credentialID)) }
             let excludedIDs = excluded, rp = identity.relyingPartyIdentifier, user = identity.userName, handle = identity.userHandle
-            show(boxes.isEmpty ? "请先在 ZeroVault 为保险箱启用系统填充" : "为 " + rp + " 选择保险箱", boxes.map { box in
-                Selection(title: box.name) {
-                    self.perform(reason: "为 " + rp + " 的 " + user + " 创建通行密钥", operation: { context in
-                        try store.register(box: box, rp: rp, user: user, handle: handle, excluding: excludedIDs, context: context)
-                    }) { passkey in
-                        do {
-                            let credential = try ASPasskeyRegistrationCredential(relyingParty: rp, clientDataHash: request.clientDataHash,
-                                                                                 credentialID: passkey.credentialID, attestationObject: passkey.attestation())
-                            let generation = self.generation
-                            Task {
-                                try? await store.updateSystemIdentities()
-                                guard self.generation == generation else { return }
-                                self.extensionContext.completeRegistrationRequest(using: credential, completionHandler: nil)
-                            }
-                        } catch { self.cancel(.failed) }
+            show(boxes.isEmpty ? "请先在 ZeroVault 为保险箱启用系统填充" : "为 " + rp + " 选择保险箱", boxes.flatMap { box in
+                let options = OfflineStore.biometricsAvailable ? [false, true] : [false]
+                return options.map { hardwareBound in
+                    Selection(title: box.name + (hardwareBound ? " · SEP 本机通行密钥" : " · 软件通行密钥")) {
+                        self.perform(reason: "为 " + rp + " 的 " + user + " 创建通行密钥", operation: { context in
+                            try store.register(box: box, rp: rp, user: user, handle: handle, excluding: excludedIDs,
+                                               context: context, hardwareBound: hardwareBound)
+                        }) { passkey in
+                            do {
+                                let credential = try ASPasskeyRegistrationCredential(relyingParty: rp, clientDataHash: request.clientDataHash,
+                                                                                     credentialID: passkey.credentialID, attestationObject: passkey.attestation())
+                                let generation = self.generation
+                                Task {
+                                    try? await store.updateSystemIdentities()
+                                    guard self.generation == generation else { return }
+                                    self.extensionContext.completeRegistrationRequest(using: credential, completionHandler: nil)
+                                }
+                            } catch { self.cancel(.failed) }
+                        }
                     }
                 }
             })

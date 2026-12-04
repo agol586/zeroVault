@@ -8,7 +8,25 @@ public struct RunRequest: Codable, Sendable {
     public let argv: [String]
     public let cwd: String
 }
+public struct SSHSigningEvent: Identifiable, Sendable {
+    public let id = UUID()
+    public let item: UUID
+    public let process: String
+    public let time: Date
+}
+
 extension OfflineStore {
+    public func generateHardwareSSHKey(_ session: Session, title: String) async throws -> String {
+        try await withSensitiveContext(session, reason: "为「" + title + "」生成本机 Secure Enclave SSH 密钥") { context in
+            try SSHIdentity.generateEnclave(context: context)
+        }
+    }
+
+    public func sshAudit(_ session: Session, item: UUID) throws -> [SSHSigningEvent] {
+        _ = try key(session)
+        return sshSigningEvents[session, default: []].filter { $0.item == item }
+    }
+
     private func usable(_ kind: Entry.Kind, _ session: Session) throws -> [Revision] {
         let groups = Dictionary(grouping: try heads(session), by: \.item)
         return groups.values.compactMap { group in
@@ -24,6 +42,7 @@ extension OfflineStore {
             let keys = try usable(.ssh, session).flatMap { revision -> [Data] in
                 guard let entry = revision.value else { return [] }
                 let key = try SSHIdentity(entry.secret)
+                guard key.isAvailableOnThisDevice else { return [] }
                 let blobs = try [key.publicBlob, key.certificateBlob(entry.sshCertificate)].compactMap { $0 }
                 return blobs.map { SSHWire.field($0) + SSHWire.text(session.box.name + " / " + entry.title) }
             }
@@ -40,9 +59,20 @@ extension OfflineStore {
             let identity = try SSHIdentity(entry.secret)
             let digest = Data(SHA256.hash(data: message)).base64EncodedString()
             let reason = "允许 " + peer + " 使用「" + session.box.name + " / " + entry.title + "」签名一次？\n" + identity.fingerprint + "\n请求 SHA256:" + digest
-            try await approveSensitiveUse(session, reason: reason)
+            let signature: Data
+            if identity.isDeviceBound {
+                signature = try await withSensitiveContext(session, reason: reason) { context in
+                    try SSHIdentity.enclaveSignature(secret: entry.secret, message: message, flags: flags, context: context)
+                }
+            } else {
+                try await approveSensitiveUse(session, reason: reason)
+                signature = try identity.signature(for: message, flags: flags)
+            }
             guard try usable(.ssh, session).contains(selected) else { throw VaultError.changed }
-            return try Data([14]) + SSHWire.field(identity.signature(for: message, flags: flags))
+            var events = sshSigningEvents[session, default: []]
+            events.insert(SSHSigningEvent(item: selected.item, process: peer, time: Date()), at: 0)
+            sshSigningEvents[session] = Array(events.prefix(100))
+            return Data([14]) + SSHWire.field(signature)
         default: return Data([5])
         }
     }

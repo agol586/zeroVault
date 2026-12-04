@@ -1,8 +1,22 @@
 import XCTest
 import CryptoKit
+import CloudKit
 @testable import VaultCore
 
 final class CloudSyncTests: XCTestCase {
+    func testAccountAvailabilityDistinguishesSignInFromAccountBinding() throws {
+        try CloudVaultSync.requireAvailableAccount(.available)
+        let cases: [(CKAccountStatus, VaultSyncError)] = [
+            (.noAccount, .signedOut), (.restricted, .restricted),
+            (.couldNotDetermine, .accountUnavailable), (.temporarilyUnavailable, .accountUnavailable)
+        ]
+        for (status, expected) in cases {
+            XCTAssertThrowsError(try CloudVaultSync.requireAvailableAccount(status)) {
+                XCTAssertEqual($0 as? VaultSyncError, expected)
+            }
+        }
+    }
+
     private func device() throws -> OfflineStore {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
@@ -55,6 +69,26 @@ final class CloudSyncTests: XCTestCase {
         try await a.commit(SyncDelta(), manifest: changedB.manifest, offer: changedA, session: sa)
         await a.lockAll()
         _ = try await a.unlock(sa.box, password: "b")
+    }
+
+    func testEditDuringUploadRemainsPendingForTheFollowingSync() async throws {
+        let store = try device()
+        let session = try await store.createAndUnlock(name: "合成同步箱", password: "fixture")
+        try await store.enableSync(session, account: "fixture-account")
+        let item = UUID()
+        var entry = Entry(kind: .note, title: "合成条目", secret: "first")
+        try await store.save(entry, item: item, parents: [], session: session)
+        let sending = try await store.offer(session, account: "fixture-account")
+        let first = try XCTUnwrap(sending.pending.keys.first)
+        entry.secret = "second"
+        try await store.save(entry, item: item, parents: [first], session: session)
+        try await store.commit(SyncDelta(acknowledged: [first], checkpoint: Data([1])),
+                               manifest: sending.manifest, offer: sending, session: session)
+        let next = try await store.offer(session, account: "fixture-account")
+        let heads = try await store.heads(session)
+        XCTAssertEqual(heads.first?.value, entry)
+        XCTAssertEqual(Set(next.pending.keys), Set(heads.map(\.id)))
+        XCTAssertEqual(next.state.confirmed, [first])
     }
 
     func testSyncReplayKeepsRichRevisionAndRejectsDivergentContent() async throws {

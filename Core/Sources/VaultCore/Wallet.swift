@@ -1,0 +1,89 @@
+import CommonCrypto
+import CWallet
+import Foundation
+
+public struct WalletAddresses: Codable, Equatable, Sendable {
+    public let eth: String
+    public let sol: String
+    public let btc: String
+
+    public enum Chain: String, CaseIterable {
+        case eth = "ETH", sol = "SOL", btc = "BTC"
+
+        public var path: String {
+            switch self {
+            case .eth: "m/44'/60'/0'/0/0"
+            case .sol: "m/44'/501'/0'/0'"
+            case .btc: "m/84'/0'/0'/0/0"
+            }
+        }
+    }
+
+    public subscript(_ chain: Chain) -> String {
+        switch chain {
+        case .eth: eth
+        case .sol: sol
+        case .btc: btc
+        }
+    }
+
+    /// The generated wallet uses the empty BIP-39 passphrase and the first mainnet address.
+    public static func derive(from phrase: String) throws -> Self {
+        let words = try Mnemonic.validate(phrase)
+        var password = Array(words.joined(separator: " ").utf8)
+        var seed = [UInt8](repeating: 0, count: 64)
+        defer {
+            _ = password.withUnsafeMutableBytes { memset_s($0.baseAddress, $0.count, 0, $0.count) }
+            _ = seed.withUnsafeMutableBytes { memset_s($0.baseAddress, $0.count, 0, $0.count) }
+        }
+        let salt = Array("mnemonic".utf8)
+        let status = password.withUnsafeBytes { bytes in
+            CCKeyDerivationPBKDF(CCPBKDFAlgorithm(kCCPBKDF2), bytes.bindMemory(to: Int8.self).baseAddress, bytes.count,
+                                salt, salt.count, CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA512), 2048, &seed, seed.count)
+        }
+        guard status == kCCSuccess else { throw VaultError.invalid }
+        var result = ZVWalletAddresses()
+        guard zv_wallet_addresses(&seed, &result) else { throw VaultError.invalid }
+        func address<T>(_ bytes: T) -> String {
+            withUnsafeBytes(of: bytes) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        }
+        return Self(eth: address(result.eth), sol: address(result.sol), btc: address(result.btc))
+    }
+}
+
+public struct WalletDraft: Sendable {
+    public let phrase: String
+    public let addresses: WalletAddresses
+
+    public init(wordCount: Int) throws {
+        phrase = try Mnemonic.generate(wordCount: wordCount)
+        addresses = try WalletAddresses.derive(from: phrase)
+    }
+
+    func verifiedEntry(title: String, tags: [String]) -> Entry {
+        var entry = Entry(kind: .seed, title: title, secret: phrase)
+        entry.tags = tags
+        entry.walletAddresses = addresses
+        entry.walletRecoveryVerified = true
+        return entry
+    }
+}
+
+extension OfflineStore {
+    public func authorizeWalletDraft(_ session: Session) async throws {
+        try await approveSensitiveUse(session, reason: "允许短暂查看当前钱包草稿的助记词")
+    }
+
+    public func saveWallet(_ draft: WalletDraft, item: UUID, title: String, tags: [String], session: Session) async throws {
+        try await approveSensitiveUse(session, reason: "验证此设备可以查看「" + title + "」的助记词并保存钱包")
+        try save(draft.verifiedEntry(title: title, tags: tags), item: item, parents: [], session: session)
+    }
+
+    public func verifyWalletRecovery(_ revision: Revision, session: Session) async throws {
+        guard revision.value?.kind == .seed, let addresses = revision.value?.walletAddresses else { throw VaultError.invalid }
+        var entry = try await revealProtected(revision, session: session)
+        guard try WalletAddresses.derive(from: entry.secret) == addresses else { throw VaultError.invalid }
+        entry.walletRecoveryVerified = true
+        try save(entry, item: revision.item, parents: [revision.id], session: session)
+    }
+}

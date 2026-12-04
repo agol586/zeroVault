@@ -2,11 +2,14 @@ import Foundation
 import CryptoKit
 
 public enum VaultSyncError: LocalizedError {
-    case configuration, account, disabled, missing, passwords, interrupted, record
+    case configuration, account, signedOut, restricted, accountUnavailable, disabled, missing, passwords, interrupted, record
     public var errorDescription: String? {
         switch self {
         case .configuration: "此构建尚未配置 iCloud 容器。"
         case .account: "iCloud 账号与本箱绑定的账号不一致。请切回原账号。"
+        case .signedOut: "请在系统设置中登录 iCloud，再重试同步。"
+        case .restricted: "此设备的 iCloud 访问受到限制，请检查系统设置。"
+        case .accountUnavailable: "暂时无法确认 iCloud 账号状态，请稍后重试。"
         case .disabled: "此保险箱已暂停同步。"
         case .missing: "未找到匹配的云端保险箱，请核对箱名和主密码。"
         case .passwords: "两端的主密码信封不同。请选择保留本机或云端主密码，再次同步。"
@@ -126,8 +129,8 @@ extension OfflineStore {
         try db.revisions { name, data in
             guard let id = UUID(uuidString: name) else { throw VaultError.invalid }
             if !state.confirmed.contains(id) {
-                _ = try decodeRevision(name, data, box: box, key: vek)
-                pending[id] = data
+                // Normalize SEP rows produced by early builds before their first upload.
+                pending[id] = try cloudCompatibleRevision(name, data, box: box, key: vek)
             }
         }
         var inbox: SyncDelta?

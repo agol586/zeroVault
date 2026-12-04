@@ -7,8 +7,14 @@ let package = Package(
     products: [.library(name: "VaultCore", targets: ["VaultCore"])],
     targets: [
         .target(name: "CArgon2", exclude: ["LICENSE"], cSettings: [.define("ARGON2_NO_THREADS")]),
+        .target(name: "CWallet", exclude: ["UPSTREAM.md", "vendor/LICENSE", "vendor/AUTHORS",
+                                           "vendor/CONTRIBUTORS", "vendor/ed25519-donna/README.md"],
+                cSettings: [.headerSearchPath("vendor"), .define("USE_ETHEREUM", to: "1"),
+                            .define("USE_BIP32_CACHE", to: "0"),
+                            .define("blake2b", to: "zv_wallet_blake2b"),
+                            .define("blake2b_init_param", to: "zv_wallet_blake2b_init_param")]),
         .systemLibrary(name: "CSQLite"),
-        .target(name: "VaultCore", dependencies: ["CArgon2", "CSQLite"], resources: [.copy("Wordlists")]),
+        .target(name: "VaultCore", dependencies: ["CArgon2", "CSQLite", "CWallet"], resources: [.copy("Wordlists")]),
         .testTarget(name: "VaultCoreTests", dependencies: ["VaultCore"])
     ]
 )

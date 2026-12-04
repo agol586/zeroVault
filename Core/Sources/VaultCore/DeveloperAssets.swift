@@ -94,16 +94,56 @@ public enum EnvironmentSet {
 }
 
 public enum LoginPasswordGenerator {
-    public static func generate(includingSymbols: Bool) -> String {
-        var groups = ["abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "0123456789"]
-        if includingSymbols { groups.append("!#$%&()*+,-.:=?@_") }
+    private static let alphanumeric = ["abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "0123456789"]
+    private static let symbols = "!#$%&()*+,-.:=?@_"
+
+    private static func groups(includingSymbols: Bool) -> [String] {
+        includingSymbols ? alphanumeric + [symbols] : alphanumeric
+    }
+
+    public static func generate(includingSymbols: Bool, length: Int = 24) -> String {
+        let groups = groups(includingSymbols: includingSymbols)
         let alphabet = Array(groups.joined())
+        let length = max(length, groups.count)
         var random = SystemRandomNumberGenerator()
-        // Sample whole candidates to keep every allowed password equally likely.
+        // Reject entire candidates so every password satisfying the group constraints is equally likely.
         while true {
-            let candidate = String((0..<24).map { _ in alphabet[Int.random(in: alphabet.indices, using: &random)] })
+            let candidate = String((0..<length).map { _ in alphabet[Int.random(in: alphabet.indices, using: &random)] })
             if groups.allSatisfy({ group in candidate.contains(where: group.contains) }) { return candidate }
         }
+    }
+
+    public static func entropy(includingSymbols: Bool, length: Int) -> Double {
+        let sizes = groups(includingSymbols: includingSymbols).map(\.count)
+        let total = sizes.reduce(0, +)
+        let length = Double(max(length, sizes.count))
+        // Inclusion–exclusion counts passwords that contain every selected class.
+        var validProbability = 0.0
+        for mask in 0..<(1 << sizes.count) {
+            let omitted = sizes.enumerated().reduce(0) { count, group in
+                count + (mask & (1 << group.offset) == 0 ? 0 : group.element)
+            }
+            let probability = pow(Double(total - omitted) / Double(total), length)
+            validProbability += mask.nonzeroBitCount.isMultiple(of: 2) ? probability : -probability
+        }
+        return length * log2(Double(total)) + log2(validProbability)
+    }
+}
+
+public enum SecretGenerator {
+    public static func passphrase(wordCount: Int) throws -> String {
+        let words = Mnemonic.englishWords
+        guard (3...12).contains(wordCount), !words.isEmpty else { throw VaultError.invalid }
+        var random = SystemRandomNumberGenerator()
+        return (0..<wordCount).map { _ in words[Int.random(in: words.indices, using: &random)] }.joined(separator: "-")
+    }
+
+    public static func apiKey(byteCount: Int) throws -> String {
+        guard (16...64).contains(byteCount) else { throw VaultError.invalid }
+        return try Cipher.random(byteCount).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
     }
 }
 
@@ -117,6 +157,32 @@ public struct PasswordFinding: Identifiable {
 }
 
 public enum PasswordAudit {
+    /// An exact account match keeps another user's authenticator on the same host from satisfying the check.
+    public static func loginsWithoutSavedMFA(_ heads: [Revision]) -> [Revision] {
+        struct Account: Hashable {
+            let domain: String
+            let username: String
+            init?(_ entry: Entry) {
+                guard let domain = entry.service.flatMap({ try? CredentialDomain.normalize($0) }) else { return nil }
+                let username = entry.username.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !username.isEmpty else { return nil }
+                self.domain = domain
+                self.username = username
+            }
+        }
+        let usable = Dictionary(grouping: heads, by: \.item).values.compactMap { $0.count == 1 ? $0.first : nil }
+        let factors = Set(usable.compactMap { revision -> Account? in
+            guard let value = revision.value, value.kind == .totp || value.kind == .passkey else { return nil }
+            if value.kind == .totp, (try? TimeCode(value.secret)) == nil { return nil }
+            if value.kind == .passkey, (try? VaultPasskey(entry: value)) == nil { return nil }
+            return Account(value)
+        })
+        return usable.filter { revision in
+            guard let entry = revision.value, entry.kind == .login else { return false }
+            return Account(entry).map { !factors.contains($0) } ?? true
+        }.sorted { ($0.value?.title ?? "").localizedStandardCompare($1.value?.title ?? "") == .orderedAscending }
+    }
+
     private static func pattern(in password: String, length: Int) -> PasswordFinding.Pattern? {
         guard length >= 6 else { return nil }
         let prefix = Array(password.prefix(4))
@@ -248,12 +314,36 @@ public enum Mnemonic {
         case invalid
         public var errorDescription: String? { "请核对 BIP-39 词表、词数和校验和。支持英文、简体中文和繁体中文。" }
     }
-    private static let dictionaries: [[String:Int]] = ["english","chinese_simplified","chinese_traditional"].compactMap { name in
+    private static let wordlists = ["english", "chinese_simplified", "chinese_traditional"].map { name -> [String] in
         guard let url = Bundle.module.url(forResource: name, withExtension: "txt", subdirectory: "Wordlists"),
-              let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+              let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
         let words = text.split(whereSeparator: \.isWhitespace).map(String.init)
-        guard words.count == 2048, Set(words).count == 2048 else { return nil }
-        return Dictionary(uniqueKeysWithValues: words.enumerated().map { ($1, $0) })
+        return words.count == 2048 && Set(words).count == 2048 ? words : []
+    }
+    private static let dictionaries = wordlists.map { words in
+        Dictionary(uniqueKeysWithValues: words.enumerated().map { ($1, $0) })
+    }
+
+    static var englishWords: [String] { wordlists[0] }
+
+    public static func generate(wordCount: Int) throws -> String {
+        guard [12, 24].contains(wordCount), !englishWords.isEmpty else { throw Error.invalid }
+        var entropy = try Cipher.random(wordCount * 4 / 3)
+        defer { entropy.resetBytes(in: 0..<entropy.count) }
+        return encode(entropy: entropy)
+    }
+
+    static func encode(entropy: Data) -> String {
+        let checksum = Data(SHA256.hash(data: entropy))[0]
+        let bitCount = entropy.count * 8
+        func bit(_ position: Int) -> Int {
+            let byte = position < bitCount ? entropy[entropy.startIndex + position / 8] : checksum
+            return Int(byte >> (7 - position % 8) & 1)
+        }
+        return stride(from: 0, to: bitCount + entropy.count / 4, by: 11).map { offset in
+            let index = (offset..<(offset + 11)).reduce(0) { ($0 << 1) | bit($1) }
+            return englishWords[index]
+        }.joined(separator: " ")
     }
     public static func validate(_ phrase: String) throws -> [String] {
         let words = phrase.decomposedStringWithCompatibilityMapping.split(whereSeparator: \.isWhitespace).map(String.init)

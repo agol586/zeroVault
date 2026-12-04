@@ -138,6 +138,48 @@ final class OfflineTests: XCTestCase {
         XCTAssertEqual(versions.map(\.title), ["完整条目"])
         await expect(.invalid) { _ = try await reopened.versions(of: item, session: fresh) }
     }
+    func testIndependentCopyFromLockedSourceUsesFreshIdentityAndFullHistory() async throws {
+        let store = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
+        let source = try await store.createAndUnlock(name: "Work", password: "original")
+        let item = UUID()
+        try await store.save(note, item: item, parents: [], session: source)
+        let roots = try await store.heads(source)
+        let root = try XCTUnwrap(roots.first)
+        try await store.save(nil, item: item, parents: [root.id], session: source)
+        let originalKey = try await store.key(source)
+        let originalHistory = try await store.versions(of: item, session: source)
+        let archive = try await store.export(source, password: "archive", authorization: .masterPassword("original"))
+        await store.lockAll()
+        let locked = try await store.inspect(archive, password: "archive")
+        XCTAssertEqual(locked.route, .unlock(source.box))
+        let copy = try await store.previewIndependentCopy(insteadOf: locked)
+        XCTAssertEqual(copy.route, .independent)
+        XCTAssertEqual(copy.addedRevisions, 2)
+        await expect(.changed) { _ = try await store.restore(locked) }
+        await expect(.copyName) { _ = try await store.restore(copy, alias: " work ", newPassword: "new") }
+        _ = try await store.create(name: "Occupied", password: "other")
+        await expect(.duplicate) { _ = try await store.restore(copy, alias: "occupied", newPassword: "new") }
+        let box = try await store.restore(copy, alias: "Recovered", newPassword: "new")
+        XCTAssertNotEqual(box.id, source.box.id)
+        let opened = try await store.unlock(box, password: "new")
+        let copyKey = try await store.key(opened)
+        XCTAssertNotEqual(copyKey, originalKey)
+        let copyHistory = try await store.versions(of: item, session: opened)
+        XCTAssertEqual(copyHistory.map(\.id), originalHistory.map(\.id))
+        XCTAssertEqual(copyHistory.map(\.isDeleted), originalHistory.map(\.isDeleted))
+        let replay = try await store.inspect(archive, password: "archive")
+        XCTAssertEqual(replay.route, .unlock(source.box))
+        let merge = try await store.unlockForRestore(replay, password: "original")
+        XCTAssertEqual(merge.route, .merge(source.box))
+        _ = try await store.previewIndependentCopy(insteadOf: merge)
+        await expect(.changed) { _ = try await store.restore(merge) }
+        await store.cancelRestore()
+        let afterCancel = try await store.inspect(archive, password: "archive")
+        XCTAssertEqual(afterCancel.route, .unlock(source.box))
+        let stillOpen = try await store.heads(opened)
+        XCTAssertEqual(stillOpen.count, 1)
+    }
+
     func testTagsSurviveBackupAndReplaysFromOlderWriters() async throws {
         let store = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
         let session = try await store.createAndUnlock(name: "合成标签库", password: "fixture")
@@ -173,6 +215,32 @@ final class OfflineTests: XCTestCase {
         try await target.save(entry, item: current.item, parents: [current.id], session: opened)
         let cleared = try await target.heads(opened)
         XCTAssertEqual(cleared.first?.value?.tags, [])
+    }
+
+    func testIndependentCopyAfterLocalAuthenticationDamage() async throws {
+        let store = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
+        let source = try await store.createAndUnlock(name: "Damaged", password: "original")
+        try await store.save(note, item: UUID(), parents: [], session: source)
+        let revisions = try await store.heads(source)
+        let id = try XCTUnwrap(revisions.first?.id.uuidString)
+        let archive = try await store.export(source, password: "archive", authorization: .masterPassword("original"))
+        let db = try await Database(store.url(source.box.name))
+        let damaged = Data([0x42])
+        try db.put(id, damaged)
+        await expect(.authentication) { _ = try await store.inspect(archive, password: "archive") }
+        await expect(.authentication) { _ = try await store.inspect(archive, password: "wrong", asCopy: true) }
+        await expect(.changed) { _ = try await store.preview() }
+        await store.lockAll()
+        let locked = try await store.inspect(archive, password: "archive")
+        await expect(.authentication) { _ = try await store.unlockForRestore(locked, password: "original") }
+        let afterFailure = try await store.preview()
+        XCTAssertEqual(afterFailure.route, .unlock(source.box))
+        let plan = try await store.inspect(archive, password: "archive", asCopy: true)
+        let copy = try await store.restore(plan, alias: "Recovered", newPassword: "new")
+        XCTAssertEqual(try db.read(id), damaged)
+        let session = try await store.unlock(copy, password: "new")
+        let recovered = try await store.heads(session)
+        XCTAssertEqual(recovered, revisions)
     }
 
     func testFreshExportAuthorizationAndLegacyArchive() async throws {

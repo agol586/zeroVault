@@ -83,6 +83,8 @@ struct VaultWindowActions {
     let model: OfflineWorkspace
     let search: () -> Void
     let restore: () -> Void
+    let create: () -> Void
+    let command: () -> Void
 }
 
 private struct VaultActionsKey: FocusedValueKey { typealias Value = VaultWindowActions }
@@ -97,7 +99,7 @@ private struct VaultCommands: Commands {
     @FocusedValue(\.vaultActions) private var actions
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
-            Button("新建条目…") { actions?.model.panel = .edit(UUID(), []) }
+            Button("新建条目…") { actions?.create() }
                 .keyboardShortcut("n").disabled(actions?.model.session == nil)
             Button("新建保险箱…") { actions?.model.panel = .create }
                 .keyboardShortcut("n", modifiers: [.command, .shift]).disabled(actions == nil)
@@ -109,6 +111,7 @@ private struct VaultCommands: Commands {
                 })) {
                     ForEach(actions.model.boxes) { box in Text(box.name).tag(Optional(box.id)) }
                 }.disabled(actions.model.boxes.isEmpty)
+                Button("命令面板", action: actions.command).keyboardShortcut("k").disabled(actions.model.session == nil)
                 Button("搜索当前保险箱", action: actions.search).keyboardShortcut("f").disabled(actions.model.heads.isEmpty)
                 Button("锁定当前保险箱") { actions.model.lock() }.keyboardShortcut("l").disabled(actions.model.session == nil)
                 Divider()

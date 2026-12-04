@@ -62,7 +62,7 @@ struct VersionHistory: View {
                         else { try await store.restoreVersion(selected.id, of: item, currentHeads: parents, session: session) }
                         let contents = try await store.contents(session)
                         guard model.session == session else { return }
-                        model.show(contents, session: session); didRestore(); dismiss()
+                        model.show(contents, session: session, afterEdit: true); didRestore(); dismiss()
                     } catch { problem = error.localizedDescription; await reload() }
                 }
             }
@@ -113,7 +113,8 @@ private extension PasswordFinding {
 
 struct PasswordReview: View {
     @ObservedObject var model: OfflineWorkspace
-    let selectItem: (UUID) -> Void
+    let repairPassword: (UUID) -> Void
+    let addMFA: (Entry) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var result: String?
     @State private var selected: UUID?
@@ -146,21 +147,39 @@ struct PasswordReview: View {
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            VaultHeading(title: "密码审计", subtitle: model.selected?.name ?? "", symbol: "checkmark.shield")
+            VaultHeading(title: "安全健康度", subtitle: model.selected?.name ?? "", symbol: "checkmark.shield")
             let findings = PasswordAudit.findings(model.heads)
-            if !model.heads.contains(where: { $0.value?.kind == .login }) {
-                Text("当前保险箱没有可检查的登录条目。")
-            } else if findings.isEmpty { Label("未发现短密码、重复片段、连续序列或跨条目复用。", systemImage: "checkmark.circle") }
-            else {
-                List(findings) { item in
-                    Button {
-                        guard let row = model.heads.first(where: { $0.id == item.id }) else { return }
-                        selectItem(row.item); dismiss()
-                    } label: {
-                        LabeledContent(item.title, value: item.reasons)
+            let missingMFA = PasswordAudit.loginsWithoutSavedMFA(model.heads)
+            List {
+                Section("密码风险 · " + String(findings.count)) {
+                    if findings.isEmpty { Label("未发现弱密码或跨条目复用", systemImage: "checkmark.circle") }
+                    ForEach(findings) { finding in
+                        Button {
+                            dismiss()
+                            repairPassword(finding.id)
+                        } label: {
+                            LabeledContent(finding.title, value: finding.reasons)
+                        }.accessibilityHint("前往编辑或处理冲突")
                     }
                 }
-            }
+                Section {
+                    if missingMFA.isEmpty { Label("未发现缺少 MFA 记录的登录条目", systemImage: "checkmark.circle") }
+                    ForEach(missingMFA) { row in
+                        if let entry = row.value {
+                            Button {
+                                dismiss()
+                                addMFA(entry)
+                            } label: {
+                                LabeledContent(entry.title, value: "添加动态验证码")
+                            }
+                        }
+                    }
+                } header: {
+                    Text("缺少 MFA 记录 · " + String(missingMFA.count))
+                } footer: {
+                    Text("按服务域名和账号匹配本箱的动态验证码或通行密钥。服务的 MFA 设置以网站为准。")
+                }
+            }.frame(minHeight: 160)
             Picker("检查泄露记录", selection: $selected) {
                 Text("选择登录条目").tag(nil as UUID?)
                 ForEach(model.heads.filter { $0.value?.kind == .login }) { r in Text(r.value?.title ?? "").tag(Optional(r.id)) }
@@ -176,9 +195,285 @@ struct PasswordReview: View {
             catch { if (error as NSError).code != NSUserCancelledError { result = error.localizedDescription } }
         }
         .onDisappear { cancelQuery() }
-        .padding(24).frame(minWidth: 300, minHeight: 220)
+        .padding(24)
+        #if os(macOS)
+        .frame(minWidth: 450, minHeight: 440)
+        #endif
     }
 }
+struct VaultSecretGenerator: View {
+    private enum Mode: String, CaseIterable {
+        case password = "随机密码", phrase = "易记词组", apiKey = "API 密钥"
+    }
+    private struct Options: Equatable {
+        var mode = Mode.password
+        var length = 24
+        var words = 6
+        var bytes = 32
+        var symbols = true
+    }
+    @ObservedObject var model: OfflineWorkspace
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var phase
+    @State private var options = Options()
+    @State private var output = ""
+    @State private var error: String?
+
+    private var entropy: Double {
+        switch options.mode {
+        case .password: LoginPasswordGenerator.entropy(includingSymbols: options.symbols, length: options.length)
+        case .phrase: Double(options.words * 11)
+        case .apiKey: Double(options.bytes * 8)
+        }
+    }
+
+    private func regenerate() {
+        do {
+            switch options.mode {
+            case .password: output = LoginPasswordGenerator.generate(includingSymbols: options.symbols, length: options.length)
+            case .phrase: output = try SecretGenerator.passphrase(wordCount: options.words)
+            case .apiKey: output = try SecretGenerator.apiKey(byteCount: options.bytes)
+            }
+            error = nil
+        } catch {
+            output = ""
+            self.error = error.localizedDescription
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            VaultHeading(title: "密码与密钥生成器", subtitle: "在本机随机生成", symbol: "wand.and.stars", color: .indigo)
+            Form {
+                Picker("类型", selection: $options.mode) {
+                    ForEach(Mode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }.pickerStyle(.segmented)
+                Section("生成选项") {
+                    switch options.mode {
+                    case .password:
+                        Stepper("长度 · \(options.length) 字符", value: $options.length, in: 12...64)
+                        Toggle("包含符号", isOn: $options.symbols)
+                    case .phrase: Stepper("词数 · \(options.words)", value: $options.words, in: 3...12)
+                    case .apiKey: Stepper("随机字节 · \(options.bytes)", value: $options.bytes, in: 16...64)
+                    }
+                    LabeledContent("生成熵", value: entropy.formatted(.number.precision(.fractionLength(1))) + " bit")
+                }
+                Section("结果") {
+                    Text(output.isEmpty ? "点击重新生成" : output)
+                        .font(.body.monospaced())
+                    if let error { Text(error).foregroundStyle(.red) }
+                    HStack {
+                        Button { regenerate() } label: { Label("重新生成", systemImage: "arrow.clockwise") }
+                        Button { model.copySecret(output) } label: { Label("复制", systemImage: "doc.on.doc") }
+                            .disabled(output.isEmpty)
+                        if model.clipboardSeconds > 0 {
+                            Text("已复制").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }.buttonStyle(.borderless)
+                }
+            }.formStyle(.grouped)
+            HStack { Spacer(); Button("完成") { dismiss() }.keyboardShortcut(.cancelAction) }
+        }
+        .padding(24)
+        #if os(macOS)
+        .frame(minWidth: 460, minHeight: 410)
+        #endif
+        .onAppear { regenerate() }
+        .onChange(of: options) { _, _ in regenerate() }
+        .onChange(of: phase) { _, phase in if phase != .active { output = "" } }
+    }
+}
+
+struct VaultCommandPalette: View {
+    struct Command {
+        let title: String
+        let symbol: String
+        var keywords = ""
+        let call: () -> Void
+    }
+
+    let commands: [Command]
+    let entries: [Revision]
+    let open: (UUID) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @FocusState private var searchFocused: Bool
+    @State private var query = ""
+    @State private var highlighted = 0
+
+    private var results: [Command] {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let actions = commands.filter {
+            needle.isEmpty || ($0.title + " " + $0.keywords).localizedCaseInsensitiveContains(needle)
+        }
+        var seen = Set<UUID>()
+        let matching = entries.compactMap { row -> Command? in
+            guard let entry = row.value,
+                  needle.isEmpty || ([entry.title, entry.username, entry.service ?? "", entry.kind.label] + entry.tags)
+                    .contains(where: { $0.localizedCaseInsensitiveContains(needle) }),
+                  seen.insert(row.item).inserted else { return nil }
+            return Command(title: entry.title, symbol: entry.kind.symbol, keywords: row.item.uuidString) { open(row.item) }
+        }
+        return actions + matching.prefix(12)
+    }
+
+    private func run(_ command: Command) {
+        dismiss()
+        command.call()
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            VaultHeading(title: "命令面板", subtitle: "", symbol: "command", color: .indigo)
+            TextField("搜索条目或输入命令", text: $query)
+                .textFieldStyle(.roundedBorder)
+                .focused($searchFocused)
+                .accessibilityIdentifier("commands.search")
+                .onChange(of: query) { _, _ in highlighted = 0 }
+                .onKeyPress(.downArrow) {
+                    if highlighted + 1 < results.count { highlighted += 1 }
+                    return .handled
+                }
+                .onKeyPress(.upArrow) {
+                    if highlighted > 0 { highlighted -= 1 }
+                    return .handled
+                }
+                .onSubmit {
+                    let matches = results
+                    if matches.indices.contains(highlighted) { run(matches[highlighted]) }
+                }
+            if results.isEmpty {
+                ContentUnavailableView.search(text: query)
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(Array(results.enumerated()), id: \.offset) { index, command in
+                                Button { run(command) } label: {
+                                    Label(command.title, systemImage: command.symbol)
+                                        .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
+                                        .padding(.horizontal, 8)
+                                        .background(highlighted == index ? Color.accentColor.opacity(0.13) : .clear,
+                                                    in: RoundedRectangle(cornerRadius: 6))
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityAddTraits(highlighted == index ? .isSelected : [])
+                                .id(index)
+                            }
+                        }
+                    }
+                    .onChange(of: highlighted) { _, index in proxy.scrollTo(index) }
+                }
+            }
+            HStack { Spacer(); Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction) }
+        }.padding(20)
+        #if os(macOS)
+        .frame(width: 460, height: 390)
+        #endif
+        .onAppear { searchFocused = true }
+    }
+}
+
+struct AssetDomainBadge: View {
+    enum Domain: String {
+        case enclave = "SEP", cloud = "iCloud CloudKit E2EE", local = "本机加密"
+        var symbol: String {
+            switch self {
+            case .enclave: "cpu"
+            case .cloud: "icloud"
+            case .local: "lock"
+            }
+        }
+        var color: Color {
+            switch self {
+            case .enclave: .orange
+            case .cloud: .blue
+            case .local: .secondary
+            }
+        }
+    }
+    let domain: Domain
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var foreground: Color {
+        switch domain {
+        case .enclave: colorScheme == .dark ? .orange : Color(red: 0.53, green: 0.30, blue: 0.05)
+        case .cloud: colorScheme == .dark ? .cyan : Color(red: 0.12, green: 0.33, blue: 0.62)
+        case .local: .secondary
+        }
+    }
+
+    var body: some View {
+        Label(domain.rawValue, systemImage: domain.symbol)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(foreground)
+            .padding(.horizontal, 6).padding(.vertical, 3)
+            .background(domain.color.opacity(0.13), in: Capsule())
+            .overlay { Capsule().strokeBorder(domain.color.opacity(0.25)) }
+            .accessibilityLabel(domain == .enclave ? "SEP Secure Enclave 硬件密钥" : domain.rawValue)
+    }
+}
+
+struct HoldToRevealPhrase: View {
+    let phrase: String
+    @State private var pressing = false
+    @FocusState private var focused: Bool
+    @Environment(\.scenePhase) private var phase
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("按住查看明文", systemImage: "eye")
+                .font(.callout.weight(.medium))
+                .frame(minHeight: 36)
+                .padding(.horizontal, 12)
+                .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+                .contentShape(Rectangle())
+                .focusable()
+                .focused($focused)
+                .onKeyPress(.space, phases: [.down, .up]) { press in
+                    pressing = press.phase == .down && phase == .active
+                    return .handled
+                }
+                .onLongPressGesture(minimumDuration: 60, maximumDistance: 14, perform: {}) { started in
+                    pressing = started && phase == .active
+                }
+            if pressing && phase == .active {
+                Text(phrase).monospaced().privacySensitive()
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text("•••• •••• •••• ••••").monospaced().foregroundStyle(.secondary)
+                    .accessibilityLabel("助记词已隐藏")
+            }
+        }
+        .onChange(of: focused) { _, value in if !value { pressing = false } }
+        .onChange(of: phase) { _, _ in pressing = false }
+    }
+}
+
+struct WalletAddressRows: View {
+    let addresses: WalletAddresses
+    var copy: ((String) -> Void)? = nil
+
+    var body: some View {
+        ForEach(WalletAddresses.Chain.allCases, id: \.self) { chain in
+            let address = addresses[chain]
+            HStack(alignment: .top, spacing: 10) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(chain.rawValue + " · " + chain.path).font(.caption).foregroundStyle(.secondary)
+                    Text(copy == nil ? String(address.prefix(9)) + "…" + String(address.suffix(5)) : address)
+                        .font(.callout.monospaced())
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+                if let copy {
+                    Button { copy(address) } label: { Image(systemName: "doc.on.doc") }
+                        .buttonStyle(.borderless).accessibilityLabel("复制 " + chain.rawValue + " 收款地址")
+                }
+            }.padding(.vertical, 3)
+        }
+    }
+}
+
 #if os(macOS)
 struct VaultMenu: View {
     @ObservedObject var model: OfflineWorkspace

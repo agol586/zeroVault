@@ -1,60 +1,415 @@
 // !$*UTF8*$!
 {
- archiveVersion = 1; classes = {}; objectVersion = 56;
- objects = {
-  AA5026000000000000000003 /* TagUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA5026000000000000000001; };
-  AA5026000000000000000005 = {isa = PBXContainerItemProxy; containerPortal = 8B09A443078E5316B5325B92; proxyType = 1; remoteGlobalIDString = ADC1623AE25E5A38BEC82A8D; remoteInfo = ZeroVault; };
-  AA5026000000000000000001 /* TagUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TagUITests/TagUITests.swift; sourceTree = SOURCE_ROOT; };
-  AA5026000000000000000002 /* ZeroVaultTagUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; path = ZeroVaultTagUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
-  AA502600000000000000000A /* ZeroVaultTagUITests */ = {isa = PBXNativeTarget; buildConfigurationList = AA5026000000000000000009; buildPhases = (AA5026000000000000000004, ); buildRules = (); dependencies = (AA5026000000000000000006, ); name = ZeroVaultTagUITests; productName = ZeroVaultTagUITests; productReference = AA5026000000000000000002; productType = "com.apple.product-type.bundle.ui-testing"; };
-  AA5026000000000000000004 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (AA5026000000000000000003, ); runOnlyForDeploymentPostprocessing = 0; };
-  AA5026000000000000000006 = {isa = PBXTargetDependency; target = ADC1623AE25E5A38BEC82A8D; targetProxy = AA5026000000000000000005; };
-  AA5026000000000000000007 = {isa = XCBuildConfiguration; name = Debug; buildSettings = { CODE_SIGN_STYLE = Automatic; GENERATE_INFOPLIST_FILE = YES; PRODUCT_BUNDLE_IDENTIFIER = "$(ZV_APP_IDENTIFIER).taguitests"; PRODUCT_NAME = "$(TARGET_NAME)"; SDKROOT = macosx; SUPPORTED_PLATFORMS = macosx; TEST_TARGET_NAME = ZeroVault; }; };
-  AA5026000000000000000008 = {isa = XCBuildConfiguration; name = Release; buildSettings = { CODE_SIGN_STYLE = Automatic; GENERATE_INFOPLIST_FILE = YES; PRODUCT_BUNDLE_IDENTIFIER = "$(ZV_APP_IDENTIFIER).taguitests"; PRODUCT_NAME = "$(TARGET_NAME)"; SDKROOT = macosx; SUPPORTED_PLATFORMS = macosx; TEST_TARGET_NAME = ZeroVault; }; };
-  AA5026000000000000000009 = {isa = XCConfigurationList; buildConfigurations = (AA5026000000000000000007, AA5026000000000000000008, ); defaultConfigurationName = Debug; defaultConfigurationIsVisible = 0; };
-  F30000000000000000000001 = { isa = PBXNativeTarget; name = ZeroVaultCredentials; productName = ZeroVaultCredentials; productType = "com.apple.product-type.app-extension"; productReference = F30000000000000000000002; buildConfigurationList = F30000000000000000000003; packageProductDependencies = (F30000000000000000000004, ); buildPhases = (F30000000000000000000005, F30000000000000000000006, ); dependencies = (); };
-  F30000000000000000000002 = { isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; path = ZeroVaultCredentials.appex; sourceTree = BUILT_PRODUCTS_DIR; };
-  F30000000000000000000003 = { isa = XCConfigurationList; buildConfigurations = (F30000000000000000000007, F30000000000000000000008, ); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
-  F30000000000000000000004 = { isa = XCSwiftPackageProductDependency; package = F10000000000000000000001; productName = VaultCore; };
-  F30000000000000000000005 = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (F30000000000000000000009, ); runOnlyForDeploymentPostprocessing = 0; };
-  F30000000000000000000006 = { isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (F3000000000000000000000A, ); runOnlyForDeploymentPostprocessing = 0; };
-  F30000000000000000000009 = { isa = PBXBuildFile; fileRef = F3000000000000000000000B; };
-  F3000000000000000000000A = { isa = PBXBuildFile; productRef = F30000000000000000000004; };
-  F3000000000000000000000B = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CredentialProvider/CredentialProviderController.swift; sourceTree = SOURCE_ROOT; };
-  F3000000000000000000000C = { isa = PBXBuildFile; fileRef = F30000000000000000000002; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
-  F3000000000000000000000D = { isa = PBXCopyFilesBuildPhase; dstPath = ""; dstSubfolderSpec = 13; files = (F3000000000000000000000C, ); name = "Embed Credential Provider"; buildActionMask = 2147483647; runOnlyForDeploymentPostprocessing = 0; };
-  F3000000000000000000000E = { isa = PBXTargetDependency; target = F30000000000000000000001; targetProxy = F3000000000000000000000F; };
-  F3000000000000000000000F = { isa = PBXContainerItemProxy; containerPortal = 8B09A443078E5316B5325B92; proxyType = 1; remoteGlobalIDString = F30000000000000000000001; remoteInfo = ZeroVaultCredentials; };
-  F30000000000000000000007 = { isa = XCBuildConfiguration; name = Debug; buildSettings = { PRODUCT_NAME = ZeroVaultCredentials; SKIP_INSTALL = YES; PRODUCT_BUNDLE_IDENTIFIER = "$(ZV_APP_IDENTIFIER).credentials"; INFOPLIST_FILE = CredentialProvider/Info.plist; GENERATE_INFOPLIST_FILE = YES; MARKETING_VERSION = 0.1; CURRENT_PROJECT_VERSION = 1; CODE_SIGN_STYLE = Automatic; "CODE_SIGN_IDENTITY[sdk=macosx*]" = "$(ZV_MAC_IDENTITY)"; ENABLE_APP_SANDBOX = YES; CODE_SIGN_ENTITLEMENTS = "$(ZV_PROVIDER_ENTITLEMENTS)"; APPLICATION_EXTENSION_API_ONLY = YES; }; };
-  F30000000000000000000008 = { isa = XCBuildConfiguration; name = Release; buildSettings = { PRODUCT_NAME = ZeroVaultCredentials; SKIP_INSTALL = YES; PRODUCT_BUNDLE_IDENTIFIER = "$(ZV_APP_IDENTIFIER).credentials"; INFOPLIST_FILE = CredentialProvider/Info.plist; GENERATE_INFOPLIST_FILE = YES; MARKETING_VERSION = 0.1; CURRENT_PROJECT_VERSION = 1; CODE_SIGN_STYLE = Automatic; "CODE_SIGN_IDENTITY[sdk=macosx*]" = "$(ZV_MAC_IDENTITY)"; ENABLE_APP_SANDBOX = YES; CODE_SIGN_ENTITLEMENTS = "$(ZV_PROVIDER_ENTITLEMENTS)"; APPLICATION_EXTENSION_API_ONLY = YES; }; };
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 60;
+	objects = {
 
-  F20000000000000000000001 = { isa = PBXShellScriptBuildPhase; name = "Build bundled macOS zv"; buildActionMask = 2147483647; files = (); inputPaths = ("$(SRCROOT)/../scripts/embed-zv.sh", "$(SRCROOT)/../CLI/main.go", "$(SRCROOT)/../CLI/peer_darwin.go", "$(SRCROOT)/../CLI/go.mod"); alwaysOutOfDate = 1; outputPaths = (); runOnlyForDeploymentPostprocessing = 0; shellPath = /bin/sh; shellScript = "/bin/sh \"$SRCROOT/../scripts/embed-zv.sh\""; };
-  F10000000000000000000001 = { isa = XCLocalSwiftPackageReference; relativePath = ../Core; };
-  F10000000000000000000002 = { isa = XCSwiftPackageProductDependency; package = F10000000000000000000001; productName = VaultCore; };
-  F10000000000000000000003 = { isa = PBXBuildFile; productRef = F10000000000000000000002; };
-  F10000000000000000000004 = { isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (F10000000000000000000003, ); runOnlyForDeploymentPostprocessing = 0; };
-  F10000000000000000000005 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OfflineWindow.swift; sourceTree = "<group>"; };
-  F10000000000000000000006 = { isa = PBXBuildFile; fileRef = F10000000000000000000005; };
+/* Begin PBXBuildFile section */
+		1A4C0D37CDB559B4AAE2E0F2 /* ZeroVaultApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3B2FCA3CD94F5B3E9DA10BFD /* ZeroVaultApp.swift */; };
+		F10000000000000000000003 /* VaultCore in Frameworks */ = {isa = PBXBuildFile; productRef = F10000000000000000000002 /* VaultCore */; };
+		F10000000000000000000006 /* OfflineWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000005 /* OfflineWindow.swift */; };
+		F30000000000000000000009 /* CredentialProvider/CredentialProviderController.swift in Sources */ = {isa = PBXBuildFile; fileRef = F3000000000000000000000B /* CredentialProvider/CredentialProviderController.swift */; };
+		F3000000000000000000000A /* VaultCore in Frameworks */ = {isa = PBXBuildFile; productRef = F30000000000000000000004 /* VaultCore */; };
+		F3000000000000000000000C /* ZeroVaultCredentials.appex in Embed Credential Provider */ = {isa = PBXBuildFile; fileRef = F30000000000000000000002 /* ZeroVaultCredentials.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		F40000000000000000000002 /* LibraryTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = F40000000000000000000001 /* LibraryTools.swift */; };
+		F40000000000000000000004 /* VaultPresentation.swift in Sources */ = {isa = PBXBuildFile; fileRef = F40000000000000000000003 /* VaultPresentation.swift */; };
+		AA5026000000000000000003 /* TagUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA5026000000000000000001; };
+/* End PBXBuildFile section */
 
-  F40000000000000000000003 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultPresentation.swift; sourceTree = "<group>"; };
-  F40000000000000000000004 = { isa = PBXBuildFile; fileRef = F40000000000000000000003; };
-  F40000000000000000000001 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryTools.swift; sourceTree = "<group>"; };
-  F40000000000000000000002 = { isa = PBXBuildFile; fileRef = F40000000000000000000001; };
-  3B2FCA3CD94F5B3E9DA10BFD /* ZeroVaultApp.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZeroVaultApp.swift; sourceTree = "<group>"; };
-  1A4C0D37CDB559B4AAE2E0F2 /* build ZeroVaultApp.swift */ = { isa = PBXBuildFile; fileRef = 3B2FCA3CD94F5B3E9DA10BFD; };
-  80F61FC7EC1B5F15B15EA2B7 /* sources */ = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (F40000000000000000000004, F40000000000000000000002, F10000000000000000000006, 1A4C0D37CDB559B4AAE2E0F2, ); runOnlyForDeploymentPostprocessing = 0; };
-  83827DF7A3AA5027B3480488 /* app */ = { isa = PBXFileReference; explicitFileType = wrapper.application; path = ZeroVault.app; sourceTree = BUILT_PRODUCTS_DIR; };
-  E387B6713C1756FF98C6ADA6 /* sources group */ = { isa = PBXGroup; path = ZeroVault; sourceTree = "<group>"; children = (F40000000000000000000003, F40000000000000000000001, F10000000000000000000005, 3B2FCA3CD94F5B3E9DA10BFD, ); };
-  65EE053C840152B6BD2FE9F0 /* products */ = { isa = PBXGroup; name = Products; sourceTree = "<group>"; children = (AA5026000000000000000002, F30000000000000000000002, 83827DF7A3AA5027B3480488, ); };
-  B393F72EC820521E9D35DE5E /* root group */ = { isa = PBXGroup; sourceTree = "<group>"; children = (AA5026000000000000000001, F3000000000000000000000B, E387B6713C1756FF98C6ADA6, 65EE053C840152B6BD2FE9F0, ); };
-  66D7D8E50543574F9D7545E9 /* projectDebug */ = { isa = XCBuildConfiguration; name = Debug; buildSettings = { ZV_APP_IDENTIFIER = local.zerovault.offline; ZV_MAC_IDENTITY = "-"; SDKROOT = auto; SUPPORTED_PLATFORMS = "macosx iphoneos iphonesimulator"; TARGETED_DEVICE_FAMILY = "1,2"; IPHONEOS_DEPLOYMENT_TARGET = 17.0; MACOSX_DEPLOYMENT_TARGET = 14.0; SWIFT_VERSION = 5.0; CLANG_ENABLE_MODULES = YES; SWIFT_OPTIMIZATION_LEVEL = "-Onone"; }; };
-  77D7F236E37052A989A9DE88 /* projectRelease */ = { isa = XCBuildConfiguration; name = Release; buildSettings = { ZV_APP_IDENTIFIER = local.zerovault.offline; ZV_MAC_IDENTITY = "-"; SDKROOT = auto; SUPPORTED_PLATFORMS = "macosx iphoneos iphonesimulator"; TARGETED_DEVICE_FAMILY = "1,2"; IPHONEOS_DEPLOYMENT_TARGET = 17.0; MACOSX_DEPLOYMENT_TARGET = 14.0; SWIFT_VERSION = 5.0; CLANG_ENABLE_MODULES = YES; }; };
-  D07100D059CB52DF952AC23A /* project configs */ = { isa = XCConfigurationList; buildConfigurations = (66D7D8E50543574F9D7545E9, 77D7F236E37052A989A9DE88, ); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
-  C5E3C7161AEE57AAB321988C /* targetDebug */ = { isa = XCBuildConfiguration; name = Debug; buildSettings = { PRODUCT_NAME = ZeroVault; PRODUCT_BUNDLE_IDENTIFIER = "$(ZV_APP_IDENTIFIER)"; INFOPLIST_FILE = ZeroVault/Info.plist; GENERATE_INFOPLIST_FILE = YES; INFOPLIST_KEY_CFBundleDisplayName = ZeroVault; INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities"; MARKETING_VERSION = 0.1; CURRENT_PROJECT_VERSION = 1; CODE_SIGN_STYLE = Automatic; "CODE_SIGN_IDENTITY[sdk=macosx*]" = "$(ZV_MAC_IDENTITY)"; ENABLE_HARDENED_RUNTIME = YES; ENABLE_APP_SANDBOX = YES; CODE_SIGN_ENTITLEMENTS = "$(ZV_HOST_ENTITLEMENTS)"; ENABLE_OUTGOING_NETWORK_CONNECTIONS = YES; ENABLE_INCOMING_NETWORK_CONNECTIONS = YES; ENABLE_USER_SELECTED_FILES = readwrite; INFOPLIST_KEY_UILaunchScreen_Generation = YES; "INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad" = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"; SWIFT_OPTIMIZATION_LEVEL = "-Onone"; }; };
-  C0892E4AFCCA5C788A9B1ECE /* targetRelease */ = { isa = XCBuildConfiguration; name = Release; buildSettings = { PRODUCT_NAME = ZeroVault; PRODUCT_BUNDLE_IDENTIFIER = "$(ZV_APP_IDENTIFIER)"; INFOPLIST_FILE = ZeroVault/Info.plist; GENERATE_INFOPLIST_FILE = YES; INFOPLIST_KEY_CFBundleDisplayName = ZeroVault; INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities"; MARKETING_VERSION = 0.1; CURRENT_PROJECT_VERSION = 1; CODE_SIGN_STYLE = Automatic; "CODE_SIGN_IDENTITY[sdk=macosx*]" = "$(ZV_MAC_IDENTITY)"; ENABLE_HARDENED_RUNTIME = YES; ENABLE_APP_SANDBOX = YES; CODE_SIGN_ENTITLEMENTS = "$(ZV_HOST_ENTITLEMENTS)"; ENABLE_OUTGOING_NETWORK_CONNECTIONS = YES; ENABLE_INCOMING_NETWORK_CONNECTIONS = YES; ENABLE_USER_SELECTED_FILES = readwrite; INFOPLIST_KEY_UILaunchScreen_Generation = YES; "INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad" = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"; }; };
-  6B86429D85EF5C5098BFF741 /* target configs */ = { isa = XCConfigurationList; buildConfigurations = (C5E3C7161AEE57AAB321988C, C0892E4AFCCA5C788A9B1ECE, ); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
-  ADC1623AE25E5A38BEC82A8D /* target */ = { isa = PBXNativeTarget; name = ZeroVault; productName = ZeroVault; productType = "com.apple.product-type.application"; productReference = 83827DF7A3AA5027B3480488; buildConfigurationList = 6B86429D85EF5C5098BFF741; packageProductDependencies = (F10000000000000000000002, ); buildPhases = (F10000000000000000000004, 80F61FC7EC1B5F15B15EA2B7, F20000000000000000000001, F3000000000000000000000D, ); buildRules = (); dependencies = (F3000000000000000000000E, ); };
-  8B09A443078E5316B5325B92 /* project */ = { isa = PBXProject; compatibilityVersion = "Xcode 14.0"; developmentRegion = "zh-Hans"; knownRegions = ("zh-Hans", Base, en); projectDirPath = ""; projectRoot = ""; mainGroup = B393F72EC820521E9D35DE5E; productRefGroup = 65EE053C840152B6BD2FE9F0; buildConfigurationList = D07100D059CB52DF952AC23A; packageReferences = (F10000000000000000000001, ); targets = (AA502600000000000000000A, ADC1623AE25E5A38BEC82A8D, F30000000000000000000001, ); };
- };
- rootObject = 8B09A443078E5316B5325B92;
+/* Begin PBXContainerItemProxy section */
+		F3000000000000000000000F /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 8B09A443078E5316B5325B92 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = F30000000000000000000001;
+			remoteInfo = ZeroVaultCredentials;
+		};
+		AA5026000000000000000005 = {isa = PBXContainerItemProxy; containerPortal = 8B09A443078E5316B5325B92; proxyType = 1; remoteGlobalIDString = ADC1623AE25E5A38BEC82A8D; remoteInfo = ZeroVault; };
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		F3000000000000000000000D /* Embed Credential Provider */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				F3000000000000000000000C /* ZeroVaultCredentials.appex in Embed Credential Provider */,
+			);
+			name = "Embed Credential Provider";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		3B2FCA3CD94F5B3E9DA10BFD /* ZeroVaultApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZeroVaultApp.swift; sourceTree = "<group>"; };
+		83827DF7A3AA5027B3480488 /* ZeroVault.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; path = ZeroVault.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		F10000000000000000000005 /* OfflineWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OfflineWindow.swift; sourceTree = "<group>"; };
+		F30000000000000000000002 /* ZeroVaultCredentials.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; path = ZeroVaultCredentials.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		F3000000000000000000000B /* CredentialProvider/CredentialProviderController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CredentialProvider/CredentialProviderController.swift; sourceTree = SOURCE_ROOT; };
+		F40000000000000000000001 /* LibraryTools.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryTools.swift; sourceTree = "<group>"; };
+		F40000000000000000000003 /* VaultPresentation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultPresentation.swift; sourceTree = "<group>"; };
+		F40000000000000000000005 /* Signing/Defaults.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Signing/Defaults.xcconfig; sourceTree = SOURCE_ROOT; };
+		AA5026000000000000000001 /* TagUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TagUITests/TagUITests.swift; sourceTree = SOURCE_ROOT; };
+		AA5026000000000000000002 /* ZeroVaultTagUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; path = ZeroVaultTagUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		F10000000000000000000004 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				F10000000000000000000003 /* VaultCore in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		F30000000000000000000006 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				F3000000000000000000000A /* VaultCore in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		65EE053C840152B6BD2FE9F0 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				AA5026000000000000000002 /* ZeroVaultTagUITests.xctest */,
+				F30000000000000000000002 /* ZeroVaultCredentials.appex */,
+				83827DF7A3AA5027B3480488 /* ZeroVault.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		B393F72EC820521E9D35DE5E = {
+			isa = PBXGroup;
+			children = (
+				AA5026000000000000000001 /* TagUITests.swift */,
+				F40000000000000000000005 /* Signing/Defaults.xcconfig */,
+				F3000000000000000000000B /* CredentialProvider/CredentialProviderController.swift */,
+				E387B6713C1756FF98C6ADA6 /* ZeroVault */,
+				65EE053C840152B6BD2FE9F0 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		E387B6713C1756FF98C6ADA6 /* ZeroVault */ = {
+			isa = PBXGroup;
+			children = (
+				F40000000000000000000003 /* VaultPresentation.swift */,
+				F40000000000000000000001 /* LibraryTools.swift */,
+				F10000000000000000000005 /* OfflineWindow.swift */,
+				3B2FCA3CD94F5B3E9DA10BFD /* ZeroVaultApp.swift */,
+			);
+			path = ZeroVault;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		ADC1623AE25E5A38BEC82A8D /* ZeroVault */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 6B86429D85EF5C5098BFF741 /* Build configuration list for PBXNativeTarget "ZeroVault" */;
+			buildPhases = (
+				F10000000000000000000004 /* Frameworks */,
+				80F61FC7EC1B5F15B15EA2B7 /* Sources */,
+				F20000000000000000000001 /* Build bundled macOS zv */,
+				F3000000000000000000000D /* Embed Credential Provider */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				F3000000000000000000000E /* PBXTargetDependency */,
+			);
+			name = ZeroVault;
+			packageProductDependencies = (
+				F10000000000000000000002 /* VaultCore */,
+			);
+			productName = ZeroVault;
+			productReference = 83827DF7A3AA5027B3480488 /* ZeroVault.app */;
+			productType = "com.apple.product-type.application";
+		};
+		F30000000000000000000001 /* ZeroVaultCredentials */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = F30000000000000000000003 /* Build configuration list for PBXNativeTarget "ZeroVaultCredentials" */;
+			buildPhases = (
+				F30000000000000000000005 /* Sources */,
+				F30000000000000000000006 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = ZeroVaultCredentials;
+			packageProductDependencies = (
+				F30000000000000000000004 /* VaultCore */,
+			);
+			productName = ZeroVaultCredentials;
+			productReference = F30000000000000000000002 /* ZeroVaultCredentials.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+		AA502600000000000000000A /* ZeroVaultTagUITests */ = {isa = PBXNativeTarget; buildConfigurationList = AA5026000000000000000009; buildPhases = (AA5026000000000000000004, ); buildRules = (); dependencies = (AA5026000000000000000006, ); name = ZeroVaultTagUITests; productName = ZeroVaultTagUITests; productReference = AA5026000000000000000002; productType = "com.apple.product-type.bundle.ui-testing"; };
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		8B09A443078E5316B5325B92 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+			};
+			buildConfigurationList = D07100D059CB52DF952AC23A /* Build configuration list for PBXProject "ZeroVault" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = "zh-Hans";
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				"zh-Hans",
+				Base,
+				en,
+			);
+			mainGroup = B393F72EC820521E9D35DE5E;
+			packageReferences = (
+				F10000000000000000000001 /* XCLocalSwiftPackageReference "../Core" */,
+			);
+			productRefGroup = 65EE053C840152B6BD2FE9F0 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				AA502600000000000000000A /* ZeroVaultTagUITests */,
+				ADC1623AE25E5A38BEC82A8D /* ZeroVault */,
+				F30000000000000000000001 /* ZeroVaultCredentials */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		F20000000000000000000001 /* Build bundled macOS zv */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+				"$(SRCROOT)/../scripts/embed-zv.sh",
+				"$(SRCROOT)/../CLI/main.go",
+				"$(SRCROOT)/../CLI/peer_darwin.go",
+				"$(SRCROOT)/../CLI/go.mod",
+			);
+			name = "Build bundled macOS zv";
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "/bin/sh \"$SRCROOT/../scripts/embed-zv.sh\"";
+		};
+/* End PBXShellScriptBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		80F61FC7EC1B5F15B15EA2B7 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				F40000000000000000000004 /* VaultPresentation.swift in Sources */,
+				F40000000000000000000002 /* LibraryTools.swift in Sources */,
+				F10000000000000000000006 /* OfflineWindow.swift in Sources */,
+				1A4C0D37CDB559B4AAE2E0F2 /* ZeroVaultApp.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		F30000000000000000000005 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				F30000000000000000000009 /* CredentialProvider/CredentialProviderController.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AA5026000000000000000004 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (AA5026000000000000000003, ); runOnlyForDeploymentPostprocessing = 0; };
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		F3000000000000000000000E /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = F30000000000000000000001 /* ZeroVaultCredentials */;
+			targetProxy = F3000000000000000000000F /* PBXContainerItemProxy */;
+		};
+		AA5026000000000000000006 = {isa = PBXTargetDependency; target = ADC1623AE25E5A38BEC82A8D; targetProxy = AA5026000000000000000005; };
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		66D7D8E50543574F9D7545E9 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = F40000000000000000000005 /* Signing/Defaults.xcconfig */;
+			buildSettings = {
+				CLANG_ENABLE_MODULES = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				SDKROOT = auto;
+				SUPPORTED_PLATFORMS = "macosx iphoneos iphonesimulator";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		77D7F236E37052A989A9DE88 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = F40000000000000000000005 /* Signing/Defaults.xcconfig */;
+			buildSettings = {
+				CLANG_ENABLE_MODULES = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				SDKROOT = auto;
+				SUPPORTED_PLATFORMS = "macosx iphoneos iphonesimulator";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		C0892E4AFCCA5C788A9B1ECE /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = "$(ZV_HOST_ENTITLEMENTS)";
+				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "$(ZV_MAC_IDENTITY)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_APP_SANDBOX = YES;
+				ENABLE_HARDENED_RUNTIME = YES;
+				ENABLE_INCOMING_NETWORK_CONNECTIONS = YES;
+				ENABLE_OUTGOING_NETWORK_CONNECTIONS = YES;
+				ENABLE_USER_SELECTED_FILES = readwrite;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = ZeroVault/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = ZeroVault;
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				MARKETING_VERSION = 0.1;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(ZV_APP_IDENTIFIER)";
+				PRODUCT_NAME = ZeroVault;
+				PROVISIONING_PROFILE_SPECIFIER = "";
+			};
+			name = Release;
+		};
+		C5E3C7161AEE57AAB321988C /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = "$(ZV_HOST_ENTITLEMENTS)";
+				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "$(ZV_MAC_IDENTITY)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_APP_SANDBOX = YES;
+				ENABLE_HARDENED_RUNTIME = YES;
+				ENABLE_INCOMING_NETWORK_CONNECTIONS = YES;
+				ENABLE_OUTGOING_NETWORK_CONNECTIONS = YES;
+				ENABLE_USER_SELECTED_FILES = readwrite;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = ZeroVault/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = ZeroVault;
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				MARKETING_VERSION = 0.1;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(ZV_APP_IDENTIFIER)";
+				PRODUCT_NAME = ZeroVault;
+				PROVISIONING_PROFILE_SPECIFIER = "";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) DEBUG";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+			};
+			name = Debug;
+		};
+		F30000000000000000000007 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = "$(ZV_PROVIDER_ENTITLEMENTS)";
+				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "$(ZV_MAC_IDENTITY)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_APP_SANDBOX = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = CredentialProvider/Info.plist;
+				MARKETING_VERSION = 0.1;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(ZV_APP_IDENTIFIER).credentials";
+				PRODUCT_NAME = ZeroVaultCredentials;
+				SKIP_INSTALL = YES;
+			};
+			name = Debug;
+		};
+		F30000000000000000000008 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = "$(ZV_PROVIDER_ENTITLEMENTS)";
+				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "$(ZV_MAC_IDENTITY)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_APP_SANDBOX = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = CredentialProvider/Info.plist;
+				MARKETING_VERSION = 0.1;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(ZV_APP_IDENTIFIER).credentials";
+				PRODUCT_NAME = ZeroVaultCredentials;
+				SKIP_INSTALL = YES;
+			};
+			name = Release;
+		};
+		AA5026000000000000000007 = {isa = XCBuildConfiguration; name = Debug; buildSettings = { CODE_SIGN_STYLE = Automatic; GENERATE_INFOPLIST_FILE = YES; PRODUCT_BUNDLE_IDENTIFIER = "$(ZV_APP_IDENTIFIER).taguitests"; PRODUCT_NAME = "$(TARGET_NAME)"; SDKROOT = macosx; SUPPORTED_PLATFORMS = macosx; TEST_TARGET_NAME = ZeroVault; }; };
+		AA5026000000000000000008 = {isa = XCBuildConfiguration; name = Release; buildSettings = { CODE_SIGN_STYLE = Automatic; GENERATE_INFOPLIST_FILE = YES; PRODUCT_BUNDLE_IDENTIFIER = "$(ZV_APP_IDENTIFIER).taguitests"; PRODUCT_NAME = "$(TARGET_NAME)"; SDKROOT = macosx; SUPPORTED_PLATFORMS = macosx; TEST_TARGET_NAME = ZeroVault; }; };
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		6B86429D85EF5C5098BFF741 /* Build configuration list for PBXNativeTarget "ZeroVault" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				C5E3C7161AEE57AAB321988C /* Debug */,
+				C0892E4AFCCA5C788A9B1ECE /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		D07100D059CB52DF952AC23A /* Build configuration list for PBXProject "ZeroVault" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				66D7D8E50543574F9D7545E9 /* Debug */,
+				77D7F236E37052A989A9DE88 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		F30000000000000000000003 /* Build configuration list for PBXNativeTarget "ZeroVaultCredentials" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				F30000000000000000000007 /* Debug */,
+				F30000000000000000000008 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		AA5026000000000000000009 = {isa = XCConfigurationList; buildConfigurations = (AA5026000000000000000007, AA5026000000000000000008, ); defaultConfigurationName = Debug; defaultConfigurationIsVisible = 0; };
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		F10000000000000000000001 /* XCLocalSwiftPackageReference "../Core" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ../Core;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		F10000000000000000000002 /* VaultCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = F10000000000000000000001 /* XCLocalSwiftPackageReference "../Core" */;
+			productName = VaultCore;
+		};
+		F30000000000000000000004 /* VaultCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = F10000000000000000000001 /* XCLocalSwiftPackageReference "../Core" */;
+			productName = VaultCore;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = 8B09A443078E5316B5325B92 /* Project object */;
 }

@@ -17,6 +17,7 @@ xcuserdata/
 .env.*
 !.env.example
 *.zvbackup
+/macOS/Signing/Cloud.local.xcconfig
 
 .agents/
 .specify/*

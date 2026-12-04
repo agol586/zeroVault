@@ -16,9 +16,18 @@ public actor CloudVaultSync {
         self.store = store
     }
     private var database: CKDatabase { container.privateCloudDatabase }
+    static func requireAvailableAccount(_ status: CKAccountStatus) throws {
+        switch status {
+        case .available: return
+        case .noAccount: throw VaultSyncError.signedOut
+        case .restricted: throw VaultSyncError.restricted
+        case .couldNotDetermine, .temporarilyUnavailable: throw VaultSyncError.accountUnavailable
+        @unknown default: throw VaultSyncError.accountUnavailable
+        }
+    }
     private func account() async throws -> String {
         try Task.checkCancellation()
-        guard try await container.accountStatus() == .available else { throw VaultSyncError.account }
+        try Self.requireAvailableAccount(await container.accountStatus())
         let record = try await container.userRecordID()
         return SHA256.hash(data: Data((identifier + "/" + record.recordName).utf8)).map { String(format: "%02x", $0) }.joined()
     }

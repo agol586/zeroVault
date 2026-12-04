@@ -3,6 +3,13 @@ import Foundation
 import LocalAuthentication
 import Security
 
+public enum DeviceBiometricsStatus: Equatable, Sendable {
+    case available
+    case notEnrolled
+    case lockedOut
+    case unavailable
+}
+
 struct DeviceEnvelope: Codable {
     let version: Int
     let boxID: UUID
@@ -10,9 +17,17 @@ struct DeviceEnvelope: Codable {
     let peer: Data
     let wrapped: Data
 
-    static var available: Bool {
-        SecureEnclave.isAvailable && LAContext().canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
+    static var biometricStatus: DeviceBiometricsStatus {
+        guard SecureEnclave.isAvailable else { return .unavailable }
+        var error: NSError?
+        if LAContext().canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error) { return .available }
+        switch LAError.Code(rawValue: error?.code ?? 0) {
+        case .biometryNotEnrolled: return .notEnrolled
+        case .biometryLockout: return .lockedOut
+        default: return .unavailable
+        }
     }
+    static var available: Bool { biometricStatus == .available }
     private static func wrappingKey(_ shared: SharedSecret, id: UUID) -> SymmetricKey {
         shared.hkdfDerivedSymmetricKey(using: SHA256.self, salt: Data(id.uuidString.utf8),
                                        sharedInfo: Data("ZeroVault/device/1".utf8), outputByteCount: 32)
