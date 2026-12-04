@@ -1493,33 +1493,23 @@ struct OfflineWindow: View {
     private func entryHeadingActions(_ revision: Revision) -> some View {
         HStack(spacing: 4) {
             if let entry = revision.value {
-                #if !os(macOS)
                 VaultIconAction("编辑条目", systemImage: "pencil") { edit(revision, among: [revision]) }
                     .accessibilityIdentifier("entry.edit")
-                #endif
+                    #if os(macOS)
+                    .disabled(model.busy)
+                    #endif
                 VaultIconAction(entry.isFavorite ? "取消收藏" : "收藏",
                                 systemImage: entry.isFavorite ? "star.fill" : "star",
                                 color: entry.isFavorite ? .orange : .secondary) {
                     model.toggleFavorite(revision)
                 }
                 .disabled(model.busy)
-            }
-            #if os(macOS)
-            if revision.value != nil {
+                #if os(macOS)
                 VaultIconAction("删除条目…", systemImage: "trash") { deletingEntry = revision }
                     .disabled(model.busy)
+                #endif
             }
-            Menu {
-                if revision.value != nil {
-                    Button("编辑条目…") { edit(revision, among: [revision]) }.disabled(model.busy)
-                }
-                Button("版本历史…") { showingVersions = true }
-            } label: { Image(systemName: "ellipsis.circle").frame(width: 26, height: 28) }
-            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-            .help("更多条目操作").accessibilityLabel("更多条目操作")
-            #else
             VaultIconAction("版本历史", systemImage: "clock.arrow.circlepath") { showingVersions = true }
-            #endif
         }
     }
 
