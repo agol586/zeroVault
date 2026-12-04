@@ -1,5 +1,6 @@
 import CloudKit
 import CryptoKit
+import Darwin
 import Foundation
 
 /// One explicitly scoped pass. Each successful pass commits its cursor together with the imported revisions.
@@ -39,6 +40,7 @@ public actor CloudVaultSync {
         do {
             let record = try await database.record(for: id)
             guard record.recordType == "ZVManifest", let bytes = record["payload"] as? Data else { throw VaultSyncError.record }
+            guard bytes.count <= 16 * 1024 else { throw VaultSyncError.sizeLimit }
             return try (record, JSONDecoder().decode(CloudManifest.self, from: bytes))
         } catch let error as CKError where error.code == .unknownItem || error.code == .zoneNotFound { return nil }
     }
@@ -63,7 +65,7 @@ public actor CloudVaultSync {
               let state = try await store.syncState(box), state.enabled else { return false }
         try await check(state.account)
         let zone = CKRecordZone.ID(zoneName: zoneName)
-        let round = RevisionExchange(zone: zone, outgoing: [:]) { [self] in
+        let round = try RevisionExchange(zone: zone, outgoing: [:]) { [self] in
             try await check(state.account)
             guard try await store.syncState(box) == state else { throw VaultSyncError.disabled }
         }
@@ -95,17 +97,11 @@ public actor CloudVaultSync {
             guard let remote else { throw VaultSyncError.record }
             selected = remote.1
         }
-        let round = RevisionExchange(zone: zone.zoneID, outgoing: offer.pending) { [self] in
+        let round = try RevisionExchange(zone: zone.zoneID, outgoing: offer.pending, initialRecords: offer.inbox?.records ?? [:]) { [self] in
             try await check(identity)
             try await store.validateSync(session, state: offer.state)
         }
-        var delta = try await round.exchange(database: database, checkpoint: offer.inbox?.checkpoint ?? offer.state.checkpoint)
-        if let inbox = offer.inbox {
-            try delta.records.merge(inbox.records) { a, b in
-                guard a == b else { throw VaultSyncError.record }
-                return a
-            }
-        }
+        let delta = try await round.exchange(database: database, checkpoint: offer.inbox?.checkpoint ?? offer.state.checkpoint)
         try await check(identity)
         try await store.commit(delta, manifest: selected, offer: offer, session: session)
         try await subscribe(zone: zone.zoneID, account: identity)
@@ -124,10 +120,63 @@ public actor CloudVaultSync {
             } catch VaultError.authentication { continue }
         }
         guard let (id, zone, remote) = match else { throw VaultSyncError.missing }
-        let round = RevisionExchange(zone: zone, outgoing: [:]) { [self] in try await check(identity) }
+        let round = try RevisionExchange(zone: zone, outgoing: [:]) { [self] in try await check(identity) }
         let delta = try await round.exchange(database: database, checkpoint: nil)
         try await check(identity)
         return try await store.importCloudBox(id: id, name: name, password: password, manifest: remote, delta: delta, account: identity)
+    }
+}
+
+/// Bounds retained data and passes the remaining capacity to asset readers before they allocate.
+struct CloudRevisionBuffer {
+    static let recordLimit = 16 * 1024 * 1024
+    static let batchLimit = 64 * 1024 * 1024
+    static let countLimit = 16_384
+
+    private let recordLimit: Int
+    private var remaining: Int
+    private(set) var records: [UUID: Data] = [:]
+
+    init(records: [UUID: Data] = [:], recordLimit: Int = Self.recordLimit, batchLimit: Int = Self.batchLimit) throws {
+        self.recordLimit = recordLimit
+        remaining = batchLimit
+        guard records.count <= Self.countLimit else { throw VaultSyncError.sizeLimit }
+        for (id, bytes) in records {
+            try insert(id) { _ in bytes }
+        }
+    }
+
+    mutating func insert(_ id: UUID, read: (Int) throws -> Data) throws {
+        let existing = records[id]
+        guard existing != nil || records.count < Self.countLimit else { throw VaultSyncError.sizeLimit }
+        let capacity = existing?.count ?? min(remaining, recordLimit)
+        guard capacity > 0 else { throw VaultSyncError.sizeLimit }
+        let bytes = try read(capacity)
+        guard !bytes.isEmpty else { throw VaultSyncError.record }
+        guard bytes.count <= capacity else { throw VaultSyncError.sizeLimit }
+        if let existing {
+            guard existing == bytes else { throw VaultSyncError.record }
+            return
+        }
+        remaining -= bytes.count
+        records[id] = bytes
+    }
+
+    static func readAsset(_ url: URL, limit: Int) throws -> Data {
+        guard url.isFileURL, limit > 0, limit <= recordLimit else { throw VaultSyncError.sizeLimit }
+        let fd = url.withUnsafeFileSystemRepresentation { path in
+            guard let path else { return Int32(-1) }
+            return Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        }
+        guard fd >= 0 else { throw VaultSyncError.record }
+        let input = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? input.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { throw VaultSyncError.record }
+        guard info.st_size <= limit else { throw VaultSyncError.sizeLimit }
+        let bytes = try input.read(upToCount: limit + 1) ?? Data()
+        guard bytes.count <= limit else { throw VaultSyncError.sizeLimit }
+        return bytes
     }
 }
 
@@ -136,13 +185,16 @@ private actor RevisionExchange: CKSyncEngineDelegate {
     let outgoing: [UUID: Data]
     let validate: @Sendable () async throws -> Void
     private var delta = SyncDelta()
+    private var received: CloudRevisionBuffer
     private var failure: Error?
     private var assets: [URL] = []
 
-    init(zone: CKRecordZone.ID, outgoing: [UUID: Data], validate: @escaping @Sendable () async throws -> Void) {
+    init(zone: CKRecordZone.ID, outgoing: [UUID: Data], initialRecords: [UUID: Data] = [:],
+         validate: @escaping @Sendable () async throws -> Void) throws {
         self.zone = zone
         self.outgoing = outgoing
         self.validate = validate
+        received = try CloudRevisionBuffer(records: initialRecords)
     }
     func exchange(database: CKDatabase, checkpoint: Data?) async throws -> SyncDelta {
         defer { for file in assets { try? FileManager.default.removeItem(at: file) } }
@@ -155,7 +207,7 @@ private actor RevisionExchange: CKSyncEngineDelegate {
         try await engine.fetchChanges(.init(scope: .zoneIDs([zone])))
         if let failure { throw failure }
         try await validate()
-        let saves = outgoing.keys.filter { delta.records[$0] == nil }.map {
+        let saves = outgoing.keys.filter { received.records[$0] == nil }.map {
             CKSyncEngine.PendingRecordZoneChange.saveRecord(.init(recordName: $0.uuidString, zoneID: zone))
         }
         // SQLite's immutable revisions and confirmed set are authoritative after a crash.
@@ -165,6 +217,7 @@ private actor RevisionExchange: CKSyncEngineDelegate {
             try await engine.sendChanges(.init(scope: .zoneIDs([zone])))
         }
         if let failure { throw failure }
+        delta.records = received.records
         guard Set(outgoing.keys).isSubset(of: Set(delta.records.keys).union(delta.acknowledged)) else { throw VaultSyncError.interrupted }
         return delta
     }
@@ -176,6 +229,7 @@ private actor RevisionExchange: CKSyncEngineDelegate {
             for change in syncEngine.state.pendingRecordZoneChanges where context.options.scope.contains(change) {
                 guard case .saveRecord(let id) = change, id.zoneID == zone,
                       let uuid = UUID(uuidString: id.recordName), let data = outgoing[uuid] else { throw VaultSyncError.record }
+                guard data.count <= CloudRevisionBuffer.recordLimit else { throw VaultSyncError.sizeLimit }
                 let record = CKRecord(recordType: "ZVRevision", recordID: id)
                 if data.count > 256 * 1024 {
                     let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -193,14 +247,14 @@ private actor RevisionExchange: CKSyncEngineDelegate {
         guard record.recordID.zoneID == zone else { throw VaultSyncError.record }
         if record.recordID.recordName == "manifest", record.recordType == "ZVManifest" { return }
         guard record.recordType == "ZVRevision", let id = UUID(uuidString: record.recordID.recordName) else { throw VaultSyncError.record }
-        let bytes: Data
-        if let data = record["payload"] as? Data { bytes = data }
-        else if let url = (record["asset"] as? CKAsset)?.fileURL { bytes = try Data(contentsOf: url) }
-        else { throw VaultSyncError.record }
-        if let existing = delta.records[id], existing != bytes { throw VaultSyncError.record }
-        delta.records[id] = bytes
+        try received.insert(id) { capacity in
+            if let data = record["payload"] as? Data { return data }
+            if let url = (record["asset"] as? CKAsset)?.fileURL { return try CloudRevisionBuffer.readAsset(url, limit: capacity) }
+            throw VaultSyncError.record
+        }
     }
     func handleEvent(_ event: CKSyncEngine.Event, syncEngine: CKSyncEngine) async {
+        guard failure == nil else { return }
         do {
             switch event {
             case .stateUpdate(let update):

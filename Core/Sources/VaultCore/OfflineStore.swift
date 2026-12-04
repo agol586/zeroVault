@@ -137,6 +137,7 @@ public actor OfflineStore {
     func publish(_ box: Box, password: String, key: SymmetricKey, revisions: [Revision], importedMaster: Envelope? = nil, sync: SyncState? = nil) throws {
         let final = url(box.name)
         guard !FileManager.default.fileExists(atPath: final.path) else { throw VaultError.duplicate }
+        if importedMaster == nil { try VaultPasswordPolicy.validate(password) }
         let temp = directory.appendingPathComponent("." + UUID().uuidString + ".tmp")
         defer { try? FileManager.default.removeItem(at: temp) }
         let db = try Database(temp, create: true)
@@ -377,6 +378,7 @@ public actor OfflineStore {
     }
     public func changePassword(_ s: Session, current: String, new: String) throws {
         let vek = try key(s)
+        try VaultPasswordPolicy.validate(new)
         let db = try Database(url(s.box.name))
         try db.transaction {
             var h = try readHeader(db, box: s.box)
@@ -388,6 +390,7 @@ public actor OfflineStore {
         }
     }
     public func export(_ s: Session, password: String, authorization: BackupAuthorization) async throws -> Data {
+        try VaultPasswordPolicy.validate(password)
         switch authorization {
         case .masterPassword(let current):
             let sessionKey = try key(s)

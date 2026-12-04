@@ -7,7 +7,7 @@ extension OfflineStore {
     public static func tagSample() async throws -> (OfflineStore, Session, UUID) {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let store = try OfflineStore(directory: directory, directoryKey: SymmetricKey(size: .bits256))
-        let session = try await store.createAndUnlock(name: "工程团队 · 示例", password: "tag-demo")
+        let session = try await store.createAndUnlock(name: "工程团队 · 示例", password: "tag-demo-passphrase")
         let rows: [(Entry.Kind, String, String, [String])] = [
             (.login, "代码托管", "synthetic-login", ["工程", "生产"]),
             (.note, "服务上线清单", "核对测试环境、变更记录和回滚步骤。", ["运维", "生产"]),
@@ -32,10 +32,10 @@ extension OfflineStore {
     public static func proSample() async throws -> (OfflineStore, Session, UUID) {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let store = try OfflineStore(directory: directory, directoryKey: SymmetricKey(size: .bits256))
-        let session = try await store.createAndUnlock(name: "ZeroVault Pro · 示例", password: "pro-demo")
+        let session = try await store.createAndUnlock(name: "ZeroVault Pro · 示例", password: "pro-demo-passphrase")
         let wallet = UUID()
-        let draft = try WalletDraft(wordCount: 24)
-        let example = draft.verifiedEntry(title: "Main Cold Treasury (24-Word BIP-39)", tags: ["示例"])
+        var example = Entry(kind: .seed, title: "Main Cold Treasury (24-Word BIP-39)", secret: "")
+        example.tags = ["示例"]
         try await store.save(example, item: wallet, parents: [], session: session)
 
         var login = Entry(kind: .login, title: "代码托管 · 示例", username: "developer@example.test", secret: "synthetic")

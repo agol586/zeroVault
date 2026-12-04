@@ -48,3 +48,24 @@ func TestRejectsMissingScopeAndUnverifiedSocket(t *testing.T) {
 		t.Fatalf("sent bytes before verifying peer: %d", n)
 	}
 }
+
+func TestVerifyExecutableRejectsChangedFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "command")
+	if err := os.WriteFile(path, []byte("fixture"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	approved, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = verifyExecutable(path, approved); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(path, []byte("longer fixture"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err = verifyExecutable(path, approved); err == nil {
+		t.Fatal("accepted a changed executable")
+	}
+}

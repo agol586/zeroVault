@@ -16,6 +16,36 @@ final class OfflineTests: XCTestCase {
         catch let received as VaultError { XCTAssertEqual(received, error, file: file, line: line) }
         catch { XCTFail("Unexpected error \(error)", file: file, line: line) }
     }
+    func testNewPassphrasePolicyPreservesLegacyUnlockAndRestoreRetry() async throws {
+        let store = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
+        for weak in ["x", "passwordpassword", "aaaaaaaaaaaaaaaa"] {
+            await expect(.weakPassword) { _ = try await store.create(name: "Rejected", password: weak) }
+        }
+
+        let box = Box(id: UUID(), name: "Legacy password")
+        let key = SymmetricKey(size: .bits256)
+        let legacyPassword = "old"
+        let domain = await store.masterDomain(box)
+        let envelope = try Envelope(key.withUnsafeBytes { Data($0) }, password: legacyPassword, domain: domain)
+        try await store.publish(box, password: legacyPassword, key: key, revisions: [], importedMaster: envelope)
+        let session = try await store.unlock(box, password: legacyPassword)
+        await expect(.weakPassword) { try await store.changePassword(session, current: legacyPassword, new: "x") }
+        await expect(.weakPassword) {
+            _ = try await store.export(session, password: "x", authorization: .masterPassword(legacyPassword))
+        }
+
+        let backupPassword = "Synthetic fixture export passphrase"
+        let backup = try await store.export(session, password: backupPassword, authorization: .masterPassword(legacyPassword))
+        let target = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
+        let preview = try await target.inspect(backup, password: backupPassword)
+        await expect(.weakPassword) { _ = try await target.restore(preview, newPassword: "x") }
+        let newPassword = "Synthetic fixture recovery passphrase"
+        let restored = try await target.restore(preview, newPassword: newPassword)
+        _ = try await target.unlock(restored, password: newPassword)
+        try await store.changePassword(session, current: legacyPassword, new: newPassword)
+        _ = try await store.unlock(box, password: newPassword)
+    }
+
     func testDisablingBiometricsRevokesPendingAuthorization() async throws {
         let store = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
         let session = try await store.createAndUnlock(name: "Authorization", password: "Synthetic fixture authorization passphrase")
@@ -67,7 +97,7 @@ final class OfflineTests: XCTestCase {
 
     func testPrivateKeysAreImmutableAcrossEditsDeletionHistoryAndReplay() async throws {
         let store = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
-        let session = try await store.createAndUnlock(name: "合成箱", password: "fixture")
+        let session = try await store.createAndUnlock(name: "合成箱", password: "Synthetic fixture fixture passphrase")
         let ssh = try Entry(kind: .ssh, title: "SSH", secret: SSHIdentity.generate(.ed25519))
         let replacement = try Entry(kind: .ssh, title: "other", secret: SSHIdentity.generate(.ed25519))
         let passkey = try VaultPasskey(rp: "example.test", userHandle: Data([1])).entry(user: "fixture")
@@ -94,18 +124,18 @@ final class OfflineTests: XCTestCase {
         }
 
         // Model a previously released writer that allowed replacing an SSH key.
-        let baseline = try await store.export(session, password: "backup", authorization: .masterPassword("fixture"))
+        let baseline = try await store.export(session, password: "Synthetic fixture backup passphrase", authorization: .masterPassword("Synthetic fixture fixture passphrase"))
         let old = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
-        let preview = try await old.inspect(baseline, password: "backup")
-        let box = try await old.restore(preview, newPassword: "old")
-        let local = try await old.unlock(box, password: "old")
+        let preview = try await old.inspect(baseline, password: "Synthetic fixture backup passphrase")
+        let box = try await old.restore(preview, newPassword: "Synthetic fixture old passphrase")
+        let local = try await old.unlock(box, password: "Synthetic fixture old passphrase")
         let heads = try await old.heads(local)
         let parent = try XCTUnwrap(heads.first { $0.value?.kind == .ssh })
         let changed = Revision(id: UUID(), item: parent.item, parents: [parent.id], value: replacement)
         let db = try await Database(old.url(box.name))
         try await old.encodeRevision(changed, in: db, box: box, key: old.key(local))
-        let archive = try await old.export(local, password: "backup", authorization: .masterPassword("old"))
-        await expect(.immutablePrivateKey) { _ = try await store.inspect(archive, password: "backup") }
+        let archive = try await old.export(local, password: "Synthetic fixture backup passphrase", authorization: .masterPassword("Synthetic fixture old passphrase"))
+        await expect(.immutablePrivateKey) { _ = try await store.inspect(archive, password: "Synthetic fixture backup passphrase") }
         try await store.enableSync(session, account: "fixture")
         let offer = try await store.offer(session, account: "fixture")
         let delta = try SyncDelta(records: [changed.id: db.read(changed.id.uuidString)], checkpoint: Data([3]))
@@ -145,9 +175,9 @@ final class OfflineTests: XCTestCase {
         let folder = try directory()
         let catalog = SymmetricKey(size: .bits256)
         let source = try OfflineStore(directory: folder, directoryKey: catalog)
-        let session = try await source.createAndUnlock(name: " Work ", password: "p1")
+        let session = try await source.createAndUnlock(name: " Work ", password: "Synthetic fixture p1 passphrase")
         let box = session.box
-        await expect(.duplicate) { _ = try await source.create(name: "WORK", password: "p2") }
+        await expect(.duplicate) { _ = try await source.create(name: "WORK", password: "Synthetic fixture p2 passphrase") }
         let item = UUID()
         try await source.save(note, item: item, parents: [], session: session)
         let file = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil).first)
@@ -157,7 +187,7 @@ final class OfflineTests: XCTestCase {
         let revisionID = try XCTUnwrap(heads.first?.id.uuidString)
         let db = try Database(file)
         let original = try db.read(revisionID)
-        try await source.changePassword(session, current: "p1", new: "p3")
+        try await source.changePassword(session, current: "Synthetic fixture p1 passphrase", new: "Synthetic fixture p3 passphrase")
         XCTAssertEqual(try db.read(revisionID), original)
         await source.lockAll()
         await expect(.locked) { _ = try await source.heads(session) }
@@ -165,8 +195,8 @@ final class OfflineTests: XCTestCase {
         let reopened = try OfflineStore(directory: folder, directoryKey: catalog)
         let boxes = try await reopened.list()
         XCTAssertEqual(boxes, [box])
-        await expect(.authentication) { _ = try await reopened.unlock(box, password: "p1") }
-        let fresh = try await reopened.unlock(box, password: "p3")
+        await expect(.authentication) { _ = try await reopened.unlock(box, password: "Synthetic fixture p1 passphrase") }
+        let fresh = try await reopened.unlock(box, password: "Synthetic fixture p3 passphrase")
         let values = try await reopened.heads(fresh)
         XCTAssertEqual(values.first?.value, note)
         XCTAssertThrowsError(try db.transaction {
@@ -189,7 +219,7 @@ final class OfflineTests: XCTestCase {
     }
     func testIndependentCopyFromLockedSourceUsesFreshIdentityAndFullHistory() async throws {
         let store = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
-        let source = try await store.createAndUnlock(name: "Work", password: "original")
+        let source = try await store.createAndUnlock(name: "Work", password: "Synthetic fixture original passphrase")
         let item = UUID()
         try await store.save(note, item: item, parents: [], session: source)
         let roots = try await store.heads(source)
@@ -197,33 +227,33 @@ final class OfflineTests: XCTestCase {
         try await store.save(nil, item: item, parents: [root.id], session: source)
         let originalKey = try await store.key(source)
         let originalHistory = try await store.versions(of: item, session: source)
-        let archive = try await store.export(source, password: "archive", authorization: .masterPassword("original"))
+        let archive = try await store.export(source, password: "Synthetic fixture archive passphrase", authorization: .masterPassword("Synthetic fixture original passphrase"))
         await store.lockAll()
-        let locked = try await store.inspect(archive, password: "archive")
+        let locked = try await store.inspect(archive, password: "Synthetic fixture archive passphrase")
         XCTAssertEqual(locked.route, .unlock(source.box))
         let copy = try await store.previewIndependentCopy(insteadOf: locked)
         XCTAssertEqual(copy.route, .independent)
         XCTAssertEqual(copy.addedRevisions, 2)
         await expect(.changed) { _ = try await store.restore(locked) }
-        await expect(.copyName) { _ = try await store.restore(copy, alias: " work ", newPassword: "new") }
-        _ = try await store.create(name: "Occupied", password: "other")
-        await expect(.duplicate) { _ = try await store.restore(copy, alias: "occupied", newPassword: "new") }
-        let box = try await store.restore(copy, alias: "Recovered", newPassword: "new")
+        await expect(.copyName) { _ = try await store.restore(copy, alias: " work ", newPassword: "Synthetic fixture new passphrase") }
+        _ = try await store.create(name: "Occupied", password: "Synthetic fixture other passphrase")
+        await expect(.duplicate) { _ = try await store.restore(copy, alias: "occupied", newPassword: "Synthetic fixture new passphrase") }
+        let box = try await store.restore(copy, alias: "Recovered", newPassword: "Synthetic fixture new passphrase")
         XCTAssertNotEqual(box.id, source.box.id)
-        let opened = try await store.unlock(box, password: "new")
+        let opened = try await store.unlock(box, password: "Synthetic fixture new passphrase")
         let copyKey = try await store.key(opened)
         XCTAssertNotEqual(copyKey, originalKey)
         let copyHistory = try await store.versions(of: item, session: opened)
         XCTAssertEqual(copyHistory.map(\.id), originalHistory.map(\.id))
         XCTAssertEqual(copyHistory.map(\.isDeleted), originalHistory.map(\.isDeleted))
-        let replay = try await store.inspect(archive, password: "archive")
+        let replay = try await store.inspect(archive, password: "Synthetic fixture archive passphrase")
         XCTAssertEqual(replay.route, .unlock(source.box))
-        let merge = try await store.unlockForRestore(replay, password: "original")
+        let merge = try await store.unlockForRestore(replay, password: "Synthetic fixture original passphrase")
         XCTAssertEqual(merge.route, .merge(source.box))
         _ = try await store.previewIndependentCopy(insteadOf: merge)
         await expect(.changed) { _ = try await store.restore(merge) }
         await store.cancelRestore()
-        let afterCancel = try await store.inspect(archive, password: "archive")
+        let afterCancel = try await store.inspect(archive, password: "Synthetic fixture archive passphrase")
         XCTAssertEqual(afterCancel.route, .unlock(source.box))
         let stillOpen = try await store.heads(opened)
         XCTAssertEqual(stillOpen.count, 1)
@@ -231,7 +261,7 @@ final class OfflineTests: XCTestCase {
 
     func testTagsSurviveBackupAndReplaysFromOlderWriters() async throws {
         let store = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
-        let session = try await store.createAndUnlock(name: "合成标签库", password: "fixture")
+        let session = try await store.createAndUnlock(name: "合成标签库", password: "Synthetic fixture fixture passphrase")
         var entry = note
         entry.tags = [" 工程 ", "Release", "release", "", "工程"]
         XCTAssertEqual(entry.tags, ["工程", "Release"])
@@ -253,11 +283,11 @@ final class OfflineTests: XCTestCase {
         olderEntry.tags = ["另一个分组"]
         XCTAssertThrowsError(try graph.insert(replay(olderEntry)))
 
-        let backup = try await store.export(session, password: "backup", authorization: .masterPassword("fixture"))
+        let backup = try await store.export(session, password: "Synthetic fixture backup passphrase", authorization: .masterPassword("Synthetic fixture fixture passphrase"))
         let target = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
-        let plan = try await target.inspect(backup, password: "backup")
-        let box = try await target.restore(plan, newPassword: "other")
-        let opened = try await target.unlock(box, password: "other")
+        let plan = try await target.inspect(backup, password: "Synthetic fixture backup passphrase")
+        let box = try await target.restore(plan, newPassword: "Synthetic fixture other passphrase")
+        let opened = try await target.unlock(box, password: "Synthetic fixture other passphrase")
         let restored = try await target.heads(opened)
         XCTAssertEqual(restored, [current])
         entry.tags = []
@@ -268,42 +298,42 @@ final class OfflineTests: XCTestCase {
 
     func testIndependentCopyAfterLocalAuthenticationDamage() async throws {
         let store = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
-        let source = try await store.createAndUnlock(name: "Damaged", password: "original")
+        let source = try await store.createAndUnlock(name: "Damaged", password: "Synthetic fixture original passphrase")
         try await store.save(note, item: UUID(), parents: [], session: source)
         let revisions = try await store.heads(source)
         let id = try XCTUnwrap(revisions.first?.id.uuidString)
-        let archive = try await store.export(source, password: "archive", authorization: .masterPassword("original"))
+        let archive = try await store.export(source, password: "Synthetic fixture archive passphrase", authorization: .masterPassword("Synthetic fixture original passphrase"))
         let db = try await Database(store.url(source.box.name))
         let damaged = Data([0x42])
         try db.put(id, damaged)
-        await expect(.authentication) { _ = try await store.inspect(archive, password: "archive") }
+        await expect(.authentication) { _ = try await store.inspect(archive, password: "Synthetic fixture archive passphrase") }
         await expect(.authentication) { _ = try await store.inspect(archive, password: "wrong", asCopy: true) }
         await expect(.changed) { _ = try await store.preview() }
         await store.lockAll()
-        let locked = try await store.inspect(archive, password: "archive")
-        await expect(.authentication) { _ = try await store.unlockForRestore(locked, password: "original") }
+        let locked = try await store.inspect(archive, password: "Synthetic fixture archive passphrase")
+        await expect(.authentication) { _ = try await store.unlockForRestore(locked, password: "Synthetic fixture original passphrase") }
         let afterFailure = try await store.preview()
         XCTAssertEqual(afterFailure.route, .unlock(source.box))
-        let plan = try await store.inspect(archive, password: "archive", asCopy: true)
-        let copy = try await store.restore(plan, alias: "Recovered", newPassword: "new")
+        let plan = try await store.inspect(archive, password: "Synthetic fixture archive passphrase", asCopy: true)
+        let copy = try await store.restore(plan, alias: "Recovered", newPassword: "Synthetic fixture new passphrase")
         XCTAssertEqual(try db.read(id), damaged)
-        let session = try await store.unlock(copy, password: "new")
+        let session = try await store.unlock(copy, password: "Synthetic fixture new passphrase")
         let recovered = try await store.heads(session)
         XCTAssertEqual(recovered, revisions)
     }
 
     func testFreshExportAuthorizationAndLegacyArchive() async throws {
         let store = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
-        let session = try await store.createAndUnlock(name: "fixture", password: "master")
+        let session = try await store.createAndUnlock(name: "fixture", password: "Synthetic fixture master passphrase")
         var entry = note
         entry.isFavorite = true
         let item = UUID()
         try await store.save(entry, item: item, parents: [], session: session)
         let original = try await store.heads(session)
-        await expect(.authentication) { _ = try await store.export(session, password: "backup", authorization: .masterPassword("backup")) }
-        let snapshot = try await store.export(session, password: "backup", authorization: .masterPassword("master"))
+        await expect(.authentication) { _ = try await store.export(session, password: "Synthetic fixture backup passphrase", authorization: .masterPassword("Synthetic fixture backup passphrase")) }
+        let snapshot = try await store.export(session, password: "Synthetic fixture backup passphrase", authorization: .masterPassword("Synthetic fixture master passphrase"))
         let envelope = try JSONDecoder().decode(Envelope.self, from: snapshot)
-        let clear = try envelope.open(password: "backup", domain: "zvbackup/1")
+        let clear = try envelope.open(password: "Synthetic fixture backup passphrase", domain: "zvbackup/1")
         var archive = try XCTUnwrap(JSONSerialization.jsonObject(with: clear) as? [String:Any])
         var revisions = try XCTUnwrap(archive["revisions"] as? [[String:Any]])
         var oldEntry = try XCTUnwrap(revisions[0]["value"] as? [String:Any])
@@ -316,15 +346,15 @@ final class OfflineTests: XCTestCase {
         let newDevice = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
         let preview = try await newDevice.inspect(JSONEncoder().encode(legacy), password: "backup")
         XCTAssertNil(preview.exportedAt)
-        let box = try await newDevice.restore(preview, newPassword: "new")
-        let local = try await newDevice.unlock(box, password: "new")
+        let box = try await newDevice.restore(preview, newPassword: "Synthetic fixture new passphrase")
+        let local = try await newDevice.unlock(box, password: "Synthetic fixture new passphrase")
         let heads = try await newDevice.heads(local)
         XCTAssertEqual(heads.first?.value, note)
         XCTAssertNil(heads.first?.createdAt)
         let extra = UUID()
         try await newDevice.save(note, item: extra, parents: [], session: local)
-        let returned = try await newDevice.export(local, password: "backup", authorization: .masterPassword("new"))
-        let merge = try await store.inspect(returned, password: "backup")
+        let returned = try await newDevice.export(local, password: "Synthetic fixture backup passphrase", authorization: .masterPassword("Synthetic fixture new passphrase"))
+        let merge = try await store.inspect(returned, password: "Synthetic fixture backup passphrase")
         XCTAssertEqual(merge.changes.map(\.id), [extra])
         XCTAssertEqual(merge.enrichedRevisions, 0)
         _ = try await store.restore(merge)
@@ -332,34 +362,34 @@ final class OfflineTests: XCTestCase {
         XCTAssertEqual(merged.filter { $0.item == item }, original)
         XCTAssertEqual(merged.filter { $0.item == extra }.first?.value, note)
 
-        let enrichment = try await newDevice.inspect(snapshot, password: "backup")
+        let enrichment = try await newDevice.inspect(snapshot, password: "Synthetic fixture backup passphrase")
         XCTAssertEqual(enrichment.addedRevisions, 0)
         XCTAssertEqual(enrichment.enrichedRevisions, 1)
         XCTAssertTrue(enrichment.hasChanges)
         _ = try await newDevice.restore(enrichment)
         let enriched = try await newDevice.heads(local)
         XCTAssertEqual(enriched.filter { $0.item == item }, original)
-        let replay = try await newDevice.inspect(snapshot, password: "backup")
+        let replay = try await newDevice.inspect(snapshot, password: "Synthetic fixture backup passphrase")
         XCTAssertFalse(replay.hasChanges)
         await store.lockAll()
-        await expect(.locked) { _ = try await store.export(session, password: "backup", authorization: .masterPassword("master")) }
+        await expect(.locked) { _ = try await store.export(session, password: "Synthetic fixture backup passphrase", authorization: .masterPassword("Synthetic fixture master passphrase")) }
     }
     func testResolvedConcurrentDeletionsKeepOriginalTitle() async throws {
         let a = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
         let b = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
-        let source = try await a.createAndUnlock(name: "History", password: "pw")
+        let source = try await a.createAndUnlock(name: "History", password: "Synthetic fixture pw passphrase")
         let item = UUID()
         try await a.save(note, item: item, parents: [], session: source)
         let root = try await a.heads(source)
-        let base = try await a.export(source, password: "backup", authorization: .masterPassword("pw"))
-        let initial = try await b.inspect(base, password: "backup")
-        let targetBox = try await b.restore(initial, newPassword: "pw")
-        let target = try await b.unlock(targetBox, password: "pw")
+        let base = try await a.export(source, password: "Synthetic fixture backup passphrase", authorization: .masterPassword("Synthetic fixture pw passphrase"))
+        let initial = try await b.inspect(base, password: "Synthetic fixture backup passphrase")
+        let targetBox = try await b.restore(initial, newPassword: "Synthetic fixture pw passphrase")
+        let target = try await b.unlock(targetBox, password: "Synthetic fixture pw passphrase")
         let parents = Set(root.map(\.id))
         try await a.save(nil, item: item, parents: parents, session: source)
         try await b.save(nil, item: item, parents: parents, session: target)
-        let branch = try await b.export(target, password: "backup", authorization: .masterPassword("pw"))
-        let merge = try await a.inspect(branch, password: "backup")
+        let branch = try await b.export(target, password: "Synthetic fixture backup passphrase", authorization: .masterPassword("Synthetic fixture pw passphrase"))
+        let merge = try await a.inspect(branch, password: "Synthetic fixture backup passphrase")
         _ = try await a.restore(merge)
         let tips = try await a.heads(source)
         XCTAssertEqual(tips.count, 2)
@@ -368,14 +398,14 @@ final class OfflineTests: XCTestCase {
         XCTAssertEqual(contents.deletedTitles[item], note.title)
         let versions = try await a.versions(of: item, session: source)
         XCTAssertEqual(versions.filter(\.isDeleted).map(\.title), Array(repeating: note.title, count: 3))
-        let resolved = try await a.export(source, password: "backup", authorization: .masterPassword("pw"))
-        let preview = try await b.inspect(resolved, password: "backup")
+        let resolved = try await a.export(source, password: "Synthetic fixture backup passphrase", authorization: .masterPassword("Synthetic fixture pw passphrase"))
+        let preview = try await b.inspect(resolved, password: "Synthetic fixture backup passphrase")
         XCTAssertEqual(preview.changes.map(\.title), [note.title])
         XCTAssertEqual(preview.changes.map(\.kind), [.deleted])
     }
     func testVersionHistoryRecoversDeletionAndRejectsStaleSelection() async throws {
         let store = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
-        let s = try await store.createAndUnlock(name: "History", password: "test")
+        let s = try await store.createAndUnlock(name: "History", password: "Synthetic fixture test passphrase")
         let item = UUID()
         try await store.save(note, item: item, parents: [], session: s)
         let roots = try await store.versions(of: item, session: s)
@@ -404,14 +434,14 @@ final class OfflineTests: XCTestCase {
     func testMergeWriteFailurePreservesTargetAndAllowsRetry() async throws {
         let a = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
         let b = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
-        let source = try await a.createAndUnlock(name: "Retry", password: "pw")
-        let empty = try await a.export(source, password: "b", authorization: .masterPassword("pw"))
-        let initial = try await b.inspect(empty, password: "b")
-        let box = try await b.restore(initial, newPassword: "other")
-        let target = try await b.unlock(box, password: "other")
+        let source = try await a.createAndUnlock(name: "Retry", password: "Synthetic fixture pw passphrase")
+        let empty = try await a.export(source, password: "Synthetic fixture b passphrase", authorization: .masterPassword("Synthetic fixture pw passphrase"))
+        let initial = try await b.inspect(empty, password: "Synthetic fixture b passphrase")
+        let box = try await b.restore(initial, newPassword: "Synthetic fixture other passphrase")
+        let target = try await b.unlock(box, password: "Synthetic fixture other passphrase")
         for _ in 0..<2 { try await a.save(note, item: UUID(), parents: [], session: source) }
-        let archive = try await a.export(source, password: "b", authorization: .masterPassword("pw"))
-        let before = try await b.inspect(archive, password: "b")
+        let archive = try await a.export(source, password: "Synthetic fixture b passphrase", authorization: .masterPassword("Synthetic fixture pw passphrase"))
+        let before = try await b.inspect(archive, password: "Synthetic fixture b passphrase")
         let db = await b.url(box.name)
         func sql(_ statement: String) throws {
             let p = Process()
@@ -439,25 +469,25 @@ final class OfflineTests: XCTestCase {
     func testBackupBranchesAndAtomicPreview() async throws {
         let devices = try (0..<3).map { _ in try OfflineStore(directory: directory(), directoryKey: SymmetricKey(size: .bits256)) }
         let a = devices[0], b = devices[1], c = devices[2]
-        let box = try await a.create(name: "工作", password: "alpha")
-        let sa = try await a.unlock(box, password: "alpha")
+        let box = try await a.create(name: "工作", password: "Synthetic fixture alpha passphrase")
+        let sa = try await a.unlock(box, password: "Synthetic fixture alpha passphrase")
         let item = UUID()
         try await a.save(note, item: item, parents: [], session: sa)
         let heads = try await a.heads(sa)
         let parent = try XCTUnwrap(heads.first?.id)
-        let base = try await a.export(sa, password: "backup", authorization: .masterPassword("alpha"))
+        let base = try await a.export(sa, password: "Synthetic fixture backup passphrase", authorization: .masterPassword("Synthetic fixture alpha passphrase"))
         XCTAssertNil(base.range(of: Data(label.utf8)))
         await expect(.authentication) { _ = try await b.inspect(base, password: "wrong") }
         var encoded = try XCTUnwrap(JSONSerialization.jsonObject(with: base) as? [String: Any])
         encoded["version"] = 999
         let unknown = try JSONSerialization.data(withJSONObject: encoded)
-        await expect(.version) { _ = try await b.inspect(unknown, password: "backup") }
+        await expect(.version) { _ = try await b.inspect(unknown, password: "Synthetic fixture backup passphrase") }
         encoded["version"] = 1
         var sealed = try XCTUnwrap(Data(base64Encoded: try XCTUnwrap(encoded["sealed"] as? String)))
         sealed[sealed.startIndex] ^= 1
         encoded["sealed"] = sealed.base64EncodedString()
         let corrupt = try JSONSerialization.data(withJSONObject: encoded)
-        await expect(.authentication) { _ = try await b.inspect(corrupt, password: "backup") }
+        await expect(.authentication) { _ = try await b.inspect(corrupt, password: "Synthetic fixture backup passphrase") }
         let untouched = try await b.list()
         XCTAssertTrue(untouched.isEmpty)
         let media = try directory()
@@ -466,36 +496,36 @@ final class OfflineTests: XCTestCase {
         let renamed = media.appendingPathComponent("renamed.zvbackup")
         try base.write(to: originalFile, options: .atomic)
         try FileManager.default.moveItem(at: originalFile, to: renamed)
-        let first = try await b.inspect(Data(contentsOf: renamed), password: "backup")
+        let first = try await b.inspect(Data(contentsOf: renamed), password: "Synthetic fixture backup passphrase")
         XCTAssertEqual(first.route, .new)
         XCTAssertNotNil(first.exportedAt)
         XCTAssertEqual(first.sourceID, box.id)
         XCTAssertEqual(first.changes.map(\.title), [label])
         XCTAssertEqual(first.changes.map(\.kind), [.added])
-        let copy = try await b.restore(first, newPassword: "beta")
+        let copy = try await b.restore(first, newPassword: "Synthetic fixture beta passphrase")
         XCTAssertEqual(copy, box)
-        let sb = try await b.unlock(copy, password: "beta")
+        let sb = try await b.unlock(copy, password: "Synthetic fixture beta passphrase")
         try await b.save(nil, item: item, parents: [parent], session: sb)
         let edit = Entry(kind: .note, title: label, secret: "other")
         try await a.save(edit, item: item, parents: [parent], session: sa)
-        let updated = try await a.export(sa, password: "backup", authorization: .masterPassword("alpha"))
+        let updated = try await a.export(sa, password: "Synthetic fixture backup passphrase", authorization: .masterPassword("Synthetic fixture alpha passphrase"))
         await b.lockAll()
-        let blocked = try await b.inspect(updated, password: "backup")
+        let blocked = try await b.inspect(updated, password: "Synthetic fixture backup passphrase")
         XCTAssertEqual(blocked.route, .unlock(copy))
         XCTAssertTrue(blocked.changes.isEmpty)
         await expect(.locked) { _ = try await b.restore(blocked) }
-        _ = try await b.unlockForRestore(blocked, password: "beta")
+        _ = try await b.unlockForRestore(blocked, password: "Synthetic fixture beta passphrase")
         await b.cancelRestore()
-        let afterCancel = try await b.inspect(updated, password: "backup")
+        let afterCancel = try await b.inspect(updated, password: "Synthetic fixture backup passphrase")
         XCTAssertEqual(afterCancel.route, .unlock(copy))
-        let current = try await b.unlock(copy, password: "beta")
+        let current = try await b.unlock(copy, password: "Synthetic fixture beta passphrase")
         let plan = try await b.preview()
         XCTAssertEqual(plan.conflicts, 1)
         XCTAssertEqual(plan.changes.map(\.kind), [.conflict])
         try await b.save(note, item: UUID(), parents: [], session: current)
         await expect(.changed) { _ = try await b.restore(plan) }
         _ = try await b.restore(b.preview())
-        let repeatPlan = try await b.inspect(updated, password: "backup")
+        let repeatPlan = try await b.inspect(updated, password: "Synthetic fixture backup passphrase")
         XCTAssertEqual(repeatPlan.addedRevisions, 0)
         XCTAssertTrue(repeatPlan.changes.isEmpty)
         _ = try await b.restore(repeatPlan)
@@ -505,11 +535,11 @@ final class OfflineTests: XCTestCase {
         try await b.save(edit, item: item, parents: Set(branches.map(\.id)), session: current)
         let resolved = try await b.heads(current).filter { $0.item == item }
         XCTAssertEqual(resolved.count, 1)
-        _ = try await c.create(name: "工作", password: "local")
-        let foreign = try await c.inspect(base, password: "backup")
+        _ = try await c.create(name: "工作", password: "Synthetic fixture local passphrase")
+        let foreign = try await c.inspect(base, password: "Synthetic fixture backup passphrase")
         XCTAssertEqual(foreign.route, .independent)
-        await expect(.duplicate) { _ = try await c.restore(foreign, alias: "工作", newPassword: "p") }
-        let independent = try await c.restore(foreign, alias: "归档", newPassword: "p")
+        await expect(.duplicate) { _ = try await c.restore(foreign, alias: "工作", newPassword: "Synthetic fixture p passphrase") }
+        let independent = try await c.restore(foreign, alias: "归档", newPassword: "Synthetic fixture p passphrase")
         XCTAssertNotEqual(independent.id, box.id)
         XCTAssertEqual(independent.name, "归档")
     }

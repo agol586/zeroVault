@@ -53,6 +53,13 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
+	target, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !target.Mode().IsRegular() {
+		return errors.New("所选命令不是普通文件")
+	}
 	argv[0] = path
 	cwd, err := os.Getwd()
 	if err != nil {
@@ -123,8 +130,21 @@ func run(args []string) error {
 	for k, v := range response.Values {
 		env = append(env, k+"="+v)
 	}
+	if err = verifyExecutable(path, target); err != nil {
+		return err
+	}
 	return syscall.Exec(path, argv, env)
 }
+
+func verifyExecutable(path string, approved os.FileInfo) error {
+	current, err := os.Stat(path)
+	if err != nil || !os.SameFile(approved, current) || approved.Size() != current.Size() ||
+		approved.Mode() != current.Mode() || !approved.ModTime().Equal(current.ModTime()) {
+		return errors.New("命令文件在授权期间发生变化，请重新发起请求")
+	}
+	return nil
+}
+
 func main() {
 	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, err)

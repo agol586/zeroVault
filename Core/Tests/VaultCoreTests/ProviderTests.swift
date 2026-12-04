@@ -38,11 +38,11 @@ final class ProviderTests: XCTestCase {
             let device = DeviceEnvelope(version: 1, boxID: session.box.id, protectedKey: Data(), peer: Data(), wrapped: Data())
             try await vault.refreshPublishedCredentials(session, fresh: (projection, device))
         }
-        let a = try await vault.createAndUnlock(name: "First", password: "fixture")
+        let a = try await vault.createAndUnlock(name: "First", password: "Synthetic fixture fixture passphrase")
         try await publish(a)
         let rp = "fixture.example", user = "secret-fixture-account", handle = Data([1])
         let key = try index.register(box: a.box, rp: rp, user: user, handle: handle, excluding: []) { _ in projection }
-        let b = try await vault.createAndUnlock(name: "Second", password: "fixture")
+        let b = try await vault.createAndUnlock(name: "Second", password: "Synthetic fixture fixture passphrase")
         try await publish(b)
         XCTAssertThrowsError(try index.register(box: b.box, rp: rp, user: user, handle: handle, excluding: [key.credentialID]) { _ in projection })
         XCTAssertThrowsError(try index.disable(a.box))
@@ -50,7 +50,7 @@ final class ProviderTests: XCTestCase {
         XCTAssertEqual(try reopened.identities().map(\.user), [user])
         let raw = try Data(contentsOf: file)
         for marker in [Data(rp.utf8),Data(user.utf8),try XCTUnwrap(key.privateScalar)] { XCTAssertNil(raw.range(of: marker)) }
-        let active = try await vault.unlock(a.box, password: "fixture")
+        let active = try await vault.unlock(a.box, password: "Synthetic fixture fixture passphrase")
         for _ in 0..<2 {
             let contents = try await vault.contents(active)
             XCTAssertFalse(contents.credentialRefreshFailed)

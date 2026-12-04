@@ -4,6 +4,40 @@ import CloudKit
 @testable import VaultCore
 
 final class CloudSyncTests: XCTestCase {
+    func testCloudReceiveBudgetIncludesInboxAndDeduplicatesRecords() throws {
+        let staged = UUID(), new = UUID()
+        let first = Data(repeating: 1, count: 4)
+        var buffer = try CloudRevisionBuffer(records: [staged: first], recordLimit: 5, batchLimit: 8)
+        try buffer.insert(staged) { limit in
+            XCTAssertEqual(limit, first.count)
+            return first
+        }
+        XCTAssertThrowsError(try buffer.insert(new) { limit in
+            XCTAssertEqual(limit, 4)
+            return Data(repeating: 2, count: 5)
+        }) { error in
+            guard case VaultSyncError.sizeLimit = error else { return XCTFail("Unexpected error: \(error)") }
+        }
+        XCTAssertNil(buffer.records[new])
+        try buffer.insert(new) { limit in Data(repeating: 2, count: limit) }
+        XCTAssertEqual(buffer.records.count, 2)
+        XCTAssertThrowsError(try buffer.insert(UUID()) { _ in
+            XCTFail("Reader should not run after the budget is exhausted")
+            return Data([0])
+        })
+    }
+
+    func testCloudAssetIsBoundedByRemainingCapacity() throws {
+        let asset = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let fixture = Data(repeating: 3, count: 6)
+        try fixture.write(to: asset)
+        defer { try? FileManager.default.removeItem(at: asset) }
+        XCTAssertEqual(try CloudRevisionBuffer.readAsset(asset, limit: 6), fixture)
+        XCTAssertThrowsError(try CloudRevisionBuffer.readAsset(asset, limit: 5)) { error in
+            guard case VaultSyncError.sizeLimit = error else { return XCTFail("Unexpected error: \(error)") }
+        }
+    }
+
     func testAccountAvailabilityDistinguishesSignInFromAccountBinding() throws {
         try CloudVaultSync.requireAvailableAccount(.available)
         let cases: [(CKAccountStatus, VaultSyncError)] = [
@@ -25,7 +59,7 @@ final class CloudSyncTests: XCTestCase {
 
     func testInstallConcurrentEditDeleteAndPasswordFork() async throws {
         let a = try device(), b = try device()
-        let sa = try await a.createAndUnlock(name: "研究", password: "pw")
+        let sa = try await a.createAndUnlock(name: "研究", password: "Synthetic fixture pw passphrase")
         let item = UUID()
         let original = Entry(kind: .note, title: "test fixture", secret: "secret fixture")
         try await a.save(original, item: item, parents: [], session: sa)
@@ -40,8 +74,8 @@ final class CloudSyncTests: XCTestCase {
             XCTFail("Wrong password accepted")
         } catch VaultError.authentication {}
         let cloud = SyncDelta(records: initial.pending, checkpoint: Data([1]))
-        let box = try await b.importCloudBox(id: sa.box.id, name: "研究", password: "pw", manifest: initial.manifest, delta: cloud, account: "accountA")
-        let sb = try await b.unlock(box, password: "pw")
+        let box = try await b.importCloudBox(id: sa.box.id, name: "研究", password: "Synthetic fixture pw passphrase", manifest: initial.manifest, delta: cloud, account: "accountA")
+        let sb = try await b.unlock(box, password: "Synthetic fixture pw passphrase")
         try await a.commit(SyncDelta(acknowledged: Set(initial.pending.keys), checkpoint: Data([1])),
                            manifest: initial.manifest, offer: initial, session: sa)
         let root = try XCTUnwrap(initial.pending.keys.first)
@@ -58,8 +92,8 @@ final class CloudSyncTests: XCTestCase {
         let replay = try await a.offer(sa, account: "accountA")
         XCTAssertTrue(replay.pending.isEmpty)
         try await a.commit(SyncDelta(records: outgoingB.pending), manifest: initial.manifest, offer: replay, session: sa)
-        try await a.changePassword(sa, current: "pw", new: "a")
-        try await b.changePassword(sb, current: "pw", new: "b")
+        try await a.changePassword(sa, current: "Synthetic fixture pw passphrase", new: "Synthetic fixture a passphrase")
+        try await b.changePassword(sb, current: "Synthetic fixture pw passphrase", new: "Synthetic fixture b passphrase")
         let changedA = try await a.offer(sa, account: "accountA")
         let changedB = try await b.offer(sb, account: "accountA")
         do {
@@ -68,12 +102,12 @@ final class CloudSyncTests: XCTestCase {
         } catch VaultSyncError.passwords {}
         try await a.commit(SyncDelta(), manifest: changedB.manifest, offer: changedA, session: sa)
         await a.lockAll()
-        _ = try await a.unlock(sa.box, password: "b")
+        _ = try await a.unlock(sa.box, password: "Synthetic fixture b passphrase")
     }
 
     func testEditDuringUploadRemainsPendingForTheFollowingSync() async throws {
         let store = try device()
-        let session = try await store.createAndUnlock(name: "合成同步箱", password: "fixture")
+        let session = try await store.createAndUnlock(name: "合成同步箱", password: "Synthetic fixture fixture passphrase")
         try await store.enableSync(session, account: "fixture-account")
         let item = UUID()
         var entry = Entry(kind: .note, title: "合成条目", secret: "first")
@@ -93,7 +127,7 @@ final class CloudSyncTests: XCTestCase {
 
     func testSyncReplayKeepsRichRevisionAndRejectsDivergentContent() async throws {
         let store = try device()
-        let s = try await store.createAndUnlock(name: "Replay", password: "fixture")
+        let s = try await store.createAndUnlock(name: "Replay", password: "Synthetic fixture fixture passphrase")
         var entry = Entry(kind: .note, title: "fixture", secret: "synthetic")
         entry.isFavorite = true
         try await store.save(entry, item: UUID(), parents: [], session: s)
@@ -129,13 +163,13 @@ final class CloudSyncTests: XCTestCase {
 
     func testLockedInboxNeverAdvancesTrustedCursor() async throws {
         let a = try device()
-        let s = try await a.createAndUnlock(name: "Push", password: "fixture")
+        let s = try await a.createAndUnlock(name: "Push", password: "Synthetic fixture fixture passphrase")
         try await a.enableSync(s, account: "fixture")
         let offer = try await a.offer(s, account: "fixture")
         await a.lockAll()
         let bad = SyncDelta(records: [UUID(): Data([0])], checkpoint: Data([1]))
         try await a.stageIncoming(bad, box: s.box, state: offer.state)
-        let active = try await a.unlock(s.box, password: "fixture")
+        let active = try await a.unlock(s.box, password: "Synthetic fixture fixture passphrase")
         let staged = try await a.offer(active, account: "fixture")
         XCTAssertEqual(staged.state, offer.state)
         let inbox = try XCTUnwrap(staged.inbox)
@@ -152,7 +186,7 @@ final class CloudSyncTests: XCTestCase {
     }
 
     func testTamperAccountSwitchPauseAndStaleBatch() async throws {
-        let a = try device(), s = try await a.createAndUnlock(name: "Test", password: "pw")
+        let a = try device(), s = try await a.createAndUnlock(name: "Test", password: "Synthetic fixture pw passphrase")
         try await a.enableSync(s, account: "one")
         do { _ = try await a.offer(s, account: "two"); XCTFail() } catch VaultSyncError.account {}
         let offer = try await a.offer(s, account: "one")

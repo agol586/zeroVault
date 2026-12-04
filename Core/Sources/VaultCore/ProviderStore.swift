@@ -222,12 +222,11 @@ extension OfflineStore {
         _ = try key(session)
         var fresh: (SymmetricKey, DeviceEnvelope)?
         if enabled, try !credentialsEnabled(session) {
-            let context = context(for: session.box)
-            defer { finishContext(context, for: session.box) }
-            context.localizedReason = "允许系统凭据扩展使用「" + session.box.name + "」中匹配服务的凭据？"
             let projectionKey = SymmetricKey(size: .bits256)
-            let device = try await Task.detached { try DeviceEnvelope.make(box: session.box, vek: projectionKey, context: context) }.value
-            _ = try key(session)
+            let reason = "允许系统凭据扩展使用「" + session.box.name + "」中匹配服务的凭据？"
+            let device = try await withSensitiveContext(session, reason: reason) { context in
+                try DeviceEnvelope.make(box: session.box, vek: projectionKey, context: context)
+            }
             fresh = (projectionKey, device)
         }
         try refreshPublishedCredentials(session, fresh: fresh)

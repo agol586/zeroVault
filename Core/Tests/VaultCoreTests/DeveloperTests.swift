@@ -246,7 +246,7 @@ final class DeveloperTests: XCTestCase {
         entry.sshComment = "Fixture Name <fixture@example.test>"
         let item = UUID()
         try await store.save(entry, item: item, parents: [], session: session)
-        let sockets = try DeveloperSockets(directory: root.appendingPathComponent("s"), helper: root.appendingPathComponent("missing"), store: store, session: session)
+        let sockets = try DeveloperSockets(directory: root.appendingPathComponent("s"), store: store, session: session)
         defer { sockets.stop() }
         func list() throws -> (Int32, String) {
             let p = Process(), output = Pipe()

@@ -184,7 +184,7 @@ public enum PasswordAudit {
         }.sorted { ($0.value?.title ?? "").localizedStandardCompare($1.value?.title ?? "") == .orderedAscending }
     }
 
-    private static func pattern(in password: String, length: Int) -> PasswordFinding.Pattern? {
+    static func pattern(in password: String, length: Int) -> PasswordFinding.Pattern? {
         guard length >= 6 else { return nil }
         let prefix = Array(password.prefix(4))
         for width in 1...4 where length >= 3 * width && length.isMultiple(of: width) {

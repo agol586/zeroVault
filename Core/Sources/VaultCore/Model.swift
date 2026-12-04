@@ -1,7 +1,7 @@
 import Foundation
 
 public enum VaultError: LocalizedError, Equatable {
-    case name, duplicate, copyName, locked, invalid, version, changed, io, password, authentication, keychain, deviceEnvelopeKeychain, memory, deviceRequired, immutablePrivateKey
+    case name, duplicate, copyName, locked, invalid, version, changed, io, password, weakPassword, authentication, keychain, deviceEnvelopeKeychain, memory, deviceRequired, immutablePrivateKey
     public var errorDescription: String? {
         switch self {
         case .name: return "请输入有效箱名，避免斜杠和控制字符。"
@@ -13,6 +13,7 @@ public enum VaultError: LocalizedError, Equatable {
         case .changed: return "目标内容已变化，请重新核对。"
         case .io: return "无法读取或提交文件，请检查位置与可用空间。"
         case .password: return "请输入口令。"
+        case .weakPassword: return VaultPasswordPolicy.requirements
         case .authentication: return "口令有误或数据未通过认证。"
         case .immutablePrivateKey: return "已有条目的私钥不能替换。请为新密钥创建独立条目。"
         case .deviceRequired: return "请先为此箱启用设备生物识别。"
@@ -106,7 +107,7 @@ public struct Entry: Codable, Equatable, Sendable {
     public var sshComment: String?
     public internal(set) var walletAddresses: WalletAddresses?
     var walletRecoveryVerified: Bool?
-    public var canCopyWalletAddresses: Bool { walletAddresses != nil && walletRecoveryVerified == true }
+    public var hasWalletRecoveryVerification: Bool { walletAddresses != nil && walletRecoveryVerified == true }
     public var hardware: HardwareInventory?
     public var secret: String
     public init(kind: Kind, title: String, username: String = "", secret: String) {

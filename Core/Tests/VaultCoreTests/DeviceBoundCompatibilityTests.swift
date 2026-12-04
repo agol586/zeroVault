@@ -36,7 +36,7 @@ final class DeviceBoundCompatibilityTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = try OfflineStore(directory: directory, directoryKey: .init(size: .bits256))
-        let session = try await store.createAndUnlock(name: "Compatibility", password: "fixture")
+        let session = try await store.createAndUnlock(name: "Compatibility", password: "Synthetic fixture fixture passphrase")
         let key = try await store.key(session)
         let point = P256.Signing.PrivateKey().publicKey.x963Representation
         let enclave = ["publicPoint": point, "sealed": Data([1, 2, 3])]
@@ -86,8 +86,8 @@ final class DeviceBoundCompatibilityTests: XCTestCase {
         XCTAssertEqual(oldPasskeys.count, 1)
         XCTAssertEqual(oldPasskeys.first?.privateScalar.count, 32)
 
-        let backup = try await store.export(session, password: "backup", authorization: .masterPassword("fixture"))
-        let archive = try JSONDecoder().decode(Envelope.self, from: backup).open(password: "backup", domain: "zvbackup/1")
+        let backup = try await store.export(session, password: "Synthetic fixture backup passphrase", authorization: .masterPassword("Synthetic fixture fixture passphrase"))
+        let archive = try JSONDecoder().decode(Envelope.self, from: backup).open(password: "Synthetic fixture backup passphrase", domain: "zvbackup/1")
         let legacyArchive = try JSONDecoder().decode(LegacyArchive.self, from: archive)
         for cloudRow in oldRows where cloudRow.value?.kind == .hardware {
             XCTAssertEqual(legacyArchive.revisions.first { $0.id == cloudRow.id }?.value?.hardware, cloudRow.value?.hardware)

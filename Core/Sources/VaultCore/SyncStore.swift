@@ -2,7 +2,7 @@ import Foundation
 import CryptoKit
 
 public enum VaultSyncError: LocalizedError {
-    case configuration, account, signedOut, restricted, accountUnavailable, disabled, missing, passwords, interrupted, record
+    case configuration, account, signedOut, restricted, accountUnavailable, disabled, missing, passwords, interrupted, record, sizeLimit
     public var errorDescription: String? {
         switch self {
         case .configuration: "此构建尚未配置 iCloud 容器。"
@@ -15,6 +15,7 @@ public enum VaultSyncError: LocalizedError {
         case .passwords: "两端的主密码信封不同。请选择保留本机或云端主密码，再次同步。"
         case .interrupted: "同步中断，已保留本机记录。可重新同步。"
         case .record: "云端记录无效或已被外部删除。已保留本机数据。"
+        case .sizeLimit: "云端记录或本轮同步的数据超出大小上限。已保留本机数据和同步进度。"
         }
     }
 }
@@ -83,8 +84,8 @@ extension OfflineStore {
         let db = try Database(url(box.name))
         try db.transaction {
             guard let bytes = try db.cloudState(), try JSONDecoder().decode(SyncState.self, from: bytes) == state, state.enabled else { throw VaultSyncError.disabled }
-            guard delta.acknowledged.isEmpty, delta.checkpoint != nil,
-                  delta.records.values.reduce(0, { $0 + $1.count }) <= Self.archiveLimit else { throw VaultSyncError.record }
+            guard delta.acknowledged.isEmpty, delta.checkpoint != nil else { throw VaultSyncError.record }
+            _ = try CloudRevisionBuffer(records: delta.records)
             let payload = try JSONEncoder().encode(delta)
             try db.put("cloud-inbox", Cipher.seal(payload, key: directoryKey, domain: inboxDomain(box, state)))
         }
@@ -159,6 +160,7 @@ extension OfflineStore {
     }
     func commit(_ delta: SyncDelta, manifest: CloudManifest, offer: SyncOffer, session: Session) throws {
         let key = try key(session)
+        _ = try CloudRevisionBuffer(records: delta.records)
         let box = session.box
         guard try manifest.verify(id: box.id, key: key) == box else { throw VaultError.authentication }
         let db = try Database(url(box.name))
@@ -206,6 +208,7 @@ extension OfflineStore {
     }
     func importCloudBox(id: UUID, name: String, password: String, manifest: CloudManifest, delta: SyncDelta, account: String) throws -> Box {
         try Task.checkCancellation()
+        _ = try CloudRevisionBuffer(records: delta.records)
         let key = try cloudKey(id: id, name: name, password: password, manifest: manifest)
         let box = try manifest.verify(id: id, key: key)
         guard VaultName.key(box.name) == VaultName.key(name) else { throw VaultError.authentication }

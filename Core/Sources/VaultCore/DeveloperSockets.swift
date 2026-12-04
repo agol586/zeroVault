@@ -14,12 +14,22 @@ public final class DeveloperSockets: @unchecked Sendable {
     private var clients = Set<Int32>()
     private var stopped = false
     private var bound: [URL] = []
-    private let helper: URL
+    private let cliRequirements: [SecRequirement]
     private let store: OfflineStore
     private let session: Session
 
-    public init(directory: URL, helper: URL, store: OfflineStore, session: Session) throws {
-        self.helper = helper; self.store = store; self.session = session
+    public init(directory: URL, trustedCLIHashes: Set<String> = [], store: OfflineStore, session: Session) throws {
+        cliRequirements = try trustedCLIHashes.map { hash in
+            guard hash.utf8.count == 40, hash.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+                throw VaultError.authentication
+            }
+            var requirement: SecRequirement?
+            guard SecRequirementCreateWithString(("cdhash H\"" + hash + "\"") as CFString, [], &requirement) == errSecSuccess,
+                  let requirement else { throw VaultError.authentication }
+            return requirement
+        }
+        self.store = store
+        self.session = session
         agentURL = directory.appendingPathComponent("agent.sock")
         cliURL = directory.appendingPathComponent("cli.sock")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -141,6 +151,7 @@ public final class DeveloperSockets: @unchecked Sendable {
                             else {
                                 let request = try JSONDecoder().decode(RunRequest.self, from: packet)
                                 let values = try await self.store.releaseEnvironment(request, session: self.session)
+                                _ = try self.verifyPeer(fd, agent: false)
                                 response = try JSONEncoder().encode(["values": values])
                             }
                         } catch { response = agent ? Data([5]) : Data("{}".utf8) }
@@ -168,15 +179,8 @@ public final class DeveloperSockets: @unchecked Sendable {
                       let requirement else { throw VaultError.authentication }
                 if SecCodeCheckValidity(code, [], requirement) == errSecSuccess { return identifier }
             }
-        } else {
-            var expected: SecStaticCode?, metadata: CFDictionary?
-            guard SecStaticCodeCreateWithPath(helper as CFURL, [], &expected) == errSecSuccess, let expected,
-                  SecCodeCopySigningInformation(expected, SecCSFlags(rawValue: kSecCSSigningInformation), &metadata) == errSecSuccess,
-                  let hash = (metadata as? [String:Any])?[kSecCodeInfoUnique as String] as? Data else { throw VaultError.authentication }
-            let hex = hash.map { String(format: "%02x", $0) }.joined()
-            var requirement: SecRequirement?
-            if SecRequirementCreateWithString(("cdhash H\"" + hex + "\"") as CFString, [], &requirement) == errSecSuccess,
-               let requirement, SecCodeCheckValidity(code, [], requirement) == errSecSuccess { return "zv" }
+        } else if cliRequirements.contains(where: { SecCodeCheckValidity(code, [], $0) == errSecSuccess }) {
+            return "zv"
         }
         throw VaultError.authentication
     }

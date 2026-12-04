@@ -16,6 +16,7 @@
 		F40000000000000000000002 /* LibraryTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = F40000000000000000000001 /* LibraryTools.swift */; };
 		F40000000000000000000004 /* VaultPresentation.swift in Sources */ = {isa = PBXBuildFile; fileRef = F40000000000000000000003 /* VaultPresentation.swift */; };
 		AA5026000000000000000003 /* TagUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA5026000000000000000001; };
+		F20000000000000000000003 /* BundledCLIIdentity.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000002 /* BundledCLIIdentity.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -54,6 +55,7 @@
 		F40000000000000000000005 /* Signing/Defaults.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Signing/Defaults.xcconfig; sourceTree = SOURCE_ROOT; };
 		AA5026000000000000000001 /* TagUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TagUITests/TagUITests.swift; sourceTree = SOURCE_ROOT; };
 		AA5026000000000000000002 /* ZeroVaultTagUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; path = ZeroVaultTagUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		F20000000000000000000002 /* BundledCLIIdentity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BundledCLIIdentity.swift; sourceTree = DERIVED_FILE_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -116,8 +118,8 @@
 			buildConfigurationList = 6B86429D85EF5C5098BFF741 /* Build configuration list for PBXNativeTarget "ZeroVault" */;
 			buildPhases = (
 				F10000000000000000000004 /* Frameworks */,
-				80F61FC7EC1B5F15B15EA2B7 /* Sources */,
 				F20000000000000000000001 /* Build bundled macOS zv */,
+				80F61FC7EC1B5F15B15EA2B7 /* Sources */,
 				F3000000000000000000000D /* Embed Credential Provider */,
 			);
 			buildRules = (
@@ -199,6 +201,7 @@
 			);
 			name = "Build bundled macOS zv";
 			outputPaths = (
+				"$(DERIVED_FILE_DIR)/BundledCLIIdentity.swift",
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
@@ -215,6 +218,7 @@
 				F40000000000000000000002 /* LibraryTools.swift in Sources */,
 				F10000000000000000000006 /* OfflineWindow.swift in Sources */,
 				1A4C0D37CDB559B4AAE2E0F2 /* ZeroVaultApp.swift in Sources */,
+				F20000000000000000000003 /* BundledCLIIdentity.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

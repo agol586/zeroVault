@@ -59,11 +59,10 @@ final class TagUITests: XCTestCase {
         XCTAssertTrue(search.waitForExistence(timeout: 4))
         search.typeText("Main Cold Treasury")
         search.typeKey(.return, modifierFlags: [])
-        let copyETH = app.buttons["复制 ETH 收款地址"]
-        XCTAssertTrue(copyETH.waitForExistence(timeout: 4))
-        copyETH.click()
-        XCTAssertTrue(app.buttons["复制 SOL 收款地址"].exists)
-        XCTAssertTrue(app.buttons["复制 BTC 收款地址"].exists)
+        let exampleLabel = app.descendants(matching: .any).matching(identifier: "wallet.sample").firstMatch
+        XCTAssertTrue(exampleLabel.waitForExistence(timeout: 4))
+        XCTAssertTrue(app.staticTexts["ETH-DEMO-ADDRESS"].exists)
+        XCTAssertFalse(app.buttons["复制 ETH 收款地址"].exists)
         let screenshot = XCTAttachment(screenshot: app.windows.firstMatch.screenshot())
         screenshot.name = "ZeroVault Pro 钱包"
         screenshot.lifetime = .keepAlways
@@ -75,9 +74,8 @@ final class TagUITests: XCTestCase {
         let kind = app.descendants(matching: .any).matching(identifier: "entry.kind").firstMatch
         kind.click()
         app.menuItems["离线 BIP-39 钱包"].firstMatch.click()
-        let unavailable = app.descendants(matching: .any).matching(identifier: "wallet.recoveryUnavailable").firstMatch
-        let setup = app.descendants(matching: .any).matching(identifier: "wallet.recoverySetup").firstMatch
-        XCTAssertTrue(unavailable.exists || setup.exists)
+        let unavailable = app.descendants(matching: .any).matching(identifier: "wallet.sampleCreationUnavailable").firstMatch
+        XCTAssertTrue(unavailable.exists)
         titleField.click()
         titleField.typeText("Wallet Fixture")
         let save = app.descendants(matching: .any).matching(identifier: "form.save").firstMatch

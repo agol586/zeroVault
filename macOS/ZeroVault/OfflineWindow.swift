@@ -47,7 +47,7 @@ struct BackupDocument: FileDocument {
     private var pendingEditSync: Session?
     @Published var cloudStatus: String?
     @Published private(set) var cloudDomainEnabled = false
-    private var usesSampleStore = false
+    private(set) var usesSampleStore = false
     var cloud: CloudVaultSync?
     #if os(macOS)
     @Published var sockets: DeveloperSockets?
@@ -55,8 +55,8 @@ struct BackupDocument: FileDocument {
         guard let session, let store else { return }
         do {
             let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("zv")
-            let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/zv")
-            sockets = try DeveloperSockets(directory: root, helper: helper, store: store, session: session)
+            sockets = try DeveloperSockets(directory: root, trustedCLIHashes: BundledCLIIdentity.cdHashes,
+                                           store: store, session: session)
         } catch { self.error = error.localizedDescription }
     }
     #endif
@@ -1111,7 +1111,7 @@ private struct OfflineForm: View {
         } set: { sshComment = $0 }
     }
 
-    private var walletBiometricsReady: Bool { OfflineStore.biometricsAvailable && deviceEnabled }
+    private var walletBiometricsReady: Bool { !model.usesSampleStore && OfflineStore.biometricsAvailable && deviceEnabled }
 
     private var walletBiometricsProblem: String? {
         switch OfflineStore.biometricStatus {
@@ -1150,7 +1150,10 @@ private struct OfflineForm: View {
 
     private var walletEditor: some View {
         Group {
-            if let existingSeed {
+            if model.usesSampleStore {
+                Label("示例保险箱不保存钱包或助记词。", systemImage: "lock")
+                    .accessibilityIdentifier("wallet.sampleCreationUnavailable")
+            } else if let existingSeed {
                 Label(existingSeed.walletAddresses == nil ? "助记词已保存" : "钱包助记词已保存", systemImage: "lock")
                 if existingSeed.walletAddresses == nil {
                     SecureField("替换助记词（可选）", text: $text)
@@ -1287,11 +1290,12 @@ private struct OfflineForm: View {
     }
     private var valid: Bool {
         if model.busy { return false }
-        if needsNewPassword && (pass.isEmpty || pass != confirm) { return false }
+        if needsNewPassword && (!VaultPasswordPolicy.accepts(pass) || pass != confirm) { return false }
         switch panel {
         case .create: return !duplicateName && (try? VaultName.display(name)) != nil
         case .edit:
             let titled = !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if kind == .seed, model.usesSampleStore { return false }
             if kind == .seed, existingSeed == nil, generateWallet {
                 return titled && walletBiometricsReady && walletDraft != nil
             }
@@ -1507,6 +1511,7 @@ private struct OfflineForm: View {
                     } header: {
                         Text(passwordLabel)
                     } footer: {
+                        Text(VaultPasswordPolicy.requirements)
                         if case .backup = panel { Text("请单独保管备份口令。换机恢复时需要使用它。") }
                     }
                 }
@@ -1855,6 +1860,8 @@ private struct AssetSummary: View {
     @ObservedObject var model: OfflineWorkspace
     let deviceEnabled: Bool
     @State private var revealed: Entry?
+    @State private var receivingAddresses: WalletAddresses?
+    @State private var invalidAddresses = false
     @Environment(\.scenePhase) private var phase
     private var reveal: some View {
         Button(revealed == nil ? (entry.kind == .seed ? "通过生物识别验证…" : "验证并查看…") : "结束查看") {
@@ -1870,6 +1877,19 @@ private struct AssetSummary: View {
         }
         .onChange(of: phase) { _, phase in if phase != .active { revealed = nil } }
     }
+    private func checkReceivingAddresses() async {
+        receivingAddresses = nil
+        invalidAddresses = false
+        guard entry.hasWalletRecoveryVerification, let session = model.session, let store = model.store else { return }
+        do {
+            let checked = try await store.receiveAddresses(for: revision, session: session)
+            guard !Task.isCancelled, model.session == session else { return }
+            receivingAddresses = checked
+        } catch {
+            if !Task.isCancelled, model.session == session { invalidAddresses = true }
+        }
+    }
+
     var body: some View {
         switch entry.kind {
         case .hardware:
@@ -1922,32 +1942,44 @@ private struct AssetSummary: View {
         case .environment: Text((try? EnvironmentSet.parse(entry.secret).keys.sorted().joined(separator: "、")) ?? "")
         case .passkey: LabeledContent("服务", value: entry.service ?? ""); LabeledContent("账号", value: entry.username)
         case .seed:
-            if entry.canCopyWalletAddresses, let addresses = entry.walletAddresses {
-                Text("主网收款地址").font(.headline)
-                WalletAddressRows(addresses: addresses, copy: { model.copySecret($0) })
-            } else if entry.walletAddresses != nil {
-                if OfflineStore.biometricsAvailable, deviceEnabled, let session = model.session {
-                    Button("验证助记词访问后显示收款地址…") {
-                        model.run { store in
-                            try await store.verifyWalletRecovery(revision, session: session)
-                            let contents = try await store.contents(session)
-                            return { model.show(contents, session: session, afterEdit: true) }
-                        }
-                    }.disabled(model.busy)
+            if model.usesSampleStore {
+                Label("示例钱包无法收款", systemImage: "wallet.bifold")
+                    .accessibilityIdentifier("wallet.sample")
+                ForEach(WalletAddresses.Chain.allCases, id: \.self) { chain in
+                    LabeledContent(chain.rawValue, value: chain.rawValue + "-DEMO-ADDRESS")
+                }
+            } else {
+                if let receivingAddresses {
+                    Text("主网收款地址").font(.headline)
+                    WalletAddressRows(addresses: receivingAddresses, copy: { model.copySecret($0) })
+                } else if invalidAddresses {
+                    Label("收款地址与助记词无法核对，请检查备份来源。", systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.secondary)
+                } else if entry.walletAddresses != nil && !entry.hasWalletRecoveryVerification {
+                    if OfflineStore.biometricsAvailable, deviceEnabled, let session = model.session {
+                        Button("验证助记词访问后显示收款地址…") {
+                            model.run { store in
+                                try await store.verifyWalletRecovery(revision, session: session)
+                                let contents = try await store.contents(session)
+                                return { model.show(contents, session: session, afterEdit: true) }
+                            }
+                        }.disabled(model.busy)
+                    } else {
+                        Text("验证助记词访问后才能使用收款地址。可通过加密备份在支持生物识别的设备上恢复并验证。")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                LabeledContent("BIP-39 助记词", value: String(entry.secret.split(whereSeparator: \.isWhitespace).count) + " 词")
+                    .task(id: entry.hasWalletRecoveryVerification) { await checkReceivingAddresses() }
+                if deviceEnabled {
+                    reveal
+                    if let value = revealed { HoldToRevealPhrase(phrase: value.secret) }
+                } else if OfflineStore.biometricsAvailable {
+                    Button("启用生物识别以查看助记词…") { model.panel = .biometrics }
                 } else {
-                    Text("验证助记词访问后才能使用收款地址。可通过加密备份在支持生物识别的设备上恢复并验证。")
+                    Label("查看助记词需要支持生物识别的设备", systemImage: "lock")
                         .foregroundStyle(.secondary)
                 }
-            }
-            LabeledContent("BIP-39 助记词", value: String(entry.secret.split(whereSeparator: \.isWhitespace).count) + " 词")
-            if deviceEnabled {
-                reveal
-                if let value = revealed { HoldToRevealPhrase(phrase: value.secret) }
-            } else if OfflineStore.biometricsAvailable {
-                Button("启用生物识别以查看助记词…") { model.panel = .biometrics }
-            } else {
-                Label("查看助记词需要支持生物识别的设备", systemImage: "lock")
-                    .foregroundStyle(.secondary)
             }
         default: EmptyView()
         }

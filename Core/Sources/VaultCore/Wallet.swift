@@ -69,6 +69,14 @@ public struct WalletDraft: Sendable {
     }
 }
 
+extension Entry {
+    func checkedWalletAddresses() throws -> WalletAddresses {
+        guard kind == .seed, let stored = walletAddresses,
+              try WalletAddresses.derive(from: secret) == stored else { throw VaultError.invalid }
+        return stored
+    }
+}
+
 extension OfflineStore {
     public func authorizeWalletDraft(_ session: Session) async throws {
         try await approveSensitiveUse(session, reason: "允许短暂查看当前钱包草稿的助记词")
@@ -79,10 +87,16 @@ extension OfflineStore {
         try save(draft.verifiedEntry(title: title, tags: tags), item: item, parents: [], session: session)
     }
 
+    public func receiveAddresses(for revision: Revision, session: Session) throws -> WalletAddresses {
+        _ = try key(session)
+        guard let entry = revision.value, entry.hasWalletRecoveryVerification else { throw VaultError.invalid }
+        return try entry.checkedWalletAddresses()
+    }
+
     public func verifyWalletRecovery(_ revision: Revision, session: Session) async throws {
-        guard revision.value?.kind == .seed, let addresses = revision.value?.walletAddresses else { throw VaultError.invalid }
+        guard revision.value?.kind == .seed, revision.value?.walletAddresses != nil else { throw VaultError.invalid }
         var entry = try await revealProtected(revision, session: session)
-        guard try WalletAddresses.derive(from: entry.secret) == addresses else { throw VaultError.invalid }
+        _ = try entry.checkedWalletAddresses()
         entry.walletRecoveryVerified = true
         try save(entry, item: revision.item, parents: [revision.id], session: session)
     }

@@ -42,6 +42,28 @@ enum Cipher {
     }
 }
 
+public enum VaultPasswordPolicy {
+    public static let minimumLength = 15
+    public static var requirements: String { "请使用至少 \(minimumLength) 个字符，避开常见口令、简单重复和连续序列。" }
+
+    private static let common: Set<String> = [
+        "passwordpassword", "passwordpasswordpassword", "password123456789",
+        "password1234567890", "123456789password", "qwertyuiopasdfgh", "qwertyuiopasdfghjkl",
+        "letmeinletmeinletmein", "changemechangeme", "zerovaultzerovault"
+    ]
+
+    public static func accepts(_ value: String) -> Bool {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidate = trimmed.lowercased()
+        return trimmed.unicodeScalars.count >= minimumLength && !common.contains(candidate) &&
+            PasswordAudit.pattern(in: candidate, length: candidate.count) == nil
+    }
+
+    static func validate(_ value: String) throws {
+        guard accepts(value) else { throw VaultError.weakPassword }
+    }
+}
+
 struct Envelope: Codable {
     let version: Int
     struct Parameters: Codable, Equatable {

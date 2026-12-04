@@ -24,23 +24,23 @@ final class WalletTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = try OfflineStore(directory: directory, directoryKey: .init(size: .bits256))
-        let session = try await store.createAndUnlock(name: "Fixture", password: "wallet-test")
+        let session = try await store.createAndUnlock(name: "Fixture", password: "Synthetic fixture wallet-test passphrase")
         let item = UUID()
         let entryToSave = draft.verifiedEntry(title: "Test cold wallet", tags: ["wallet"])
         try await store.save(entryToSave, item: item, parents: [], session: session)
         await store.lock(session.box)
-        let reopened = try await store.unlock(session.box, password: "wallet-test")
+        let reopened = try await store.unlock(session.box, password: "Synthetic fixture wallet-test passphrase")
         let heads = try await store.heads(reopened)
         let revision = try XCTUnwrap(heads.first)
         let entry = try XCTUnwrap(revision.value)
         XCTAssertEqual(entry.walletAddresses, draft.addresses)
-        XCTAssertTrue(entry.canCopyWalletAddresses)
+        XCTAssertTrue(entry.hasWalletRecoveryVerification)
         XCTAssertEqual(entry.secret, draft.phrase)
         XCTAssertEqual(entry.tags, ["wallet"])
 
         var legacy = entry
         legacy.walletRecoveryVerified = nil
-        XCTAssertFalse(legacy.canCopyWalletAddresses)
+        XCTAssertFalse(legacy.hasWalletRecoveryVerification)
         let unverified = Revision(id: revision.id, item: item, parents: [], value: legacy, createdAt: revision.createdAt)
         legacy.walletAddresses = nil
         let replay = Revision(id: revision.id, item: item, parents: [], value: legacy, createdAt: revision.createdAt)
@@ -50,7 +50,7 @@ final class WalletTests: XCTestCase {
         XCTAssertTrue(try history.insert(revision))
         XCTAssertFalse(try history.insert(replay))
         XCTAssertFalse(try history.insert(unverified))
-        XCTAssertTrue(history.byID[revision.id]?.value?.canCopyWalletAddresses == true)
+        XCTAssertTrue(history.byID[revision.id]?.value?.hasWalletRecoveryVerification == true)
         XCTAssertEqual(history.byID[revision.id]?.value?.walletAddresses, draft.addresses)
     }
 
@@ -58,7 +58,7 @@ final class WalletTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = try OfflineStore(directory: directory, directoryKey: .init(size: .bits256))
-        let session = try await store.createAndUnlock(name: "Unverified", password: "wallet-test")
+        let session = try await store.createAndUnlock(name: "Unverified", password: "Synthetic fixture wallet-test passphrase")
         let draft = try WalletDraft(wordCount: 12)
         let item = UUID()
         do {
@@ -79,7 +79,39 @@ final class WalletTests: XCTestCase {
         } catch VaultError.deviceRequired {}
         let afterRejectedVerification = try await store.heads(session)
         XCTAssertEqual(afterRejectedVerification, [old])
-        XCTAssertFalse(try XCTUnwrap(old.value).canCopyWalletAddresses)
+        XCTAssertFalse(try XCTUnwrap(old.value).hasWalletRecoveryVerification)
+    }
+
+    func testRestoredWalletAddressesMustMatchItsMnemonic() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = try OfflineStore(directory: directory.appendingPathComponent("source"), directoryKey: .init(size: .bits256))
+        let target = try OfflineStore(directory: directory.appendingPathComponent("target"), directoryKey: .init(size: .bits256))
+        let password = "Synthetic fixture wallet passphrase"
+        let backupPassword = "Synthetic fixture wallet backup"
+        let session = try await source.createAndUnlock(name: "Wallet backup", password: password)
+        let draft = try WalletDraft(wordCount: 12)
+        let correct = draft.verifiedEntry(title: "Wallet fixture", tags: [])
+        var mismatched = correct
+        mismatched.title = "Mismatched wallet"
+        mismatched.walletAddresses = try WalletDraft(wordCount: 12).addresses
+        for entry in [correct, mismatched] {
+            try await source.save(entry, item: UUID(), parents: [], session: session)
+        }
+        let archive = try await source.export(session, password: backupPassword, authorization: .masterPassword(password))
+        let preview = try await target.inspect(archive, password: backupPassword)
+        let box = try await target.restore(preview, newPassword: password)
+        let restored = try await target.unlock(box, password: password)
+        let rows = try await target.heads(restored)
+        let trusted = try XCTUnwrap(rows.first { $0.value?.title == correct.title })
+        let addresses = try await target.receiveAddresses(for: trusted, session: restored)
+        XCTAssertEqual(addresses, draft.addresses)
+        let divergent = try XCTUnwrap(rows.first { $0.value?.title == mismatched.title })
+        XCTAssertTrue(divergent.value?.hasWalletRecoveryVerification == true)
+        do {
+            _ = try await target.receiveAddresses(for: divergent, session: restored)
+            XCTFail("Presented addresses that are unrelated to the restored mnemonic")
+        } catch VaultError.invalid {}
     }
 
     func testMFAMatchesAnExactSavedAccount() throws {

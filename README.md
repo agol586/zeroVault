@@ -15,9 +15,9 @@ ZeroVault 面向开发者与重度安全用户，目标是在 macOS、iOS 和 iP
 
 在条目编辑页可输入多个标签，用中文或英文逗号分隔，或从已有标签中勾选。同一条目可同时出现在多个侧边栏分组。「无标签」列出待整理的条目。标签随当前保险箱的条目加密、备份和恢复。
 
-在 macOS 的 Debug 构建中，用启动参数 `--tag-sample` 可打开独立的「工程团队 · 示例」保险箱，每次启动重新生成五条合成数据，示例主密码为 `tag-demo`。Xcode 的 `ZeroVaultTagUITests` scheme 可在 My Mac 上运行标签交互测试（⌘U）。
+在 macOS 的 Debug 构建中，用启动参数 `--tag-sample` 可打开独立的「工程团队 · 示例」保险箱，每次启动重新生成五条合成数据，示例主密码为 `tag-demo-passphrase`。Xcode 的 `ZeroVaultTagUITests` scheme 可在 My Mac 上运行标签交互测试（⌘U）。
 
-在 macOS Debug 构建中，启动参数 `--pro-sample` 会打开独立的「ZeroVault Pro · 示例」保险箱，每次启动生成新的合成条目，示例主密码为 `pro-demo`。设备具备 Secure Enclave 和已录入的生物识别时，会创建 `MacBook Pro M4 — Production Bastion` 示例 SSH 密钥。可选择 `Main Cold Treasury (24-Word BIP-39)` 验证地址复制，使用示例主密码启用本箱生物识别后可体验按住查看。⌘N 新建钱包，⌘K 打开命令面板，⌘L 锁定保险箱。
+在 macOS Debug 构建中，启动参数 `--pro-sample` 会打开独立的「ZeroVault Pro · 示例」保险箱，每次启动生成新的合成条目，示例主密码为 `pro-demo-passphrase`。设备具备 Secure Enclave 和已录入的生物识别时，会创建 `MacBook Pro M4 — Production Bastion` 示例 SSH 密钥。`Main Cold Treasury (24-Word BIP-39)` 仅展示无效的占位地址。示例中已关闭钱包生成与助记词录入。⌘N 新建钱包，⌘K 打开命令面板，⌘L 锁定保险箱。
 
 共享核心与测试位于 [Core](Core)。运行 `swift test -c release --package-path Core` 验证持久化、口令信封、具名恢复、同步冲突、SSH 代理和通行密钥。在 macOS 上运行 `cd CLI && go test ./...` 可验证 CLI 错误输入和对端身份检查。生物识别使用设备信封；真实指纹、移动端和跨物理设备验收进度见[分阶段实现计划](docs/implementation-roadmap.md)。当前开发构建尚未做发布签名与公证。
 

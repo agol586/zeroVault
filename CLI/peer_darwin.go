@@ -20,21 +20,29 @@ static int verifyApp(int fd, const char *path) {
     CFDataRef bytes = CFDataCreate(NULL,(UInt8*)&token,sizeof(token));
     const void *k[] = { kSecGuestAttributeAudit }, *v[] = { bytes };
     CFDictionaryRef attrs = CFDictionaryCreate(NULL,k,v,1,&kCFTypeDictionaryKeyCallBacks,&kCFTypeDictionaryValueCallBacks);
-    SecStaticCodeRef expected = NULL, actual = NULL; SecCodeRef peer = NULL;
-    CFDictionaryRef info = NULL, peerInfo = NULL;
+    SecStaticCodeRef expected = NULL, actual = NULL;
+    SecCodeRef peer = NULL, self = NULL;
+    CFDictionaryRef info = NULL, peerInfo = NULL, selfInfo = NULL;
     int ok = SecStaticCodeCreateWithPath(url,kSecCSDefaultFlags,&expected)==0 &&
+        SecStaticCodeCheckValidity(expected,kSecCSCheckNestedCode | kSecCSStrictValidate,NULL)==0 &&
         SecCodeCopyGuestWithAttributes(NULL,attrs,kSecCSDefaultFlags,&peer)==0 &&
         SecCodeCheckValidity(peer,kSecCSDefaultFlags,NULL)==0 &&
         SecCodeCopyStaticCode(peer,kSecCSDefaultFlags,&actual)==0 &&
         SecCodeCopySigningInformation(expected,kSecCSSigningInformation,&info)==0 &&
-        SecCodeCopySigningInformation(actual,kSecCSSigningInformation,&peerInfo)==0;
+        SecCodeCopySigningInformation(actual,kSecCSSigningInformation,&peerInfo)==0 &&
+        SecCodeCopySelf(kSecCSDefaultFlags,&self)==0 &&
+        SecCodeCopySigningInformation(self,kSecCSSigningInformation,&selfInfo)==0;
     if(ok) {
         CFTypeRef hash = CFDictionaryGetValue(info,kSecCodeInfoUnique);
         CFTypeRef other = CFDictionaryGetValue(peerInfo,kSecCodeInfoUnique);
-        ok = hash && other && CFEqual(hash,other);
+        CFTypeRef selfTeam = CFDictionaryGetValue(selfInfo,kSecCodeInfoTeamIdentifier);
+        CFTypeRef peerTeam = CFDictionaryGetValue(peerInfo,kSecCodeInfoTeamIdentifier);
+        int sameTeam = (!selfTeam && !peerTeam) || (selfTeam && peerTeam && CFEqual(selfTeam,peerTeam));
+        ok = sameTeam && hash && other && CFEqual(hash,other);
     }
-    if(info) CFRelease(info); if(peerInfo) CFRelease(peerInfo); if(actual) CFRelease(actual);
-    if(expected) CFRelease(expected); if(peer) CFRelease(peer); CFRelease(url); CFRelease(bytes); CFRelease(attrs);
+    if(info) CFRelease(info); if(peerInfo) CFRelease(peerInfo); if(selfInfo) CFRelease(selfInfo);
+    if(actual) CFRelease(actual); if(expected) CFRelease(expected); if(peer) CFRelease(peer); if(self) CFRelease(self);
+    CFRelease(url); CFRelease(bytes); CFRelease(attrs);
     return ok;
 }
 */
