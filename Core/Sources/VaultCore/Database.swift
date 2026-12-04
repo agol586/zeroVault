@@ -88,6 +88,28 @@ final class Database {
         }
         guard result == SQLITE_OK, sqlite3_step(stmt) == SQLITE_DONE else { throw VaultError.io }
     }
+    private func prepareDeviceAuthorizationTable() throws {
+        try execute("CREATE TABLE IF NOT EXISTS device_authorization (singleton INTEGER PRIMARY KEY CHECK(singleton=1), data BLOB NOT NULL)")
+    }
+    func deviceAuthorization() throws -> Data? {
+        try prepareDeviceAuthorizationTable()
+        let stmt = try statement("SELECT data FROM device_authorization WHERE singleton=1")
+        defer { sqlite3_finalize(stmt) }
+        switch sqlite3_step(stmt) {
+        case SQLITE_DONE: return nil
+        case SQLITE_ROW: return Data(bytes: sqlite3_column_blob(stmt, 0), count: Int(sqlite3_column_bytes(stmt, 0)))
+        default: throw VaultError.io
+        }
+    }
+    func setDeviceAuthorization(_ data: Data) throws {
+        try prepareDeviceAuthorizationTable()
+        let stmt = try statement("INSERT OR REPLACE INTO device_authorization VALUES (1,?)")
+        defer { sqlite3_finalize(stmt) }
+        let result = data.withUnsafeBytes {
+            sqlite3_bind_blob(stmt, 1, $0.baseAddress, Int32($0.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+        }
+        guard result == SQLITE_OK, sqlite3_step(stmt) == SQLITE_DONE else { throw VaultError.io }
+    }
     func revisions(_ consume: (String, Data) throws -> Void) throws {
         let stmt = try statement("SELECT id,data FROM objects WHERE id NOT IN ('header','name','cloud-inbox')")
         defer { sqlite3_finalize(stmt) }

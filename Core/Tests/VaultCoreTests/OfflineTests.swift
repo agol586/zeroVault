@@ -16,6 +16,55 @@ final class OfflineTests: XCTestCase {
         catch let received as VaultError { XCTAssertEqual(received, error, file: file, line: line) }
         catch { XCTFail("Unexpected error \(error)", file: file, line: line) }
     }
+    func testDisablingBiometricsRevokesPendingAuthorization() async throws {
+        let store = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
+        let session = try await store.createAndUnlock(name: "Authorization", password: "Synthetic fixture authorization passphrase")
+        let context = await store.context(for: session.box)
+        let initial = await store.isCurrentContext(context, for: session.box)
+        XCTAssertTrue(initial)
+        try await store.disableBiometrics(session)
+        let revoked = await store.isCurrentContext(context, for: session.box)
+        XCTAssertFalse(revoked)
+        _ = try await store.heads(session)
+    }
+
+    func testDeviceAuthorizationPersistsLocallyAndStaysOutOfSyncAndBackup() async throws {
+        let directory = try directory()
+        let directoryKey = SymmetricKey(size: .bits256)
+        let password = "Synthetic device envelope fixture passphrase"
+        let store = try OfflineStore(directory: directory, directoryKey: directoryKey)
+        let session = try await store.createAndUnlock(name: "Device fixture", password: password)
+        let box = session.box
+        let envelope = DeviceEnvelope(version: 1, boxID: box.id, protectedKey: Data([1]), peer: Data([2]), wrapped: Data([3]))
+        try await store.saveDeviceEnvelope(envelope, for: box)
+
+        let reopened = try OfflineStore(directory: directory, directoryKey: directoryKey)
+        let saved = try await reopened.readDeviceEnvelope(box)
+        XCTAssertEqual(saved?.wrapped, envelope.wrapped)
+        XCTAssertEqual(saved?.boxID, box.id)
+        let active = try await reopened.unlock(box, password: password)
+        try await reopened.enableSync(active, account: "fixture")
+        let sync = try await reopened.offer(active, account: "fixture")
+        XCTAssertTrue(sync.pending.isEmpty)
+
+        let backup = try await reopened.export(active, password: password, authorization: .masterPassword(password))
+        let restoredStore = try OfflineStore(directory: self.directory(), directoryKey: .init(size: .bits256))
+        let preview = try await restoredStore.inspect(backup, password: password)
+        let restored = try await restoredStore.restore(preview, newPassword: password)
+        let restoredDatabase = try await Database(restoredStore.url(restored.name))
+        XCTAssertNil(try restoredDatabase.deviceAuthorization())
+
+        try await reopened.disableBiometrics(active)
+        let disabled = try await store.readDeviceEnvelope(box)
+        XCTAssertNil(disabled)
+        let database = try await Database(store.url(box.name))
+        let marker = try XCTUnwrap(database.deviceAuthorization())
+        var damaged = marker
+        damaged[damaged.startIndex] ^= 1
+        try database.setDeviceAuthorization(damaged)
+        await expect(.authentication) { _ = try await store.readDeviceEnvelope(box) }
+    }
+
     func testPrivateKeysAreImmutableAcrossEditsDeletionHistoryAndReplay() async throws {
         let store = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
         let session = try await store.createAndUnlock(name: "合成箱", password: "fixture")

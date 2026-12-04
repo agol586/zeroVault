@@ -1,7 +1,7 @@
 import Foundation
 
 public enum VaultError: LocalizedError, Equatable {
-    case name, duplicate, copyName, locked, invalid, version, changed, io, password, authentication, keychain, memory, deviceRequired, immutablePrivateKey
+    case name, duplicate, copyName, locked, invalid, version, changed, io, password, authentication, keychain, deviceEnvelopeKeychain, memory, deviceRequired, immutablePrivateKey
     public var errorDescription: String? {
         switch self {
         case .name: return "请输入有效箱名，避免斜杠和控制字符。"
@@ -18,6 +18,7 @@ public enum VaultError: LocalizedError, Equatable {
         case .deviceRequired: return "请先为此箱启用设备生物识别。"
         case .memory: return "无法分配受保护的密钥内存，请锁定其他保险箱后重试。"
         case .keychain: return "无法访问本机保险箱目录密钥，请检查系统钥匙串。"
+        case .deviceEnvelopeKeychain: return "无法读取钥匙串中的旧生物识别设置。请用主密码解锁并重新启用本箱生物识别。"
         }
     }
 }
@@ -102,6 +103,7 @@ public struct Entry: Codable, Equatable, Sendable {
     }
 
     public var sshCertificate: String?
+    public var sshComment: String?
     public internal(set) var walletAddresses: WalletAddresses?
     var walletRecoveryVerified: Bool?
     public var canCopyWalletAddresses: Bool { walletAddresses != nil && walletRecoveryVerified == true }
@@ -117,7 +119,7 @@ public struct Entry: Codable, Equatable, Sendable {
 
 extension Entry {
     private enum CodingKeys: String, CodingKey {
-        case kind, title, username, service, labels, favorite, sshCertificate, walletAddresses, walletRecoveryVerified, hardware, secret
+        case kind, title, username, service, labels, favorite, sshCertificate, sshComment, walletAddresses, walletRecoveryVerified, hardware, secret
     }
 
     /// The v1 readers already skip hardware inventory in SSH and credential-provider queries.
@@ -129,6 +131,7 @@ extension Entry {
         let username: String
         let service: String?
         let sshCertificate: String?
+        let sshComment: String?
 
         init(_ value: Entry) {
             kind = value.kind
@@ -136,6 +139,7 @@ extension Entry {
             username = value.username
             service = value.service
             sshCertificate = value.sshCertificate
+            sshComment = value.sshComment
         }
 
         func inventory() throws -> HardwareInventory {
@@ -167,6 +171,7 @@ extension Entry {
         labels = try values.decodeIfPresent([String].self, forKey: .labels)
         favorite = try values.decodeIfPresent(Bool.self, forKey: .favorite)
         sshCertificate = try values.decodeIfPresent(String.self, forKey: .sshCertificate)
+        sshComment = try values.decodeIfPresent(String.self, forKey: .sshComment)
         walletAddresses = try values.decodeIfPresent(WalletAddresses.self, forKey: .walletAddresses)
         walletRecoveryVerified = try values.decodeIfPresent(Bool.self, forKey: .walletRecoveryVerified)
         hardware = try values.decodeIfPresent(HardwareInventory.self, forKey: .hardware)
@@ -178,6 +183,7 @@ extension Entry {
             username = payload.username
             service = payload.service
             sshCertificate = payload.sshCertificate
+            sshComment = payload.sshComment
             self.hardware = nil
             guard isDeviceBound else { throw VaultError.invalid }
         }
@@ -200,6 +206,7 @@ extension Entry {
             try values.encodeIfPresent(service, forKey: .service)
             try values.encodeIfPresent(hardware, forKey: .hardware)
             try values.encodeIfPresent(sshCertificate, forKey: .sshCertificate)
+            try values.encodeIfPresent(sshComment, forKey: .sshComment)
             try values.encodeIfPresent(walletAddresses, forKey: .walletAddresses)
             try values.encodeIfPresent(walletRecoveryVerified, forKey: .walletRecoveryVerified)
         }
@@ -217,6 +224,8 @@ public struct Revision: Identifiable, Codable, Equatable, Sendable {
     fileprivate func matchesOlderWriter(_ other: Revision) -> Bool {
         guard id == other.id, item == other.item, parents == other.parents else { return false }
         var entry = value
+        entry?.sshComment = nil
+        if entry == other.value && createdAt == other.createdAt { return true }
         entry?.walletRecoveryVerified = nil
         if entry == other.value && createdAt == other.createdAt { return true }
         entry?.walletAddresses = nil

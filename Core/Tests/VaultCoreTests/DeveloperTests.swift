@@ -179,6 +179,46 @@ final class DeveloperTests: XCTestCase {
         }
     }
 
+    func testOpenSSHCommentsRoundTripWithoutChangingKeyIdentity() throws {
+        let privateKey = Curve25519.Signing.PrivateKey()
+        let publicKey = privateKey.publicKey.rawRepresentation
+        let algorithm = SSHWire.text("ssh-ed25519")
+        let blob = algorithm + SSHWire.field(publicKey)
+        let comment = "Fixture Name <fixture@example.test>"
+        var inner = SSHWire.word(1) + SSHWire.word(1) + algorithm + SSHWire.field(publicKey)
+        inner += SSHWire.field(privateKey.rawRepresentation + publicKey) + SSHWire.text(comment)
+        let padding = (8 - inner.count % 8) % 8
+        inner += Data((0..<padding).map { UInt8($0 + 1) })
+        var binary = Data("openssh-key-v1\0".utf8) + SSHWire.text("none") + SSHWire.text("none")
+        binary += SSHWire.field(Data()) + SSHWire.word(1) + SSHWire.field(blob) + SSHWire.field(inner)
+        let source = "-----BEGIN OPENSSH PRIVATE KEY-----\n" + binary.base64EncodedString() + "\n-----END OPENSSH PRIVATE KEY-----"
+        let imported = try SSHIdentity(source)
+        XCTAssertEqual(imported.importedComment, comment)
+        XCTAssertTrue(imported.authorizedKey.hasSuffix(" " + comment))
+
+        var entry = Entry(kind: .ssh, title: "Synthetic SSH", secret: source)
+        entry.sshComment = "rebuilt@example.test"
+        let restored = try JSONDecoder().decode(Entry.self, from: JSONEncoder().encode(entry))
+        let edited = try SSHPublicIdentity(imported.authorizedKey(comment: restored.sshComment))
+        XCTAssertEqual(edited.comment, entry.sshComment)
+        XCTAssertTrue(edited.authorizedKey.hasSuffix(" rebuilt@example.test"))
+        XCTAssertEqual(edited.keyBlob, blob)
+        XCTAssertEqual(edited.fingerprint, imported.fingerprint)
+        XCTAssertNil(try SSHPublicIdentity(imported.authorizedKey(comment: "")).comment)
+        XCTAssertNil(SSHIdentity.normalizedComment("test\nssh-ed25519 injection"))
+
+        var oldEntry = entry
+        oldEntry.sshComment = nil
+        let revisionID = UUID(), item = UUID()
+        let oldRevision = Revision(id: revisionID, item: item, parents: [], value: oldEntry)
+        let newRevision = Revision(id: revisionID, item: item, parents: [], value: restored)
+        var history = History()
+        XCTAssertTrue(try history.insert(oldRevision))
+        XCTAssertTrue(try history.insert(newRevision))
+        XCTAssertFalse(try history.insert(oldRevision))
+        XCTAssertEqual(history.byID[revisionID]?.value?.sshComment, entry.sshComment)
+    }
+
     #if os(macOS)
     func testRSAImportFromOpenSSLPKCS8() throws {
         let original = try SSHIdentity.generate(.rsa)
@@ -200,9 +240,12 @@ final class DeveloperTests: XCTestCase {
         let root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let store = try OfflineStore(directory: root.appendingPathComponent("data"), directoryKey: .init(size: .bits256))
-        let session = try await store.createAndUnlock(name: "合成箱", password: "synthetic")
-        let key = try SSHIdentity.generate(.ed25519)
-        try await store.save(Entry(kind: .ssh, title: "fixture", secret: key), item: UUID(), parents: [], session: session)
+        let session = try await store.createAndUnlock(name: "合成箱", password: "Synthetic fixture synthetic passphrase")
+        let key = try SSHIdentity.generate(.ecdsa)
+        var entry = Entry(kind: .ssh, title: "fixture", secret: key)
+        entry.sshComment = "Fixture Name <fixture@example.test>"
+        let item = UUID()
+        try await store.save(entry, item: item, parents: [], session: session)
         let sockets = try DeveloperSockets(directory: root.appendingPathComponent("s"), helper: root.appendingPathComponent("missing"), store: store, session: session)
         defer { sockets.stop() }
         func list() throws -> (Int32, String) {
@@ -217,12 +260,14 @@ final class DeveloperTests: XCTestCase {
         }
         let (status, output) = try list()
         XCTAssertEqual(status, 0, output)
-        XCTAssertTrue(try output.hasPrefix(SSHIdentity(key).authorizedKey))
+        XCTAssertEqual(output, try SSHIdentity(key).authorizedKey(comment: entry.sshComment) + "\n")
         // This fixture has no device authorization. A real OpenSSH test must fail.
         do {
             try await sockets.testSignature(publicKey: SSHIdentity(key).authorizedKey)
             XCTFail("Accepted an unauthorized signing request")
         } catch AssetError.signatureTest {}
+        let events = try await store.sshAudit(session, item: item)
+        XCTAssertTrue(events.isEmpty)
         await store.lockAll()
         XCTAssertNotEqual(try list().0, 0)
         sockets.stop()

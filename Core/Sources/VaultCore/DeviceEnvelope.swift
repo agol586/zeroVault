@@ -59,29 +59,42 @@ struct DeviceEnvelope: Codable {
         [kSecClass as String: kSecClassGenericPassword, kSecAttrAccount as String: box.id.uuidString,
          kSecAttrService as String: "ZeroVault.DeviceEnvelope.v1", kSecUseDataProtectionKeychain as String: true]
     }
-    static func read(_ box: Box) throws -> Self? {
+    static func readLegacy(_ box: Box) throws -> Self? {
         var query = query(box)
         query[kSecReturnData as String] = true
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
-        if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let data = result as? Data else { throw VaultError.keychain }
+        if status == errSecItemNotFound || status == errSecMissingEntitlement { return nil }
+        guard status == errSecSuccess, let data = result as? Data else { throw VaultError.deviceEnvelopeKeychain }
         return try JSONDecoder().decode(Self.self, from: data)
     }
-    func install(_ box: Box) throws {
-        let query = Self.query(box)
-        let value = try JSONEncoder().encode(self)
-        var create = query
-        create[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        create[kSecValueData as String] = value
-        let result = SecItemAdd(create as CFDictionary, nil)
-        if result == errSecDuplicateItem {
-            guard SecItemUpdate(query as CFDictionary, [kSecValueData as String: value] as CFDictionary) == errSecSuccess
-            else { throw VaultError.keychain }
-        } else if result != errSecSuccess { throw VaultError.keychain }
+    static func removeLegacy(_ box: Box) {
+        // The committed local state already prevents the old envelope from being reused.
+        SecItemDelete(query(box) as CFDictionary)
     }
-    static func remove(_ box: Box) throws {
-        let status = SecItemDelete(query(box) as CFDictionary)
-        guard status == errSecSuccess || status == errSecItemNotFound else { throw VaultError.keychain }
+}
+
+extension OfflineStore {
+    private struct DeviceAuthorization: Codable {
+        let envelope: DeviceEnvelope?
+    }
+
+    private func deviceAuthorizationDomain(_ box: Box) -> String {
+        "local-device-envelope/1/" + box.id.uuidString
+    }
+
+    func readDeviceEnvelope(_ box: Box) throws -> DeviceEnvelope? {
+        let db = try Database(url(box.name))
+        guard let sealed = try db.deviceAuthorization() else { return try DeviceEnvelope.readLegacy(box) }
+        let clear = try Cipher.open(sealed, key: directoryKey, domain: deviceAuthorizationDomain(box))
+        return try JSONDecoder().decode(DeviceAuthorization.self, from: clear).envelope
+    }
+
+    func saveDeviceEnvelope(_ envelope: DeviceEnvelope?, for box: Box) throws {
+        let db = try Database(url(box.name))
+        _ = try readHeader(db, box: box)
+        let clear = try JSONEncoder().encode(DeviceAuthorization(envelope: envelope))
+        let sealed = try Cipher.seal(clear, key: directoryKey, domain: deviceAuthorizationDomain(box))
+        try db.setDeviceAuthorization(sealed)
     }
 }

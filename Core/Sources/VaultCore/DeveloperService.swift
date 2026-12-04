@@ -44,7 +44,9 @@ extension OfflineStore {
                 let key = try SSHIdentity(entry.secret)
                 guard key.isAvailableOnThisDevice else { return [] }
                 let blobs = try [key.publicBlob, key.certificateBlob(entry.sshCertificate)].compactMap { $0 }
-                return blobs.map { SSHWire.field($0) + SSHWire.text(session.box.name + " / " + entry.title) }
+                let comment = SSHIdentity.normalizedComment(entry.sshComment ?? key.importedComment)
+                let label = comment.flatMap { $0.isEmpty ? nil : $0 } ?? (session.box.name + " / " + entry.title)
+                return blobs.map { SSHWire.field($0) + SSHWire.text(label) }
             }
             return Data([12]) + SSHWire.word(keys.count) + keys.reduce(Data(), +)
         case 13:
@@ -65,7 +67,7 @@ extension OfflineStore {
                     try SSHIdentity.enclaveSignature(secret: entry.secret, message: message, flags: flags, context: context)
                 }
             } else {
-                try await approveSensitiveUse(session, reason: reason)
+                try await approveSensitiveUse(session, reason: reason, promptForBiometrics: true)
                 signature = try identity.signature(for: message, flags: flags)
             }
             guard try usable(.ssh, session).contains(selected) else { throw VaultError.changed }

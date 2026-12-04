@@ -12,10 +12,11 @@ public struct HardwareInventory: Codable, Equatable, Sendable {
 }
 
 public enum AssetError: LocalizedError {
-    case seed, environment, key, service, breach, signatureTest
+    case seed, environment, key, service, breach, sshComment, signatureTest
     public var errorDescription: String? {
         switch self {
         case .signatureTest: "签名验证未完成。请检查此箱的生物识别设置、代理状态和本次系统授权。"
+        case .sshComment: "公钥注释请填写一行文字，避免使用控制字符。"
         case .seed: "请输入有效的 Base32 密钥或 otpauth://totp 地址。"
         case .environment: "请每行输入唯一的 NAME=value；变量名仅使用 ASCII 字母、数字和下划线，首字符不能是数字。"
         case .key: "无法识别私钥格式或签名算法。"

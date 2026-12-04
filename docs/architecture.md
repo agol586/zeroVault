@@ -18,7 +18,7 @@ ZeroVault 计划采用 Swift 和 SwiftUI 构建原生 Apple 平台应用；Go �
 
 1. 创建保险库时，以系统密码学随机源独立生成 128 位盐和 256 位 VEK。Argon2id 将主密码派生为 256 位包裹密钥，仅用于主密码信封。密码修改使用新盐重包裹 VEK，条目密文保持原样。KDF 参数随格式版本保存，按支持设备实测确定，并在读取不可信文件时检查资源上限。[RFC 9106](https://www.rfc-editor.org/rfc/rfc9106.html)
 2. 条目各自采用 AEAD。首版候选为 AES-256-GCM，XChaCha20-Poly1305 保留为格式评审选项。格式规范需明确类型、版本、标识和修订绑定方式、nonce 唯一性及测试向量；认证失败的记录单独隔离。
-3. 生物识别启用前先完成主密码解锁。使用 Secure Enclave 生成设备专属的 P-256 私钥保护设备信封，在 Data Protection Keychain 设置设备本地访问约束与 `.biometryCurrentSet`。生物识别变动、硬件不可用或设备信封失效时，回退主密码。解密权限通过受约束的硬件密钥操作取得。[Apple Secure Enclave 指南](https://developer.apple.com/documentation/Security/protecting-keys-with-the-secure-enclave)、[Apple 生物识别约束](https://developer.apple.com/documentation/security/secaccesscontrolcreateflags/biometrycurrentset)
+3. 生物识别启用前先完成主密码解锁。使用 Secure Enclave 生成受 `.biometryCurrentSet` 约束的设备专属 P-256 私钥。[本地设备授权记录](offline-format.md)只保存硬件封装和密文，解密权限通过受约束的硬件密钥操作取得。生物识别变动、硬件不可用或设备信封失效时，回退主密码。[Apple Secure Enclave 指南](https://developer.apple.com/documentation/Security/protecting-keys-with-the-secure-enclave)、[Apple 生物识别约束](https://developer.apple.com/documentation/security/secaccesscontrolcreateflags/biometrycurrentset)
 4. 设备锁定、睡眠、手动锁定或空闲超时会撤销会话、取消待批准请求并清理敏感缓冲区。空闲超时初始目标为 5 分钟。针对可控的敏感缓冲区检查 `mlock` 的结果，释放前用 `memset_s` 或平台等效方法显式清零。限制 Swift、Go 和系统 API 边界的明文拷贝，并在内存审计中检查运行时与系统 API 可能产生的复制。
 
 历史信封及其旧密码仍可解开其中同一把 VEK，因此泄露恢复需要评估独立的 VEK 轮换与重加密。客户端加密保护内容的机密性和完整性，服务中断、密文删除、回滚以及已解锁设备被控制仍需单独建模。

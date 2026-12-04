@@ -88,4 +88,56 @@ final class TagUITests: XCTestCase {
         XCTAssertFalse(wallet.waitForExistence(timeout: 1))
         XCTAssertFalse(app.textFields["entry.title"].exists)
     }
+
+    func testSoftwareSSHShowsSetupAndPreservesPublicKeyComment() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["--tag-sample"]
+        app.launch()
+        func element(_ id: String) -> XCUIElement {
+            app.descendants(matching: .any).matching(identifier: id).firstMatch
+        }
+        XCTAssertTrue(element("entryRow.代码托管").waitForExistence(timeout: 12))
+        app.typeKey("n", modifierFlags: .command)
+        let title = app.textFields["entry.title"]
+        XCTAssertTrue(title.waitForExistence(timeout: 4))
+        element("entry.kind").click()
+        app.menuItems["SSH 私钥"].firstMatch.click()
+        title.click()
+        title.typeText("SSH Fixture")
+        if !app.buttons["生成新密钥"].exists {
+            element("ssh.storage").click()
+            app.menuItems["软件密钥"].firstMatch.click()
+        }
+        app.buttons["生成新密钥"].click()
+        let comment = app.textFields["ssh.comment"]
+        XCTAssertTrue(comment.exists)
+        comment.click()
+        comment.typeText("Fixture Name")
+        XCTAssertEqual(comment.value as? String, "Fixture Name")
+        element("form.save").click()
+        let publicKey = app.staticTexts["ssh.publicKey"]
+        XCTAssertTrue(publicKey.waitForExistence(timeout: 5))
+        let publicLine = publicKey.value as? String ?? publicKey.label
+        XCTAssertTrue(publicLine.hasSuffix(" Fixture Name"), "Actual public key suffix: \(publicLine.suffix(38))")
+        XCTAssertEqual(element("ssh.sign").label, "启用生物识别以签名…")
+
+        element("entry.edit").click()
+        XCTAssertTrue(comment.waitForExistence(timeout: 4))
+        XCTAssertEqual(comment.value as? String, "Fixture Name")
+        comment.click()
+        comment.typeKey("a", modifierFlags: .command)
+        comment.typeText("Updated Fixture")
+        element("form.save").click()
+        let updatedLine = NSPredicate(format: "value ENDSWITH %@ OR label ENDSWITH %@", " Updated Fixture", " Updated Fixture")
+        let updated = XCTNSPredicateExpectation(predicate: updatedLine, object: publicKey)
+        XCTAssertEqual(XCTWaiter.wait(for: [updated], timeout: 5), .completed)
+        let setup = element("ssh.sign")
+        if setup.isEnabled {
+            setup.click()
+            let sheet = app.sheets.firstMatch
+            XCTAssertTrue(sheet.staticTexts["启用本箱生物识别"].waitForExistence(timeout: 4))
+            XCTAssertTrue(sheet.secureTextFields.firstMatch.exists)
+        }
+    }
 }

@@ -193,59 +193,76 @@ public actor OfflineStore {
         authentication[box.id] = context
         return context
     }
+    func isCurrentContext(_ context: LAContext, for box: Box) -> Bool {
+        authentication[box.id] === context
+    }
     public nonisolated static var biometricsAvailable: Bool { DeviceEnvelope.available }
     public nonisolated static var biometricStatus: DeviceBiometricsStatus { DeviceEnvelope.biometricStatus }
-    public func hasDeviceEnvelope(_ box: Box) -> Bool { (try? DeviceEnvelope.read(box)) != nil }
+    public func hasDeviceEnvelope(_ box: Box) -> Bool { (try? readDeviceEnvelope(box)) != nil }
     public func enableBiometrics(_ s: Session, password: String) async throws {
         let vek = try key(s)
         let header = try readHeader(Database(url(s.box.name)), box: s.box)
-        let clear = try header.master.open(password: password, domain: masterDomain(s.box))
-        guard SymmetricKey(data: clear) == vek else { throw VaultError.authentication }
+        do {
+            var clear = try header.master.open(password: password, domain: masterDomain(s.box))
+            defer { clear.resetBytes(in: 0..<clear.count) }
+            guard SymmetricKey(data: clear) == vek else { throw VaultError.authentication }
+        }
         let context = context(for: s.box)
         defer { finishContext(context, for: s.box) }
         let envelope = try await Task.detached { try DeviceEnvelope.make(box: s.box, vek: vek, context: context) }.value
-        guard authentication[s.box.id] === context, sessions[s.box.id]?.0 == s else { throw VaultError.locked }
-        try envelope.install(s.box)
+        guard isCurrentContext(context, for: s.box), sessions[s.box.id]?.0 == s else { throw VaultError.locked }
+        try saveDeviceEnvelope(envelope, for: s.box)
     }
-    func approveSensitiveUse(_ session: Session, reason: String) async throws {
+    func approveSensitiveUse(_ session: Session, reason: String, promptForBiometrics: Bool = false) async throws {
         let original = try key(session)
-        guard let device = try DeviceEnvelope.read(session.box) else { throw VaultError.deviceRequired }
+        guard let device = try readDeviceEnvelope(session.box) else { throw VaultError.deviceRequired }
         try await withSensitiveContext(session, reason: reason) { context in
+            if promptForBiometrics {
+                context.localizedFallbackTitle = ""
+                guard try await context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: reason) else {
+                    throw VaultError.authentication
+                }
+            }
             guard try device.unwrap(for: session.box, context: context) == original else { throw VaultError.authentication }
         }
     }
 
     func withSensitiveContext<T: Sendable>(_ session: Session, reason: String,
-                                           operation: @escaping @Sendable (LAContext) throws -> T) async throws -> T {
+                                           operation: @escaping @Sendable (LAContext) async throws -> T) async throws -> T {
         _ = try key(session)
         let context = context(for: session.box)
         context.localizedReason = reason
         defer { finishContext(context, for: session.box) }
         let deadline = ContinuousClock.now.advanced(by: .seconds(45))
-        let timeout = Task { try await Task.sleep(for: .seconds(45)); context.invalidate() }
+        let timeout = DispatchSource.makeTimerSource()
+        timeout.schedule(deadline: .now() + .seconds(45))
+        timeout.setEventHandler { context.invalidate() }
+        timeout.resume()
         defer { timeout.cancel() }
         let value = try await withTaskCancellationHandler {
-            try await Task.detached { try operation(context) }.value
+            try await Task.detached { try await operation(context) }.value
         } onCancel: { context.invalidate() }
         try Task.checkCancellation()
-        guard ContinuousClock.now < deadline, authentication[session.box.id] === context else { throw VaultError.locked }
+        guard ContinuousClock.now < deadline, isCurrentContext(context, for: session.box) else { throw VaultError.locked }
         _ = try key(session)
         return value
     }
     public func disableBiometrics(_ s: Session) throws {
         _ = try key(s)
-        try DeviceEnvelope.remove(s.box)
+        authentication.removeValue(forKey: s.box.id)?.invalidate()
+        try saveDeviceEnvelope(nil, for: s.box)
+        DeviceEnvelope.removeLegacy(s.box)
     }
     func finishContext(_ context: LAContext, for box: Box) {
         context.invalidate()
-        if authentication[box.id] === context { authentication[box.id] = nil }
+        if isCurrentContext(context, for: box) { authentication[box.id] = nil }
     }
     public func biometricUnlock(_ box: Box) async throws -> Session {
-        guard let device = try DeviceEnvelope.read(box) else { throw VaultError.authentication }
+        guard let device = try readDeviceEnvelope(box) else { throw VaultError.authentication }
         let context = context(for: box)
         defer { finishContext(context, for: box) }
         let vek = try await Task.detached { try device.unwrap(for: box, context: context) }.value
-        guard authentication[box.id] === context else { throw VaultError.locked }
+        guard isCurrentContext(context, for: box) else { throw VaultError.locked }
         let session = Session(token: UUID(), box: box)
         sessions[box.id] = (session, try SessionKey(vek))
         return session

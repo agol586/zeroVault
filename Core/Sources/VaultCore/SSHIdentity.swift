@@ -28,6 +28,12 @@ enum SSHWire {
     }
 }
 
+private func sshPublicLine(algorithm: String, blob: Data, comment: String?) -> String {
+    let line = algorithm + " " + blob.base64EncodedString()
+    guard let comment = SSHIdentity.normalizedComment(comment), !comment.isEmpty else { return line }
+    return line + " " + comment
+}
+
 public enum SSHAlgorithm: String, CaseIterable { case ed25519 = "Ed25519", ecdsa = "ECDSA P-256", rsa = "RSA 3072" }
 
 public struct SSHIdentity {
@@ -37,7 +43,18 @@ public struct SSHIdentity {
     private let key: Key
     public let publicBlob: Data
     public let algorithm: String
-    public var authorizedKey: String { algorithm + " " + publicBlob.base64EncodedString() }
+    public let importedComment: String?
+    public var authorizedKey: String { authorizedKey(comment: importedComment) }
+    public func authorizedKey(comment: String?) -> String {
+        sshPublicLine(algorithm: algorithm, blob: publicBlob, comment: comment)
+    }
+    public static func normalizedComment(_ value: String?) -> String? {
+        guard let value else { return nil }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.contains(where: \.isNewline),
+              trimmed.unicodeScalars.allSatisfy({ $0 == "\t" || !CharacterSet.controlCharacters.contains($0) }) else { return nil }
+        return trimmed
+    }
     public var fingerprint: String { "SHA256:" + Data(SHA256.hash(data: publicBlob)).base64EncodedString().replacingOccurrences(of: "=", with: "") }
 
     static let enclavePrefix = "sep-p256:"
@@ -68,6 +85,7 @@ public struct SSHIdentity {
     }
     public init(_ source: String) throws {
         let value = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        var comment: String?
         if value.hasPrefix(Self.enclavePrefix) {
             guard let data = Data(base64Encoded: String(value.dropFirst(Self.enclavePrefix.count))) else { throw AssetError.key }
             key = try .enclave(JSONDecoder().decode(EnclaveSigningKey.self, from: data))
@@ -97,7 +115,7 @@ public struct SSHIdentity {
                 key = .ec(k)
             default: throw AssetError.key
             }
-            _ = try inner.field()
+            comment = Self.normalizedComment(try String(data: inner.field(), encoding: .utf8))
             let padding = try inner.take(inner.data.count-inner.offset)
             guard padding.count <= 8, padding.enumerated().allSatisfy({ $0.element == UInt8($0.offset+1) }) else { throw AssetError.key }
             let actual = try Self.publicPart(key)
@@ -109,6 +127,7 @@ public struct SSHIdentity {
             key = try Self.pkcs8(value)
         } else { key = try .ec(P256.Signing.PrivateKey(pemRepresentation: value)) }
         (algorithm, publicBlob) = try Self.publicPart(key)
+        importedComment = comment
     }
     private static func rsa(_ der: Data) throws -> Key {
         let attrs: [String: Any] = [kSecAttrKeyType as String: kSecAttrKeyTypeRSA, kSecAttrKeyClass as String: kSecAttrKeyClassPrivate]
@@ -214,7 +233,8 @@ public struct SSHPublicIdentity {
     public let blob: Data
     public let keyBlob: Data
     public let isCertificate: Bool
-    public var authorizedKey: String { algorithm + " " + blob.base64EncodedString() }
+    public let comment: String?
+    public var authorizedKey: String { sshPublicLine(algorithm: algorithm, blob: blob, comment: comment) }
     // ssh-keygen fingerprints the underlying key for both public keys and certificates.
     public var fingerprint: String {
         "SHA256:" + Data(SHA256.hash(data: keyBlob)).base64EncodedString().replacingOccurrences(of: "=", with: "")
@@ -224,10 +244,11 @@ public struct SSHPublicIdentity {
         guard line.utf8.count <= 256 * 1024 else { throw AssetError.key }
         let clean = line.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.contains(where: \.isNewline) else { throw AssetError.key }
-        let fields = clean.split(whereSeparator: \.isWhitespace)
+        let fields = clean.split(maxSplits: 2, whereSeparator: \.isWhitespace)
         guard fields.count >= 2, let data = Data(base64Encoded: String(fields[1])) else { throw AssetError.key }
         algorithm = String(fields[0])
         blob = data
+        comment = fields.count == 3 ? SSHIdentity.normalizedComment(String(fields[2])) : nil
         var r = SSHReader(data: data)
         guard try r.string() == algorithm else { throw AssetError.key }
         let suffix = "-cert-v01@openssh.com"

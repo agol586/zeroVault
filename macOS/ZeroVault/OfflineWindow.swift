@@ -724,7 +724,7 @@ struct OfflineWindow: View {
                                 Spacer()
                                 #if os(macOS)
                                 if entry.kind == .ssh, group.versions.count == 1, let key = try? SSHIdentity(entry.secret) {
-                                    SSHSignatureAction(key: key, title: entry.title, model: model)
+                                    SSHSignatureAction(key: key, title: entry.title, deviceEnabled: deviceEnabled, model: model)
                                 }
                                 #endif
                             }
@@ -839,6 +839,7 @@ struct OfflineWindow: View {
                 Button("iCloud 同步…") { showingCloud = true }
                 if OfflineStore.biometricsAvailable, let session = model.session {
                     if deviceEnabled {
+                        Button("重新设置本箱生物识别…") { model.panel = .biometrics }
                         Button("关闭本箱生物识别") {
                             model.run { core in
                                 try await core.disableBiometrics(session)
@@ -1070,6 +1071,7 @@ private struct OfflineForm: View {
     @State private var hardware = HardwareInventory()
     @State private var service = ""
     @State private var certificate = ""
+    @State private var sshComment: String?
     @State private var choosingSSHFile = false
     @State private var importingCertificate = false
     @State private var sshAlgorithm = SSHAlgorithm.ed25519
@@ -1102,6 +1104,12 @@ private struct OfflineForm: View {
         return entry
     }
     private var savedSecret: String { existingKey?.secret ?? existingSeed?.secret ?? text }
+
+    private var sshCommentField: Binding<String> {
+        Binding {
+            sshComment ?? (try? SSHIdentity(savedSecret))?.importedComment ?? ""
+        } set: { sshComment = $0 }
+    }
 
     private var walletBiometricsReady: Bool { OfflineStore.biometricsAvailable && deviceEnabled }
 
@@ -1214,7 +1222,8 @@ private struct OfflineForm: View {
         return kind != (base?.kind ?? .note) || name != (base?.title ?? "") || savedSecret != (base?.secret ?? "") ||
             editedTags != initialTags ||
             username != (base?.username ?? "") || service != (base?.service ?? "") ||
-            certificate != (base?.sshCertificate ?? "") || hardware != (base?.hardware ?? HardwareInventory()) ||
+            certificate != (base?.sshCertificate ?? "") || sshComment != base?.sshComment ||
+            hardware != (base?.hardware ?? HardwareInventory()) ||
             (existingSeed != nil && !text.isEmpty)
     }
     @Environment(\.scenePhase) private var phase
@@ -1313,7 +1322,7 @@ private struct OfflineForm: View {
                     Section("条目信息") {
                         Picker("类型", selection: Binding(get: { kind }, set: { choice in
                             if kind != choice {
-                                text = ""; certificate = ""; hardware = HardwareInventory(); username = ""; service = ""
+                                text = ""; certificate = ""; sshComment = nil; hardware = HardwareInventory(); username = ""; service = ""
                                 if kind == .seed { walletDraft = nil; walletDraftAuthorized = false; current = "" }
                                 if choice == .ssh { hardwareSSH = OfflineStore.biometricsAvailable }
                                 kind = choice
@@ -1388,6 +1397,7 @@ private struct OfflineForm: View {
                                     Text("软件密钥").tag(false)
                                     if OfflineStore.biometricsAvailable { Text("SEP 硬件密钥").tag(true) }
                                 }
+                                .accessibilityIdentifier("ssh.storage")
                                 .onChange(of: hardwareSSH) { _, _ in text = ""; certificate = "" }
                                 if hardwareSSH {
                                     Label("保存时在 Secure Enclave 生成 P-256 密钥", systemImage: "cpu")
@@ -1404,6 +1414,8 @@ private struct OfflineForm: View {
                                     }.disabled(!text.isEmpty)
                                 }
                             }
+                            TextField("公钥注释（邮箱或名字）", text: sshCommentField)
+                                .accessibilityIdentifier("ssh.comment")
                             if existingKey != nil || !hardwareSSH {
                                 TextField("OpenSSH 用户证书（可选）", text: $certificate)
                                 Button("从文件导入配套证书…") { importingCertificate = true; choosingSSHFile = true }.disabled(savedSecret.isEmpty)
@@ -1548,7 +1560,7 @@ private struct OfflineForm: View {
             } catch { if (error as NSError).code != NSUserCancelledError { model.error = error.localizedDescription } }
         }
         .interactiveDismissDisabled(model.busy || dirtyEditor)
-        .onChange(of: [name, pass, confirm, current, username, text, tagText]) { _, _ in model.lastActivity = Date() }
+        .onChange(of: [name, pass, confirm, current, username, text, tagText, sshComment ?? ""]) { _, _ in model.lastActivity = Date() }
         .onAppear {
             guard !loaded else { return }
             if case .edit(_, let revisions) = panel {
@@ -1556,6 +1568,7 @@ private struct OfflineForm: View {
             }
             if case .edit(_, let revisions) = panel, let value = revisions.first?.value {
                 kind = value.kind; certificate = value.sshCertificate ?? ""; hardware = value.hardware ?? HardwareInventory(); service = value.service ?? ""; name = value.title; username = value.username; text = value.hasPrivateKey || value.kind == .seed ? "" : value.secret
+                sshComment = value.sshComment
             }
             if let mfaContext, case .edit(let item, let revisions) = panel, revisions.isEmpty, item == mfaContext.item {
                 kind = .totp
@@ -1615,6 +1628,11 @@ private struct OfflineForm: View {
                 }
             }
         case .edit(let item, let revisions):
+            let comment = SSHIdentity.normalizedComment(sshComment)
+            if kind == .ssh, sshComment != nil, comment == nil {
+                model.error = AssetError.sshComment.localizedDescription
+                return
+            }
             if let existingSeed {
                 var entry = existingSeed
                 entry.title = name
@@ -1647,6 +1665,7 @@ private struct OfflineForm: View {
                         let key = try await store.generateHardwareSSHKey(session, title: title)
                         var entry = Entry(kind: .ssh, title: title, secret: key)
                         entry.tags = tags
+                        entry.sshComment = comment
                         try await store.save(entry, item: item, parents: [], session: session)
                         let contents = try await store.contents(session)
                         return {
@@ -1672,7 +1691,10 @@ private struct OfflineForm: View {
                 entry.tags = editedTags
                 if [.login,.totp,.passkey].contains(kind), !service.isEmpty { entry.service = try CredentialDomain.normalize(service) }
                 if case .edit(_, let versions) = panel { entry.isFavorite = versions.first?.value?.isFavorite == true }
-                if kind == .ssh && !certificate.isEmpty { entry.sshCertificate = certificate }
+                if kind == .ssh {
+                    entry.sshComment = comment
+                    if !certificate.isEmpty { entry.sshCertificate = certificate }
+                }
                 if kind == .hardware { entry.hardware = hardware }
                 save(entry)
             } catch { model.error = error.localizedDescription }
@@ -1888,9 +1910,11 @@ private struct AssetSummary: View {
             }
         case .ssh:
             if let key = try? SSHIdentity(entry.secret) {
+                let publicKey = key.authorizedKey(comment: entry.sshComment ?? key.importedComment)
                 Text(key.fingerprint).monospaced().textSelection(.enabled)
-                Text(key.authorizedKey).monospaced().textSelection(.enabled)
-                Button("复制公钥") { model.copySecret(key.authorizedKey) }
+                Text(publicKey).monospaced().textSelection(.enabled)
+                    .accessibilityIdentifier("ssh.publicKey")
+                Button("复制公钥") { model.copySecret(publicKey) }
                 if key.isDeviceBound {
                     Label("Secure Enclave 持有私钥", systemImage: "cpu").foregroundStyle(.secondary)
                 }
@@ -1934,23 +1958,33 @@ private struct AssetSummary: View {
 private struct SSHSignatureAction: View {
     let key: SSHIdentity
     let title: String
+    let deviceEnabled: Bool
     @ObservedObject var model: OfflineWorkspace
+
+    private var setupRequired: Bool { !key.isDeviceBound && !deviceEnabled }
 
     var body: some View {
         Button {
+            if setupRequired { model.panel = .biometrics; return }
             if model.sockets == nil { model.startSockets() }
             guard let sockets = model.sockets else { return }
-            let publicKey = key.authorizedKey
+            let publicKey = key.authorizedKey(comment: nil)
             model.run { _ in
                 try await sockets.testSignature(publicKey: publicKey)
                 return { model.message = "「" + title + "」已通过 OpenSSH 签名验证。" }
             }
         } label: {
-            Label("模拟 git push / SSH 签名", systemImage: "terminal")
+            if setupRequired {
+                Label("启用生物识别以签名…", systemImage: "touchid")
+            } else {
+                Label("模拟 git push / SSH 签名", systemImage: "terminal")
+            }
         }
         .buttonStyle(.borderedProminent)
-        .disabled(model.busy || !key.isAvailableOnThisDevice)
-        .help(key.isAvailableOnThisDevice ? "使用 ssh-add -T 进行本机签名验证" : "此硬件密钥需要原设备及其生物识别")
+        .accessibilityIdentifier("ssh.sign")
+        .disabled(model.busy || !key.isAvailableOnThisDevice || (setupRequired && !OfflineStore.biometricsAvailable))
+        .help(setupRequired ? "软件密钥签名需要先为此保险箱启用生物识别。" :
+              key.isAvailableOnThisDevice ? "使用 ssh-add -T 进行本机签名验证" : "此硬件密钥需要原设备及其生物识别")
     }
 }
 
