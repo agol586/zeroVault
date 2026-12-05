@@ -9,7 +9,7 @@
 
 可以生成 Ed25519、ECDSA P-256 和 RSA 3072 软件密钥。导入支持 Ed25519 种子、未加密的 OpenSSH Ed25519/P-256、P-256 PEM、PKCS#1 RSA，以及未加密的 PKCS#8 Ed25519/RSA/P-256。用户证书可附在对应的私钥条目上，公钥和证书也可单独保存。RSA 签名用 SHA-256 或 SHA-512。
 
-用 `zv` 时，把 `ZV_SOCKET` 设为 CLI 套接字路径，把应用里的 `zv` 所在目录加到 `PATH`。试下面的命令前，在「工作」箱中建一个叫「开发」的环境变量集，填入 `APP_MODE=fixture`。也可以用 `ZV_VAULT` 和 `ZV_SET` 传箱名和变量集名。
+用 `zv` 时，把 `ZV_SOCKET` 设为 CLI 套接字路径，把应用里的 `zv` 所在目录加到 `PATH`。`zv --help` 可查看参数。试下面的命令前，在「工作」箱中建一个叫「开发」的环境变量集，填入 `APP_MODE=fixture`。也可以用 `ZV_VAULT` 和 `ZV_SET` 传箱名和变量集名。
 
 ```sh
 zv run --vault 工作 --set 开发 -- /bin/sh -c 'test "$APP_MODE" = fixture'
@@ -22,7 +22,7 @@ zv run --vault 工作 --set 开发 -- /bin/sh -c 'test "$APP_MODE" = fixture'
 ## 密码与其他资产
 
 - **密码审计**会标出短于 12 字符、重复使用，或整串由重复片段或连续序列组成的密码。离线泄露检查按 SHA-1 的前五位找本地文件，单文件最多 4 MiB。选联网检查时，应用只把哈希前缀发给查询服务，在本机匹配后缀。[Pwned Passwords API](https://haveibeenpwned.com/API/v3#PwnedPasswords)
-- **TOTP** 支持 Base32 或 `otpauth://totp`，可用 SHA-1、SHA-256 或 SHA-512。复制的验证码最长保留 30 秒，临近过期时会缩短。
+- **TOTP** 支持 Base32 或 `otpauth://totp`，可用 SHA-1、SHA-256 或 SHA-512。复制的验证码在当期结束时清理，最长保留 30 秒。
 - **其他资产**包括 Markdown 笔记、API Token、实体密钥档案和 BIP-39 助记词。实体密钥的 PIN 与恢复码、钱包助记词需要逐次授权。[Pro 资产授权](adr/pro-asset-storage.md)
 
 ## 配置 Apple 系统能力

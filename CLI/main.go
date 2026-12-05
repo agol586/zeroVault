@@ -21,6 +21,8 @@ import (
 
 var hostBundleIdentifier = "com.agol586.zerovault"
 
+const usage = "用法：zv run --vault 箱名 --set 变量集 -- 命令 [参数]"
+
 type request struct {
 	Version int      `json:"version"`
 	Vault   string   `json:"vault"`
@@ -29,14 +31,26 @@ type request struct {
 	Cwd     string   `json:"cwd"`
 }
 
-func run(args []string) error {
+func printUsage(output io.Writer) error {
+	_, err := fmt.Fprintln(output, usage+"\n也可以用 ZV_VAULT 和 ZV_SET 指定箱名和变量集。")
+	return err
+}
+
+func run(args []string, output io.Writer) error {
+	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
+		return printUsage(output)
+	}
 	if len(args) < 1 || args[0] != "run" {
-		return errors.New("用法：zv run --vault 箱名 --set 变量集 -- 命令 [参数]")
+		return errors.New(usage)
 	}
 	flags := flag.NewFlagSet("run", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
 	vault := flags.String("vault", os.Getenv("ZV_VAULT"), "目标保险箱")
 	set := flags.String("set", os.Getenv("ZV_SET"), "环境变量集")
 	if err := flags.Parse(args[1:]); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return printUsage(output)
+		}
 		return err
 	}
 	argv := flags.Args()
@@ -148,7 +162,7 @@ func verifyExecutable(path string, approved os.FileInfo) error {
 }
 
 func main() {
-	if err := run(os.Args[1:]); err != nil {
+	if err := run(os.Args[1:], os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

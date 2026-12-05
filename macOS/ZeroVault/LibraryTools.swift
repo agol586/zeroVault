@@ -584,10 +584,16 @@ struct AssetDomainBadge: View {
     }
 }
 
-#if os(macOS)
+extension TimelineSchedule where Self == PeriodicTimelineSchedule {
+    static var timeCode: PeriodicTimelineSchedule {
+        let second = Date.now.timeIntervalSince1970.rounded(.down)
+        return .periodic(from: Date(timeIntervalSince1970: second), by: 1)
+    }
+}
+
 struct LoginTimeCodeCard: View {
     let token: TimeCode
-    let copy: (String, Int) -> Void
+    let copy: (String, Date) -> Void
 
     private func formatted(_ code: String) -> String {
         let split = code.index(code.startIndex, offsetBy: code.count / 2)
@@ -595,41 +601,44 @@ struct LoginTimeCodeCard: View {
     }
 
     func copyCurrent(at date: Date = Date()) {
-        let current = token.current(at: date)
-        copy(current.code, current.remaining)
+        copy(token.code(at: date), token.expiration(at: date))
     }
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { tick in
+        TimelineView(.timeCode) { tick in
             let current = token.current(at: tick.date)
-            let heading = Label("内置 MFA 动态令牌 (TOTP)", systemImage: "clock.arrow.circlepath")
+            let heading = Label("动态验证码 (TOTP)", systemImage: "clock.arrow.circlepath")
                 .font(.headline).foregroundStyle(VaultPalette.verification)
-            let codes = HStack(spacing: 16) {
-                VStack(alignment: .trailing) {
-                    Text("下一周期预览").font(.caption)
-                    Text(formatted(token.code(at: tick.date.addingTimeInterval(Double(token.period))))).monospaced()
-                }.foregroundStyle(.secondary)
-                VStack(alignment: .trailing) {
-                    Button {
-                        copyCurrent()
-                    } label: {
-                        Text(formatted(current.code)).font(.title2.monospaced().bold())
-                    }
-                    .buttonStyle(.plain).foregroundStyle(VaultPalette.verification)
-                    .accessibilityLabel("复制当前验证码").help("复制当前验证码")
-                    Text("剩余 " + String(current.remaining) + " 秒").font(.caption).monospacedDigit()
+            let currentCode = VStack(alignment: .leading, spacing: 2) {
+                Button {
+                    copyCurrent()
+                } label: {
+                    Text(formatted(current.code)).font(.title2.monospaced().bold())
+                        #if os(iOS)
+                        .frame(minWidth: 44, minHeight: 44)
+                        #endif
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain).foregroundStyle(VaultPalette.verification)
+                .accessibilityLabel("复制当前验证码").accessibilityValue(current.code)
+                .help("复制当前验证码")
+                Text("剩余 \(current.remaining) 秒").font(.caption).monospacedDigit()
             }
+            let nextCode = VStack(alignment: .leading, spacing: 2) {
+                Text("下一周期").font(.caption)
+                Text(formatted(token.code(at: token.expiration(at: tick.date)))).monospaced()
+            }.foregroundStyle(.secondary)
+            let codes = HStack(spacing: 16) { currentCode; nextCode }
             ViewThatFits(in: .horizontal) {
                 HStack { heading.fixedSize(); Spacer(); codes.fixedSize() }
-                VStack(alignment: .leading, spacing: 8) { heading; codes }
+                VStack(alignment: .leading, spacing: 8) { heading; codes.fixedSize() }
+                VStack(alignment: .leading, spacing: 8) { heading; currentCode; nextCode }
             }
             .padding(12).frame(maxWidth: .infinity, alignment: .leading)
             .background(VaultPalette.steel.opacity(0.07)).privacySensitive()
         }
     }
 }
-#endif
 
 struct MnemonicGrid: View {
     let count: Int

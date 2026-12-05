@@ -47,18 +47,41 @@ final class LibraryTests: XCTestCase {
         }
     }
 
-    func testCopyTOTPUsesTheCodeAndLifetimeAtClickTime() throws {
+    func testCopyTOTPUsesTheCodeAndExactExpirationAtClickTime() throws {
         let token = try TimeCode("otpauth://totp/Fixture?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=8")
         var codes: [String] = []
-        var lifetimes: [Int] = []
-        let card = LoginTimeCodeCard(token: token) { code, seconds in
+        var expirations: [TimeInterval] = []
+        let card = LoginTimeCodeCard(token: token) { code, expiration in
             codes.append(code)
-            lifetimes.append(seconds)
+            expirations.append(expiration.timeIntervalSince1970)
         }
-        card.copyCurrent(at: Date(timeIntervalSince1970: 59))
+        card.copyCurrent(at: Date(timeIntervalSince1970: 59.875))
         card.copyCurrent(at: Date(timeIntervalSince1970: 60))
         XCTAssertEqual(codes, ["94287082", "37359152"])
-        XCTAssertEqual(lifetimes, [1, 30])
+        XCTAssertEqual(expirations, [60, 90])
+
+        let shortPeriod = try TimeCode("otpauth://totp/Fixture?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&period=7")
+        XCTAssertEqual(shortPeriod.expiration(at: Date(timeIntervalSince1970: 13.875)).timeIntervalSince1970, 14)
+        XCTAssertEqual(shortPeriod.expiration(at: Date(timeIntervalSince1970: 14)).timeIntervalSince1970, 21)
+    }
+
+    func testClipboardClearsAnExpiringCodeAndPreservesNewerContents() async throws {
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        let model = OfflineWorkspace(clipboard: pasteboard)
+
+        model.copySecret("123456", expiresAt: Date().addingTimeInterval(0.25))
+        XCTAssertEqual(pasteboard.string(forType: .string), "123456")
+        try await Task.sleep(for: .milliseconds(650))
+        XCTAssertNil(pasteboard.string(forType: .string))
+        XCTAssertEqual(model.clipboardSeconds, 0)
+
+        model.copySecret("234567", expiresAt: Date().addingTimeInterval(0.25))
+        pasteboard.clearContents()
+        XCTAssertTrue(pasteboard.setString("newer fixture", forType: .string))
+        try await Task.sleep(for: .milliseconds(650))
+        XCTAssertEqual(pasteboard.string(forType: .string), "newer fixture")
+        XCTAssertEqual(model.clipboardSeconds, 0)
     }
 
     func testMnemonicGridsOnlyReceiveWordsWhileHeldInAnActiveScene() {

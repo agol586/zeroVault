@@ -3,17 +3,35 @@
 package main
 
 import (
+	"bytes"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
+
+func TestHelpPrintsUsageWithoutConnectingOrReadingScopeIntoOutput(t *testing.T) {
+	t.Setenv("ZV_SOCKET", "/missing/zerovault.sock")
+	t.Setenv("ZV_VAULT", "synthetic-vault-name")
+	t.Setenv("ZV_SET", "synthetic-set-name")
+	for _, args := range [][]string{{"--help"}, {"-h"}, {"run", "--help"}, {"run", "-h"}} {
+		var output bytes.Buffer
+		if err := run(args, &output); err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+		if text := output.String(); !strings.Contains(text, usage) || strings.Contains(text, "synthetic-") {
+			t.Fatalf("%v: unexpected help output %q", args, text)
+		}
+	}
+}
 
 func TestRejectsMissingScopeAndUnverifiedSocket(t *testing.T) {
 	t.Setenv("ZV_VAULT", "")
 	t.Setenv("ZV_SET", "")
 	for _, args := range [][]string{nil, {"run", "--", "/usr/bin/true"}, {"run", "--vault", "fixture", "--set", "dev", "--"}} {
-		if run(args) == nil {
+		if run(args, io.Discard) == nil {
 			t.Fatal("accepted incomplete request")
 		}
 	}
@@ -41,7 +59,7 @@ func TestRejectsMissingScopeAndUnverifiedSocket(t *testing.T) {
 		n, _ := conn.Read(b[:])
 		received <- n
 	}()
-	if run([]string{"run", "--vault", "fixture", "--set", "dev", "--", "/usr/bin/true"}) == nil {
+	if run([]string{"run", "--vault", "fixture", "--set", "dev", "--", "/usr/bin/true"}, io.Discard) == nil {
 		t.Fatal("accepted unauthenticated host")
 	}
 	if n := <-received; n != 0 {

@@ -76,6 +76,23 @@ final class WorkspaceIntegrationTests: XCTestCase {
         XCTAssertFalse(model.busy, "The workspace must release its busy state so the user can retry")
     }
 
+    func testInvalidCloudContainerLeavesLocalVaultAvailable() async throws {
+        let (_, store, session) = try await fixture()
+        let model = OfflineWorkspace()
+
+        try await model.loadDirectory(store, cloudContainerID: "iCloud.$(UNRESOLVED_CONTAINER)")
+
+        XCTAssertTrue(model.ready)
+        XCTAssertEqual(model.boxes, [session.box])
+        XCTAssertEqual(model.selected, session.box)
+        XCTAssertNil(model.cloud)
+        XCTAssertTrue(model.cloudConfigurationInvalid)
+        model.unlock(password: password)
+        try await waitForOperation(model)
+        XCTAssertEqual(model.session?.box, session.box)
+        XCTAssertNil(model.error)
+    }
+
     func testPasswordFieldMountsAfterLockedVaultSettingsLoad() async throws {
         _ = NSApplication.shared
         let (model, _, session) = try await fixture()

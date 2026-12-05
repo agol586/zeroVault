@@ -69,6 +69,12 @@ public struct TimeCode {
         return (code(at: date), period - elapsed)
     }
 
+    public func expiration(at date: Date) -> Date {
+        let seconds = max(0, date.timeIntervalSince1970)
+        let interval = Double(period)
+        return Date(timeIntervalSince1970: ((seconds / interval).rounded(.down) + 1) * interval)
+    }
+
     public func code(at date: Date) -> String {
         var counter = UInt64(max(0, date.timeIntervalSince1970) / Double(period)).bigEndian
         let data = withUnsafeBytes(of: &counter) { Data($0) }

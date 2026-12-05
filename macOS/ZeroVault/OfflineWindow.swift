@@ -93,7 +93,7 @@ struct BackupDocument: FileDocument {
     var cloudDomainEnabled: Bool { cloudSyncEnabled == true }
 
     var cloudConnectionStatus: String {
-        guard cloud != nil else { return "尚未配置" }
+        guard cloud != nil else { return cloudConfigurationInvalid ? "容器配置无效" : "尚未配置" }
         guard session != nil else { return "保险箱已锁定" }
         if let cloudStatus { return cloudStatus }
         guard let cloudSyncEnabled else { return "同步设置待确认" }
@@ -101,6 +101,7 @@ struct BackupDocument: FileDocument {
     }
     private(set) var usesSampleStore = false
     var cloud: CloudVaultSync?
+    private(set) var cloudConfigurationInvalid = false
     #if os(macOS)
     @Published var sockets: DeveloperSockets?
     func startSockets() {
@@ -125,11 +126,25 @@ struct BackupDocument: FileDocument {
     private var clipboardTask: Task<Void, Never>?
     private var clipboardChange: Int?
     @Published var clipboardSeconds = 0
-    func copySecret(_ text: String, lifetime: Int = 30) {
+    #if os(macOS)
+    private let clipboard: NSPasteboard
+
+    init(clipboard: NSPasteboard = .general) {
+        self.clipboard = clipboard
+    }
+    #endif
+
+    func copySecret(_ text: String, expiresAt: Date? = nil) {
+        let now = Date()
+        let expiration = min(expiresAt ?? .distantFuture, now.addingTimeInterval(30))
+        let lifetime = expiration.timeIntervalSince(now)
+        guard lifetime > 0 else { return }
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(lifetime))
+        let seconds = Int(lifetime.rounded(.up))
         clearClipboard()
-        let seconds = max(1, min(30, lifetime))
         #if os(macOS)
-        let board = NSPasteboard.general
+        let board = clipboard
         board.prepareForNewContents(with: .currentHostOnly)
         let item = NSPasteboardItem()
         item.setString(text, forType: .string)
@@ -137,24 +152,32 @@ struct BackupDocument: FileDocument {
         guard board.writeObjects([item]) else { return }
         #else
         let board = UIPasteboard.general
-        board.setItems([[UTType.utf8PlainText.identifier: text]], options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(TimeInterval(seconds))])
+        board.setItems([[UTType.utf8PlainText.identifier: text]], options: [.localOnly: true, .expirationDate: expiration])
         #endif
         clipboardChange = board.changeCount
         clipboardSeconds = seconds
         clipboardTask = Task { [weak self] in
-            for remaining in (0..<seconds).reversed() {
-                do { try await Task.sleep(for: .seconds(1)) } catch { return }
-                self?.clipboardSeconds = remaining
+            do {
+                for remaining in (1..<seconds).reversed() {
+                    try await clock.sleep(until: deadline.advanced(by: .seconds(-remaining)))
+                    guard !Task.isCancelled else { return }
+                    self?.clipboardSeconds = remaining
+                }
+                try await clock.sleep(until: deadline, tolerance: .zero)
+                guard !Task.isCancelled else { return }
+                self?.clearClipboard()
+            } catch {
+                return
             }
-            self?.clearClipboard()
         }
     }
     fileprivate func clearClipboard() {
         clipboardTask?.cancel()
+        clipboardTask = nil
         clipboardSeconds = 0
         defer { clipboardChange = nil }
         #if os(macOS)
-        let board = NSPasteboard.general
+        let board = clipboard
         if let clipboardChange, board.changeCount == clipboardChange { board.clearContents() }
         #else
         let board = UIPasteboard.general
@@ -185,14 +208,20 @@ struct BackupDocument: FileDocument {
             let root = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                                    appropriateFor: nil, create: true)
             let db = try OfflineStore(directory: root.appendingPathComponent("ZeroVault/Offline"))
-            boxes = try await db.list()
-            selected = boxes.first
-            store = db
-            if let id = Bundle.main.object(forInfoDictionaryKey: "ZeroVaultCloudContainer") as? String, id.hasPrefix("iCloud.") {
-                cloud = try CloudVaultSync(containerID: id, store: db)
-            }
-            ready = true
+            let container = Bundle.main.object(forInfoDictionaryKey: "ZeroVaultCloudContainer") as? String
+            try await loadDirectory(db, cloudContainerID: container)
         } catch { self.error = error.localizedDescription }
+    }
+
+    func loadDirectory(_ db: OfflineStore, cloudContainerID: String?) async throws {
+        boxes = try await db.list()
+        selected = boxes.first
+        store = db
+        if let cloudContainerID, !cloudContainerID.isEmpty {
+            do { cloud = try CloudVaultSync(containerID: cloudContainerID, store: db) }
+            catch { cloudConfigurationInvalid = true }
+        }
+        ready = true
     }
     // Apply UI changes only if the originating window session is still current.
     func run(_ operation: @escaping (OfflineStore) async throws -> (@MainActor () -> Void)) {
@@ -1529,11 +1558,11 @@ struct OfflineWindow: View {
                 }
             }
         }
-        #if os(macOS)
         if let token = PasswordAudit.linkedTimeCode(for: revision, in: model.heads) {
-            LoginTimeCodeCard(token: token, copy: { model.copySecret($0, lifetime: $1) })
+            LoginTimeCodeCard(token: token) { code, expiration in
+                model.copySecret(code, expiresAt: expiration)
+            }
         }
-        #endif
         if let service = entry.service, !service.isEmpty {
             LabeledContent("关联域名（AutoFill）") {
                 if let host = try? CredentialDomain.normalize(service), let url = URL(string: "https://" + host) {
@@ -3044,7 +3073,8 @@ private struct CloudSettings: View {
                 }.formStyle(.grouped).disabled(working || model.cloudBusy)
                 if let status = problem ?? model.cloudStatus { Text(status).font(.callout) }
             } else {
-                Text("此构建未配置 iCloud 容器。离线保险箱与文件备份可正常使用。")
+                Text(model.cloudConfigurationInvalid ? "此构建的 iCloud 容器配置无效。离线保险箱与文件备份可正常使用。"
+                     : "此构建未配置 iCloud 容器。离线保险箱与文件备份可正常使用。")
             }
             HStack {
                 if working || model.cloudBusy { ProgressView().controlSize(.small) }
@@ -3310,14 +3340,14 @@ private struct AssetSummary: View {
             }
         case .totp:
             if let token = try? TimeCode(entry.secret) {
-                TimelineView(.periodic(from: .now, by: 1)) { tick in
+                TimelineView(.timeCode) { tick in
                     let (code, remaining) = token.current(at: tick.date)
                     HStack(spacing: 8) {
                         Text(code.count == 6 ? String(code.prefix(3)) + " " + code.suffix(3) : code)
                             .monospacedDigit().font(.title2)
                         VaultIconAction("复制验证码", systemImage: "doc.on.doc") {
-                            let current = token.current()
-                            model.copySecret(current.code, lifetime: current.remaining)
+                            let now = Date()
+                            model.copySecret(token.code(at: now), expiresAt: token.expiration(at: now))
                         }
                     }
                     HStack {
