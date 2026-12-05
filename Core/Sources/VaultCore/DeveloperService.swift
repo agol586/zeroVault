@@ -71,7 +71,7 @@ extension OfflineStore {
             let signature: Data
             if let policy = identity.enclaveSigningPolicy {
                 signature = try await withSensitiveContext(session, reason: reason) { [deviceUnlock] context in
-                    try await deviceUnlock.authenticate(context, policy: policy.authentication)
+                    try await deviceUnlock.authenticate(context, policy: policy.authentication, reason: reason)
                     return try deviceUnlock.signSSH(entry.secret, message, flags, context)
                 }
             } else {
@@ -90,7 +90,8 @@ extension OfflineStore {
     public func revealProtected(_ revision: Revision, session: Session) async throws -> Entry {
         guard let entry = revision.value, [.hardware, .seed].contains(entry.kind) else { throw VaultError.invalid }
         let fields = entry.kind == .seed ? "助记词" : "恢复信息"
-        try await approveSensitiveUse(session, reason: "查看「\(session.box.name) / \(entry.title)」的\(fields)")
+        try await approveSensitiveUse(session, reason: "查看「\(session.box.name) / \(entry.title)」的\(fields)",
+                                      promptForBiometrics: entry.kind == .seed)
         guard try heads(session).contains(revision) else { throw VaultError.changed }
         return entry
     }

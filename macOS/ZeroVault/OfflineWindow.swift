@@ -214,6 +214,46 @@ struct BackupDocument: FileDocument {
             }
         }
     }
+
+    #if os(macOS)
+    static let mnemonicTouchIDUnavailable = "查看助记词需要 Touch ID。请打开 Mac 上盖或使用已配对的 Touch ID 键盘，然后重试。"
+    #endif
+
+    static func mnemonicBiometricsGuidance(for status: DeviceBiometricsStatus) -> String? {
+        switch status {
+        case .available: nil
+        case .notEnrolled: "请先在系统设置中录入 Touch ID 或 Face ID。"
+        case .lockedOut: "请先在系统中解除生物识别锁定，再重试。"
+        case .unavailable:
+            #if os(macOS)
+            mnemonicTouchIDUnavailable
+            #else
+            "当前设备无法使用 Touch ID 或 Face ID。"
+            #endif
+        }
+    }
+
+    func runMnemonicReveal(biometricStatus: @escaping () -> DeviceBiometricsStatus = { OfflineStore.biometricStatus },
+                           _ operation: @escaping (OfflineStore) async throws -> (@MainActor () -> Void)) {
+        #if os(macOS)
+        run { core in
+            guard biometricStatus() != .unavailable else {
+                return { self.error = Self.mnemonicTouchIDUnavailable }
+            }
+            do { return try await operation(core) }
+            catch {
+                let code = (error as? LAError)?.code
+                guard code == .biometryNotAvailable || (code == .systemCancel && biometricStatus() == .unavailable) else {
+                    throw error
+                }
+                return { self.error = Self.mnemonicTouchIDUnavailable }
+            }
+        }
+        #else
+        run(operation)
+        #endif
+    }
+
     func lock() {
         clearClipboard()
         let previous = pendingLock
@@ -513,7 +553,6 @@ struct OfflineWindow: View {
     @State private var eventMonitor: Any?
     @State private var workspaceTool: SecurityTool?
     @State private var collection: LibraryCollection?
-    @Environment(\.colorScheme) private var workspaceScheme
     @AppStorage("workspaceAppearance") private var appearance = "system"
     @State private var recentOnly = false
     @State private var recentItems: [UUID] = []
@@ -639,36 +678,30 @@ struct OfflineWindow: View {
             ForEach(groups, id: \.item) { group in
                 let revision = group.versions.first { $0.value != nil }
                 let value = revision?.value
+                let type = value?.typeAppearance ?? .deleted
+                let favorite = group.versions.contains { $0.value?.isFavorite == true }
                 #if os(macOS)
-                let selected = model.itemID == group.item
+                let badgeDomain = value.map { domain(for: $0) }
                 #endif
                 NavigationLink(value: group.item) {
                     HStack(alignment: .top, spacing: 10) {
-                        #if os(macOS)
-                        VaultGlyph(symbol: value?.librarySymbol ?? "trash",
-                                   color: selected ? .white : value?.libraryColor ?? .secondary, size: 32)
-                        #else
-                        VaultGlyph(symbol: value?.librarySymbol ?? "trash", color: value?.libraryColor ?? .secondary, size: 32)
-                        #endif
+                        VaultGlyph(symbol: type.symbol, color: type.color, size: 32)
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(alignment: .firstTextBaseline, spacing: 6) {
                                 Text(value?.title ?? model.deletedTitles[group.item] ?? "删除记录")
-                                    #if os(macOS)
-                                    .font(.callout.weight(.semibold)).lineLimit(1)
-                                    #else
                                     .font(.body.weight(.semibold)).lineLimit(2)
-                                    #endif
                                     .frame(maxWidth: .infinity, alignment: .leading)
-                                #if !os(macOS)
-                                if group.versions.contains(where: { $0.value?.isFavorite == true }) {
-                                    Image(systemName: "star.fill").font(.caption).foregroundStyle(.secondary)
+                                if favorite {
+                                    Image(systemName: "star.fill").font(.caption).foregroundStyle(.primary)
                                         .accessibilityLabel("已收藏")
                                 }
-                                #else
-                                if let value { AssetDomainBadge(domain: domain(for: value), compact: true) }
+                                #if os(macOS)
+                                if let badgeDomain {
+                                    AssetDomainBadge(domain: badgeDomain, compact: true)
+                                }
                                 #endif
                             }
-                            entryRowMetadata(revision, conflicted: group.versions.count > 1)
+                            entryRowMetadata(type: type, revision: revision, conflicted: group.versions.count > 1)
                             #if !os(macOS)
                             VaultTagPreview(tags: Entry.uniqueTags(group.versions.flatMap { $0.value?.tags ?? [] }))
                             #endif
@@ -676,9 +709,6 @@ struct OfflineWindow: View {
                     }.padding(.vertical, 7).contentShape(Rectangle())
                     #if os(macOS)
                     .padding(.horizontal, 8)
-                    .background(selected ? Color.blue : .clear, in: RoundedRectangle(cornerRadius: 9))
-                    .foregroundStyle(selected ? Color.white : .primary)
-                    .environment(\.colorScheme, selected ? .dark : workspaceScheme)
                     #endif
                 }.accessibilityIdentifier("entryRow." + (value?.title ?? ""))
                 #if os(macOS)
@@ -689,9 +719,10 @@ struct OfflineWindow: View {
         }
         #if os(macOS)
         .listStyle(.inset)
+        .tint(VaultPalette.accent)
         .alternatingRowBackgrounds(.disabled)
         .scrollContentBackground(.hidden)
-        .background(Color(nsColor: .textBackgroundColor))
+        .background(VaultPalette.library)
         #endif
         .overlay {
             if groups.isEmpty {
@@ -743,7 +774,7 @@ struct OfflineWindow: View {
                 }
             }.padding(.horizontal, 14).padding(.vertical, 10)
                 #if os(macOS)
-                .background(Color(nsColor: .textBackgroundColor))
+                .background(VaultPalette.library)
                 .overlay(alignment: .bottom) { Divider() }
                 #else
                 .background(.bar)
@@ -797,7 +828,7 @@ struct OfflineWindow: View {
         HStack(spacing: 8) {
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
-                TextField("搜索密钥、域名、地址 (⌘F)", text: $query)
+                TextField("搜索条目 (⌘F)", text: $query)
                     .textFieldStyle(.plain)
                     .accessibilityLabel("搜索标题、账号、域名、地址或标签")
                     .accessibilityIdentifier("library.search")
@@ -815,7 +846,7 @@ struct OfflineWindow: View {
             }
             .buttonStyle(.borderedProminent)
             .buttonBorderShape(.roundedRectangle(radius: 8))
-            .tint(.blue)
+            .tint(VaultPalette.accent)
             .controlSize(.small)
             .help("新建条目 ⌘N")
             .accessibilityIdentifier("library.new")
@@ -825,47 +856,49 @@ struct OfflineWindow: View {
     }
     #endif
 
-    #if os(macOS)
     private func librarySummary(_ entry: Entry, revision: Revision) -> String {
-        let storage = domain(for: entry).rawValue
         switch entry.kind {
-        case .ssh where entry.isDeviceBound: return "ecdsa-sha2-nistp256 · Secure Enclave"
-        case .ssh: return [entry.sshComment, storage].compactMap { $0 }.joined(separator: " · ")
+        case .ssh where entry.isDeviceBound: return "ecdsa-sha2-nistp256"
+        case .ssh: return entry.sshComment ?? ""
         case .hardware:
-            guard let inventory = entry.hardware else { return entry.kind.label }
+            guard let inventory = entry.hardware else { return "" }
             return [inventory.serial.isEmpty ? "" : "序列号 #" + inventory.serial, inventory.services]
                 .filter { !$0.isEmpty }.joined(separator: " · ")
         case .seed:
             let count = entry.secret.split(whereSeparator: \.isWhitespace).count
             return "BIP-39 · " + String(count) + " 词"
         case .environment:
-            guard let variables = try? EnvironmentSet.parse(entry.secret) else { return entry.kind.label }
+            guard let variables = try? EnvironmentSet.parse(entry.secret) else { return "" }
             return String(variables.count) + " 个变量 · zv run"
-        case .login:
-            let account = entry.username.isEmpty ? entry.service ?? entry.kind.label : entry.username
-            return [account, model.passwordWarnings[revision.id] ?? entry.service].compactMap { $0 }.joined(separator: " · ")
-        case .passkey: return [entry.service, storage].compactMap { $0 }.joined(separator: " · ")
         default:
-            let account = [entry.username, entry.service ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
-            return account.isEmpty ? entry.kind.label : account
+            let warning = entry.kind == .login ? model.passwordWarnings[revision.id] : nil
+            let service = entry.service == entry.username ? nil : entry.service
+            return [warning, entry.username, service].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
         }
     }
-    #endif
 
-    @ViewBuilder private func entryRowMetadata(_ revision: Revision?, conflicted: Bool) -> some View {
+    @ViewBuilder private func entryRowMetadata(type: EntryTypeAppearance, revision: Revision?, conflicted: Bool) -> some View {
         let entry = revision?.value
-        #if os(macOS)
-        let metadata = revision.flatMap { row in row.value.map { librarySummary($0, revision: row) } }
-        let context = conflicted ? "版本冲突" : (metadata ?? entry?.kind.label ?? "已删除")
-        #else
-        let context = conflicted ? "版本冲突" : (entry?.kind.label ?? "已删除")
-        #endif
-        let text = HStack(spacing: 4) {
-            if conflicted { Image(systemName: "arrow.triangle.branch").accessibilityHidden(true) }
-            Text(context).lineLimit(1)
+        let text = VStack(alignment: .leading, spacing: 3) {
+            if !conflicted || entry != nil {
+                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                    VaultEntryTypeCaption(type: type)
+                        .lineLimit(conflicted ? nil : 1)
+                        .layoutPriority(1)
+                    if !conflicted, let entry, let revision {
+                        let summary = librarySummary(entry, revision: revision)
+                        if !summary.isEmpty {
+                            Text("· " + summary).lineLimit(1)
+                        }
+                    }
+                }
+            }
+            if conflicted {
+                Label("版本冲突", systemImage: "arrow.triangle.branch")
+            }
         }.font(.caption).foregroundStyle(.secondary)
         #if os(macOS)
-        text.fontDesign(.monospaced)
+        text
         #else
         if let entry {
             let badge = AssetDomainBadge(domain: domain(for: entry))
@@ -931,18 +964,21 @@ struct OfflineWindow: View {
                                selected: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 7) {
-                Image(systemName: symbol).foregroundStyle(selected ? Color.white : color)
+                Image(systemName: symbol)
+                    .symbolRenderingMode(.monochrome)
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(selected ? Color.primary : color)
                     .frame(width: 17).accessibilityHidden(true)
-                Text(title).lineLimit(1).foregroundStyle(selected ? Color.white : .primary)
+                Text(title).fontWeight(selected ? .semibold : .regular).lineLimit(1)
                 Spacer(minLength: 0)
                 if let count {
-                    Text(count.formatted()).font(.caption.monospacedDigit()).foregroundStyle(selected ? Color.white : .secondary)
+                    Text(count.formatted()).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
             }
             .padding(.horizontal, 5)
             .vaultSidebarAction()
             .background {
-                if selected { RoundedRectangle(cornerRadius: 7).fill(Color.blue) }
+                if selected { RoundedRectangle(cornerRadius: 7).fill(VaultPalette.steel.opacity(0.16)) }
             }
         }
         .buttonStyle(.plain)
@@ -958,20 +994,20 @@ struct OfflineWindow: View {
         ]
         return Group {
             sidebarGroup("常用入口") {
-                sidebarFilter("全部项目", symbol: "square.stack", color: .blue, count: groups.count,
+                sidebarFilter("全部项目", symbol: "square.stack", color: VaultPalette.steel, count: groups.count,
                               selected: workspaceTool == nil && collection == nil && tagGroup == .all && category == nil && domainFilter == nil
                                 && !favoritesOnly && !recentOnly && !conflictsOnly && !deletedOnly) {
                     resetFilters()
                     libraryColumn = .content
                 }.accessibilityIdentifier("library.all")
-                sidebarFilter("个人收藏", symbol: "star.fill", color: .orange,
+                sidebarFilter("个人收藏", symbol: "star.fill", color: VaultPalette.brass,
                               count: groups.count { $0.versions.contains { $0.value?.isFavorite == true } },
                               selected: workspaceTool == nil && favoritesOnly) {
                     resetFilters()
                     favoritesOnly = true
                     libraryColumn = .content
                 }
-                sidebarFilter("最近使用", symbol: "clock.arrow.circlepath", color: .secondary,
+                sidebarFilter("最近使用", symbol: "clock", color: .secondary,
                               count: groups.count { recentItems.contains($0.item) },
                               selected: workspaceTool == nil && recentOnly && !deletedOnly) {
                     resetFilters()
@@ -989,8 +1025,8 @@ struct OfflineWindow: View {
 
     private func collectionButton(_ item: LibraryCollection) -> some View {
         let count = model.groups.count { group in group.versions.contains { $0.value.map(item.contains) == true } }
-        return sidebarFilter(item.title, symbol: item == .enclaveSSH ? "cpu" : item.kind.symbol,
-                             color: item == .enclaveSSH ? .orange : item.kind.iconColor, count: count,
+        let type: EntryTypeAppearance = item == .enclaveSSH ? .enclaveSSH : item.kind.typeAppearance
+        return sidebarFilter(item.title, symbol: type.symbol, color: type.color, count: count,
                              selected: workspaceTool == nil && collection == item) {
             resetFilters()
             collection = item
@@ -999,12 +1035,13 @@ struct OfflineWindow: View {
     }
 
     private var workspaceSidebarHeader: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
+            VaultMark(size: 24)
             Text("ZeroVault").font(.headline).fixedSize()
             Spacer(minLength: 0)
             if model.session != nil {
-                VaultIconAction("命令面板", systemImage: "magnifyingglass") { openTool(.command) }
-                VaultIconAction("锁定", systemImage: "lock.fill") { model.lock() }
+                VaultIconAction("命令面板", systemImage: "command", color: VaultPalette.steel) { openTool(.command) }
+                VaultIconAction("锁定", systemImage: "lock", color: VaultPalette.steel) { model.lock() }
             }
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
@@ -1080,13 +1117,10 @@ struct OfflineWindow: View {
     private func sidebarBoxLabel(_ box: Box) -> some View {
         let active = model.session?.box == box
         return HStack(spacing: 8) {
-            VaultGlyph(symbol: active ? "shield.lefthalf.filled" : "lock.fill", color: active ? .indigo : .secondary, size: 30)
+            VaultGlyph(symbol: active ? "lock.open" : "lock", color: active ? VaultPalette.steel : .secondary, size: 30)
             VStack(alignment: .leading, spacing: 2) {
                 Text(box.name).font(.callout.weight(.medium)).lineLimit(1)
-                HStack(spacing: 4) {
-                    Circle().fill(active ? Color.green : .secondary).frame(width: 5, height: 5)
-                    Text(active ? "已解锁" : "已锁定").font(.caption).foregroundStyle(.secondary)
-                }
+                Text(active ? "已解锁" : "已锁定").font(.caption).foregroundStyle(.secondary)
             }
         }
         .padding(.vertical, 3)
@@ -1165,9 +1199,9 @@ struct OfflineWindow: View {
                     if model.session != nil {
                         workspaceSidebarSections
                         sidebarGroup("安全工具与审计") {
-                            sidebarFilter("密码与密钥生成器", symbol: "wand.and.stars", color: .indigo,
+                            sidebarFilter("密码与密钥生成器", symbol: "wand.and.stars", color: VaultPalette.steel,
                                           selected: workspaceTool == .generator) { openTool(.generator) }
-                            sidebarFilter("安全健康度审计", symbol: "checkmark.shield", color: .teal,
+                            sidebarFilter("安全健康度审计", symbol: "checkmark.shield", color: VaultPalette.teal,
                                           selected: workspaceTool == .audit) { openTool(.audit) }
                         }
                         sidebarGroup("安全域") {
@@ -1192,7 +1226,7 @@ struct OfflineWindow: View {
             desktopSidebarFooter
         }
         .foregroundStyle(Color(nsColor: .labelColor))
-        .background(WorkspaceColor.sidebar)
+        .background(VaultPalette.sidebar)
     }
 
     private var desktopSidebarFooter: some View {
@@ -1200,8 +1234,8 @@ struct OfflineWindow: View {
             if model.session != nil {
                 HStack(spacing: 4) {
                     Button { showingDeveloper = true } label: {
-                        connectionLabel("SSH_AUTH_SOCK", status: model.sockets == nil ? "本机代理未启动" : "本机代理运行中",
-                                        symbol: "cpu", color: .orange)
+                        connectionLabel("本机 SSH 与 CLI", status: model.sockets == nil ? "代理未启动" : "代理运行中",
+                                        symbol: "terminal", color: VaultPalette.teal)
                     }
                     Toggle("本机 SSH 与 CLI 代理", isOn: Binding(
                         get: { model.sockets != nil },
@@ -1222,7 +1256,7 @@ struct OfflineWindow: View {
                 Button { showingCloud = true } label: {
                     connectionLabel("iCloud CloudKit",
                                     status: model.cloudConnectionStatus,
-                                    symbol: "icloud.fill", color: .cyan)
+                                    symbol: "icloud", color: VaultPalette.steel)
                 }
                 if let session = model.session, model.cloudDomainEnabled {
                     if model.cloudBusy {
@@ -1245,7 +1279,7 @@ struct OfflineWindow: View {
     private var welcome: some View {
         VaultEntryGate(title: "欢迎使用 ZeroVault", subtitle: "创建第一个保险箱，或恢复已有的加密备份。") {
             Button { model.panel = .create } label: {
-                Text("创建保险箱").frame(maxWidth: .infinity)
+                Label("创建保险箱", systemImage: "plus").frame(maxWidth: .infinity)
             }.vaultAction(prominent: true)
             Button { opening = true } label: {
                 Label("从备份恢复", systemImage: "arrow.counterclockwise").frame(maxWidth: .infinity)
@@ -1271,7 +1305,7 @@ struct OfflineWindow: View {
     private func lockedVault(_ box: Box) -> some View {
         let shortcut = unlockGate.shortcut(deviceEnabled: deviceEnabled, biometric: Self.biometricLabel)
         let page = unlockGate.page(for: box.id, deviceEnabled: deviceEnabled)
-        return VaultEntryGate(title: box.name, subtitle: "解锁保险箱以访问其中的条目。") {
+        return VaultEntryGate(title: box.name, subtitle: "解锁保险箱以访问其中的条目。", statusSymbol: "lock.fill") {
             if page == .loading {
                 ProgressView().accessibilityLabel("正在载入解锁方式")
             } else if page == .shortcut, let shortcut {
@@ -1301,8 +1335,10 @@ struct OfflineWindow: View {
                         if unlockGate.usingPassword { passwordFocused = true }
                         #endif
                     }
-                Button(action: unlock) { Text("解锁保险箱").frame(maxWidth: .infinity) }
-                    .vaultAction(prominent: true).disabled(password.isEmpty)
+                Button(action: unlock) {
+                    Label("解锁保险箱", systemImage: "lock.open").frame(maxWidth: .infinity)
+                }
+                .vaultAction(prominent: true).disabled(password.isEmpty)
                 if let shortcut, !unlockGate.needsMasterConfirmation { Button("使用 " + shortcut.title) { model.error = nil; unlockGate.usingPassword = false; password = "" } }
             }
             if let error = model.error, model.panel == nil {
@@ -1356,7 +1392,7 @@ struct OfflineWindow: View {
             NavigationSplitView(preferredCompactColumn: $lockedColumn) {
                 sidebar
             } detail: {
-                VaultEntryGate(title: active.box.name, subtitle: "保险箱已解锁，可以保存第一个条目。", symbol: "lock.open.fill") {
+                VaultEntryGate(title: active.box.name, subtitle: "保险箱已解锁，可以保存第一个条目。", statusSymbol: "lock.open.fill") {
                     Button(action: newEntry) {
                         Label("创建第一个条目", systemImage: "plus").frame(maxWidth: .infinity)
                     }.vaultAction(prominent: true)
@@ -1371,6 +1407,9 @@ struct OfflineWindow: View {
                     .navigationSplitViewColumnWidth(min: 235, ideal: 300, max: 440)
             } detail: {
                 entryDetail
+                    #if os(macOS)
+                    .navigationSplitViewColumnWidth(min: 270, ideal: 590)
+                    #endif
             }.navigationSplitViewStyle(.balanced)
         }
     }
@@ -1449,7 +1488,7 @@ struct OfflineWindow: View {
                 if singleVersion, let revision = group.versions.first {
                     detailHeading(revision, singleVersion: true)
                         .padding(.horizontal, 24).padding(.vertical, 13)
-                        .background(WorkspaceColor.detail)
+                        .background(VaultPalette.detail)
                         .overlay(alignment: .bottom) { Divider() }
                 }
             }
@@ -1457,6 +1496,9 @@ struct OfflineWindow: View {
         } else {
             ContentUnavailableView("选择一个条目", systemImage: "doc.text",
                                    description: Text("在条目列表中选择要查看的内容。"))
+                #if os(macOS)
+                .background(VaultPalette.detail)
+                #endif
         }
     }
 
@@ -1500,6 +1542,7 @@ struct OfflineWindow: View {
             LabeledContent("关联域名（AutoFill）") {
                 if let host = try? CredentialDomain.normalize(service), let url = URL(string: "https://" + host) {
                     Link(destination: url) { Label(host, systemImage: "arrow.up.right.square") }
+                        .tint(VaultPalette.login)
                 } else { Text(service) }
             }
         }
@@ -1519,22 +1562,17 @@ struct OfflineWindow: View {
 
     private func detailHeading(_ revision: Revision, singleVersion: Bool) -> some View {
         let entry = revision.value
+        let type = entry?.typeAppearance ?? .deleted
         #if os(macOS)
-        let context: String = switch entry?.kind {
-        case .login: "网页登录 & MFA"
-        case .seed: "BIP-39 离线钱包"
-        case .ssh where entry?.isDeviceBound == true: "Secure Enclave SSH"
-        default: entry?.kind.label ?? "已删除"
-        }
-        let subtitle = revision.createdAt.map { context + " · 更新于 " + $0.formatted(date: .abbreviated, time: .shortened) } ?? context
+        let subtitle = revision.createdAt.map { type.title + " · 更新于 " + $0.formatted(date: .abbreviated, time: .shortened) } ?? type.title
         let badgeDomain = entry.map { domain(for: $0) }
         #else
-        let subtitle = (model.selected?.name ?? "") + " · " + (entry?.kind.label ?? "已删除")
+        let subtitle = (model.selected?.name ?? "") + " · " + type.title
         let badgeDomain = nil as AssetDomainBadge.Domain?
         #endif
         let heading = VaultHeading(title: entry?.title ?? model.deletedTitles[revision.item] ?? "已删除条目",
                                    subtitle: subtitle,
-                                   symbol: entry?.librarySymbol ?? "trash", color: entry?.libraryColor ?? .secondary,
+                                   symbol: type.symbol, color: type.color,
                                    domain: badgeDomain)
         return VStack(alignment: .leading, spacing: 10) {
             if singleVersion { headingWithEntryActions(heading, revision: revision) }
@@ -1571,7 +1609,7 @@ struct OfflineWindow: View {
                     #endif
                 VaultIconAction(entry.isFavorite ? "取消收藏" : "收藏",
                                 systemImage: entry.isFavorite ? "star.fill" : "star",
-                                color: entry.isFavorite ? .orange : .secondary) {
+                                color: entry.isFavorite ? VaultPalette.brass : .secondary) {
                     model.toggleFavorite(revision)
                 }
                 .disabled(model.busy)
@@ -2056,6 +2094,34 @@ struct SSHStoragePicker: View {
     }
 }
 
+struct WalletDraftState {
+    private(set) var draft: WalletDraft?
+    private(set) var revealID = UUID()
+    var isAuthorized = false
+
+    mutating func updateBiometrics(ready: Bool, wordCount: Int) throws {
+        guard ready else {
+            revokeAccess()
+            return
+        }
+        if draft == nil { draft = try WalletDraft(wordCount: wordCount) }
+    }
+
+    mutating func authorize(_ id: UUID) {
+        if revealID == id, draft != nil { isAuthorized = true }
+    }
+
+    mutating func reset() {
+        draft = nil
+        revokeAccess()
+    }
+
+    private mutating func revokeAccess() {
+        revealID = UUID()
+        isAuthorized = false
+    }
+}
+
 private struct OfflineForm: View {
     private enum SSHKeySource { case generate, importKey }
 
@@ -2087,9 +2153,7 @@ private struct OfflineForm: View {
     @State private var signingPolicy = SSHSigningPolicy.biometrics
     @State private var generateWallet = true
     @State private var walletWordCount = 24
-    @State private var walletDraft: WalletDraft?
-    @State private var walletDraftID = UUID()
-    @State private var walletDraftAuthorized = false
+    @State private var walletDraftState = WalletDraftState()
     @State private var kind = Entry.Kind.note
     @State private var preview: RestorePreview?
     @State private var restoreAsCopy = false
@@ -2235,15 +2299,6 @@ private struct OfflineForm: View {
 
     private var walletBiometricsReady: Bool { !model.usesSampleStore && OfflineStore.biometricsAvailable && deviceEnabled }
 
-    private var walletBiometricsProblem: String? {
-        switch OfflineStore.biometricStatus {
-        case .available: nil
-        case .notEnrolled: "请在系统设置录入 Touch ID 或 Face ID，再返回生成钱包。"
-        case .lockedOut: "请先在系统中解除生物识别锁定，再返回生成钱包。"
-        case .unavailable: "当前设备无法使用 Touch ID 或 Face ID。请在支持生物识别的设备上生成钱包。"
-        }
-    }
-
     private func enableBiometrics(closePanel: Bool) {
         guard let session = model.session else { return }
         let password = current
@@ -2257,15 +2312,13 @@ private struct OfflineForm: View {
         }
     }
 
-    private func refreshWallet() {
-        walletDraftAuthorized = false
-        guard walletBiometricsReady else { walletDraft = nil; return }
+    private func refreshWallet(ready: Bool, replacingDraft: Bool = false) {
+        if replacingDraft { walletDraftState.reset() }
+        let needsDraft = walletDraftState.draft == nil
         do {
-            walletDraft = try WalletDraft(wordCount: walletWordCount)
-            walletDraftID = UUID()
-            model.error = nil
+            try walletDraftState.updateBiometrics(ready: ready, wordCount: walletWordCount)
+            if needsDraft, walletDraftState.draft != nil { model.error = nil }
         } catch {
-            walletDraft = nil
             model.error = error.localizedDescription
         }
     }
@@ -2286,7 +2339,7 @@ private struct OfflineForm: View {
                     Text("导入助记词").tag(false)
                 }.pickerStyle(.segmented).disabled(model.busy)
                 if generateWallet {
-                    if let problem = walletBiometricsProblem {
+                    if let problem = OfflineWorkspace.mnemonicBiometricsGuidance(for: OfflineStore.biometricStatus) {
                         Label(problem, systemImage: "lock")
                             .accessibilityIdentifier("wallet.recoveryUnavailable")
                     } else if !deviceEnabled {
@@ -2300,16 +2353,21 @@ private struct OfflineForm: View {
                             Text("12 词 · 128 bit").tag(12)
                             Text("24 词 · 256 bit").tag(24)
                         }.accessibilityIdentifier("wallet.words").disabled(model.busy)
-                        Button(action: refreshWallet) { Label("重新生成", systemImage: "arrow.clockwise") }.disabled(model.busy)
-                        if let walletDraft {
-                            if walletDraftAuthorized {
-                                HoldToRevealSecret(secret: walletDraft.phrase).id(walletDraftID)
+                        Button {
+                            refreshWallet(ready: walletBiometricsReady, replacingDraft: true)
+                        } label: {
+                            Label("重新生成", systemImage: "arrow.clockwise")
+                        }.disabled(model.busy)
+                        if let walletDraft = walletDraftState.draft {
+                            if walletDraftState.isAuthorized {
+                                HoldToRevealSecret(secret: walletDraft.phrase).id(walletDraftState.revealID)
                             } else if let session = model.session {
                                 Button("验证后可按住查看助记词…") {
-                                    let draftID = walletDraftID
-                                    model.run { store in
-                                        try await store.authorizeWalletDraft(session)
-                                        return { if walletDraftID == draftID { walletDraftAuthorized = true } }
+                                    let revealID = walletDraftState.revealID
+                                    let draftTitle = name
+                                    model.runMnemonicReveal { store in
+                                        try await store.authorizeWalletDraft(session, title: draftTitle)
+                                        return { walletDraftState.authorize(revealID) }
                                     }
                                 }.disabled(model.busy)
                             }
@@ -2323,20 +2381,24 @@ private struct OfflineForm: View {
                 }
             }
         }
-        .onAppear { if existingSeed == nil && generateWallet && walletDraft == nil { refreshWallet() } }
-        .onChange(of: walletWordCount) { _, _ in refreshWallet() }
-        .onChange(of: walletBiometricsReady) { _, _ in
-            if existingSeed == nil && generateWallet { refreshWallet() }
+        .onAppear {
+            if existingSeed == nil && generateWallet { refreshWallet(ready: walletBiometricsReady) }
+        }
+        .onChange(of: walletWordCount) { _, _ in
+            refreshWallet(ready: walletBiometricsReady, replacingDraft: true)
+        }
+        .onChange(of: walletBiometricsReady) { _, ready in
+            if existingSeed == nil && generateWallet { refreshWallet(ready: ready) }
         }
         .onChange(of: generateWallet) { _, enabled in
             text = ""
             current = ""
-            if enabled { refreshWallet() } else { walletDraft = nil; walletDraftAuthorized = false }
+            if enabled { refreshWallet(ready: walletBiometricsReady) } else { walletDraftState.reset() }
         }
-        .onChange(of: phase) { _, value in if value != .active { walletDraftAuthorized = false } }
-        .task(id: walletDraftAuthorized) {
-            guard walletDraftAuthorized else { return }
-            do { try await Task.sleep(for: .seconds(20)); walletDraftAuthorized = false } catch {}
+        .onChange(of: phase) { _, value in if value != .active { walletDraftState.isAuthorized = false } }
+        .task(id: walletDraftState.isAuthorized) {
+            guard walletDraftState.isAuthorized else { return }
+            do { try await Task.sleep(for: .seconds(20)); walletDraftState.isAuthorized = false } catch {}
         }
     }
 
@@ -2371,7 +2433,7 @@ private struct OfflineForm: View {
     private var panelSymbol: String {
         switch panel {
         case .create: "lock.square.stack"
-        case .edit: kind.symbol
+        case .edit: kind.typeAppearance.symbol
         case .backup: "archivebox"
         case .restore: "arrow.counterclockwise"
         case .password: "key"
@@ -2427,7 +2489,7 @@ private struct OfflineForm: View {
             }
             if kind == .seed, model.usesSampleStore { return false }
             if kind == .seed, existingSeed == nil, generateWallet {
-                return titled && walletBiometricsReady && walletDraft != nil
+                return titled && walletBiometricsReady && walletDraftState.draft != nil
             }
             return titled
         case .password, .biometrics: return !current.isEmpty
@@ -2457,7 +2519,7 @@ private struct OfflineForm: View {
                         Picker("类型", selection: Binding(get: { kind }, set: { choice in
                             if kind != choice {
                                 text = ""; certificate = ""; sshComment = nil; hardware = HardwareInventory(); username = ""; service = ""
-                                if kind == .seed { walletDraft = nil; walletDraftAuthorized = false; current = "" }
+                                if kind == .seed { walletDraftState.reset(); current = "" }
                                 if choice == .ssh {
                                     sshKeySource = .generate
                                     signingPolicy = .biometrics
@@ -2776,7 +2838,7 @@ private struct OfflineForm: View {
             if revisions.isEmpty, let session = model.session {
                 let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
                 let tags = editedTags
-                if kind == .seed, generateWallet, let draft = walletDraft {
+                if kind == .seed, generateWallet, let draft = walletDraftState.draft {
                     model.run { store in
                         try await store.saveWallet(draft, item: item, title: title, tags: tags, session: session)
                         let contents = try await store.contents(session)
@@ -2992,14 +3054,27 @@ private struct AssetSummary: View {
     @State private var receivingAddresses: WalletAddresses?
     @State private var invalidAddresses = false
     @Environment(\.scenePhase) private var phase
+
+    private var revealTitle: String {
+        if revealed != nil { return "结束查看" }
+        guard entry.kind == .seed else { return "验证并查看…" }
+        #if os(macOS)
+        return "使用 Touch ID 查看助记词…"
+        #else
+        return OfflineWindow.biometricLabel.title + " 解锁助记词"
+        #endif
+    }
+
     private var reveal: some View {
-        Button(revealed == nil ? (entry.kind == .seed ? OfflineWindow.biometricLabel.title + " 解锁助记词" : "验证并查看…") : "结束查看") {
+        Button(revealTitle) {
             if revealed != nil { revealed = nil; return }
             guard let session = model.session else { return }
-            model.run { core in
+            let operation: (OfflineStore) async throws -> (@MainActor () -> Void) = { core in
                 let value = try await core.revealProtected(revision, session: session)
                 return { revealed = value }
             }
+            if entry.kind == .seed { model.runMnemonicReveal(operation) }
+            else { model.run(operation) }
         }
         .task(id: revealed != nil) {
             if revealed != nil { try? await Task.sleep(for: .seconds(20)); if !Task.isCancelled { revealed = nil } }
@@ -3150,7 +3225,7 @@ private struct AssetSummary: View {
         let count = entry.secret.split(whereSeparator: \.isWhitespace).count
         let heading = VStack(alignment: .leading, spacing: 4) {
             Label("BIP-39 助记词冷存储 · " + String(count) + " 词", systemImage: "eye.slash.fill")
-                .font(.headline).foregroundStyle(.purple)
+                .font(.headline).foregroundStyle(VaultPalette.steel)
             Text(model.usesSampleStore ? "示例助记词已遮蔽" : "通过生物识别后，按住查看，松开隐藏。")
                 .font(.caption).foregroundStyle(.secondary)
         }
@@ -3166,18 +3241,18 @@ private struct AssetSummary: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading).padding(14)
-        .background(.purple.opacity(0.055), in: RoundedRectangle(cornerRadius: 12))
-        .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(.purple.opacity(0.22)) }
+        .background(VaultPalette.steel.opacity(0.075), in: RoundedRectangle(cornerRadius: 12))
+        .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(VaultPalette.steel.opacity(0.20)) }
     }
 
     @ViewBuilder private var mnemonicAccess: some View {
         if !model.usesSampleStore {
             if deviceEnabled {
-                reveal.buttonStyle(.borderedProminent).tint(.purple)
-            } else if OfflineStore.biometricsAvailable {
-                Button("启用生物识别…") { model.panel = .biometrics }
+                reveal.buttonStyle(.borderedProminent).tint(VaultPalette.accent)
+            } else if let guidance = OfflineWorkspace.mnemonicBiometricsGuidance(for: OfflineStore.biometricStatus) {
+                Label(guidance, systemImage: "lock").foregroundStyle(.secondary)
             } else {
-                Label("此设备不支持生物识别", systemImage: "lock").foregroundStyle(.secondary)
+                Button("启用生物识别…") { model.panel = .biometrics }
             }
         }
     }
@@ -3326,9 +3401,7 @@ private struct SSHSignatureBanner: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(12)
-        .background(LinearGradient(colors: [(key.isDeviceBound ? Color.orange : .blue).opacity(0.10), .purple.opacity(0.08), .clear],
-                                   startPoint: .leading, endPoint: .trailing), in: RoundedRectangle(cornerRadius: 12))
-        .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder((key.isDeviceBound ? Color.orange : .blue).opacity(0.30)) }
+        .vaultInsetPanel(tint: key.isDeviceBound ? VaultPalette.brass : VaultPalette.steel)
     }
 }
 
@@ -3362,7 +3435,7 @@ private struct SSHSignatureAction: View {
             }
         }
         .buttonStyle(.borderedProminent)
-        .tint(key.isDeviceBound ? .orange : .accentColor)
+        .tint(VaultPalette.accent)
         .accessibilityIdentifier("ssh.sign")
         .disabled(model.busy || !key.isAvailableOnThisDevice || (setupRequired && !OfflineStore.biometricsAvailable))
         .help(setupRequired ? "软件密钥签名需要先为此保险箱启用生物识别。" :
@@ -3420,7 +3493,7 @@ private struct DeveloperSettings: View {
     @Environment(\.dismiss) private var dismiss
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            VaultHeading(title: "本机 SSH 与 CLI", subtitle: model.selected?.name ?? "", symbol: "terminal", color: .indigo)
+            VaultHeading(title: "本机 SSH 与 CLI", subtitle: model.selected?.name ?? "", symbol: "terminal", color: VaultPalette.steel)
             Divider()
             if let sockets = model.sockets {
                 Text("SSH_AUTH_SOCK").font(.headline)

@@ -120,7 +120,7 @@ final class WorkspaceIntegrationTests: XCTestCase {
     func testCancelledTouchIDThenSuccessfulRetryLoadsSelectedVault() async throws {
         let attempts = OSAllocatedUnfairLock(initialState: 0)
         let testKey = OSAllocatedUnfairLock(initialState: SymmetricKey(size: .bits256))
-        let operations = DeviceUnlockOperations(evaluate: { _, policy in
+        let operations = DeviceUnlockOperations(evaluate: { _, policy, _ in
             XCTAssertEqual(policy, .deviceOwnerAuthenticationWithBiometrics)
             let first = attempts.withLock { count in count += 1; return count == 1 }
             if first { throw LAError(.userCancel) }
@@ -147,6 +147,42 @@ final class WorkspaceIntegrationTests: XCTestCase {
         XCTAssertEqual(attempts.withLock { $0 }, 2)
         XCTAssertEqual(model.session?.box, box)
         XCTAssertEqual(model.heads.compactMap(\.value), [entry])
+        XCTAssertNil(model.error)
+    }
+
+    func testMnemonicRevealShowsTouchIDGuidanceAndAllowsRetry() async throws {
+        let (model, _, _) = try await fixture()
+        var status = DeviceBiometricsStatus.unavailable
+        let guidance = "查看助记词需要 Touch ID。请打开 Mac 上盖或使用已配对的 Touch ID 键盘，然后重试。"
+        XCTAssertEqual(OfflineWorkspace.mnemonicBiometricsGuidance(for: .unavailable), guidance)
+        XCTAssertNil(OfflineWorkspace.mnemonicBiometricsGuidance(for: .available))
+
+        model.runMnemonicReveal(biometricStatus: { status }) { _ in
+            XCTFail("Must not start authentication without Touch ID")
+            return {}
+        }
+        try await waitForOperation(model)
+        XCTAssertEqual(model.error, guidance)
+
+        status = .available
+        model.runMnemonicReveal(biometricStatus: { status }) { _ in
+            status = .unavailable
+            throw LAError(.systemCancel)
+        }
+        try await waitForOperation(model)
+        XCTAssertEqual(model.error, guidance)
+
+        status = .available
+        model.runMnemonicReveal(biometricStatus: { status }) { _ in
+            throw LAError(.biometryNotAvailable)
+        }
+        try await waitForOperation(model)
+        XCTAssertEqual(model.error, guidance)
+
+        var revealed = false
+        model.runMnemonicReveal(biometricStatus: { status }) { _ in { revealed = true } }
+        try await waitForOperation(model)
+        XCTAssertTrue(revealed)
         XCTAssertNil(model.error)
     }
 
@@ -179,7 +215,7 @@ final class WorkspaceIntegrationTests: XCTestCase {
     }
 
     func testPrivateKeySettingCanBeSavedWithoutEnablingVaultPasswordUnlock() async throws {
-        let device = DeviceUnlockOperations(evaluate: { _, policy in
+        let device = DeviceUnlockOperations(evaluate: { _, policy, _ in
             XCTAssertEqual(policy, .deviceOwnerAuthentication)
             return true
         }, wrap: { box, _, _, acl in

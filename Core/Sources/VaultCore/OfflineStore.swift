@@ -209,10 +209,10 @@ public actor OfflineStore {
         guard let (current, key) = sessions[s.box.id], current == s else { throw VaultError.locked }
         return key.temporaryKey()
     }
-    func context(for box: Box) -> LAContext {
+    func context(for box: Box, reason: String) -> LAContext {
         authentication[box.id]?.invalidate()
         let context = LAContext()
-        context.localizedReason = "验证身份以解锁「" + box.name + "」"
+        context.localizedReason = reason
         authentication[box.id] = context
         return context
     }
@@ -245,7 +245,7 @@ public actor OfflineStore {
     private func authorize(_ device: DeviceEnvelope, expected: SymmetricKey, session: Session,
                            reason: String, policy: LAPolicy?) async throws {
         try await withSensitiveContext(session, reason: reason) { [deviceUnlock] context in
-            if let policy { try await deviceUnlock.authenticate(context, policy: policy) }
+            if let policy { try await deviceUnlock.authenticate(context, policy: policy, reason: reason) }
             guard try await deviceUnlock.unwrap(device, session.box, context) == expected else { throw VaultError.authentication }
         }
     }
@@ -253,8 +253,7 @@ public actor OfflineStore {
     func withSensitiveContext<T: Sendable>(_ session: Session, reason: String,
                                            operation: @escaping @Sendable (LAContext) async throws -> T) async throws -> T {
         _ = try key(session)
-        let context = context(for: session.box)
-        context.localizedReason = reason
+        let context = context(for: session.box, reason: reason)
         defer { finishContext(context, for: session.box) }
         let deadline = ContinuousClock.now.advanced(by: .seconds(45))
         let timeout = DispatchSource.makeTimerSource()
@@ -292,10 +291,11 @@ public actor OfflineStore {
         policy = .deviceOwnerAuthenticationWithBiometrics
         #endif
         guard let device = try currentUnlockEnvelope(box, allowMacPassword: allowMacPassword) else { throw VaultError.deviceRequired }
-        let context = context(for: box)
+        let reason = "验证身份以解锁「\(box.name)」"
+        let context = context(for: box, reason: reason)
         defer { finishContext(context, for: box) }
         let vek = try await withTaskCancellationHandler {
-            try await deviceUnlock.authenticate(context, policy: policy)
+            try await deviceUnlock.authenticate(context, policy: policy, reason: reason)
             guard isCurrentContext(context, for: box) else { throw VaultError.locked }
             return try await deviceUnlock.unwrap(device, box, context)
         } onCancel: { context.invalidate() }

@@ -78,6 +78,39 @@ final class LibraryTests: XCTestCase {
         }
     }
 
+    func testWalletDraftSurvivesBiometricInterruptionAndRequiresFreshConsent() throws {
+        var state = WalletDraftState()
+        try state.updateBiometrics(ready: false, wordCount: 12)
+        XCTAssertNil(state.draft)
+
+        try state.updateBiometrics(ready: true, wordCount: 12)
+        let original = try XCTUnwrap(state.draft)
+        let firstReveal = state.revealID
+        state.authorize(firstReveal)
+        XCTAssertTrue(state.isAuthorized)
+
+        try state.updateBiometrics(ready: false, wordCount: 12)
+        XCTAssertFalse(state.isAuthorized)
+        try state.updateBiometrics(ready: true, wordCount: 12)
+        XCTAssertEqual(state.draft?.phrase, original.phrase)
+        XCTAssertEqual(state.draft?.addresses, original.addresses)
+        state.authorize(firstReveal)
+        XCTAssertFalse(state.isAuthorized)
+        state.authorize(state.revealID)
+        XCTAssertTrue(state.isAuthorized)
+
+        state.reset()
+        XCTAssertNil(state.draft)
+        try state.updateBiometrics(ready: true, wordCount: 24)
+        XCTAssertEqual(try Mnemonic.validate(XCTUnwrap(state.draft).phrase).count, 24)
+        XCTAssertFalse(state.isAuthorized)
+    }
+
+    func testSSHPublicKeyUsesAnAvailableSystemSymbol() {
+        let symbol = Entry.Kind.sshPublic.typeAppearance.symbol
+        XCTAssertNotNil(NSImage(systemSymbolName: symbol, accessibilityDescription: nil))
+    }
+
     func testPaletteDeduplicatesConflictsAndOpensMatchingItem() {
         let item = UUID()
         let entry = Entry(kind: .login, title: "Example login", secret: "hidden-fixture")

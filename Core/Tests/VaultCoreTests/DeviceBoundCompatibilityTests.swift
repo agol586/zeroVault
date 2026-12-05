@@ -38,7 +38,7 @@ final class DeviceBoundCompatibilityTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         for allowsPassword in [false, true] {
-            let operations = DeviceUnlockOperations(evaluate: { _, policy in
+            let operations = DeviceUnlockOperations(evaluate: { _, policy, _ in
                 XCTAssertEqual(policy, allowsPassword ? .deviceOwnerAuthentication : .deviceOwnerAuthenticationWithBiometrics)
                 throw LAError(.userCancel)
             })
@@ -69,9 +69,9 @@ final class DeviceBoundCompatibilityTests: XCTestCase {
                                      "publicPoint": fixture.publicKey.x963Representation.base64EncodedString(),
                                      "allowsDevicePassword": true]
         let secret = "sep-p256:" + (try JSONSerialization.data(withJSONObject: fields)).base64EncodedString()
-        let operations = DeviceUnlockOperations(evaluate: { context, policy in
+        let operations = DeviceUnlockOperations(evaluate: { _, policy, reason in
             XCTAssertEqual(policy, .deviceOwnerAuthentication)
-            XCTAssertTrue(context.localizedReason.contains("请求"))
+            XCTAssertTrue(reason.contains("请求"))
             return true
         }, signSSH: { reference, message, flags, _ in
             XCTAssertEqual(reference, secret)

@@ -1,20 +1,40 @@
 import SwiftUI
 import VaultCore
 
-#if os(macOS)
-enum WorkspaceColor {
-    static let sidebar = adaptive(gray: 0.935, dark: 0.12)
-    static let detail = adaptive(gray: 0.975, dark: 0.10)
-    static let card = adaptive(gray: 1.0, dark: 0.15)
+enum VaultPalette {
+    static let accent = Color(cgColor: sRGBColor(0x41515e))
+    static let steel = adaptive(light: 0x4b5b69, dark: 0xb0bfcc)
+    static let teal = adaptive(light: 0x425f58, dark: 0x9dbab0)
+    static let brass = adaptive(light: 0x765a36, dark: 0xc7ae86)
+    static let login = adaptive(light: 0x245d99, dark: 0x9ecbff)
+    static let passkey = adaptive(light: 0x24654e, dark: 0x9de3c0)
+    static let verification = adaptive(light: 0x6246a0, dark: 0xcfbcff)
+    static let ssh = adaptive(light: 0x21646c, dark: 0x96dde3)
+    static let wallet = adaptive(light: 0x874369, dark: 0xf0b0d1)
+    static let token = adaptive(light: 0x913e31, dark: 0xffbaa9)
+    static let environment = adaptive(light: 0x52632e, dark: 0xc7de9a)
 
-    private static func adaptive(gray: CGFloat, dark: CGFloat) -> Color {
+    #if os(macOS)
+    static let sidebar = adaptive(light: 0xeef1f4, dark: 0x262b30)
+    static let library = adaptive(light: 0xffffff, dark: 0x2d3339)
+    static let detail = adaptive(light: 0xf7f9fb, dark: 0x343a40)
+    static let card = adaptive(light: 0xffffff, dark: 0x3c434b)
+    static let gate = adaptive(light: 0xf9f9f9, dark: 0x1a1a1a)
+    #endif
+
+    private static func adaptive(light: UInt32, dark: UInt32) -> Color {
+        #if os(macOS)
         Color(nsColor: NSColor(name: nil) { appearance in
             let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            return NSColor(white: isDark ? dark : gray, alpha: 1)
+            return NSColor(cgColor: sRGBColor(isDark ? dark : light)) ?? .labelColor
         })
+        #else
+        Color(uiColor: UIColor { traits in
+            UIColor(cgColor: sRGBColor(traits.userInterfaceStyle == .dark ? dark : light))
+        })
+        #endif
     }
 }
-#endif
 
 struct VaultBadge: View {
     let title: String
@@ -115,39 +135,35 @@ struct VaultBadgeFlow: Layout {
     }
 }
 
-extension Entry.Kind {
-    var symbol: String {
-        switch self {
-        case .note: "note.text"
-        case .login: "globe"
-        case .ssh: "terminal"
-        case .sshPublic: "doc.badge.key"
-        case .environment: "curlybraces"
-        case .token: "key.horizontal"
-        case .seed: "wallet.bifold.fill"
-        case .hardware: "key.fill"
-        case .totp: "shield.lefthalf.filled"
-        case .passkey: "touchid"
-        }
-    }
+struct EntryTypeAppearance {
+    let title: String
+    let symbol: String
+    let color: Color
 
-    var iconColor: Color {
-        switch self {
-        case .note: .secondary
-        case .seed: .purple
-        case .hardware: .orange
-        case .login: .blue
-        case .passkey: .green
-        case .ssh, .sshPublic: .teal
-        case .token, .environment: .pink
-        case .totp: .indigo
+    static let enclaveSSH = Self(title: "硬件 SSH", symbol: "cpu", color: VaultPalette.brass)
+    static let deleted = Self(title: "已删除", symbol: "trash", color: .secondary)
+}
+
+extension Entry.Kind {
+    var typeAppearance: EntryTypeAppearance {
+        let (symbol, color) = switch self {
+        case .note: ("doc.text", VaultPalette.steel)
+        case .login: ("person.crop.rectangle", VaultPalette.login)
+        case .ssh: ("terminal", VaultPalette.ssh)
+        case .sshPublic: ("key.viewfinder", VaultPalette.ssh)
+        case .environment: ("curlybraces", VaultPalette.environment)
+        case .token: ("chevron.left.forwardslash.chevron.right", VaultPalette.token)
+        case .seed: ("wallet.bifold", VaultPalette.wallet)
+        case .hardware: ("key.horizontal", VaultPalette.brass)
+        case .totp: ("timer", VaultPalette.verification)
+        case .passkey: ("person.badge.key", VaultPalette.passkey)
         }
+        return EntryTypeAppearance(title: label, symbol: symbol, color: color)
     }
 }
 
 extension Entry {
-    var librarySymbol: String { kind == .ssh && isDeviceBound ? "cpu" : kind.symbol }
-    var libraryColor: Color { kind == .ssh && isDeviceBound ? .orange : kind.iconColor }
+    var typeAppearance: EntryTypeAppearance { kind == .ssh && isDeviceBound ? .enclaveSSH : kind.typeAppearance }
 
     var libraryOrder: Int {
         switch kind {
@@ -174,16 +190,35 @@ extension Entry {
     }
 }
 
+struct VaultEntryTypeCaption: View {
+    let type: EntryTypeAppearance
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.backgroundProminence) private var backgroundProminence
+
+    var body: some View {
+        Text(type.title)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(contrast == .increased || backgroundProminence == .increased ? .primary : type.color)
+    }
+}
+
 struct VaultGlyph: View {
     let symbol: String
     var color: Color = .accentColor
     var size: CGFloat = 36
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.backgroundProminence) private var backgroundProminence
+
     var body: some View {
+        let tile = RoundedRectangle(cornerRadius: size * 0.28)
+        let foreground = contrast == .increased || backgroundProminence == .increased ? Color.primary : color
         Image(systemName: symbol)
-            .font(.system(size: size * 0.46, weight: .medium))
-            .foregroundStyle(color)
+            .symbolRenderingMode(.monochrome)
+            .font(.system(size: size * 0.48, weight: .semibold))
+            .foregroundStyle(foreground)
             .frame(width: size, height: size)
-            .background(color.opacity(0.12), in: RoundedRectangle(cornerRadius: size * 0.26))
+            .background(foreground.opacity(0.12), in: tile)
+            .overlay { tile.strokeBorder(foreground.opacity(0.16)).allowsHitTesting(false) }
             .accessibilityHidden(true)
     }
 }
@@ -238,7 +273,7 @@ struct VaultDetailSurface<Content: View>: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .scrollBounceBehavior(.basedOnSize)
-        .background(WorkspaceColor.detail)
+        .background(VaultPalette.detail)
         #else
         Form { content }.formStyle(.grouped)
         #endif
@@ -267,7 +302,7 @@ struct VaultDetailSection<Content: View>: View {
 #if os(macOS)
 private struct VaultDetailFieldStyle: LabeledContentStyle {
     func makeBody(configuration: Configuration) -> some View {
-        let label = configuration.label.foregroundStyle(.secondary)
+        let label = configuration.label.font(.callout).foregroundStyle(.secondary)
         let value = configuration.content
         ViewThatFits(in: .horizontal) {
             HStack(alignment: .firstTextBaseline, spacing: 12) {
@@ -280,9 +315,9 @@ private struct VaultDetailFieldStyle: LabeledContentStyle {
                 value.fixedSize(horizontal: false, vertical: true)
             }
         }
-        .font(.callout)
+        .font(.body)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.vertical, 7)
+        .padding(.vertical, 8)
         .overlay(alignment: .bottom) { Divider() }
     }
 }
@@ -361,6 +396,7 @@ struct VaultIconAction: View {
         Button(action: action) {
             Label(title, systemImage: systemImage)
                 .labelStyle(.iconOnly)
+                .symbolRenderingMode(.monochrome)
                 .foregroundStyle(isEnabled ? color : .secondary.opacity(0.5))
                 #if os(macOS)
                 .font(.system(size: 14, weight: .medium))
@@ -384,46 +420,69 @@ struct VaultIconAction: View {
     }
 }
 
-// A combination dial identifies the vault even when its contents are hidden.
-struct VaultDial: View {
-    var symbol = "lock.fill"
+struct VaultMark: View {
+    let size: CGFloat
+
     var body: some View {
-        ZStack {
-            Circle().fill(Color.indigo.opacity(0.09))
-            Circle().strokeBorder(Color.indigo.opacity(0.18))
-            Canvas { context, size in
-                let radius = size.width / 2
-                for index in 0..<36 {
-                    let angle = Double(index) * .pi / 18
-                    let inner = radius - (index.isMultiple(of: 3) ? 7 : 3)
-                    var line = Path()
-                    line.move(to: CGPoint(x: radius + inner * sin(angle), y: radius - inner * cos(angle)))
-                    line.addLine(to: CGPoint(x: radius + radius * sin(angle), y: radius - radius * cos(angle)))
-                    context.stroke(line, with: .color(.indigo.opacity(0.55)), lineWidth: 1)
-                }
-            }.padding(6)
-            Image(systemName: symbol).font(.system(size: 23, weight: .medium)).foregroundStyle(.indigo)
-        }.frame(width: 76, height: 76).accessibilityHidden(true)
+        let tile = RoundedRectangle(cornerRadius: size * 0.24)
+        let glyphSize = size * 0.69
+        let mark = Path(VaultMarkGeometry.path(in: CGRect(x: 0, y: 0, width: glyphSize, height: glyphSize)))
+        let silver = VaultMarkFinish.silver.map { rgb, location in
+            Gradient.Stop(color: Color(cgColor: sRGBColor(rgb)), location: location)
+        }
+        mark.stroke(
+            LinearGradient(stops: silver, startPoint: .topLeading, endPoint: .bottomTrailing),
+            style: StrokeStyle(lineWidth: glyphSize * VaultMarkGeometry.strokeRatio, lineCap: .round, lineJoin: .round)
+        )
+        .frame(width: glyphSize, height: glyphSize)
+        .shadow(color: .black.opacity(0.65), radius: size * 0.016, y: size * 0.014)
+        .frame(width: size, height: size)
+        .background {
+            let graphite = VaultMarkFinish.graphite.map { Color(cgColor: sRGBColor($0)) }
+            ZStack {
+                tile.fill(LinearGradient(colors: graphite, startPoint: .topLeading, endPoint: .bottomTrailing))
+                Circle()
+                    .fill(LinearGradient(colors: [Color.black.opacity(0.65), Color.white.opacity(0.045)],
+                                         startPoint: .topLeading, endPoint: .bottomTrailing))
+                    .overlay { Circle().strokeBorder(.white.opacity(0.16)) }
+                    .frame(width: size * 0.77, height: size * 0.77)
+            }
+        }
+        .overlay { tile.strokeBorder(.white.opacity(0.24)) }
+        .accessibilityHidden(true)
     }
 }
 
 struct VaultEntryGate<Actions: View>: View {
     let title: String
     let subtitle: String
-    var symbol = "lock.fill"
+    var statusSymbol: String? = nil
     @ViewBuilder var actions: Actions
 
     var body: some View {
         GeometryReader { proxy in
             ScrollView {
-                VStack(spacing: 22) {
-                    VaultDial(symbol: symbol)
-                    VStack(spacing: 6) {
+                VStack(spacing: 24) {
+                    VaultMark(size: 84)
+                        .overlay(alignment: .bottomTrailing) {
+                            if let statusSymbol {
+                                Image(systemName: statusSymbol)
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(.primary)
+                                    .frame(width: 28, height: 28)
+                                    .background(.background, in: Circle())
+                                    .overlay { Circle().strokeBorder(.quaternary) }
+                                    .offset(x: 5, y: 5)
+                                    .accessibilityHidden(true)
+                            }
+                        }
+                    VStack(spacing: 8) {
                         Text(title).font(.largeTitle.weight(.semibold)).accessibilityAddTraits(.isHeader)
                         Text(subtitle).font(.body).foregroundStyle(.secondary)
                     }.multilineTextAlignment(.center)
                     VStack(spacing: 12) { actions }
                         .controlSize(.large)
+                        .tint(VaultPalette.accent)
                         .frame(maxWidth: 288)
                 }
                 .padding(24)
@@ -432,8 +491,15 @@ struct VaultEntryGate<Actions: View>: View {
             }.scrollBounceBehavior(.basedOnSize)
         }
         .background {
-            RadialGradient(colors: [.indigo.opacity(0.065), .clear], center: .center,
-                           startRadius: 8, endRadius: 360).accessibilityHidden(true)
+            ZStack {
+                #if os(macOS)
+                VaultPalette.gate
+                #else
+                Color(uiColor: .systemBackground)
+                #endif
+                RadialGradient(colors: [VaultPalette.steel.opacity(0.075), .clear], center: .center,
+                               startRadius: 8, endRadius: 360)
+            }.accessibilityHidden(true)
         }
     }
 }
@@ -443,7 +509,7 @@ extension View {
     func vaultInsetPanel(tint: Color? = nil) -> some View {
         let shape = RoundedRectangle(cornerRadius: 10)
         return background {
-            shape.fill(WorkspaceColor.card)
+            shape.fill(VaultPalette.card)
             if let tint { shape.fill(tint.opacity(0.07)) }
         }
         .overlay {

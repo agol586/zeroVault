@@ -8,7 +8,7 @@ let package = Package(
     dependencies: [.package(path: "../Core")],
     targets: [
         .executableTarget(name: "ZeroVaultWorkspace", dependencies: [.product(name: "VaultCore", package: "Core")],
-                          path: ".", exclude: ["Tests", "CredentialProvider", "Signing", "ZeroVault.xcodeproj", "ZeroVault/Info.plist"],
+                          path: ".", exclude: ["Tests", "CredentialProvider", "Signing", "ZeroVault.xcodeproj", "ZeroVault/Info.plist", "ZeroVault/Assets.xcassets"],
                           sources: ["ZeroVault", "TestSupport/BundledCLIIdentity.swift"]),
         .testTarget(name: "WorkspaceTests", dependencies: ["ZeroVaultWorkspace", .product(name: "VaultCore", package: "Core")])
     ]

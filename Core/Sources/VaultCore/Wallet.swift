@@ -78,8 +78,11 @@ extension Entry {
 }
 
 extension OfflineStore {
-    public func authorizeWalletDraft(_ session: Session) async throws {
-        try await approveSensitiveUse(session, reason: "允许短暂查看当前钱包草稿的助记词")
+    public func authorizeWalletDraft(_ session: Session, title: String = "") async throws {
+        let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = title.isEmpty ? "钱包草稿" : title
+        let reason = "查看「\(session.box.name) / \(name)」的助记词"
+        try await approveSensitiveUse(session, reason: reason, promptForBiometrics: true)
     }
 
     public func saveWallet(_ draft: WalletDraft, item: UUID, title: String, tags: [String], session: Session) async throws {

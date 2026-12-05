@@ -49,7 +49,7 @@ final class OfflineTests: XCTestCase {
     func testDisablingBiometricsRevokesPendingAuthorization() async throws {
         let store = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
         let session = try await store.createAndUnlock(name: "Authorization", password: "Synthetic fixture authorization passphrase")
-        let context = await store.context(for: session.box)
+        let context = await store.context(for: session.box, reason: "Synthetic lock fixture")
         let initial = await store.isCurrentContext(context, for: session.box)
         XCTAssertTrue(initial)
         try await store.disableBiometrics(session)

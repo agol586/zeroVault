@@ -379,7 +379,7 @@ struct VaultSecretGenerator: View {
     }
 
     var body: some View {
-        let heading = VaultHeading(title: "密码与密钥生成器", subtitle: "在本机随机生成", symbol: "wand.and.stars", color: .indigo)
+        let heading = VaultHeading(title: "密码与密钥生成器", subtitle: "在本机随机生成", symbol: "wand.and.stars", color: VaultPalette.steel)
         return Group {
             #if os(macOS)
             if embedded {
@@ -459,7 +459,7 @@ struct VaultCommandPalette: View {
             guard let entry = row.value,
                   entry.matchesLibrarySearch(needle, verifiedAddresses: verifiedWalletAddresses[row.id]),
                   seen.insert(row.item).inserted else { return nil }
-            return Command(title: entry.title, symbol: entry.librarySymbol, keywords: row.item.uuidString) { open(row.item) }
+            return Command(title: entry.title, symbol: entry.typeAppearance.symbol, keywords: row.item.uuidString) { open(row.item) }
         }
         return actions + matching.prefix(12)
     }
@@ -503,7 +503,7 @@ struct VaultCommandPalette: View {
                     .allowsHitTesting(false)
             }
             #else
-            VaultHeading(title: "命令面板", subtitle: "", symbol: "command", color: .indigo)
+            VaultHeading(title: "命令面板", subtitle: "", symbol: "command", color: VaultPalette.steel)
             commandSearch.textFieldStyle(.roundedBorder)
             #endif
             if results.isEmpty {
@@ -551,8 +551,8 @@ struct AssetDomainBadge: View {
         }
         var color: Color {
             switch self {
-            case .enclave: .orange
-            case .cloud: .blue
+            case .enclave: VaultPalette.brass
+            case .cloud: VaultPalette.steel
             case .local: .secondary
             }
         }
@@ -561,16 +561,10 @@ struct AssetDomainBadge: View {
     var showsSymbol = true
     var compact = false
     var expanded = false
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.backgroundProminence) private var backgroundProminence
 
     private var foreground: Color {
-        if backgroundProminence == .increased { return .primary }
-        return switch domain {
-        case .enclave: colorScheme == .dark ? .orange : Color(red: 0.53, green: 0.30, blue: 0.05)
-        case .cloud: colorScheme == .dark ? .cyan : Color(red: 0.12, green: 0.33, blue: 0.62)
-        case .local: .secondary
-        }
+        backgroundProminence == .increased ? .primary : domain.color
     }
 
     var body: some View {
@@ -609,7 +603,7 @@ struct LoginTimeCodeCard: View {
         TimelineView(.periodic(from: .now, by: 1)) { tick in
             let current = token.current(at: tick.date)
             let heading = Label("内置 MFA 动态令牌 (TOTP)", systemImage: "clock.arrow.circlepath")
-                .font(.headline).foregroundStyle(.indigo)
+                .font(.headline).foregroundStyle(VaultPalette.verification)
             let codes = HStack(spacing: 16) {
                 VStack(alignment: .trailing) {
                     Text("下一周期预览").font(.caption)
@@ -621,7 +615,7 @@ struct LoginTimeCodeCard: View {
                     } label: {
                         Text(formatted(current.code)).font(.title2.monospaced().bold())
                     }
-                    .buttonStyle(.plain).foregroundStyle(.blue)
+                    .buttonStyle(.plain).foregroundStyle(VaultPalette.verification)
                     .accessibilityLabel("复制当前验证码").help("复制当前验证码")
                     Text("剩余 " + String(current.remaining) + " 秒").font(.caption).monospacedDigit()
                 }
@@ -631,7 +625,7 @@ struct LoginTimeCodeCard: View {
                 VStack(alignment: .leading, spacing: 8) { heading; codes }
             }
             .padding(12).frame(maxWidth: .infinity, alignment: .leading)
-            .background(.indigo.opacity(0.055)).privacySensitive()
+            .background(VaultPalette.steel.opacity(0.07)).privacySensitive()
         }
     }
 }
@@ -728,7 +722,7 @@ struct WalletAddressRow: View {
             }
         } label: {
             HStack(spacing: 8) {
-                VaultBadge(title: chain.rawValue, foreground: .purple, tint: .purple)
+                VaultBadge(title: chain.rawValue, foreground: VaultPalette.steel, tint: VaultPalette.steel)
                 Text(network).font(.callout.weight(.medium))
             }.help(chain.path)
         }

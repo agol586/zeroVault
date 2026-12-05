@@ -38,15 +38,20 @@ final class MasterConfirmationTests: XCTestCase {
 
 private actor AuthenticationPrompt {
     var policies: [LAPolicy] = []
+    var reasons: [String] = []
+    private(set) var successfulContext: ObjectIdentifier?
     private var nextAction: (@Sendable () async throws -> Void)?
 
     func next(_ action: @escaping @Sendable () async throws -> Void) { nextAction = action }
 
-    func evaluate(_ policy: LAPolicy) async throws -> Bool {
+    func evaluate(_ policy: LAPolicy, reason: String, context: ObjectIdentifier) async throws -> Bool {
         policies.append(policy)
+        reasons.append(reason)
+        successfulContext = nil
         let action = nextAction
         nextAction = nil
         try await action?()
+        successfulContext = context
         return true
     }
 }
@@ -66,18 +71,20 @@ final class LocalUnlockIntegrationTests: XCTestCase {
 
     private func store(at url: URL, access expectedAccess: SecAccessControlCreateFlags = .userPresence,
                        beforeWrap: @escaping @Sendable () async throws -> Void = {},
-                       beforeUnwrap: @escaping @Sendable () async throws -> Void = {}) throws -> OfflineStore {
+                       beforeUnwrap: @escaping @Sendable (LAContext) async throws -> Void = { _ in }) throws -> OfflineStore {
         let operations = DeviceUnlockOperations(
-            evaluate: { [prompt] _, policy in try await prompt.evaluate(policy) },
+            evaluate: { [prompt] context, policy, reason in
+                try await prompt.evaluate(policy, reason: reason, context: ObjectIdentifier(context))
+            },
             wrap: { [wrappingKey] box, key, _, access in
                 XCTAssertEqual(access, expectedAccess)
                 try await beforeWrap()
                 let wrapped = try key.withUnsafeBytes { try Cipher.seal(Data($0), key: wrappingKey, domain: box.id.uuidString) }
                 return DeviceEnvelope(version: 1, boxID: box.id, protectedKey: Data(), peer: Data(), wrapped: wrapped)
             },
-            unwrap: { [wrappingKey] envelope, box, _ in
+            unwrap: { [wrappingKey] envelope, box, context in
                 XCTAssertEqual(envelope.boxID, box.id)
-                try await beforeUnwrap()
+                try await beforeUnwrap(context)
                 return try SymmetricKey(data: Cipher.open(envelope.wrapped, key: wrappingKey, domain: box.id.uuidString))
             },
             enrollmentState: { nil }
@@ -101,6 +108,44 @@ final class LocalUnlockIntegrationTests: XCTestCase {
         do { try await operation(); XCTFail("Expected \(error)", file: file, line: line) }
         catch let received as VaultError { XCTAssertEqual(received, error, file: file, line: line) }
         catch { XCTFail("Unexpected error: \(error)", file: file, line: line) }
+    }
+
+    func testMnemonicRevealRequiresBiometricsBeforeUnwrapping() async throws {
+        let unwraps = OSAllocatedUnfairLock(initialState: 0)
+        let target = try store(at: directory(), access: .biometryCurrentSet, beforeUnwrap: { [prompt] context in
+            let approvedContext = await prompt.successfulContext
+            XCTAssertEqual(ObjectIdentifier(context), approvedContext)
+            unwraps.withLock { $0 += 1 }
+        })
+        let session = try await fixture(target)
+        try await target.enableBiometrics(session, password: password)
+        let draft = try WalletDraft(wordCount: 12)
+        let entry = draft.verifiedEntry(title: "Synthetic wallet", tags: [])
+        try await target.save(entry, item: UUID(), parents: [], session: session)
+        let heads = try await target.heads(session)
+        let revision = try XCTUnwrap(heads.first)
+
+        await prompt.next { throw LAError(.biometryNotAvailable) }
+        do {
+            _ = try await target.revealProtected(revision, session: session)
+            XCTFail("Revealed saved mnemonic without successful biometrics")
+        } catch let error as LAError { XCTAssertEqual(error.code, .biometryNotAvailable) }
+
+        await prompt.next { throw LAError(.biometryNotAvailable) }
+        do {
+            try await target.authorizeWalletDraft(session)
+            XCTFail("Authorized mnemonic draft without successful biometrics")
+        } catch let error as LAError { XCTAssertEqual(error.code, .biometryNotAvailable) }
+
+        let revealed = try await target.revealProtected(revision, session: session)
+        XCTAssertEqual(revealed, entry)
+        try await target.authorizeWalletDraft(session)
+        try await target.authorizeWalletDraft(session, title: " Synthetic wallet ")
+        let policies = await prompt.policies
+        XCTAssertEqual(policies, Array(repeating: .deviceOwnerAuthenticationWithBiometrics, count: 5))
+        let reasons = await prompt.reasons
+        XCTAssertEqual(Array(reasons.suffix(2)), ["查看「Fixture / 钱包草稿」的助记词", "查看「Fixture / Synthetic wallet」的助记词"])
+        XCTAssertEqual(unwraps.withLock { $0 }, 3)
     }
 
     func testLegacyVaultRequiresExplicitOptInAndMacUnlockCannotAuthorizeSensitiveUse() async throws {
@@ -293,7 +338,7 @@ final class LocalUnlockIntegrationTests: XCTestCase {
         let settings = try store(at: url, access: .biometryCurrentSet)
         let session = try await fixture(settings)
         try await settings.enableBiometrics(session, password: password)
-        let exporting = try store(at: url, beforeUnwrap: {
+        let exporting = try store(at: url, beforeUnwrap: { _ in
             try await settings.disableBiometrics(session)
         })
         let active = try await exporting.unlock(session.box, password: password)

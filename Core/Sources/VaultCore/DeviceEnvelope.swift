@@ -89,12 +89,12 @@ public struct LocalUnlockStatus: Sendable {
 // The store chooses the policy and envelope. Only the system authentication and
 // hardware operations cross this boundary.
 struct DeviceUnlockOperations: Sendable {
-    var evaluate: @Sendable (LAContext, LAPolicy) async throws -> Bool = { context, policy in
-        try await context.evaluatePolicy(policy, localizedReason: context.localizedReason)
+    var evaluate: @Sendable (LAContext, LAPolicy, String) async throws -> Bool = { context, policy, reason in
+        try await context.evaluatePolicy(policy, localizedReason: reason)
     }
-    func authenticate(_ context: LAContext, policy: LAPolicy) async throws {
+    func authenticate(_ context: LAContext, policy: LAPolicy, reason: String) async throws {
         if policy == .deviceOwnerAuthenticationWithBiometrics { context.localizedFallbackTitle = "" }
-        guard try await evaluate(context, policy) else { throw VaultError.authentication }
+        guard try await evaluate(context, policy, reason) else { throw VaultError.authentication }
     }
 
     var wrap: @Sendable (Box, SymmetricKey, LAContext, SecAccessControlCreateFlags) async throws -> DeviceEnvelope = { box, key, context, access in
@@ -234,7 +234,7 @@ extension OfflineStore {
         guard try masterKey(master, for: box, password: password) == vek else { throw VaultError.authentication }
         let previous = try db.deviceAuthorization()
         let record = try decodeAuthorization(previous, for: box)
-        let context = context(for: box)
+        let context = context(for: box, reason: "验证「\(box.name)」的本机授权设置")
         defer { finishContext(context, for: box) }
         let updated = try await withTaskCancellationHandler {
             try await edit(record, vek, master, context)
@@ -270,8 +270,9 @@ extension OfflineStore {
             let addSSH = allowSSHPrivateKeyPassword && sshEnvelope == nil
             if addLogin || addSSH {
                 let permissions = [addLogin ? "解锁保险箱" : nil, addSSH ? "查看或复制软件 SSH 私钥" : nil].compactMap { $0 }
-                context.localizedReason = "允许这台 Mac 使用登录密码为「" + box.name + "」" + permissions.joined(separator: "、")
-                try await deviceUnlock.authenticate(context, policy: .deviceOwnerAuthentication)
+                let reason = "允许这台 Mac 使用登录密码为「" + box.name + "」" + permissions.joined(separator: "、")
+                context.localizedReason = reason
+                try await deviceUnlock.authenticate(context, policy: .deviceOwnerAuthentication, reason: reason)
                 if addLogin { loginEnvelope = try await deviceUnlock.wrap(box, vek, context, .userPresence) }
                 if addSSH {
                     sshEnvelope = try await deviceUnlock.wrap(box, Self.sshAccessProof(for: box, key: vek), context, .userPresence)
