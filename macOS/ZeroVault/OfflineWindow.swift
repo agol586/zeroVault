@@ -472,15 +472,11 @@ enum LibraryCollection: Hashable {
 
     var title: String {
         switch self {
-        case .kind(.login): "网页登录 & AutoFill"
-        case .kind(.passkey): "Passkeys (FIDO2)"
-        case .kind(.totp): "MFA 验证器 (TOTP)"
-        case .kind(.seed): "加密钱包 & 助记词"
-        case .kind(.hardware): "物理硬件 Key"
+        case .kind(.seed): "钱包与助记词"
         case .kind(let kind): kind.label
-        case .enclaveSSH: "Secure Enclave SSH"
-        case .softwareSSH: "软件 SSH Keys"
-        case .developerSecrets: ".env & API 机密"
+        case .enclaveSSH: EntryTypeAppearance.enclaveSSH.title
+        case .softwareSSH: "软件 SSH"
+        case .developerSecrets: ".env 与 API 密钥"
         }
     }
 
@@ -988,26 +984,26 @@ struct OfflineWindow: View {
     private var workspaceSidebarSections: some View {
         let groups = model.groups
         let sections: [(String, [LibraryCollection])] = [
-            ("身份与网页登录", [.kind(.login), .kind(.passkey), .kind(.totp)]),
-            ("开发者与硬件隔区", [.enclaveSSH, .softwareSSH, .developerSecrets]),
-            ("数字资产与冷存储", [.kind(.seed), .kind(.hardware)])
+            ("身份", [.kind(.login), .kind(.passkey), .kind(.totp)]),
+            ("开发", [.enclaveSSH, .softwareSSH, .developerSecrets]),
+            ("数字资产", [.kind(.seed), .kind(.hardware)])
         ]
         return Group {
-            sidebarGroup("常用入口") {
-                sidebarFilter("全部项目", symbol: "square.stack", color: VaultPalette.steel, count: groups.count,
+            sidebarGroup("常用") {
+                sidebarFilter("全部", symbol: "square.stack", color: VaultPalette.steel, count: groups.count,
                               selected: workspaceTool == nil && collection == nil && tagGroup == .all && category == nil && domainFilter == nil
                                 && !favoritesOnly && !recentOnly && !conflictsOnly && !deletedOnly) {
                     resetFilters()
                     libraryColumn = .content
                 }.accessibilityIdentifier("library.all")
-                sidebarFilter("个人收藏", symbol: "star.fill", color: VaultPalette.brass,
+                sidebarFilter("收藏", symbol: "star.fill", color: VaultPalette.brass,
                               count: groups.count { $0.versions.contains { $0.value?.isFavorite == true } },
                               selected: workspaceTool == nil && favoritesOnly) {
                     resetFilters()
                     favoritesOnly = true
                     libraryColumn = .content
                 }
-                sidebarFilter("最近使用", symbol: "clock", color: .secondary,
+                sidebarFilter("最近", symbol: "clock", color: .secondary,
                               count: groups.count { recentItems.contains($0.item) },
                               selected: workspaceTool == nil && recentOnly && !deletedOnly) {
                     resetFilters()
@@ -1198,10 +1194,10 @@ struct OfflineWindow: View {
                 LazyVStack(alignment: .leading, spacing: 15) {
                     if model.session != nil {
                         workspaceSidebarSections
-                        sidebarGroup("安全工具与审计") {
-                            sidebarFilter("密码与密钥生成器", symbol: "wand.and.stars", color: VaultPalette.steel,
+                        sidebarGroup("安全工具") {
+                            sidebarFilter("凭据生成器", symbol: "wand.and.stars", color: VaultPalette.steel,
                                           selected: workspaceTool == .generator) { openTool(.generator) }
-                            sidebarFilter("安全健康度审计", symbol: "checkmark.shield", color: VaultPalette.teal,
+                            sidebarFilter("安全健康度", symbol: "checkmark.shield", color: VaultPalette.teal,
                                           selected: workspaceTool == .audit) { openTool(.audit) }
                         }
                         sidebarGroup("安全域") {
@@ -1655,6 +1651,8 @@ struct OfflineWindow: View {
                 Text("浅色").tag("light")
                 Text("深色").tag("dark")
             }
+            .pickerStyle(.inline)
+            .labelsHidden()
         } label: { Label("切换外观", systemImage: "circle.lefthalf.filled").labelStyle(.iconOnly) }
         .help("切换外观")
     }
@@ -2135,6 +2133,46 @@ private struct OfflineForm: View {
     private var editedTags: [String] {
         Entry.uniqueTags(tagText.components(separatedBy: CharacterSet(charactersIn: ",，")))
     }
+
+    @ViewBuilder private var existingTagChoices: some View {
+        let availableTags = model.availableTags
+        if !availableTags.isEmpty {
+            let selectedKeys = Set(editedTags.map(VaultName.key))
+            VStack(alignment: .leading, spacing: 6) {
+                Text("已有标签").font(.caption).foregroundStyle(.secondary)
+                    .accessibilityAddTraits(.isHeader)
+                VaultBadgeFlow {
+                    ForEach(availableTags, id: \.self) { tag in
+                        let selected = selectedKeys.contains(VaultName.key(tag))
+                        Button { toggleTag(tag) } label: {
+                            VaultBadge(title: tag, symbol: selected ? "checkmark" : "plus",
+                                       foreground: selected ? VaultPalette.login : .primary,
+                                       tint: selected ? VaultPalette.login : nil, wrap: true)
+                                #if !os(macOS)
+                                .frame(minWidth: 44, minHeight: 44)
+                                #endif
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func toggleTag(_ tag: String) {
+        var tags = editedTags
+        let key = VaultName.key(tag)
+        if let index = tags.firstIndex(where: { VaultName.key($0) == key }) {
+            tags.remove(at: index)
+        } else {
+            tags.append(tag)
+        }
+        tagText = tags.joined(separator: "，")
+    }
+
     @State private var name = ""
     @State private var pass = ""
     @State private var confirm = ""
@@ -2503,6 +2541,15 @@ private struct OfflineForm: View {
             }
         }
     }
+
+    private func multilineEntryField(_ title: LocalizedStringKey) -> some View {
+        TextField(title, text: $text, prompt: Text(title), axis: .vertical)
+            .labelsHidden()
+            .multilineTextAlignment(.leading)
+            .lineLimit(3...8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             VaultHeading(title: title, subtitle: panelContext, symbol: panelSymbol)
@@ -2528,8 +2575,11 @@ private struct OfflineForm: View {
                                 kind = choice
                             }
                         })) {
-                            ForEach(Entry.Kind.allCases.filter { $0 != .passkey || revisions.first?.value?.kind == .passkey }, id: \.self) {
-                                Text($0 == .seed && revisions.isEmpty ? "离线 BIP-39 钱包" : $0.label).tag($0)
+                            ForEach(Entry.Kind.allCases.filter { $0 != .passkey || revisions.first?.value?.kind == .passkey }, id: \.self) { entryKind in
+                                Label(entryKind == .seed && revisions.isEmpty ? "离线 BIP-39 钱包" : entryKind.label,
+                                      systemImage: entryKind.typeAppearance.symbol)
+                                    .labelStyle(.titleAndIcon)
+                                    .tag(entryKind)
                             }
                         }
                         .disabled(!revisions.isEmpty || model.busy)
@@ -2537,23 +2587,11 @@ private struct OfflineForm: View {
                         TextField("标题", text: $name).accessibilityIdentifier("entry.title")
                         TextField("标签", text: $tagText, prompt: Text("用逗号分隔多个标签"))
                             .accessibilityIdentifier("entry.tags")
-                        if !model.availableTags.isEmpty {
-                            Menu("选择已有标签") {
-                                ForEach(model.availableTags, id: \.self) { tag in
-                                    let selected = editedTags.contains { VaultName.key($0) == VaultName.key(tag) }
-                                    Button {
-                                        let remaining = editedTags.filter { VaultName.key($0) != VaultName.key(tag) }
-                                        tagText = (selected ? remaining : remaining + [tag]).joined(separator: "，")
-                                    } label: {
-                                        if selected { Label(tag, systemImage: "checkmark") } else { Text(tag) }
-                                    }
-                                }
-                            }
-                        }
+                        existingTagChoices
                     }
                     Section(kind.label) {
                         switch kind {
-                        case .note: TextField("正文", text: $text, axis: .vertical).lineLimit(3...8)
+                        case .note: multilineEntryField("正文")
                         case .login:
                             TextField("服务域名（可选）", text: $service)
                             TextField("用户名", text: $username)
@@ -2580,8 +2618,7 @@ private struct OfflineForm: View {
                                     Link("打开 " + domain, destination: site)
                                 }
                             }
-                        case .environment:
-                            TextField("每行一个 NAME=value", text: $text, axis: .vertical).lineLimit(3...8)
+                        case .environment: multilineEntryField("每行一个 NAME=value")
                         case .seed: walletEditor
                         case .token: SecureField("API Token", text: $text)
                         case .sshPublic:

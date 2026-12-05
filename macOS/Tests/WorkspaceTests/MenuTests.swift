@@ -76,16 +76,21 @@ final class MenuTests: XCTestCase {
         for selected in [nil, box] {
             model.selected = selected
             model.boxes = selected == nil ? [] : [box]
-            let window = OfflineWindow(model: model, appearanceStore: defaults)
-            let root = menu(window.appearanceMenu)
-            let picker = try XCTUnwrap(root.items.first?.submenu?.item(withTitle: "外观"))
-            let choices = try XCTUnwrap(picker.submenu)
+            var currentChoice = "跟随系统"
             for (name, value, scheme) in [("深色", "dark", ColorScheme.dark as ColorScheme?), ("浅色", "light", .light), ("跟随系统", "system", nil)] {
-                let item = try XCTUnwrap(choices.item(withTitle: name), choices.items.map(\.title).joined(separator: ", "))
+                let window = OfflineWindow(model: model, appearanceStore: defaults)
+                let root = menu(window.appearanceMenu)
+                let choices = try XCTUnwrap(root.items.first?.submenu)
+                let items = choices.items.filter { !$0.isSeparatorItem }
+                XCTAssertEqual(items.map(\.title), ["跟随系统", "浅色", "深色"])
+                XCTAssertEqual(items.filter { $0.state == .on }.map(\.title), [currentChoice])
+                let item = try XCTUnwrap(choices.item(withTitle: name))
+                XCTAssertNil(item.submenu)
                 XCTAssertTrue(item.isEnabled)
                 choices.performActionForItem(at: choices.index(of: item))
                 XCTAssertEqual(defaults.string(forKey: "workspaceAppearance"), value)
                 XCTAssertEqual(OfflineWindow(model: model, appearanceStore: defaults).preferredAppearance, scheme)
+                currentChoice = name
             }
         }
     }

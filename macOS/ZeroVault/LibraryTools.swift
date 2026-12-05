@@ -816,5 +816,6 @@ struct MarkdownNote: View {
                 }
             }
         }
+        .multilineTextAlignment(.leading)
     }
 }
