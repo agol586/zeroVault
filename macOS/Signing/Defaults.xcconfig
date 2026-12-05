@@ -1,3 +1,3 @@
-ZV_APP_IDENTIFIER = io.github.agol586.zerovault
+ZV_APP_IDENTIFIER = com.agol586.zerovault
 ZV_MAC_IDENTITY = -
 #include? "Cloud.local.xcconfig"

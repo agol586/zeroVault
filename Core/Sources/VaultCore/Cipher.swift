@@ -93,7 +93,7 @@ struct Envelope: Codable, Equatable {
 }
 
 enum DirectoryKey {
-    static func load(service: String = "ZeroVault.Offline.Catalog.v1", group: String? = nil) throws -> SymmetricKey {
+    static func load(service: String, group: String? = nil) throws -> SymmetricKey {
         var query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
                                     kSecAttrService as String: service,
                                     kSecAttrAccount as String: "directory"]

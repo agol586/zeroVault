@@ -68,7 +68,9 @@ public actor OfflineStore {
     public static let archiveLimit = 64 * 1024 * 1024
 
     public init(directory: URL) throws {
-        try self.init(directory: directory, directoryKey: DirectoryKey.load(), provider: ProviderStore.configured())
+        let identifier = Bundle.main.bundleIdentifier ?? "ZeroVault"
+        let key = try DirectoryKey.load(service: identifier + ".catalog.v1")
+        try self.init(directory: directory, directoryKey: key, provider: ProviderStore.configured())
     }
     init(directory: URL, directoryKey: SymmetricKey, provider: ProviderStore? = nil,
          deviceUnlock: DeviceUnlockOperations = .init(), now: @escaping @Sendable () -> Date = { Date() }) throws {

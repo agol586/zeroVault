@@ -19,7 +19,7 @@ import (
 	"time"
 )
 
-var hostBundleIdentifier = "io.github.agol586.zerovault"
+var hostBundleIdentifier = "com.agol586.zerovault"
 
 type request struct {
 	Version int      `json:"version"`
