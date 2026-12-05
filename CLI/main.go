@@ -19,6 +19,8 @@ import (
 	"time"
 )
 
+var hostBundleIdentifier = "io.github.agol586.zerovault"
+
 type request struct {
 	Version int      `json:"version"`
 	Vault   string   `json:"vault"`
@@ -75,7 +77,7 @@ func run(args []string) error {
 		if err != nil {
 			return err
 		}
-		endpoint = filepath.Join(home, "Library", "Containers", "local.zerovault.offline", "Data", "zv", "cli.sock")
+		endpoint = filepath.Join(home, "Library", "Containers", hostBundleIdentifier, "Data", "zv", "cli.sock")
 	}
 	addr := &net.UnixAddr{Name: endpoint, Net: "unix"}
 	conn, err := net.DialUnix("unix", nil, addr)

@@ -27,7 +27,9 @@ zv run --vault 工作 --set 开发 -- /bin/sh -c 'test "$APP_MODE" = fixture'
 
 ## 配置 Apple 系统能力
 
-给宿主和 `.credentials` 扩展各注册一个 App ID。启用 AutoFill Credential Provider，把两个目标加入同一个 App Group 和 Keychain Group。默认开发标识可用于离线试用。要用 iCloud，再配宿主的同步权限。[iCloud 签名](cloud-sync.md#签名构建)
+宿主的默认 Bundle ID 是 `io.github.agol586.zerovault`，凭据扩展是 `io.github.agol586.zerovault.credentials`。配置系统填充时，给两个目标各注册一个 App ID，启用 AutoFill Credential Provider，并加入同一个 App Group 和 Keychain Group。要用 iCloud，再配宿主的同步权限。[iCloud 签名](cloud-sync.md#签名构建)
+
+使用过 `local.zerovault.offline` 开发版时，先在旧版导出加密备份，再在正式版恢复并重新启用本机解锁和系统填充。需要重新构建旧版以读取原沙盒时，可将 `ZV_APP_IDENTIFIER` 覆盖为 `local.zerovault.offline`。[备份与恢复](offline-format.md#备份与恢复)
 
 | 构建设置 | 用途 |
 | --- | --- |

@@ -46,6 +46,7 @@
 
 /* Begin PBXFileReference section */
 		3B2FCA3CD94F5B3E9DA10BFD /* ZeroVaultApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZeroVaultApp.swift; sourceTree = "<group>"; };
+		66D732BB30C3BA3A009398AF /* ZeroVault.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = ZeroVault.entitlements; sourceTree = "<group>"; };
 		83827DF7A3AA5027B3480488 /* ZeroVault.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; path = ZeroVault.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		F10000000000000000000005 /* OfflineWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OfflineWindow.swift; sourceTree = "<group>"; };
 		F20000000000000000000002 /* BundledCLIIdentity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BundledCLIIdentity.swift; sourceTree = DERIVED_FILE_DIR; };
@@ -100,6 +101,7 @@
 		E387B6713C1756FF98C6ADA6 /* ZeroVault */ = {
 			isa = PBXGroup;
 			children = (
+				66D732BB30C3BA3A009398AF /* ZeroVault.entitlements */,
 				F40000000000000000000008 /* Assets.xcassets */,
 				F20000000000000000000002 /* BundledCLIIdentity.swift */,
 				F40000000000000000000006 /* VaultMark.swift */,
@@ -301,6 +303,8 @@
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				IPHONEOS_DEPLOYMENT_TARGET = 26.6;
+				MACOSX_DEPLOYMENT_TARGET = 26.6;
 				MARKETING_VERSION = 0.1;
 				PRODUCT_BUNDLE_IDENTIFIER = "$(ZV_APP_IDENTIFIER)";
 				PRODUCT_NAME = ZeroVault;
@@ -327,6 +331,8 @@
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				IPHONEOS_DEPLOYMENT_TARGET = 26.6;
+				MACOSX_DEPLOYMENT_TARGET = 26.6;
 				MARKETING_VERSION = 0.1;
 				PRODUCT_BUNDLE_IDENTIFIER = "$(ZV_APP_IDENTIFIER)";
 				PRODUCT_NAME = ZeroVault;
