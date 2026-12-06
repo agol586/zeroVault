@@ -1,0 +1,166 @@
+{
+  "schema_version": 3,
+  "diagram_type": "lifecycle",
+  "meta": {
+    "title": "条目修订、删除与冲突",
+    "locale": "zh-CN",
+    "output": ".archify/core-state-machines/revisions.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/agol586/zeroVault.git",
+      "revision": "3117c57c6819ee43070d40ee553bcc8fcabfa602",
+      "link_mode": "local-only"
+    }
+  },
+  "mainPath": [
+    "current",
+    "verify",
+    "committed"
+  ],
+  "states": [
+    {
+      "id": "current",
+      "type": "start",
+      "label": "读取当前条目",
+      "sublabel": "按修订图计算各条目的末端",
+      "sources": [
+        {
+          "path": "Core/Sources/VaultCore/OfflineStore.swift",
+          "line": 351,
+          "end_line": 374,
+          "label": "修订读取和损坏提示"
+        },
+        {
+          "path": "Core/Sources/VaultCore/Model.swift",
+          "line": 303,
+          "end_line": 331,
+          "label": "末端与私钥约束"
+        }
+      ]
+    },
+    {
+      "id": "verify",
+      "type": "decision",
+      "label": "核对并提交",
+      "sublabel": "会话、父修订、私钥约束",
+      "sources": [
+        {
+          "path": "Core/Sources/VaultCore/OfflineStore.swift",
+          "line": 408,
+          "end_line": 429,
+          "label": "恢复版本与保存"
+        },
+        {
+          "path": "Core/Sources/VaultCore/Database.swift",
+          "line": 21,
+          "end_line": 30,
+          "label": "事务提交与回滚"
+        }
+      ]
+    },
+    {
+      "id": "committed",
+      "type": "success",
+      "label": "修订已写入",
+      "sublabel": "可见、墓碑或冲突",
+      "sources": [
+        {
+          "path": "Core/Sources/VaultCore/OfflineStore.swift",
+          "line": 416,
+          "end_line": 428,
+          "label": "事务内写入密文"
+        },
+        {
+          "path": "Core/Sources/VaultCore/SyncStore.swift",
+          "line": 171,
+          "end_line": 192,
+          "label": "远端分支保留"
+        },
+        {
+          "path": "Core/Sources/VaultCore/Model.swift",
+          "line": 273,
+          "end_line": 280,
+          "label": "幂等修订写入"
+        }
+      ]
+    },
+    {
+      "id": "conflict",
+      "type": "waiting",
+      "label": "有多个末端",
+      "sublabel": "保留并发分支",
+      "sources": [
+        {
+          "path": "Core/Sources/VaultCore/Model.swift",
+          "line": 303,
+          "end_line": 307,
+          "label": "计算所有末端"
+        },
+        {
+          "path": "Core/Sources/VaultCore/OfflineStore.swift",
+          "line": 408,
+          "end_line": 428,
+          "label": "选定值并连接所有当前末端"
+        }
+      ]
+    }
+  ],
+  "transitions": [
+    {
+      "id": "current-verify",
+      "from": "current",
+      "to": "verify",
+      "label": "新建、修改或删除"
+    },
+    {
+      "id": "verify-committed",
+      "from": "verify",
+      "to": "committed",
+      "label": "原子写入"
+    },
+    {
+      "id": "verify-current",
+      "from": "verify",
+      "to": "current",
+      "label": "刷新后可重试",
+      "variant": "security"
+    },
+    {
+      "id": "committed-current",
+      "from": "committed",
+      "to": "current",
+      "label": "继续管理"
+    },
+    {
+      "id": "current-conflict",
+      "from": "current",
+      "to": "conflict",
+      "label": "发现并发分支"
+    },
+    {
+      "id": "conflict-verify",
+      "from": "conflict",
+      "to": "verify",
+      "label": "确认合并结果"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "emerald",
+      "title": "修订图约束",
+      "items": [
+        "父节点必须属于同一条目，修订图必须无环。相同修订重放幂等，同 ID 载荷分歧被拒绝。",
+        "主库事务与系统填充索引使用独立数据库。主库回滚后，已失效的填充投影依赖下次刷新重建。"
+      ]
+    },
+    {
+      "dot": "slate",
+      "title": "转换条件",
+      "items": [
+        "「新建、修改或删除」删除添加空值修订。恢复历史选择带值的旧修订，并以当前末端为父节点。",
+        "「刷新后可重试」旧父集、无效变更或存储失败会报错，主库事务不会提交。",
+        "「确认合并结果」提交基于全部当前末端；期间有变化会被拒绝。"
+      ]
+    }
+  ]
+}

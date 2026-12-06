@@ -1,0 +1,207 @@
+{
+  "schema_version": 3,
+  "diagram_type": "lifecycle",
+  "meta": {
+    "title": "iCloud 逐箱同步",
+    "locale": "zh-CN",
+    "output": ".archify/core-state-machines/cloud.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/agol586/zeroVault.git",
+      "revision": "3117c57c6819ee43070d40ee553bcc8fcabfa602",
+      "link_mode": "local-only"
+    }
+  },
+  "mainPath": [
+    "bound",
+    "exchange",
+    "apply",
+    "subscribed"
+  ],
+  "states": [
+    {
+      "id": "bound",
+      "type": "start",
+      "label": "逐箱同步就绪",
+      "sublabel": "账号、会话、游标",
+      "sources": [
+        {
+          "path": "Core/Sources/VaultCore/SyncStore.swift",
+          "line": 98,
+          "end_line": 141,
+          "label": "绑定账号、暂停、快照"
+        },
+        {
+          "path": "Core/Sources/VaultCore/CloudVaultSync.swift",
+          "line": 77,
+          "end_line": 83,
+          "label": "同步入口"
+        }
+      ]
+    },
+    {
+      "id": "exchange",
+      "type": "active",
+      "label": "交换密文",
+      "sublabel": "处理主密码信封分叉",
+      "sources": [
+        {
+          "path": "Core/Sources/VaultCore/SyncStore.swift",
+          "line": 143,
+          "end_line": 159,
+          "label": "主密码信封选择"
+        },
+        {
+          "path": "Core/Sources/VaultCore/CloudVaultSync.swift",
+          "line": 199,
+          "end_line": 222,
+          "label": "拉取与上传结果"
+        },
+        {
+          "path": "Core/Sources/VaultCore/CloudVaultSync.swift",
+          "line": 62,
+          "end_line": 75,
+          "label": "后台暂存密文"
+        }
+      ]
+    },
+    {
+      "id": "apply",
+      "type": "success",
+      "label": "本地事务提交",
+      "sublabel": "修订与可信游标同写",
+      "sources": [
+        {
+          "path": "Core/Sources/VaultCore/SyncStore.swift",
+          "line": 161,
+          "end_line": 193,
+          "label": "复核会话、快照、信封与修订"
+        },
+        {
+          "path": "Core/Sources/VaultCore/CloudVaultSync.swift",
+          "line": 100,
+          "end_line": 107,
+          "label": "提交后才建立订阅"
+        }
+      ]
+    },
+    {
+      "id": "subscribed",
+      "type": "success",
+      "label": "订阅就绪",
+      "sublabel": "下轮仍从本地游标开始",
+      "sources": [
+        {
+          "path": "Core/Sources/VaultCore/CloudVaultSync.swift",
+          "line": 47,
+          "end_line": 60,
+          "label": "订阅查询和创建"
+        },
+        {
+          "path": "macOS/ZeroVault/OfflineWindow.swift",
+          "line": 576,
+          "end_line": 607,
+          "label": "前台同步落点"
+        }
+      ]
+    },
+    {
+      "id": "lost",
+      "type": "failure",
+      "label": "已同步云记录缺失",
+      "sublabel": "本机库保留",
+      "sources": [
+        {
+          "path": "Core/Sources/VaultCore/SyncStore.swift",
+          "line": 143,
+          "end_line": 149,
+          "label": "清单缺失时拒绝"
+        },
+        {
+          "path": "Core/Sources/VaultCore/CloudVaultSync.swift",
+          "line": 265,
+          "end_line": 271,
+          "label": "远端硬删除时拒绝"
+        },
+        {
+          "path": "Core/Sources/VaultCore/SyncStore.swift",
+          "line": 98,
+          "end_line": 119,
+          "label": "暂停与重启会保留游标"
+        }
+      ]
+    }
+  ],
+  "transitions": [
+    {
+      "id": "bound-exchange",
+      "from": "bound",
+      "to": "exchange",
+      "label": "通过账号检查"
+    },
+    {
+      "id": "exchange-apply",
+      "from": "exchange",
+      "to": "apply",
+      "label": "本轮数据有效"
+    },
+    {
+      "id": "apply-subscribed",
+      "from": "apply",
+      "to": "subscribed",
+      "label": "订阅成功"
+    },
+    {
+      "id": "exchange-bound",
+      "from": "exchange",
+      "to": "bound",
+      "label": "拒绝或重试",
+      "variant": "security"
+    },
+    {
+      "id": "apply-bound",
+      "from": "apply",
+      "to": "bound",
+      "label": "订阅失败再试"
+    },
+    {
+      "id": "subscribed-bound",
+      "from": "subscribed",
+      "to": "bound",
+      "label": "触发下一轮"
+    },
+    {
+      "id": "exchange-lost",
+      "from": "exchange",
+      "to": "lost",
+      "label": "检测到硬删除",
+      "variant": "security"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "后台推送与新设备",
+      "items": [
+        "锁定时只暂存密文，可信游标保持原值。前台使用暂存批次后仍需认证并原子提交。",
+        "新设备按箱名与主密码匹配清单，下载并验图后原子发布本地箱。"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "云端硬删除",
+      "items": [
+        "同一箱暂停和重新启用会保留已同步标志与游标。应用内没有重建该云端副本的入口。"
+      ]
+    },
+    {
+      "dot": "slate",
+      "title": "转换条件",
+      "items": [
+        "「拒绝或重试」会话失效先解锁，账号不同先切回，暂停先恢复。两端改密需明确选择信封。",
+        "「订阅失败再试」本轮修订与游标已经提交，错误发生于后续订阅。",
+        "「检测到硬删除」已确认的清单消失，或同步发现修订/区被外部删除。"
+      ]
+    }
+  ]
+}

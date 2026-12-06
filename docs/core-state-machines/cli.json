@@ -1,0 +1,167 @@
+{
+  "schema_version": 3,
+  "diagram_type": "lifecycle",
+  "meta": {
+    "title": "zv 命令环境授权",
+    "locale": "zh-CN",
+    "output": ".archify/core-state-machines/cli.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/agol586/zeroVault.git",
+      "revision": "3117c57c6819ee43070d40ee553bcc8fcabfa602",
+      "link_mode": "local-only"
+    }
+  },
+  "mainPath": [
+    "command",
+    "scope",
+    "approve",
+    "exec"
+  ],
+  "states": [
+    {
+      "id": "command",
+      "type": "start",
+      "label": "解析命令",
+      "sublabel": "固定箱、变量集、路径和目录",
+      "sources": [
+        {
+          "path": "CLI/main.go",
+          "line": 39,
+          "end_line": 86,
+          "label": "命令范围和文件快照"
+        }
+      ]
+    },
+    {
+      "id": "scope",
+      "type": "decision",
+      "label": "核验对端",
+      "sublabel": "双方校验并查找有效会话",
+      "sources": [
+        {
+          "path": "CLI/main.go",
+          "line": 88,
+          "end_line": 119,
+          "label": "连接后验证服务端"
+        },
+        {
+          "path": "Core/Sources/VaultCore/DeveloperSockets.swift",
+          "line": 190,
+          "end_line": 204,
+          "label": "校验 CLI 与会话"
+        },
+        {
+          "path": "Core/Sources/VaultCore/DeveloperSockets.swift",
+          "line": 219,
+          "end_line": 245,
+          "label": "同用户与签名约束"
+        }
+      ]
+    },
+    {
+      "id": "approve",
+      "type": "waiting",
+      "label": "批准所选命令",
+      "sublabel": "提示显示命令及变量名",
+      "sources": [
+        {
+          "path": "Core/Sources/VaultCore/DeveloperService.swift",
+          "line": 249,
+          "end_line": 262,
+          "label": "范围校验、授权、再次检查修订"
+        },
+        {
+          "path": "Core/Sources/VaultCore/OfflineStore.swift",
+          "line": 242,
+          "end_line": 247,
+          "label": "验设备信封与会话"
+        }
+      ]
+    },
+    {
+      "id": "exec",
+      "type": "success",
+      "label": "命令接管进程",
+      "sublabel": "将批准变量注入环境",
+      "sources": [
+        {
+          "path": "CLI/main.go",
+          "line": 120,
+          "end_line": 159,
+          "label": "核验响应与命令文件后 exec"
+        }
+      ]
+    },
+    {
+      "id": "fail",
+      "type": "failure",
+      "label": "终止本次运行",
+      "sublabel": "新命令重新申请授权",
+      "sources": [
+        {
+          "path": "CLI/main.go",
+          "line": 120,
+          "end_line": 152,
+          "label": "无有效回复或文件变化时结束"
+        },
+        {
+          "path": "Core/Sources/VaultCore/DeveloperSockets.swift",
+          "line": 195,
+          "end_line": 213,
+          "label": "失败回复或断连"
+        }
+      ]
+    }
+  ],
+  "transitions": [
+    {
+      "id": "command-scope",
+      "from": "command",
+      "to": "scope",
+      "label": "建立本机连接"
+    },
+    {
+      "id": "scope-approve",
+      "from": "scope",
+      "to": "approve",
+      "label": "范围有效"
+    },
+    {
+      "id": "approve-exec",
+      "from": "approve",
+      "to": "exec",
+      "label": "授权与文件复核通过"
+    },
+    {
+      "id": "scope-fail",
+      "from": "scope",
+      "to": "fail",
+      "label": "校验失败"
+    },
+    {
+      "id": "approve-fail",
+      "from": "approve",
+      "to": "fail",
+      "label": "拒绝、失效或文件变化",
+      "variant": "security"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "请求范围",
+      "items": [
+        "Swift 服务仅从已授权的箱与变量集取值。Go 复查文件身份和元数据后调用 exec，后续退出状态由目标程序负责。"
+      ]
+    },
+    {
+      "dot": "slate",
+      "title": "转换条件",
+      "items": [
+        "「校验失败」锁定时无 CLI 会话。",
+        "「拒绝、失效或文件变化」会话、条目或可执行文件变化都阻止交付或执行。"
+      ]
+    }
+  ]
+}

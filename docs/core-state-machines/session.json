@@ -1,0 +1,188 @@
+{
+  "schema_version": 3,
+  "diagram_type": "lifecycle",
+  "meta": {
+    "title": "保险箱会话与本机授权",
+    "locale": "zh-CN",
+    "output": ".archify/core-state-machines/session.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/agol586/zeroVault.git",
+      "revision": "3117c57c6819ee43070d40ee553bcc8fcabfa602",
+      "link_mode": "local-only"
+    }
+  },
+  "mainPath": [
+    "locked",
+    "checking",
+    "open"
+  ],
+  "states": [
+    {
+      "id": "locked",
+      "type": "start",
+      "label": "已锁定",
+      "sublabel": "无可用会话令牌",
+      "sources": [
+        {
+          "path": "Core/Sources/VaultCore/OfflineStore.swift",
+          "line": 303,
+          "end_line": 334,
+          "label": "获取与撤销会话"
+        },
+        {
+          "path": "macOS/ZeroVault/OfflineWindow.swift",
+          "line": 468,
+          "end_line": 496,
+          "label": "锁定与切换保险箱"
+        }
+      ]
+    },
+    {
+      "id": "checking",
+      "type": "decision",
+      "label": "验证身份",
+      "sublabel": "主密码或设备信封",
+      "sources": [
+        {
+          "path": "Core/Sources/VaultCore/OfflineStore.swift",
+          "line": 192,
+          "end_line": 207,
+          "label": "主密码开启信封"
+        },
+        {
+          "path": "Core/Sources/VaultCore/OfflineStore.swift",
+          "line": 303,
+          "end_line": 322,
+          "label": "设备认证与复查"
+        },
+        {
+          "path": "Core/Sources/VaultCore/DeviceEnvelope.swift",
+          "line": 250,
+          "end_line": 270,
+          "label": "主密码确认周期"
+        }
+      ]
+    },
+    {
+      "id": "open",
+      "type": "success",
+      "label": "会话有效",
+      "sublabel": "令牌绑定本箱 VEK",
+      "sources": [
+        {
+          "path": "Core/Sources/VaultCore/OfflineStore.swift",
+          "line": 202,
+          "end_line": 230,
+          "label": "会话令牌与授权上下文"
+        },
+        {
+          "path": "Core/Sources/VaultCore/SessionKey.swift",
+          "line": 5,
+          "end_line": 26,
+          "label": "受保护密钥页"
+        },
+        {
+          "path": "macOS/ZeroVault/OfflineWindow.swift",
+          "line": 291,
+          "end_line": 313,
+          "label": "系统锁定与休眠"
+        }
+      ]
+    },
+    {
+      "id": "settings",
+      "type": "active",
+      "label": "更新本机授权",
+      "sublabel": "包装后立即自检",
+      "sources": [
+        {
+          "path": "Core/Sources/VaultCore/DeviceEnvelope.swift",
+          "line": 274,
+          "end_line": 312,
+          "label": "核对主密码、会话和旧配置"
+        },
+        {
+          "path": "Core/Sources/VaultCore/DeviceEnvelope.swift",
+          "line": 317,
+          "end_line": 346,
+          "label": "登录和 SSH 查看分别启用"
+        }
+      ]
+    }
+  ],
+  "transitions": [
+    {
+      "id": "locked-checking",
+      "from": "locked",
+      "to": "checking",
+      "label": "发起解锁"
+    },
+    {
+      "id": "checking-open",
+      "from": "checking",
+      "to": "open",
+      "label": "校验通过"
+    },
+    {
+      "id": "checking-locked",
+      "from": "checking",
+      "to": "locked",
+      "label": "取消或失败",
+      "variant": "security"
+    },
+    {
+      "id": "open-locked",
+      "from": "open",
+      "to": "locked",
+      "label": "锁定或切箱"
+    },
+    {
+      "id": "open-settings",
+      "from": "open",
+      "to": "settings",
+      "label": "启用或换信封"
+    },
+    {
+      "id": "settings-open",
+      "from": "settings",
+      "to": "open",
+      "label": "提交或保留原配置"
+    },
+    {
+      "id": "settings-locked",
+      "from": "settings",
+      "to": "locked",
+      "label": "会话撤销",
+      "variant": "security"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "快捷方式与主密码",
+      "items": [
+        "主密码直接验证当前信封。设备解锁在系统认证和解包后复核原信封仍有效。",
+        "创建保险箱先发布加密文件。createAndUnlock 可直接建立新会话。"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "授权设置损坏",
+      "items": [
+        "主密码仍可打开保险箱。现有设置更新依赖解码损坏记录，设置界面缺少就地恢复入口。"
+      ]
+    },
+    {
+      "dot": "slate",
+      "title": "转换条件",
+      "items": [
+        "「发起解锁」macOS 快捷授权到期或失效时切回主密码。",
+        "「取消或失败」取消可发起新的认证；设备变更或快捷失败可用主密码。",
+        "「锁定或切箱」锁屏、睡眠、会话离开或空闲触发锁箱，撤销票据、上下文与备份预览。macOS 工作区无窗口时仍检查空闲。",
+        "「提交或保留原配置」会话仍有效时，原信封保留至新信封验证并提交成功。",
+        "「会话撤销」挂起设置不能写入。"
+      ]
+    }
+  ]
+}

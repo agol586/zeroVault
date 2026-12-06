@@ -1,0 +1,225 @@
+{
+  "schema_version": 3,
+  "diagram_type": "lifecycle",
+  "meta": {
+    "title": "系统填充与通行密钥注册",
+    "locale": "zh-CN",
+    "output": ".archify/core-state-machines/autofill.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/agol586/zeroVault.git",
+      "revision": "3117c57c6819ee43070d40ee553bcc8fcabfa602",
+      "link_mode": "local-only"
+    }
+  },
+  "mainPath": [
+    "registered",
+    "unlock",
+    "pending",
+    "merged"
+  ],
+  "states": [
+    {
+      "id": "registered",
+      "type": "start",
+      "label": "填充配置有效",
+      "sublabel": "系统匹配身份或选择保险箱",
+      "sources": [
+        {
+          "path": "Core/Sources/VaultCore/ProviderStore.swift",
+          "line": 276,
+          "end_line": 296,
+          "label": "逐箱启用与停用"
+        },
+        {
+          "path": "macOS/CredentialProvider/CredentialProviderController.swift",
+          "line": 127,
+          "end_line": 171,
+          "label": "身份及服务校验"
+        },
+        {
+          "path": "macOS/CredentialProvider/CredentialProviderController.swift",
+          "line": 199,
+          "end_line": 215,
+          "label": "注册参数和目标箱"
+        }
+      ]
+    },
+    {
+      "id": "unlock",
+      "type": "decision",
+      "label": "按请求认证",
+      "sublabel": "解开投影信封并复核",
+      "sources": [
+        {
+          "path": "Core/Sources/VaultCore/ProviderStore.swift",
+          "line": 118,
+          "end_line": 146,
+          "label": "授权后重新核对凭据"
+        },
+        {
+          "path": "macOS/CredentialProvider/CredentialProviderController.swift",
+          "line": 95,
+          "end_line": 113,
+          "label": "扩展请求及 generation"
+        }
+      ]
+    },
+    {
+      "id": "pending",
+      "type": "active",
+      "label": "注册写入待导入",
+      "sublabel": "先记密文与 pending",
+      "sources": [
+        {
+          "path": "Core/Sources/VaultCore/ProviderStore.swift",
+          "line": 156,
+          "end_line": 181,
+          "label": "待导入记录的事务"
+        },
+        {
+          "path": "macOS/CredentialProvider/CredentialProviderController.swift",
+          "line": 216,
+          "end_line": 229,
+          "label": "系统回执晚于持久化"
+        }
+      ]
+    },
+    {
+      "id": "merged",
+      "type": "success",
+      "label": "已导入主库",
+      "sublabel": "清标记可重放",
+      "sources": [
+        {
+          "path": "Core/Sources/VaultCore/ProviderStore.swift",
+          "line": 298,
+          "end_line": 317,
+          "label": "先主库提交再重建投影"
+        },
+        {
+          "path": "Core/Sources/VaultCore/ProviderStore.swift",
+          "line": 208,
+          "end_line": 224,
+          "label": "保留尚未导入记录"
+        }
+      ]
+    },
+    {
+      "id": "returned",
+      "type": "success",
+      "label": "填充请求完成",
+      "sublabel": "返回密码、验证码或断言",
+      "sources": [
+        {
+          "path": "macOS/CredentialProvider/CredentialProviderController.swift",
+          "line": 173,
+          "end_line": 196,
+          "label": "对应系统完成回调"
+        },
+        {
+          "path": "Core/Sources/VaultCore/ProviderStore.swift",
+          "line": 134,
+          "end_line": 146,
+          "label": "断言后校验仍有效"
+        }
+      ]
+    },
+    {
+      "id": "orphan",
+      "type": "failure",
+      "label": "系统回执未交付",
+      "sublabel": "待导入记录仍可能保留",
+      "sources": [
+        {
+          "path": "macOS/CredentialProvider/CredentialProviderController.swift",
+          "line": 75,
+          "end_line": 113,
+          "label": "取消通过 generation 阻止回调"
+        },
+        {
+          "path": "macOS/CredentialProvider/CredentialProviderController.swift",
+          "line": 216,
+          "end_line": 229,
+          "label": "注册回执前再次检查"
+        },
+        {
+          "path": "Core/Sources/VaultCore/ProviderStore.swift",
+          "line": 175,
+          "end_line": 181,
+          "label": "此前已写入待导入"
+        }
+      ]
+    }
+  ],
+  "transitions": [
+    {
+      "id": "registered-unlock",
+      "from": "registered",
+      "to": "unlock",
+      "label": "提出系统请求"
+    },
+    {
+      "id": "unlock-pending",
+      "from": "unlock",
+      "to": "pending",
+      "label": "生成密钥并落盘"
+    },
+    {
+      "id": "pending-merged",
+      "from": "pending",
+      "to": "merged",
+      "label": "宿主刷新导入"
+    },
+    {
+      "id": "unlock-returned",
+      "from": "unlock",
+      "to": "returned",
+      "label": "核验后完成填充"
+    },
+    {
+      "id": "unlock-registered",
+      "from": "unlock",
+      "to": "registered",
+      "label": "取消或失败后再申请",
+      "variant": "security"
+    },
+    {
+      "id": "pending-orphan",
+      "from": "pending",
+      "to": "orphan",
+      "label": "取消或中断回执",
+      "variant": "security"
+    },
+    {
+      "id": "orphan-merged",
+      "from": "orphan",
+      "to": "merged",
+      "label": "宿主仍会导入"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "emerald",
+      "title": "待导入记录可重放",
+      "items": [
+        "宿主先把注册修订写入主库，再刷新投影并清除已导入标记。重启后按修订 ID 重放，禁用前会尝试先导入。"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "取消和注册持久化",
+      "items": [
+        "注册 pending 没有系统交付状态。取消可以拦截完成回调，但缺少该记录的补偿或清除步骤。需在签名扩展上复验回执边界。"
+      ]
+    },
+    {
+      "dot": "slate",
+      "title": "转换条件",
+      "items": [
+        "「取消或失败后再申请」拒绝、信封撤销、条目变化均不给出该次填充结果。",
+        "「取消或中断回执」取消发生在注册落盘后、系统收到成功前。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,222 @@
+{
+  "schema_version": 3,
+  "diagram_type": "lifecycle",
+  "meta": {
+    "title": "SSH Agent 签名请求",
+    "locale": "zh-CN",
+    "output": ".archify/core-state-machines/ssh.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/agol586/zeroVault.git",
+      "revision": "3117c57c6819ee43070d40ee553bcc8fcabfa602",
+      "link_mode": "local-only"
+    }
+  },
+  "mainPath": [
+    "incoming",
+    "waiting",
+    "signing",
+    "sent"
+  ],
+  "states": [
+    {
+      "id": "incoming",
+      "type": "start",
+      "label": "收到 Agent 请求",
+      "sublabel": "同用户与 Apple 进程校验",
+      "sources": [
+        {
+          "path": "Core/Sources/VaultCore/DeveloperSockets.swift",
+          "line": 175,
+          "end_line": 217,
+          "label": "帧处理与断连取消"
+        },
+        {
+          "path": "Core/Sources/VaultCore/DeveloperSockets.swift",
+          "line": 219,
+          "end_line": 245,
+          "label": "对端身份要求"
+        },
+        {
+          "path": "Core/Sources/VaultCore/DeveloperService.swift",
+          "line": 161,
+          "end_line": 177,
+          "label": "列出公钥或匹配唯一密钥"
+        }
+      ]
+    },
+    {
+      "id": "waiting",
+      "type": "waiting",
+      "label": "等待用户批准",
+      "sublabel": "每个请求单独排队",
+      "sources": [
+        {
+          "path": "macOS/ZeroVault/OfflineWindow.swift",
+          "line": 155,
+          "end_line": 187,
+          "label": "请求绑定、45 秒超时"
+        },
+        {
+          "path": "macOS/ZeroVault/OfflineWindow.swift",
+          "line": 211,
+          "end_line": 250,
+          "label": "解锁、重试及确认"
+        },
+        {
+          "path": "macOS/ZeroVault/OfflineWindow.swift",
+          "line": 254,
+          "end_line": 273,
+          "label": "单次结算与清理"
+        }
+      ]
+    },
+    {
+      "id": "signing",
+      "type": "active",
+      "label": "执行单次签名",
+      "sublabel": "按密钥策略再次验证",
+      "sources": [
+        {
+          "path": "Core/Sources/VaultCore/DeveloperService.swift",
+          "line": 202,
+          "end_line": 224,
+          "label": "复核修订及认证签名"
+        },
+        {
+          "path": "Core/Sources/VaultCore/OfflineStore.swift",
+          "line": 270,
+          "end_line": 287,
+          "label": "敏感操作上下文与时限"
+        }
+      ]
+    },
+    {
+      "id": "sent",
+      "type": "success",
+      "label": "返回签名",
+      "sublabel": "先记录结果，再返回协议数据",
+      "sources": [
+        {
+          "path": "Core/Sources/VaultCore/DeveloperService.swift",
+          "line": 178,
+          "end_line": 198,
+          "label": "审计与回复"
+        },
+        {
+          "path": "Core/Sources/VaultCore/DeveloperSockets.swift",
+          "line": 204,
+          "end_line": 215,
+          "label": "发送或丢弃回复"
+        },
+        {
+          "path": "Core/Sources/VaultCore/DeveloperService.swift",
+          "line": 107,
+          "end_line": 123,
+          "label": "读取并追加审计记录"
+        }
+      ]
+    },
+    {
+      "id": "failed",
+      "type": "failure",
+      "label": "本次请求结束",
+      "sublabel": "拒绝、超时、取消或过期",
+      "sources": [
+        {
+          "path": "macOS/ZeroVault/OfflineWindow.swift",
+          "line": 171,
+          "end_line": 187,
+          "label": "等待上限和结束事件"
+        },
+        {
+          "path": "Core/Sources/VaultCore/DeveloperService.swift",
+          "line": 185,
+          "end_line": 198,
+          "label": "失败与签名前的审计写入"
+        },
+        {
+          "path": "Core/Tests/VaultCoreTests/LocalUnlockTests.swift",
+          "line": 704,
+          "end_line": 722,
+          "label": "损坏审计被拒绝并原样保留"
+        }
+      ]
+    }
+  ],
+  "transitions": [
+    {
+      "id": "incoming-waiting",
+      "from": "incoming",
+      "to": "waiting",
+      "label": "识别签名请求"
+    },
+    {
+      "id": "waiting-signing",
+      "from": "waiting",
+      "to": "signing",
+      "label": "单次批准"
+    },
+    {
+      "id": "signing-sent",
+      "from": "signing",
+      "to": "sent",
+      "label": "签名且会话有效"
+    },
+    {
+      "id": "waiting-waiting",
+      "from": "waiting",
+      "to": "waiting",
+      "label": "认证失败可重试"
+    },
+    {
+      "id": "waiting-failed",
+      "from": "waiting",
+      "to": "failed",
+      "label": "拒绝或撤销",
+      "variant": "security"
+    },
+    {
+      "id": "signing-failed",
+      "from": "signing",
+      "to": "failed",
+      "label": "拒绝或撤销",
+      "variant": "security"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "violet",
+      "title": "授权策略",
+      "items": [
+        "软件签名走生物识别。SEP 每次按密钥创建时的策略认证。应用发起的 ssh-add 自测可跳过等待面板，仍执行签名授权。"
+      ]
+    },
+    {
+      "dot": "cyan",
+      "title": "进程边界",
+      "items": [
+        "传输层尝试送回签名或失败帧。审计记录的签名成功只证明操作完成。对端断连时，下一次需要重新发起。"
+      ]
+    },
+    {
+      "dot": "slate",
+      "title": "转换条件",
+      "items": [
+        "「识别签名请求」系统列举只返回可用公钥；锁箱时不带注释。Agent 首次启动需要已解锁。",
+        "「单次批准」锁定时在原请求内完成解锁，再走签名授权。",
+        "「认证失败可重试」当前等待票据仍有效时允许纠正错误。",
+        "「拒绝或撤销」超时、锁定、切箱和对端断连均会撤销等待。",
+        "「拒绝或撤销」密钥修订变化、会话撤销、认证失败或审计写入失败均无签名回复。"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "审计损坏后的签名",
+      "items": [
+        "每次回复签名之前都要提交本箱审计。",
+        "损坏记录会保留。历史界面显示不可读，同一个箱缺少恢复签名的入口。"
+      ]
+    }
+  ]
+}
