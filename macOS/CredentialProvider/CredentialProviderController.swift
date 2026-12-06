@@ -199,19 +199,23 @@ private struct ProviderPicker: View {
     override func prepareInterface(forPasskeyRegistration registrationRequest: any ASCredentialRequest) {
         guard let request = registrationRequest as? ASPasskeyCredentialRequest,
               let identity = request.credentialIdentity as? ASPasskeyCredentialIdentity,
-              request.clientDataHash.count == 32, request.supportedAlgorithms.contains(where: { $0.rawValue == -7 }) else { cancel(.failed); return }
+              request.clientDataHash.count == 32 else { cancel(.failed); return }
+        let offered = request.supportedAlgorithms.map(\.rawValue)
+        let options = [false, true].compactMap { hardwareBound in
+            PasskeyAlgorithm.preferred(from: offered, hardwareBound: hardwareBound).map { (hardwareBound, $0) }
+        }
+        guard !options.isEmpty else { cancel(.failed); return }
         do {
             let store = try store(), boxes = try store.boxes()
             var excluded = Set<Data>()
             if #available(macOS 15, iOS 18, *) { excluded = Set((request.excludedCredentials ?? []).map(\.credentialID)) }
             let excludedIDs = excluded, rp = identity.relyingPartyIdentifier, user = identity.userName, handle = identity.userHandle
             show(boxes.isEmpty ? "请先在 ZeroVault 为保险箱启用系统填充" : "为 " + rp + " 选择保险箱", boxes.flatMap { box in
-                let options = OfflineStore.biometricsAvailable ? [false, true] : [false]
-                return options.map { hardwareBound in
+                options.map { hardwareBound, algorithm in
                     Selection(title: box.name + (hardwareBound ? " · SEP 本机通行密钥" : " · 软件通行密钥")) {
                         self.perform(reason: "为 " + rp + " 的 " + user + " 创建通行密钥", operation: { context in
                             try store.register(box: box, rp: rp, user: user, handle: handle, excluding: excludedIDs,
-                                               context: context, hardwareBound: hardwareBound)
+                                               context: context, hardwareBound: hardwareBound, algorithm: algorithm)
                         }) { passkey in
                             do {
                                 let credential = try ASPasskeyRegistrationCredential(relyingParty: rp, clientDataHash: request.clientDataHash,

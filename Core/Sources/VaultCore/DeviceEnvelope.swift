@@ -11,14 +11,46 @@ public enum DeviceBiometricsStatus: Equatable, Sendable {
 }
 
 struct DeviceEnvelope: Codable, Equatable {
+    private static let defaultAlgorithm: DeviceEnvelopeAlgorithm = .p256
+
     let version: Int
     let boxID: UUID
     let protectedKey: Data
     let peer: Data
     let wrapped: Data
+    let algorithmIdentifier: String
+    var algorithm: DeviceEnvelopeAlgorithm? { DeviceEnvelopeAlgorithm(rawValue: algorithmIdentifier) }
+    var isAvailableOnThisDevice: Bool { version == 1 && algorithm?.keyEstablishment.isAvailable == true }
+
+    private enum CodingKeys: String, CodingKey {
+        case version, boxID, protectedKey, peer, wrapped
+        case algorithmIdentifier = "algorithm"
+    }
+
+    init(version: Int, boxID: UUID, protectedKey: Data, peer: Data, wrapped: Data,
+         algorithm: DeviceEnvelopeAlgorithm = .p256) {
+        self.version = version
+        self.boxID = boxID
+        self.protectedKey = protectedKey
+        self.peer = peer
+        self.wrapped = wrapped
+        algorithmIdentifier = algorithm.rawValue
+    }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        version = try fields.decode(Int.self, forKey: .version)
+        boxID = try fields.decode(UUID.self, forKey: .boxID)
+        protectedKey = try fields.decode(Data.self, forKey: .protectedKey)
+        peer = try fields.decode(Data.self, forKey: .peer)
+        wrapped = try fields.decode(Data.self, forKey: .wrapped)
+        // Existing untagged V1 records use P-256. Keep explicit identifiers even without a local implementation.
+        algorithmIdentifier = try fields.contains(.algorithmIdentifier)
+            ? fields.decode(String.self, forKey: .algorithmIdentifier) : DeviceEnvelopeAlgorithm.p256.rawValue
+    }
 
     static var biometricStatus: DeviceBiometricsStatus {
-        guard SecureEnclave.isAvailable else { return .unavailable }
+        guard defaultAlgorithm.keyEstablishment.isAvailable else { return .unavailable }
         var error: NSError?
         if LAContext().canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error) { return .available }
         switch LAError.Code(rawValue: error?.code ?? 0) {
@@ -28,29 +60,27 @@ struct DeviceEnvelope: Codable, Equatable {
         }
     }
     static var available: Bool { biometricStatus == .available }
-    private static func wrappingKey(_ shared: SharedSecret, id: UUID) -> SymmetricKey {
-        shared.hkdfDerivedSymmetricKey(using: SHA256.self, salt: Data(id.uuidString.utf8),
-                                       sharedInfo: Data("ZeroVault/device/1".utf8), outputByteCount: 32)
-    }
     static func make(box: Box, keyMaterial: SymmetricKey, context: LAContext,
-                     access: SecAccessControlCreateFlags = .biometryCurrentSet) throws -> Self {
+                     access: SecAccessControlCreateFlags = .biometryCurrentSet,
+                     algorithm: DeviceEnvelopeAlgorithm = .p256) throws -> Self {
+        let establishment = algorithm.keyEstablishment
+        guard establishment.isAvailable else { throw VaultError.deviceRequired }
         guard let acl = SecAccessControlCreateWithFlags(nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
                                                        [.privateKeyUsage, access], nil)
         else { throw VaultError.authentication }
-        let key = try SecureEnclave.P256.KeyAgreement.PrivateKey(accessControl: acl, authenticationContext: context)
-        let ephemeral = P256.KeyAgreement.PrivateKey()
-        let peer = ephemeral.publicKey
-        let shared = try key.sharedSecretFromKeyAgreement(with: peer)
-        let sealed = try Cipher.seal(keyMaterial.withUnsafeBytes { Data($0) }, key: wrappingKey(shared, id: box.id),
-                                     domain: "device/1/" + box.id.uuidString)
-        return DeviceEnvelope(version: 1, boxID: box.id, protectedKey: key.dataRepresentation,
-                              peer: peer.x963Representation, wrapped: sealed)
+        let encapsulation = try establishment.encapsulate(for: box.id, accessControl: acl, context: context)
+        let sealed = try Cipher.seal(keyMaterial.withUnsafeBytes { Data($0) }, key: encapsulation.wrappingKey,
+                                     domain: algorithm.authenticationDomain(for: box.id))
+        return DeviceEnvelope(version: 1, boxID: box.id, protectedKey: encapsulation.protectedKey,
+                              peer: encapsulation.encapsulation, wrapped: sealed, algorithm: algorithm)
     }
     func unwrap(for box: Box, context: LAContext) throws -> SymmetricKey {
         guard version == 1, boxID == box.id else { throw VaultError.invalid }
-        let key = try SecureEnclave.P256.KeyAgreement.PrivateKey(dataRepresentation: protectedKey, authenticationContext: context)
-        let shared = try key.sharedSecretFromKeyAgreement(with: P256.KeyAgreement.PublicKey(x963Representation: peer))
-        var clear = try Cipher.open(wrapped, key: Self.wrappingKey(shared, id: box.id), domain: "device/1/" + box.id.uuidString)
+        guard let algorithm else { throw VaultError.unsupportedAlgorithm }
+        let establishment = algorithm.keyEstablishment
+        guard establishment.isAvailable else { throw VaultError.deviceRequired }
+        let key = try establishment.decapsulate(peer, protectedKey: protectedKey, for: box.id, context: context)
+        var clear = try Cipher.open(wrapped, key: key, domain: algorithm.authenticationDomain(for: box.id))
         defer { clear.resetBytes(in: 0..<clear.count) }
         guard clear.count == 32 else { throw VaultError.invalid }
         return SymmetricKey(data: clear)
@@ -103,6 +133,7 @@ struct DeviceUnlockOperations: Sendable {
     var unwrap: @Sendable (DeviceEnvelope, Box, LAContext) async throws -> SymmetricKey = { envelope, box, context in
         try await Task.detached { try envelope.unwrap(for: box, context: context) }.value
     }
+    var supportsEnvelope: @Sendable (DeviceEnvelope) -> Bool = { $0.isAvailableOnThisDevice }
     var signSSH: @Sendable (String, Data, UInt32, LAContext) throws -> Data = { secret, message, flags, context in
         try SSHIdentity.enclaveSignature(secret: secret, message: message, flags: flags, context: context)
     }
@@ -266,8 +297,8 @@ extension OfflineStore {
             var record = try previous ?? DeviceAuthorization(envelope: DeviceEnvelope.readLegacy(box))
             var loginEnvelope = allowMacPassword ? record.macUnlock?.loginEnvelope : nil
             var sshEnvelope = allowSSHPrivateKeyPassword ? record.macUnlock?.sshProofEnvelope : nil
-            let addLogin = allowMacPassword && loginEnvelope == nil
-            let addSSH = allowSSHPrivateKeyPassword && sshEnvelope == nil
+            let addLogin = allowMacPassword && loginEnvelope.map(deviceUnlock.supportsEnvelope) != true
+            let addSSH = allowSSHPrivateKeyPassword && sshEnvelope.map(deviceUnlock.supportsEnvelope) != true
             if addLogin || addSSH {
                 let permissions = [addLogin ? "解锁保险箱" : nil, addSSH ? "查看或复制软件 SSH 私钥" : nil].compactMap { $0 }
                 let reason = "允许这台 Mac 使用登录密码为「" + box.name + "」" + permissions.joined(separator: "、")

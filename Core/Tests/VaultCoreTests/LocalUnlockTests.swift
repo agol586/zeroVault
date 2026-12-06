@@ -87,6 +87,7 @@ final class LocalUnlockIntegrationTests: XCTestCase {
                 try await beforeUnwrap(context)
                 return try SymmetricKey(data: Cipher.open(envelope.wrapped, key: wrappingKey, domain: box.id.uuidString))
             },
+            supportsEnvelope: { $0.algorithm != nil },
             enrollmentState: { nil }
         )
         return try OfflineStore(directory: url, directoryKey: directoryKey, deviceUnlock: operations,
@@ -108,6 +109,55 @@ final class LocalUnlockIntegrationTests: XCTestCase {
         do { try await operation(); XCTFail("Expected \(error)", file: file, line: line) }
         catch let received as VaultError { XCTAssertEqual(received, error, file: file, line: line) }
         catch { XCTFail("Unexpected error: \(error)", file: file, line: line) }
+    }
+
+    func testReenrollmentReplacesOnlyTheSelectedUnsupportedEnvelope() async throws {
+        let url = directory()
+        let target = try store(at: url)
+        let session = try await fixture(target)
+        let box = session.box
+        let envelope: [String: Any] = [
+            "version": 1, "boxID": box.id.uuidString, "algorithm": "fixture-unavailable",
+            "protectedKey": "", "peer": "", "wrapped": ""
+        ]
+        let db = try Database(await target.url(box.name))
+        let header = try await target.readHeader(db, box: box)
+        let masterSalt = header.master.salt.base64EncodedString()
+        let settings: [String: Any] = [
+            "envelope": envelope,
+            "macUnlock": ["loginEnvelope": envelope, "interval": 0, "confirmedAt": 0, "masterSalt": masterSalt]
+        ]
+        let domain = "local-device-envelope/1/" + box.id.uuidString
+        try db.setDeviceAuthorization(Cipher.seal(JSONSerialization.data(withJSONObject: settings), key: directoryKey, domain: domain))
+
+        await target.lock(box)
+        let reopened = try await target.unlock(box, password: password)
+        let unavailable = try await target.readDeviceEnvelope(box)
+        XCTAssertNotNil(unavailable)
+        XCTAssertNil(unavailable?.algorithm)
+        await prompt.next { throw LAError(.userCancel) }
+        do {
+            try await target.configureLocalUnlock(reopened, password: password, allowMacPassword: true, interval: .never)
+            XCTFail("Cancelled consent must not replace the envelope")
+        } catch let error as LAError { XCTAssertEqual(error.code, .userCancel) }
+        let cancelled = try await target.currentUnlockEnvelope(box, allowMacPassword: true)
+        XCTAssertEqual(cancelled, unavailable)
+        try await target.configureLocalUnlock(reopened, password: password, allowMacPassword: true, interval: .never)
+        let shortcut = try await target.currentUnlockEnvelope(box, allowMacPassword: true)
+        let untouched = try await target.readDeviceEnvelope(box)
+        XCTAssertEqual(shortcut?.algorithm, .p256)
+        XCTAssertEqual(untouched, unavailable)
+        await target.lock(box)
+        _ = try await target.unlockDevice(box, allowMacPassword: true)
+        await target.lock(box)
+
+        let biometricStore = try store(at: url, access: .biometryCurrentSet)
+        let biometricSession = try await biometricStore.unlock(box, password: password)
+        try await biometricStore.enableBiometrics(biometricSession, password: password)
+        let biometricEnvelope = try await biometricStore.readDeviceEnvelope(box)
+        let retainedShortcut = try await biometricStore.currentUnlockEnvelope(box, allowMacPassword: true)
+        XCTAssertEqual(biometricEnvelope?.algorithm, .p256)
+        XCTAssertEqual(retainedShortcut, shortcut)
     }
 
     func testMnemonicRevealRequiresBiometricsBeforeUnwrapping() async throws {

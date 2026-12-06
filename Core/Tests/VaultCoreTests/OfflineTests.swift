@@ -1,8 +1,33 @@
 import XCTest
 import CryptoKit
+import LocalAuthentication
 @testable import VaultCore
 
 final class OfflineTests: XCTestCase {
+    func testV1DeviceEnvelopeWritesAlgorithmAndPreservesUnsupportedIdentifier() throws {
+        let original = DeviceEnvelope(version: 1, boxID: UUID(), protectedKey: Data([1]), peer: Data([2]), wrapped: Data([3]))
+        let encoded = try JSONEncoder().encode(original)
+        let decoded = try JSONDecoder().decode(DeviceEnvelope.self, from: encoded)
+        XCTAssertEqual(decoded, original)
+        XCTAssertEqual(decoded.algorithm, .p256)
+
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        XCTAssertEqual(object.removeValue(forKey: "algorithm") as? String, "p256")
+        let untagged = try JSONSerialization.data(withJSONObject: object)
+        XCTAssertEqual(try JSONDecoder().decode(DeviceEnvelope.self, from: untagged).algorithm, .p256)
+
+        object["algorithm"] = "unsupported-test-algorithm"
+        let unsupported = try JSONSerialization.data(withJSONObject: object)
+        let preserved = try JSONDecoder().decode(DeviceEnvelope.self, from: unsupported)
+        XCTAssertNil(preserved.algorithm)
+        let roundTrip = try JSONSerialization.jsonObject(with: JSONEncoder().encode(preserved)) as? [String: Any]
+        XCTAssertEqual(roundTrip?["algorithm"] as? String, "unsupported-test-algorithm")
+        let box = Box(id: preserved.boxID, name: "Synthetic fixture")
+        XCTAssertThrowsError(try preserved.unwrap(for: box, context: LAContext())) { error in
+            XCTAssertEqual(error as? VaultError, .unsupportedAlgorithm)
+        }
+    }
+
     private let label = "部署交接"
     private let note = Entry(kind: .note, title: "部署交接", secret: "SYNTHETIC-NOTE-43")
     private func directory() throws -> URL {

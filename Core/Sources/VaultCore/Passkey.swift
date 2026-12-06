@@ -2,37 +2,64 @@ import Foundation
 import CryptoKit
 import LocalAuthentication
 
-/// ES256 passkeys with none attestation and no signature counter.
+/// Vault-managed passkeys with none attestation and no signature counter.
 public struct VaultPasskey: Codable, Equatable, Sendable {
     public let rp: String
     public let credentialID: Data
     public let userHandle: Data
     let privateScalar: Data?
     private let enclave: EnclaveSigningKey?
+    public let algorithmIdentifier: Int
+    public var algorithm: PasskeyAlgorithm? { PasskeyAlgorithm(rawValue: algorithmIdentifier) }
     public var isDeviceBound: Bool { enclave != nil }
-    var isAvailableOnThisDevice: Bool { enclave?.isAvailableOnThisDevice ?? true }
-
-    public init(rp: String, userHandle: Data) throws {
-        try self.init(rp: rp, userHandle: userHandle, enclave: nil)
+    var isAvailableOnThisDevice: Bool {
+        guard let algorithm, let key = try? key() else { return false }
+        return algorithm.signing.isAvailableOnThisDevice(key)
     }
 
-    init(rp: String, userHandle: Data, hardwareContext: LAContext) throws {
-        try self.init(rp: rp, userHandle: userHandle, enclave: EnclaveSigningKey(context: hardwareContext))
+    private enum CodingKeys: String, CodingKey {
+        case rp, credentialID, userHandle, privateScalar, enclave
+        case algorithmIdentifier = "algorithm"
     }
 
-    private init(rp: String, userHandle: Data, enclave: EnclaveSigningKey?) throws {
+    public init(rp: String, userHandle: Data, algorithm: PasskeyAlgorithm = .es256) throws {
+        try self.init(rp: rp, userHandle: userHandle, algorithm: algorithm, hardwareContext: nil)
+    }
+
+    init(rp: String, userHandle: Data, algorithm: PasskeyAlgorithm = .es256, hardwareContext: LAContext?) throws {
         self.rp = try CredentialDomain.normalize(rp)
         guard !userHandle.isEmpty, userHandle.count <= 64 else { throw VaultError.invalid }
         self.userHandle = userHandle
         credentialID = try Cipher.random(32)
-        self.enclave = enclave
-        privateScalar = enclave == nil ? P256.Signing.PrivateKey().rawRepresentation : nil
+        algorithmIdentifier = algorithm.rawValue
+        switch try algorithm.signing.generate(hardwareContext: hardwareContext) {
+        case .software(let scalar):
+            privateScalar = scalar
+            enclave = nil
+        case .enclave(let reference):
+            privateScalar = nil
+            enclave = reference
+        }
     }
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        rp = try fields.decode(String.self, forKey: .rp)
+        credentialID = try fields.decode(Data.self, forKey: .credentialID)
+        userHandle = try fields.decode(Data.self, forKey: .userHandle)
+        privateScalar = try fields.decodeIfPresent(Data.self, forKey: .privateScalar)
+        enclave = try fields.decodeIfPresent(EnclaveSigningKey.self, forKey: .enclave)
+        // Read the original ES256 shape as V1 while preserving newer COSE identifiers.
+        algorithmIdentifier = try fields.contains(.algorithmIdentifier)
+            ? fields.decode(Int.self, forKey: .algorithmIdentifier) : PasskeyAlgorithm.es256.rawValue
+    }
+
     public init(entry: Entry) throws {
         guard entry.kind == .passkey, let data = Data(base64Encoded: entry.secret) else { throw VaultError.invalid }
         self = try JSONDecoder().decode(Self.self, from: data)
-        guard rp == entry.service, credentialID.count == 32, !userHandle.isEmpty, userHandle.count <= 64,
-              enclave == nil ? privateScalar?.count == 32 : privateScalar == nil else { throw VaultError.invalid }
+        guard rp == entry.service, credentialID.count == 32, !userHandle.isEmpty, userHandle.count <= 64
+        else { throw VaultError.invalid }
+        let material = try key()
+        try algorithm?.signing.validate(material)
     }
     func entry(user: String) throws -> Entry {
         var entry = try Entry(kind: .passkey, title: rp, username: user, secret: JSONEncoder().encode(self).base64EncodedString())
@@ -45,10 +72,8 @@ public struct VaultPasskey: Codable, Equatable, Sendable {
         return Data(SHA256.hash(data: Data(rp.utf8))) + Data([flags, 0, 0, 0, 0])
     }
     public func attestation() throws -> Data {
-        let point: Data
-        if let enclave { point = try P256.Signing.PublicKey(x963Representation: enclave.publicPoint).x963Representation }
-        else { point = try softwareKey().publicKey.x963Representation }
-        let cose = Data([0xa5, 1, 2, 3, 0x26, 0x20, 1, 0x21, 0x58, 32]) + point[1..<33] + Data([0x22, 0x58, 32]) + point[33..<65]
+        guard let algorithm else { throw VaultError.unsupportedAlgorithm }
+        let cose = try algorithm.signing.credentialPublicKey(for: key())
         let auth = authData(attested: true) + Data(repeating: 0, count: 16) + Data([0,32]) + credentialID + cose
         // CBOR map {fmt: "none", attStmt: {}, authData: bytes}.
         var object = Data([0xa3, 0x63])
@@ -59,13 +84,15 @@ public struct VaultPasskey: Codable, Equatable, Sendable {
         object.append(contentsOf: "attStmt".utf8)
         object.append(contentsOf: [0xa0, 0x68])
         object.append(contentsOf: "authData".utf8)
-        object.append(contentsOf: [0x58, UInt8(auth.count)])
-        object.append(auth)
+        object.append(PasskeyCBOR.byteString(auth))
         return object
     }
-    private func softwareKey() throws -> P256.Signing.PrivateKey {
-        guard let privateScalar else { throw VaultError.authentication }
-        return try P256.Signing.PrivateKey(rawRepresentation: privateScalar)
+    private func key() throws -> PasskeyKey {
+        switch (privateScalar, enclave) {
+        case (let scalar?, nil): return .software(scalar)
+        case (nil, let reference?): return .enclave(reference)
+        default: throw VaultError.invalid
+        }
     }
 
     public func assertion(rp: String, clientDataHash: Data) throws -> (authData: Data, signature: Data) {
@@ -74,15 +101,9 @@ public struct VaultPasskey: Codable, Equatable, Sendable {
 
     func assertion(rp: String, clientDataHash: Data, context: LAContext?) throws -> (authData: Data, signature: Data) {
         guard try CredentialDomain.normalize(rp) == self.rp, clientDataHash.count == 32 else { throw VaultError.authentication }
+        guard let algorithm else { throw VaultError.unsupportedAlgorithm }
         let auth = authData(attested: false)
-        let message = auth + clientDataHash
-        let signature: P256.Signing.ECDSASignature
-        if let enclave {
-            guard let context else { throw VaultError.authentication }
-            signature = try enclave.sign(message, context: context)
-        } else {
-            signature = try softwareKey().signature(for: message)
-        }
-        return (auth, signature.derRepresentation)
+        let signature = try algorithm.signing.sign(auth + clientDataHash, with: key(), context: context)
+        return (auth, signature)
     }
 }
