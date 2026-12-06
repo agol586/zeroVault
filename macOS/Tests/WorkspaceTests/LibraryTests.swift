@@ -9,6 +9,14 @@ final class LibraryTests: XCTestCase {
         Revision(id: UUID(), item: item, parents: [], value: value)
     }
 
+    func testSigningDeviceCaptionDistinguishesAvailabilityFromTheRecordedName() {
+        let name = "Synthetic Mac · 12345678"
+        XCTAssertEqual(SigningDeviceStatus(boundDeviceName: name, isAvailableOnThisDevice: false).caption, "本机不可用 · 绑定设备：" + name)
+        XCTAssertEqual(SigningDeviceStatus(boundDeviceName: name, isAvailableOnThisDevice: true).caption, "本机可用 · 绑定设备：" + name)
+        XCTAssertEqual(SigningDeviceStatus(boundDeviceName: nil, isAvailableOnThisDevice: false).caption, "本机不可用 · 未记录绑定设备名称")
+        XCTAssertEqual(SigningDeviceStatus(boundDeviceName: nil, isAvailableOnThisDevice: true).caption, "本机可用")
+    }
+
     func testLibraryGroupsHardwareAndSoftwareKeysAndOmitsDeletedItems() {
         let enclave = Entry(kind: .ssh, title: "Z hardware key", secret: SSHIdentity.enclavePrefix + "fixture")
         let software = Entry(kind: .ssh, title: "A software key", secret: "synthetic software key")

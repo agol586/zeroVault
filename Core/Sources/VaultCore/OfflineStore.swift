@@ -57,6 +57,7 @@ private struct Archive: Codable {
 public actor OfflineStore {
     private let directory: URL
     let provider: ProviderStore?
+    public nonisolated let signingDeviceName: String
     let directoryKey: SymmetricKey
     let deviceUnlock: DeviceUnlockOperations
     let now: @Sendable () -> Date
@@ -79,6 +80,7 @@ public actor OfflineStore {
         self.provider = provider
         self.directory = directory
         self.directoryKey = directoryKey
+        signingDeviceName = SigningDeviceStatus.localName(catalogKey: provider?.catalogKey ?? directoryKey)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
     }
@@ -224,10 +226,17 @@ public actor OfflineStore {
     public nonisolated static var biometricsAvailable: Bool { DeviceEnvelope.available }
     public nonisolated static var biometricStatus: DeviceBiometricsStatus { DeviceEnvelope.biometricStatus }
     public func hasDeviceEnvelope(_ box: Box) -> Bool { (try? readDeviceEnvelope(box)) != nil }
+    public func biometricEnrollment(_ box: Box) throws -> BiometricEnrollment? {
+        try readDeviceEnvelope(box).map { device in
+            BiometricEnrollment(algorithmIdentifier: device.algorithmIdentifier,
+                                isAvailableOnThisDevice: deviceUnlock.supportsEnvelope(device, .biometricUnlock))
+        }
+    }
+
     func approveSensitiveUse(_ session: Session, reason: String, promptForBiometrics: Bool = false) async throws {
         let vek = try key(session)
         guard let device = try readDeviceEnvelope(session.box) else { throw VaultError.deviceRequired }
-        try await authorize(device, expected: vek, session: session, reason: reason,
+        try await authorize(device, expected: vek, session: session, purpose: .biometricUnlock, reason: reason,
                             policy: promptForBiometrics ? .deviceOwnerAuthenticationWithBiometrics : nil)
         guard try readDeviceEnvelope(session.box) == device else { throw VaultError.changed }
     }
@@ -236,7 +245,7 @@ public actor OfflineStore {
         #if os(macOS)
         if let device = try sshPrivateKeyEnvelope(session.box) {
             let proof = try Self.sshAccessProof(for: session.box, key: key(session))
-            try await authorize(device, expected: proof, session: session, reason: reason, policy: .deviceOwnerAuthentication)
+            try await authorize(device, expected: proof, session: session, purpose: .sshPrivateKey, reason: reason, policy: .deviceOwnerAuthentication)
             guard try sshPrivateKeyEnvelope(session.box) == device else { throw VaultError.changed }
             return
         }
@@ -245,10 +254,10 @@ public actor OfflineStore {
     }
 
     private func authorize(_ device: DeviceEnvelope, expected: SymmetricKey, session: Session,
-                           reason: String, policy: LAPolicy?) async throws {
+                           purpose: DeviceEnvelopePurpose, reason: String, policy: LAPolicy?) async throws {
         try await withSensitiveContext(session, reason: reason) { [deviceUnlock] context in
             if let policy { try await deviceUnlock.authenticate(context, policy: policy, reason: reason) }
-            guard try await deviceUnlock.unwrap(device, session.box, context) == expected else { throw VaultError.authentication }
+            guard try await deviceUnlock.unwrap(device, session.box, context, purpose) == expected else { throw VaultError.authentication }
         }
     }
 
@@ -299,7 +308,7 @@ public actor OfflineStore {
         let vek = try await withTaskCancellationHandler {
             try await deviceUnlock.authenticate(context, policy: policy, reason: reason)
             guard isCurrentContext(context, for: box) else { throw VaultError.locked }
-            return try await deviceUnlock.unwrap(device, box, context)
+            return try await deviceUnlock.unwrap(device, box, context, policy == .deviceOwnerAuthentication ? .macUnlock : .biometricUnlock)
         } onCancel: { context.invalidate() }
         try Task.checkCancellation()
         guard isCurrentContext(context, for: box) else { throw VaultError.locked }

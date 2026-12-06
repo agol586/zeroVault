@@ -10,6 +10,11 @@ public enum DeviceBiometricsStatus: Equatable, Sendable {
     case unavailable
 }
 
+public struct BiometricEnrollment: Sendable {
+    public let algorithmIdentifier: String
+    public let isAvailableOnThisDevice: Bool
+}
+
 struct DeviceEnvelope: Codable, Equatable {
     private static let defaultAlgorithm: DeviceEnvelopeAlgorithm = .p256
 
@@ -20,7 +25,10 @@ struct DeviceEnvelope: Codable, Equatable {
     let wrapped: Data
     let algorithmIdentifier: String
     var algorithm: DeviceEnvelopeAlgorithm? { DeviceEnvelopeAlgorithm(rawValue: algorithmIdentifier) }
-    var isAvailableOnThisDevice: Bool { version == 1 && algorithm?.keyEstablishment.isAvailable == true }
+    func isAvailable(for purpose: DeviceEnvelopePurpose) -> Bool {
+        guard version == 1, let algorithm else { return false }
+        return algorithm.supports(purpose) && algorithm.keyEstablishment.isAvailable
+    }
 
     private enum CodingKeys: String, CodingKey {
         case version, boxID, protectedKey, peer, wrapped
@@ -61,26 +69,31 @@ struct DeviceEnvelope: Codable, Equatable {
     }
     static var available: Bool { biometricStatus == .available }
     static func make(box: Box, keyMaterial: SymmetricKey, context: LAContext,
-                     access: SecAccessControlCreateFlags = .biometryCurrentSet,
-                     algorithm: DeviceEnvelopeAlgorithm = .p256) throws -> Self {
-        let establishment = algorithm.keyEstablishment
+                     purpose: DeviceEnvelopePurpose,
+                     algorithm: DeviceEnvelopeAlgorithm, using backend: (any DeviceEnvelopeKeyEstablishment)? = nil) throws -> Self {
+        guard algorithm.supports(purpose) else { throw VaultError.unsupportedAlgorithm }
+        let binding = DeviceEnvelopeBinding(boxID: box.id, algorithm: algorithm, purpose: purpose)
+        let establishment = backend ?? algorithm.keyEstablishment
         guard establishment.isAvailable else { throw VaultError.deviceRequired }
         guard let acl = SecAccessControlCreateWithFlags(nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-                                                       [.privateKeyUsage, access], nil)
+                                                       [.privateKeyUsage, purpose.access], nil)
         else { throw VaultError.authentication }
-        let encapsulation = try establishment.encapsulate(for: box.id, accessControl: acl, context: context)
+        let encapsulation = try establishment.encapsulate(for: binding, accessControl: acl, context: context)
         let sealed = try Cipher.seal(keyMaterial.withUnsafeBytes { Data($0) }, key: encapsulation.wrappingKey,
-                                     domain: algorithm.authenticationDomain(for: box.id))
+                                     domain: binding.authenticationDomain)
         return DeviceEnvelope(version: 1, boxID: box.id, protectedKey: encapsulation.protectedKey,
                               peer: encapsulation.encapsulation, wrapped: sealed, algorithm: algorithm)
     }
-    func unwrap(for box: Box, context: LAContext) throws -> SymmetricKey {
+    func unwrap(for box: Box, context: LAContext, purpose: DeviceEnvelopePurpose,
+                using backend: (any DeviceEnvelopeKeyEstablishment)? = nil) throws -> SymmetricKey {
         guard version == 1, boxID == box.id else { throw VaultError.invalid }
-        guard let algorithm else { throw VaultError.unsupportedAlgorithm }
-        let establishment = algorithm.keyEstablishment
+        guard let algorithm, algorithm.supports(purpose) else { throw VaultError.unsupportedAlgorithm }
+        let binding = DeviceEnvelopeBinding(boxID: box.id, algorithm: algorithm, purpose: purpose)
+        let establishment = backend ?? algorithm.keyEstablishment
         guard establishment.isAvailable else { throw VaultError.deviceRequired }
-        let key = try establishment.decapsulate(peer, protectedKey: protectedKey, for: box.id, context: context)
-        var clear = try Cipher.open(wrapped, key: key, domain: algorithm.authenticationDomain(for: box.id))
+        if algorithm == .mlkem768, peer.count != 1088 { throw VaultError.invalid }
+        let key = try establishment.decapsulate(peer, protectedKey: protectedKey, for: binding, context: context)
+        var clear = try Cipher.open(wrapped, key: key, domain: binding.authenticationDomain)
         defer { clear.resetBytes(in: 0..<clear.count) }
         guard clear.count == 32 else { throw VaultError.invalid }
         return SymmetricKey(data: clear)
@@ -127,13 +140,13 @@ struct DeviceUnlockOperations: Sendable {
         guard try await evaluate(context, policy, reason) else { throw VaultError.authentication }
     }
 
-    var wrap: @Sendable (Box, SymmetricKey, LAContext, SecAccessControlCreateFlags) async throws -> DeviceEnvelope = { box, key, context, access in
-        try await Task.detached { try DeviceEnvelope.make(box: box, keyMaterial: key, context: context, access: access) }.value
+    var wrap: @Sendable (Box, SymmetricKey, LAContext, DeviceEnvelopePurpose, DeviceEnvelopeAlgorithm) async throws -> DeviceEnvelope = { box, key, context, purpose, algorithm in
+        try await Task.detached { try DeviceEnvelope.make(box: box, keyMaterial: key, context: context, purpose: purpose, algorithm: algorithm) }.value
     }
-    var unwrap: @Sendable (DeviceEnvelope, Box, LAContext) async throws -> SymmetricKey = { envelope, box, context in
-        try await Task.detached { try envelope.unwrap(for: box, context: context) }.value
+    var unwrap: @Sendable (DeviceEnvelope, Box, LAContext, DeviceEnvelopePurpose) async throws -> SymmetricKey = { envelope, box, context, purpose in
+        try await Task.detached { try envelope.unwrap(for: box, context: context, purpose: purpose) }.value
     }
-    var supportsEnvelope: @Sendable (DeviceEnvelope) -> Bool = { $0.isAvailableOnThisDevice }
+    var supportsEnvelope: @Sendable (DeviceEnvelope, DeviceEnvelopePurpose) -> Bool = { $0.isAvailable(for: $1) }
     var signSSH: @Sendable (String, Data, UInt32, LAContext) throws -> Data = { secret, message, flags, context in
         try SSHIdentity.enclaveSignature(secret: secret, message: message, flags: flags, context: context)
     }
@@ -281,10 +294,16 @@ extension OfflineStore {
         }
     }
 
-    public func enableBiometrics(_ session: Session, password: String) async throws {
+    public func enableBiometrics(_ session: Session, password: String, algorithm: DeviceEnvelopeAlgorithm = .p256) async throws {
         try await updateUnlockSettings(session, password: password) { previous, vek, _, context in
             var record = previous ?? DeviceAuthorization()
-            record.envelope = try await deviceUnlock.wrap(session.box, vek, context, .biometryCurrentSet)
+            try await deviceUnlock.authenticate(context, policy: .deviceOwnerAuthenticationWithBiometrics,
+                                                reason: context.localizedReason)
+            let envelope = try await deviceUnlock.wrap(session.box, vek, context, .biometricUnlock, algorithm)
+            guard try await deviceUnlock.unwrap(envelope, session.box, context, .biometricUnlock) == vek else {
+                throw VaultError.authentication
+            }
+            record.envelope = envelope
             return record
         }
     }
@@ -297,16 +316,16 @@ extension OfflineStore {
             var record = try previous ?? DeviceAuthorization(envelope: DeviceEnvelope.readLegacy(box))
             var loginEnvelope = allowMacPassword ? record.macUnlock?.loginEnvelope : nil
             var sshEnvelope = allowSSHPrivateKeyPassword ? record.macUnlock?.sshProofEnvelope : nil
-            let addLogin = allowMacPassword && loginEnvelope.map(deviceUnlock.supportsEnvelope) != true
-            let addSSH = allowSSHPrivateKeyPassword && sshEnvelope.map(deviceUnlock.supportsEnvelope) != true
+            let addLogin = allowMacPassword && loginEnvelope.map { deviceUnlock.supportsEnvelope($0, .macUnlock) } != true
+            let addSSH = allowSSHPrivateKeyPassword && sshEnvelope.map { deviceUnlock.supportsEnvelope($0, .sshPrivateKey) } != true
             if addLogin || addSSH {
                 let permissions = [addLogin ? "解锁保险箱" : nil, addSSH ? "查看或复制软件 SSH 私钥" : nil].compactMap { $0 }
                 let reason = "允许这台 Mac 使用登录密码为「" + box.name + "」" + permissions.joined(separator: "、")
                 context.localizedReason = reason
                 try await deviceUnlock.authenticate(context, policy: .deviceOwnerAuthentication, reason: reason)
-                if addLogin { loginEnvelope = try await deviceUnlock.wrap(box, vek, context, .userPresence) }
+                if addLogin { loginEnvelope = try await deviceUnlock.wrap(box, vek, context, .macUnlock, .p256) }
                 if addSSH {
-                    sshEnvelope = try await deviceUnlock.wrap(box, Self.sshAccessProof(for: box, key: vek), context, .userPresence)
+                    sshEnvelope = try await deviceUnlock.wrap(box, Self.sshAccessProof(for: box, key: vek), context, .sshPrivateKey, .p256)
                 }
             }
             record.macUnlock = MacUnlockPolicy(loginEnvelope: loginEnvelope, sshProofEnvelope: sshEnvelope, interval: interval,

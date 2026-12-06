@@ -107,6 +107,21 @@ public struct Entry: Codable, Equatable, Sendable {
         }
     }
 
+    /// Checks the sealed key locally without prompting. The recorded name is only for display.
+    public func signingDeviceStatus() async -> SigningDeviceStatus? {
+        switch kind {
+        case .ssh where secret.hasPrefix(SSHIdentity.enclavePrefix):
+            let identity = try? SSHIdentity(secret)
+            return SigningDeviceStatus(boundDeviceName: identity?.boundDeviceName,
+                                       isAvailableOnThisDevice: identity?.isAvailableOnThisDevice == true)
+        case .passkey:
+            guard let passkey = try? VaultPasskey(entry: self), passkey.isDeviceBound else { return nil }
+            return SigningDeviceStatus(boundDeviceName: passkey.boundDeviceName, isAvailableOnThisDevice: passkey.isAvailableOnThisDevice)
+        default:
+            return nil
+        }
+    }
+
     public var sshCertificate: String?
     public var sshComment: String?
     public internal(set) var walletAddresses: WalletAddresses?

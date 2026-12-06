@@ -23,7 +23,7 @@ final class OfflineTests: XCTestCase {
         let roundTrip = try JSONSerialization.jsonObject(with: JSONEncoder().encode(preserved)) as? [String: Any]
         XCTAssertEqual(roundTrip?["algorithm"] as? String, "unsupported-test-algorithm")
         let box = Box(id: preserved.boxID, name: "Synthetic fixture")
-        XCTAssertThrowsError(try preserved.unwrap(for: box, context: LAContext())) { error in
+        XCTAssertThrowsError(try preserved.unwrap(for: box, context: LAContext(), purpose: .biometricUnlock)) { error in
             XCTAssertEqual(error as? VaultError, .unsupportedAlgorithm)
         }
     }
@@ -103,6 +103,10 @@ final class OfflineTests: XCTestCase {
         XCTAssertTrue(sync.pending.isEmpty)
 
         let backup = try await reopened.export(active, password: password, authorization: .masterPassword(password))
+        let archive = try JSONDecoder().decode(Envelope.self, from: backup).open(password: password, domain: "zvbackup/1")
+        let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: archive) as? [String: Any])
+        // The V1 backup must not acquire local authorization or directory-key fields, even if restore ignores them.
+        XCTAssertEqual(Set(fields.keys), ["version", "exportedAt", "box", "vek", "revisions"])
         let restoredStore = try OfflineStore(directory: self.directory(), directoryKey: .init(size: .bits256))
         let preview = try await restoredStore.inspect(backup, password: password)
         let restored = try await restoredStore.restore(preview, newPassword: password)

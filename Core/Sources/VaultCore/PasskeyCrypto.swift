@@ -27,13 +27,15 @@ enum PasskeyKey {
 protocol PasskeySigning {
     func isAvailableForRegistration(hardwareBound: Bool) -> Bool
     func isAvailableOnThisDevice(_ key: PasskeyKey) -> Bool
-    func generate(hardwareContext: LAContext?) throws -> PasskeyKey
+    func generate(hardware: (context: LAContext, deviceName: String)?) throws -> PasskeyKey
     func validate(_ key: PasskeyKey) throws
     func credentialPublicKey(for key: PasskeyKey) throws -> Data
     func sign(_ message: Data, with key: PasskeyKey, context: LAContext?) throws -> Data
 }
 
-private struct ES256PasskeySigning: PasskeySigning {
+struct ES256PasskeySigning: PasskeySigning {
+    var signInEnclave: (EnclaveSigningKey, Data, LAContext) throws -> P256.Signing.ECDSASignature = { try $0.sign($1, context: $2) }
+
     func isAvailableForRegistration(hardwareBound: Bool) -> Bool {
         !hardwareBound || SSHSigningPolicy.biometrics.isAvailable
     }
@@ -43,9 +45,9 @@ private struct ES256PasskeySigning: PasskeySigning {
         return true
     }
 
-    func generate(hardwareContext: LAContext?) throws -> PasskeyKey {
-        if let hardwareContext {
-            return try .enclave(EnclaveSigningKey(context: hardwareContext))
+    func generate(hardware: (context: LAContext, deviceName: String)?) throws -> PasskeyKey {
+        if let hardware {
+            return try .enclave(EnclaveSigningKey(context: hardware.context, deviceName: hardware.deviceName))
         }
         return .software(P256.Signing.PrivateKey().rawRepresentation)
     }
@@ -71,7 +73,7 @@ private struct ES256PasskeySigning: PasskeySigning {
             return try P256.Signing.PrivateKey(rawRepresentation: scalar).signature(for: message).derRepresentation
         case .enclave(let reference):
             guard let context else { throw VaultError.authentication }
-            return try reference.sign(message, context: context).derRepresentation
+            return try signInEnclave(reference, message, context).derRepresentation
         }
     }
 }

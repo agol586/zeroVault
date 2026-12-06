@@ -332,8 +332,11 @@ struct BackupDocument: FileDocument {
                 session = try await core.unlockDevice(box, allowMacPassword: gate.allowsMacPassword)
             } catch {
                 var updated = gate
-                try updated.handle(error, biometricsAvailable: biometricsAvailable())
-                return { updateGate(updated) }
+                let notice = updated.handle(error, biometricsAvailable: biometricsAvailable())
+                return {
+                    updateGate(updated)
+                    self.error = notice
+                }
             }
             let contents = try await core.contents(session)
             return { self.show(contents, session: session) }
@@ -457,12 +460,16 @@ struct UnlockGate {
         self.biometricsAvailable = biometricsAvailable
     }
 
-    mutating func handle(_ error: Error, biometricsAvailable: Bool) throws {
+    mutating func handle(_ error: Error, biometricsAvailable: Bool) -> String? {
         if error as? VaultError == .masterConfirmationRequired { needsMasterConfirmation = true }
         else if !biometricsAvailable && !allowsMacPassword {
             self.biometricsAvailable = false
             usingPassword = true
-        } else if (error as? LAError)?.code != .userCancel { throw error }
+        } else if (error as? LAError)?.code != .userCancel {
+            usingPassword = true
+            return error.localizedDescription
+        }
+        return nil
     }
 }
 
@@ -556,7 +563,8 @@ struct OfflineWindow: View {
     @State private var mfaEditor: MFAEditorContext?
     @State private var domainFilter: AssetDomainBadge.Domain?
     @State private var showingCloud = false
-    @State private var deviceEnabled = false
+    @State private var biometricEnrollment: BiometricEnrollment?
+    private var deviceEnabled: Bool { biometricEnrollment?.isAvailableOnThisDevice == true }
     @State private var allowsSSHPrivateKeyPassword = false
     @State private var unlockGate = UnlockGate()
     @State private var opening = false
@@ -917,6 +925,9 @@ struct OfflineWindow: View {
                         }
                     }
                 }
+            }
+            if !conflicted, let entry, entry.isDeviceBound, let revision {
+                SigningDeviceLabel(entry: entry).id(revision.id)
             }
             if conflicted {
                 Label("版本冲突", systemImage: "arrow.triangle.branch")
@@ -1466,6 +1477,10 @@ struct OfflineWindow: View {
                                 SSHSignatureBanner(key: key, title: entry.title, deviceEnabled: deviceEnabled, model: model)
                             }
                             #endif
+                            if entry.isDeviceBound {
+                                SigningDeviceLabel(entry: entry, localDeviceName: model.store?.signingDeviceName)
+                                    .id(revision.id)
+                            }
                             if entry.kind == .login {
                                 #if os(macOS)
                                 VStack(spacing: 0) { loginFields(entry, revision: revision) }
@@ -1477,7 +1492,7 @@ struct OfflineWindow: View {
                                 MarkdownNote(entry.secret)
                             } else {
                                 AssetSummary(entry: entry, revision: revision, model: model,
-                                             deviceEnabled: $deviceEnabled, allowsSSHPrivateKeyPassword: allowsSSHPrivateKeyPassword, singleVersion: singleVersion)
+                                             deviceEnabled: deviceEnabled, allowsSSHPrivateKeyPassword: allowsSSHPrivateKeyPassword, singleVersion: singleVersion)
                                     .id(revision.id)
                             }
                             if !singleVersion {
@@ -1707,12 +1722,12 @@ struct OfflineWindow: View {
             Button("安全健康度…") { openTool(.audit) }.disabled(model.session == nil)
             Button("iCloud 同步…") { showingCloud = true }
             if let session = model.session, OfflineStore.biometricsAvailable {
-                if deviceEnabled {
+                if biometricEnrollment != nil {
                     Button("重新设置本箱生物识别…") { model.panel = .biometrics }
                     Button("关闭本箱生物识别") {
                         model.run { core in
                             try await core.disableBiometrics(session)
-                            return { deviceEnabled = false }
+                            return { biometricEnrollment = nil }
                         }
                     }
                 } else {
@@ -1839,9 +1854,9 @@ struct OfflineWindow: View {
         .task(id: UnlockSelection(box: model.selected?.id, epoch: model.epoch, session: model.session)) {
             unlockGate.checkedBoxID = nil
             allowsSSHPrivateKeyPassword = false
-            deviceEnabled = false
+            biometricEnrollment = nil
             guard let box = model.selected else { return }
-            let hasKey = await model.store?.hasDeviceEnvelope(box) ?? false
+            let enrollment = try? await model.store?.biometricEnrollment(box)
             guard !Task.isCancelled, box.id == model.selected?.id else { return }
             #if os(macOS)
             let status = try? await model.store?.localUnlockStatus(box)
@@ -1850,7 +1865,7 @@ struct OfflineWindow: View {
             unlockGate.allowsMacPassword = status?.allowsMacPassword == true
             unlockGate.needsMasterConfirmation = status?.requiresMasterPassword ?? true
             #endif
-            deviceEnabled = hasKey
+            biometricEnrollment = enrollment
             unlockGate.checkedBoxID = box.id
         }
         .onChange(of: password) { _, _ in model.lastActivity = Date() }
@@ -1984,7 +1999,7 @@ struct OfflineWindow: View {
             if model.document != nil { model.exporting = true }
             Task { await model.store?.cancelRestore() }
         }) { panel in
-            OfflineForm(panel: panel, model: model, deviceEnabled: $deviceEnabled, suggestedTag: {
+            OfflineForm(panel: panel, model: model, biometricEnrollment: $biometricEnrollment, suggestedTag: {
                 if case .named(let name) = tagGroup { return name }
                 return nil
             }(), mfaContext: mfaEditor, onCreate: { item in
@@ -2154,7 +2169,8 @@ private struct OfflineForm: View {
 
     let panel: OfflinePanel
     @ObservedObject var model: OfflineWorkspace
-    @Binding var deviceEnabled: Bool
+    @Binding var biometricEnrollment: BiometricEnrollment?
+    private var deviceEnabled: Bool { biometricEnrollment?.isAvailableOnThisDevice == true }
     let suggestedTag: String?
     let mfaContext: MFAEditorContext?
     let onCreate: (UUID) -> Void
@@ -2218,6 +2234,7 @@ private struct OfflineForm: View {
     @State private var sshAlgorithm = SSHAlgorithm.ed25519
     @State private var hardwareSSH = false
     @State private var signingPolicy = SSHSigningPolicy.biometrics
+    @State private var biometricAlgorithm = DeviceEnvelopeAlgorithm.p256
     @State private var generateWallet = true
     @State private var walletWordCount = 24
     @State private var walletDraftState = WalletDraftState()
@@ -2366,14 +2383,24 @@ private struct OfflineForm: View {
 
     private var walletBiometricsReady: Bool { !model.usesSampleStore && OfflineStore.biometricsAvailable && deviceEnabled }
 
+    private var biometricAlgorithmPicker: some View {
+        Picker("生物识别解锁算法", selection: $biometricAlgorithm) {
+            ForEach(DeviceEnvelopeAlgorithm.allCases.filter(\.canAttemptEnrollment), id: \.self) { algorithm in
+                Text(algorithm.displayName).tag(algorithm)
+            }
+        }.disabled(model.busy)
+    }
+
     private func enableBiometrics(closePanel: Bool) {
         guard let session = model.session else { return }
         let password = current
+        let algorithm = biometricAlgorithm
         model.run { store in
-            try await store.enableBiometrics(session, password: password)
+            try await store.enableBiometrics(session, password: password, algorithm: algorithm)
+            let enrollment = try await store.biometricEnrollment(session.box)
             return {
                 current = ""
-                deviceEnabled = true
+                biometricEnrollment = enrollment
                 if closePanel { model.panel = nil }
             }
         }
@@ -2411,6 +2438,7 @@ private struct OfflineForm: View {
                             .accessibilityIdentifier("wallet.recoveryUnavailable")
                     } else if !deviceEnabled {
                         DisclosureGroup("先为本箱启用生物识别") {
+                            biometricAlgorithmPicker
                             SecureField("当前主密码", text: $current)
                             Button("启用生物识别…") { enableBiometrics(closePanel: false) }
                                 .disabled(current.isEmpty || model.busy)
@@ -2559,7 +2587,8 @@ private struct OfflineForm: View {
                 return titled && walletBiometricsReady && walletDraftState.draft != nil
             }
             return titled
-        case .password, .biometrics: return !current.isEmpty
+        case .password: return !current.isEmpty
+        case .biometrics: return !current.isEmpty && biometricAlgorithm.canAttemptEnrollment
         case .backup: return (deviceEnabled && !useMasterForBackup) || !current.isEmpty
         case .restore:
             guard let preview else { return !pass.isEmpty }
@@ -2588,7 +2617,13 @@ private struct OfflineForm: View {
                 case .create:
                     TextField("保险箱名称", text: $name)
                     Text(duplicateName ? "这个名称已被使用。" : "箱名创建后固定，用于备份和恢复。").font(.caption)
-                case .password, .biometrics:
+                case .biometrics:
+                    if let enrolledAlgorithmID = biometricEnrollment?.algorithmIdentifier {
+                        LabeledContent("本箱当前算法", value: DeviceEnvelopeAlgorithm(rawValue: enrolledAlgorithmID)?.displayName ?? enrolledAlgorithmID)
+                    }
+                    biometricAlgorithmPicker
+                    SecureField("当前主密码", text: $current)
+                case .password:
                     SecureField("当前主密码", text: $current)
                 case .edit(_, let revisions):
                     Section("条目信息") {
@@ -2820,6 +2855,10 @@ private struct OfflineForm: View {
         .onChange(of: [name, pass, confirm, current, username, text, tagText, sshComment ?? ""]) { _, _ in model.lastActivity = Date() }
         .onAppear {
             guard !loaded else { return }
+            if let enrollment = biometricEnrollment, enrollment.isAvailableOnThisDevice,
+               let algorithm = DeviceEnvelopeAlgorithm(rawValue: enrollment.algorithmIdentifier) {
+                biometricAlgorithm = algorithm
+            }
             if case .edit(_, let revisions) = panel {
                 tagText = revisions.isEmpty ? (suggestedTag ?? "") : (revisions.first?.value?.tags.joined(separator: "，") ?? "")
             }
@@ -3108,11 +3147,44 @@ private struct CloudSettings: View {
     }
 }
 
+private struct SigningDeviceLabel: View {
+    let entry: Entry
+    var localDeviceName: String? = nil
+    @State private var status: SigningDeviceStatus?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            if let status {
+                Label(status.caption, systemImage: status.isAvailableOnThisDevice ? "checkmark.circle" : "lock.slash")
+                if !status.isAvailableOnThisDevice, let localDeviceName {
+                    Text("当前设备：" + localDeviceName).font(.caption).foregroundStyle(.secondary)
+                }
+            } else {
+                Text("正在检查设备绑定…").foregroundStyle(.secondary)
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityElement(children: .combine)
+        .task {
+            let checked = await entry.signingDeviceStatus()
+            if !Task.isCancelled { status = checked }
+        }
+    }
+}
+
+extension SigningDeviceStatus {
+    var caption: String {
+        let availability = isAvailableOnThisDevice ? "本机可用" : "本机不可用"
+        if let boundDeviceName { return availability + " · 绑定设备：" + boundDeviceName }
+        return isAvailableOnThisDevice ? availability : availability + " · 未记录绑定设备名称"
+    }
+}
+
 private struct AssetSummary: View {
     let entry: Entry
     let revision: Revision
     @ObservedObject var model: OfflineWorkspace
-    @Binding var deviceEnabled: Bool
+    let deviceEnabled: Bool
     let allowsSSHPrivateKeyPassword: Bool
     let singleVersion: Bool
     private var canAccessSSHPrivateKey: Bool { deviceEnabled || allowsSSHPrivateKeyPassword }
@@ -3588,6 +3660,15 @@ private extension RestorePreview.Change.Kind {
         case .updated: "更新"
         case .deleted: "删除"
         case .conflict: "冲突"
+        }
+    }
+}
+
+private extension DeviceEnvelopeAlgorithm {
+    var displayName: String {
+        switch self {
+        case .p256: return "P-256"
+        case .mlkem768: return "ML-KEM-768"
         }
     }
 }

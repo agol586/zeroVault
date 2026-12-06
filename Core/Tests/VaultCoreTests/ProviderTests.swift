@@ -74,8 +74,11 @@ final class ProviderTests: XCTestCase {
         let session = try await target.unlock(box, password: password)
         let device = DeviceEnvelope(version: 1, boxID: box.id, protectedKey: Data(), peer: Data(), wrapped: Data())
         try await target.refreshPublishedCredentials(session, fresh: ProviderEnrollment(key: .init(size: .bits256), device: device))
+        let index = try Database(provider.file)
+        let published = try index.read(box.id.uuidString)
         let contents = try await target.contents(session)
         XCTAssertFalse(contents.credentialRefreshFailed)
+        XCTAssertEqual(try index.read(box.id.uuidString), published, "An unchanged projection must retain its generation and ciphertext")
         XCTAssertEqual(Set(try provider.identities().map(\.domain)), ["known.example", "login.example"])
         let values = contents.heads.compactMap(\.value)
         XCTAssertTrue(values.contains(software))
@@ -126,15 +129,22 @@ final class ProviderTests: XCTestCase {
     }
 
     func testUnavailableProviderEnvelopeDoesNotBlockAnotherBoxAndCanBeReplaced() async throws {
+        for identifier in ["fixture-unavailable", DeviceEnvelopeAlgorithm.mlkem768.rawValue] {
+            try await verifyProviderReenrollment(unavailableIdentifier: identifier)
+        }
+    }
+
+    private func verifyProviderReenrollment(unavailableIdentifier: String) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let catalog = SymmetricKey(size: .bits256)
-        let index = try ProviderStore(file: root.appendingPathComponent("index"), catalogKey: catalog, supportsEnvelope: { $0.algorithm != nil })
+        let index = try ProviderStore(file: root.appendingPathComponent("index"), catalogKey: catalog, supportsEnvelope: { $0.algorithm?.supports(.autoFill) == true })
         let projection = SymmetricKey(size: .bits256)
-        let operations = DeviceUnlockOperations(wrap: { box, key, _, access in
+        let operations = DeviceUnlockOperations(wrap: { box, key, _, purpose, algorithm in
             XCTAssertEqual(key, projection)
-            XCTAssertEqual(access, .biometryCurrentSet)
+            XCTAssertEqual(purpose, .autoFill)
+            XCTAssertEqual(algorithm, .p256)
             return DeviceEnvelope(version: 1, boxID: box.id, protectedKey: Data([1]), peer: Data(), wrapped: Data())
         })
         let vault = try OfflineStore(directory: root.appendingPathComponent("vault"), directoryKey: catalog,
@@ -145,7 +155,7 @@ final class ProviderTests: XCTestCase {
         try await vault.refreshPublishedCredentials(first, fresh: ProviderEnrollment(key: projection, device: device))
         let pending = try index.register(box: first.box, rp: "pending.example", user: "fixture", handle: Data([1]), excluding: []) { _ in projection }
         var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(device)) as? [String: Any])
-        fields["algorithm"] = "fixture-unavailable"
+        fields["algorithm"] = unavailableIdentifier
         let unavailable = try JSONDecoder().decode(DeviceEnvelope.self, from: JSONSerialization.data(withJSONObject: fields))
         let vek = try await vault.key(first)
         try index.enable(first.box, vek: vek, heads: [], imported: [],

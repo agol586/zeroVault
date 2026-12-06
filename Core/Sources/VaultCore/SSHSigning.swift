@@ -51,7 +51,7 @@ struct SSHSignature {
 
 protocol SSHSigningKey {
     var algorithm: SSHAlgorithm { get }
-    var enclaveSigningPolicy: SSHSigningPolicy? { get }
+    var enclaveReference: EnclaveSigningKey? { get }
     var isAvailableOnThisDevice: Bool { get }
     var openSSHPrivateFields: Data? { get }
     func publicFields() throws -> Data
@@ -59,7 +59,7 @@ protocol SSHSigningKey {
 }
 
 extension SSHSigningKey {
-    var enclaveSigningPolicy: SSHSigningPolicy? { nil }
+    var enclaveReference: EnclaveSigningKey? { nil }
     var isAvailableOnThisDevice: Bool { true }
     var openSSHPrivateFields: Data? { nil }
 
@@ -141,7 +141,7 @@ struct SSHECDSAKey: SSHSigningKey, SSHKeyFormat {
 struct SSHEnclaveKey: SSHSigningKey {
     let reference: EnclaveSigningKey
     var algorithm: SSHAlgorithm { .ecdsa }
-    var enclaveSigningPolicy: SSHSigningPolicy? { reference.signingPolicy }
+    var enclaveReference: EnclaveSigningKey? { reference }
     var isAvailableOnThisDevice: Bool { reference.isAvailableOnThisDevice }
 
     func publicFields() throws -> Data {

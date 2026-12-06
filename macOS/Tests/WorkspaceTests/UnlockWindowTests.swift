@@ -27,7 +27,7 @@ final class UnlockPageTests: XCTestCase {
 
     func testClosedLidWithAndWithoutMacPasswordAndTypedInputOnActivation() throws {
         var gate = UnlockGate(checkedBoxID: box, biometricsAvailable: true)
-        try gate.handle(LAError(.systemCancel), biometricsAvailable: false)
+        XCTAssertNil(gate.handle(LAError(.systemCancel), biometricsAvailable: false))
         XCTAssertEqual(gate.page(for: box, deviceEnabled: true), .password)
         XCTAssertNil(gate.shortcut(deviceEnabled: true, biometric: biometric))
         gate.allowsMacPassword = true
@@ -39,14 +39,15 @@ final class UnlockPageTests: XCTestCase {
         XCTAssertEqual(gate.shortcut(deviceEnabled: true, biometric: biometric)?.title, "Touch ID 或 Mac 登录密码")
     }
 
-    func testCancelKeepsRetryOtherErrorsPropagateAndExpiryRequiresPassword() throws {
+    func testCancelKeepsRetryOtherErrorsShowReasonAndExpiryRequiresPassword() throws {
         var gate = UnlockGate(checkedBoxID: box, biometricsAvailable: true, allowsMacPassword: true)
-        try gate.handle(LAError(.userCancel), biometricsAvailable: false)
+        XCTAssertNil(gate.handle(LAError(.userCancel), biometricsAvailable: false))
         XCTAssertEqual(gate.page(for: box, deviceEnabled: true), .shortcut)
-        XCTAssertThrowsError(try gate.handle(VaultError.changed, biometricsAvailable: true)) {
-            XCTAssertEqual($0 as? VaultError, .changed)
-        }
-        try gate.handle(VaultError.masterConfirmationRequired, biometricsAvailable: true)
+        XCTAssertEqual(gate.handle(VaultError.changed, biometricsAvailable: true), VaultError.changed.localizedDescription)
+        XCTAssertEqual(gate.handle(VaultError.unsupportedAlgorithm, biometricsAvailable: true), VaultError.unsupportedAlgorithm.localizedDescription)
+        XCTAssertEqual(gate.page(for: box, deviceEnabled: true), .password)
+        gate.usingPassword = false
+        XCTAssertNil(gate.handle(VaultError.masterConfirmationRequired, biometricsAvailable: true))
         XCTAssertEqual(gate.page(for: box, deviceEnabled: true), .password)
     }
 }
@@ -134,6 +135,29 @@ final class WorkspaceIntegrationTests: XCTestCase {
         XCTAssertNil(model.error)
     }
 
+    func testFailedShortcutShowsMasterPasswordAndPermitsUnlock() async throws {
+        let operations = DeviceUnlockOperations(evaluate: { _, _, _ in true }, unwrap: { _, _, _, _ in
+            throw VaultError.authentication
+        })
+        let (model, store, session) = try await fixture(deviceUnlock: operations)
+        let box = session.box
+        let envelope = DeviceEnvelope(version: 1, boxID: box.id, protectedKey: Data(), peer: Data(), wrapped: Data())
+        try await store.saveDeviceEnvelope(envelope, for: box)
+        model.lock()
+        var gate = UnlockGate(checkedBoxID: box.id, biometricsAvailable: true)
+        XCTAssertEqual(gate.page(for: box.id, deviceEnabled: true), .shortcut)
+        model.unlockDevice(box, gate: gate, biometricsAvailable: { true }) { gate = $0 }
+        try await waitForOperation(model)
+        XCTAssertNil(model.session)
+        XCTAssertEqual(model.error, VaultError.authentication.localizedDescription)
+        XCTAssertEqual(gate.page(for: box.id, deviceEnabled: true), .password)
+
+        model.unlock(password: password)
+        try await waitForOperation(model)
+        XCTAssertEqual(model.session?.box, box)
+        XCTAssertNil(model.error)
+    }
+
     func testCancelledTouchIDThenSuccessfulRetryLoadsSelectedVault() async throws {
         let attempts = OSAllocatedUnfairLock(initialState: 0)
         let testKey = OSAllocatedUnfairLock(initialState: SymmetricKey(size: .bits256))
@@ -142,7 +166,7 @@ final class WorkspaceIntegrationTests: XCTestCase {
             let first = attempts.withLock { count in count += 1; return count == 1 }
             if first { throw LAError(.userCancel) }
             return true
-        }, unwrap: { _, _, _ in testKey.withLock { $0 } }, enrollmentState: { nil })
+        }, unwrap: { _, _, _, _ in testKey.withLock { $0 } }, enrollmentState: { nil })
         let (model, store, session) = try await fixture(deviceUnlock: operations)
         let key = try await store.key(session)
         testKey.withLock { $0 = key }
@@ -235,8 +259,9 @@ final class WorkspaceIntegrationTests: XCTestCase {
         let device = DeviceUnlockOperations(evaluate: { _, policy, _ in
             XCTAssertEqual(policy, .deviceOwnerAuthentication)
             return true
-        }, wrap: { box, _, _, acl in
-            XCTAssertEqual(acl, .userPresence)
+        }, wrap: { box, _, _, purpose, algorithm in
+            XCTAssertEqual(purpose, .sshPrivateKey)
+            XCTAssertEqual(algorithm, .p256)
             return DeviceEnvelope(version: 1, boxID: box.id, protectedKey: Data(), peer: Data(), wrapped: Data())
         }, enrollmentState: { nil })
         let (model, _, session) = try await fixture(deviceUnlock: device)

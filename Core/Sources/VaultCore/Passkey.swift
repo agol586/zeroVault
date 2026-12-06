@@ -12,6 +12,7 @@ public struct VaultPasskey: Codable, Equatable, Sendable {
     public let algorithmIdentifier: Int
     public var algorithm: PasskeyAlgorithm? { PasskeyAlgorithm(rawValue: algorithmIdentifier) }
     public var isDeviceBound: Bool { enclave != nil }
+    var boundDeviceName: String? { enclave?.boundDeviceName }
     var isAvailableOnThisDevice: Bool {
         guard let algorithm, let key = try? key() else { return false }
         return algorithm.signing.isAvailableOnThisDevice(key)
@@ -23,16 +24,16 @@ public struct VaultPasskey: Codable, Equatable, Sendable {
     }
 
     public init(rp: String, userHandle: Data, algorithm: PasskeyAlgorithm = .es256) throws {
-        try self.init(rp: rp, userHandle: userHandle, algorithm: algorithm, hardwareContext: nil)
+        try self.init(rp: rp, userHandle: userHandle, algorithm: algorithm, hardware: nil)
     }
 
-    init(rp: String, userHandle: Data, algorithm: PasskeyAlgorithm = .es256, hardwareContext: LAContext?) throws {
+    init(rp: String, userHandle: Data, algorithm: PasskeyAlgorithm = .es256, hardware: (context: LAContext, deviceName: String)?) throws {
         self.rp = try CredentialDomain.normalize(rp)
         guard !userHandle.isEmpty, userHandle.count <= 64 else { throw VaultError.invalid }
         self.userHandle = userHandle
         credentialID = try Cipher.random(32)
         algorithmIdentifier = algorithm.rawValue
-        switch try algorithm.signing.generate(hardwareContext: hardwareContext) {
+        switch try algorithm.signing.generate(hardware: hardware) {
         case .software(let scalar):
             privateScalar = scalar
             enclave = nil
@@ -99,11 +100,13 @@ public struct VaultPasskey: Codable, Equatable, Sendable {
         try assertion(rp: rp, clientDataHash: clientDataHash, context: nil)
     }
 
-    func assertion(rp: String, clientDataHash: Data, context: LAContext?) throws -> (authData: Data, signature: Data) {
+    func assertion(rp: String, clientDataHash: Data, context: LAContext?,
+                   using backend: (any PasskeySigning)? = nil) throws -> (authData: Data, signature: Data) {
         guard try CredentialDomain.normalize(rp) == self.rp, clientDataHash.count == 32 else { throw VaultError.authentication }
         guard let algorithm else { throw VaultError.unsupportedAlgorithm }
         let auth = authData(attested: false)
-        let signature = try algorithm.signing.sign(auth + clientDataHash, with: key(), context: context)
+        let signer = backend ?? algorithm.signing
+        let signature = try signer.sign(auth + clientDataHash, with: key(), context: context)
         return (auth, signature)
     }
 }

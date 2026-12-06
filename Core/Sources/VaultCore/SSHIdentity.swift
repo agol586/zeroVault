@@ -62,12 +62,13 @@ public struct SSHIdentity {
     public var fingerprint: String { "SHA256:" + Data(SHA256.hash(data: publicBlob)).base64EncodedString().replacingOccurrences(of: "=", with: "") }
 
     static let enclavePrefix = "sep-p256:"
-    public var isDeviceBound: Bool { key.enclaveSigningPolicy != nil }
-    public var enclaveSigningPolicy: SSHSigningPolicy? { key.enclaveSigningPolicy }
+    public var isDeviceBound: Bool { key.enclaveReference != nil }
+    public var enclaveSigningPolicy: SSHSigningPolicy? { key.enclaveReference?.signingPolicy }
+    var boundDeviceName: String? { key.enclaveReference?.boundDeviceName }
     public var isAvailableOnThisDevice: Bool { key.isAvailableOnThisDevice }
 
-    static func generateEnclave(context: LAContext, policy: SSHSigningPolicy) throws -> String {
-        let reference = try EnclaveSigningKey(context: context, policy: policy)
+    static func generateEnclave(context: LAContext, deviceName: String, policy: SSHSigningPolicy) throws -> String {
+        let reference = try EnclaveSigningKey(context: context, deviceName: deviceName, policy: policy)
         return enclavePrefix + (try JSONEncoder().encode(reference)).base64EncodedString()
     }
 

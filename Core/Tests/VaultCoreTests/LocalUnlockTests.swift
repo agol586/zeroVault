@@ -70,24 +70,29 @@ final class LocalUnlockIntegrationTests: XCTestCase {
     }
 
     private func store(at url: URL, access expectedAccess: SecAccessControlCreateFlags = .userPresence,
+                       supportedAlgorithms: Set<DeviceEnvelopeAlgorithm> = [.p256],
                        beforeWrap: @escaping @Sendable () async throws -> Void = {},
                        beforeUnwrap: @escaping @Sendable (LAContext) async throws -> Void = { _ in }) throws -> OfflineStore {
         let operations = DeviceUnlockOperations(
             evaluate: { [prompt] context, policy, reason in
                 try await prompt.evaluate(policy, reason: reason, context: ObjectIdentifier(context))
             },
-            wrap: { [wrappingKey] box, key, _, access in
-                XCTAssertEqual(access, expectedAccess)
+            wrap: { [wrappingKey] box, key, _, purpose, algorithm in
+                guard supportedAlgorithms.contains(algorithm) else { throw VaultError.unsupportedAlgorithm }
+                XCTAssertEqual(purpose.access, expectedAccess)
                 try await beforeWrap()
                 let wrapped = try key.withUnsafeBytes { try Cipher.seal(Data($0), key: wrappingKey, domain: box.id.uuidString) }
-                return DeviceEnvelope(version: 1, boxID: box.id, protectedKey: Data(), peer: Data(), wrapped: wrapped)
+                return DeviceEnvelope(version: 1, boxID: box.id, protectedKey: Data(), peer: Data(), wrapped: wrapped, algorithm: algorithm)
             },
-            unwrap: { [wrappingKey] envelope, box, context in
+            unwrap: { [wrappingKey] envelope, box, context, _ in
+                guard let algorithm = envelope.algorithm, supportedAlgorithms.contains(algorithm) else { throw VaultError.unsupportedAlgorithm }
                 XCTAssertEqual(envelope.boxID, box.id)
                 try await beforeUnwrap(context)
                 return try SymmetricKey(data: Cipher.open(envelope.wrapped, key: wrappingKey, domain: box.id.uuidString))
             },
-            supportsEnvelope: { $0.algorithm != nil },
+            supportsEnvelope: { envelope, purpose in
+                envelope.algorithm.map { supportedAlgorithms.contains($0) && $0.supports(purpose) } == true
+            },
             enrollmentState: { nil }
         )
         return try OfflineStore(directory: url, directoryKey: directoryKey, deviceUnlock: operations,
@@ -160,6 +165,202 @@ final class LocalUnlockIntegrationTests: XCTestCase {
         XCTAssertEqual(retainedShortcut, shortcut)
     }
 
+    func testFailedMLKEMReplacementRetainsP256AndRevocationWinsDuringSelfCheck() async throws {
+        let url = directory()
+        let original = try store(at: url, access: .biometryCurrentSet)
+        let session = try await fixture(original)
+        try await original.enableBiometrics(session, password: password)
+        let previous = try await original.readDeviceEnvelope(session.box)
+
+        // Simulate a device that reopens the new persisted reference with the wrong key material.
+        let faulty = DeviceUnlockOperations(evaluate: { _, _, _ in true }, wrap: { box, _, _, _, algorithm in
+            DeviceEnvelope(version: 1, boxID: box.id, protectedKey: Data(), peer: Data(), wrapped: Data(), algorithm: algorithm)
+        }, unwrap: { _, _, _, _ in SymmetricKey(size: .bits256) })
+        let failing = try OfflineStore(directory: url, directoryKey: directoryKey, deviceUnlock: faulty)
+        let active = try await failing.unlock(session.box, password: password)
+        await expect(.authentication) { try await failing.enableBiometrics(active, password: password, algorithm: .mlkem768) }
+        let retained = try await original.readDeviceEnvelope(session.box)
+        XCTAssertEqual(retained, previous)
+        _ = try await original.biometricUnlock(session.box)
+
+        let replacing = try store(at: url, access: .biometryCurrentSet, supportedAlgorithms: [.mlkem768],
+                                  beforeUnwrap: { [password] _ in
+            let authorized = try await original.unlock(session.box, password: password)
+            try await original.disableBiometrics(authorized)
+        })
+        let fresh = try await replacing.unlock(session.box, password: password)
+        await expect(.changed) { try await replacing.enableBiometrics(fresh, password: password, algorithm: .mlkem768) }
+        let revoked = try await original.readDeviceEnvelope(session.box)
+        XCTAssertNil(revoked)
+    }
+
+    func testLockAndFailedWriteDuringUpgradeKeepThePreviousEnrollment() async throws {
+        let url = directory()
+        let settings = try store(at: url, access: .biometryCurrentSet, supportedAlgorithms: [.p256, .mlkem768])
+        let first = try await fixture(settings)
+        let box = first.box
+        try await settings.enableBiometrics(first, password: password)
+        let original = try await settings.readDeviceEnvelope(box)
+        await prompt.next { await settings.lock(box) }
+        await expect(.locked) { try await settings.enableBiometrics(first, password: password, algorithm: .mlkem768) }
+
+        let fresh = try await settings.biometricUnlock(box)
+        let database = await settings.url(box.name)
+        func sql(_ statement: String) throws {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
+            process.arguments = [database.path, statement]
+            try process.run()
+            process.waitUntilExit()
+            XCTAssertEqual(process.terminationStatus, 0)
+        }
+        try sql("CREATE TRIGGER fail_enrollment BEFORE INSERT ON device_authorization BEGIN SELECT RAISE(ABORT, 'fixture'); END")
+        await expect(.io) { try await settings.enableBiometrics(fresh, password: password, algorithm: .mlkem768) }
+        let retained = try await settings.readDeviceEnvelope(box)
+        XCTAssertEqual(retained, original)
+        try sql("DROP TRIGGER fail_enrollment")
+        try await settings.enableBiometrics(fresh, password: password, algorithm: .mlkem768)
+        let upgraded = try await settings.biometricEnrollment(box)
+        XCTAssertEqual(upgraded?.algorithmIdentifier, DeviceEnvelopeAlgorithm.mlkem768.rawValue)
+    }
+
+    func testMLKEMAndP256DevicesKeepLocalAuthorizationAcrossSyncAndRecovery() async throws {
+        guard #available(macOS 26, *) else { throw XCTSkip("CryptoKit ML-KEM requires macOS 26") }
+        let url = directory()
+        let software = try SoftwareMLKEMDevice(key: .generate())
+        let ops = DeviceUnlockOperations(evaluate: { _, policy, _ in
+            XCTAssertEqual(policy, .deviceOwnerAuthenticationWithBiometrics)
+            return true
+        }, wrap: { box, key, context, purpose, algorithm in
+            try DeviceEnvelope.make(box: box, keyMaterial: key, context: context, purpose: purpose, algorithm: algorithm, using: software)
+        }, unwrap: { envelope, box, context, purpose in
+            try envelope.unwrap(for: box, context: context, purpose: purpose, using: software)
+        })
+        let sourceDirectoryKey = SymmetricKey(size: .bits256)
+        let a = try OfflineStore(directory: url, directoryKey: sourceDirectoryKey, deviceUnlock: ops)
+        let first = try await a.createAndUnlock(name: "Synthetic ML-KEM box", password: password)
+        let box = first.box
+        try await a.enableBiometrics(first, password: password, algorithm: .mlkem768)
+        await a.lock(box)
+        let reopened = try OfflineStore(directory: url, directoryKey: sourceDirectoryKey, deviceUnlock: ops)
+        let source = try await reopened.biometricUnlock(box)
+        let id = UUID()
+        let login = Entry(kind: .login, title: "Synthetic login", secret: "Synthetic passphrase")
+        try await reopened.save(login, item: id, parents: [], session: source)
+        try await reopened.enableSync(source, account: "fixture")
+        let outbound = try await reopened.offer(source, account: "fixture")
+        let b = try store(at: directory(), access: .biometryCurrentSet)
+        let imported = try await b.importCloudBox(id: box.id, name: box.name, password: password, manifest: outbound.manifest,
+                                                  delta: SyncDelta(records: outbound.pending), account: "fixture")
+        let db = try Database(await b.url(imported.name))
+        XCTAssertNil(try db.deviceAuthorization())
+        let target = try await b.unlock(imported, password: password)
+        // Also cover a local enrollment left behind when this device loses algorithm support.
+        let original = try await reopened.readDeviceEnvelope(box)
+        try await b.saveDeviceEnvelope(original, for: imported)
+        let unavailable = try await b.biometricEnrollment(imported)
+        XCTAssertEqual(unavailable?.algorithmIdentifier, DeviceEnvelopeAlgorithm.mlkem768.rawValue)
+        XCTAssertEqual(unavailable?.isAvailableOnThisDevice, false)
+        await expect(.unsupportedAlgorithm) { _ = try await b.biometricUnlock(imported) }
+        try await b.enableBiometrics(target, password: password, algorithm: .p256)
+        await b.lock(imported)
+        let local = try await b.biometricUnlock(imported)
+        let heads = try await b.heads(local)
+        let parent = try XCTUnwrap(heads.first?.id)
+        var edited = login
+        edited.title = "Renamed on the P-256 device"
+        try await b.save(edited, item: id, parents: [parent], session: local)
+        let changes = try await b.offer(local, account: "fixture")
+        let delta = SyncDelta(records: changes.pending)
+        var interrupted = delta
+        interrupted.acknowledged = [UUID()] // Rejected inside the transaction, after revision writes.
+        await expect(.invalid) {
+            try await reopened.commit(interrupted, manifest: changes.manifest, offer: outbound, session: source)
+        }
+        let unchanged = try await reopened.heads(source)
+        XCTAssertEqual(unchanged.compactMap(\.value), [login])
+        try await reopened.commit(delta, manifest: changes.manifest, offer: outbound, session: source)
+        let replay = try await reopened.offer(source, account: "fixture")
+        try await reopened.commit(delta, manifest: changes.manifest, offer: replay, session: source)
+        let returned = try await reopened.heads(source)
+        XCTAssertEqual(returned.compactMap(\.value), [edited])
+        let sourceDevice = try await reopened.readDeviceEnvelope(box)
+        let targetDevice = try await b.readDeviceEnvelope(imported)
+        XCTAssertEqual(sourceDevice, original)
+        XCTAssertEqual(sourceDevice?.algorithm, .mlkem768)
+        XCTAssertEqual(targetDevice?.algorithm, .p256)
+
+        let backup = try await b.export(local, password: password, authorization: .masterPassword(password))
+        let preview = try await reopened.inspect(backup, password: password)
+        let copy = try await reopened.previewIndependentCopy(insteadOf: preview)
+        let restored = try await reopened.restore(copy, alias: "Synthetic copy", newPassword: password)
+        XCTAssertNotEqual(restored.id, box.id)
+        let restoredDB = try Database(await reopened.url(restored.name))
+        XCTAssertNil(try restoredDB.deviceAuthorization())
+        let recovered = try await reopened.unlock(restored, password: password)
+        try await reopened.enableBiometrics(recovered, password: password, algorithm: .mlkem768)
+        await reopened.lock(restored)
+        let reenrolled = try await reopened.biometricUnlock(restored)
+        let recoveredHeads = try await reopened.heads(reenrolled)
+        XCTAssertEqual(recoveredHeads.compactMap(\.value), [edited])
+        let recoveredKey = try await reopened.key(reenrolled)
+        let sourceKey = try await reopened.key(source)
+        XCTAssertNotEqual(recoveredKey, sourceKey)
+    }
+
+    func testOldBackupMergeKeepsCurrentEnrollmentAndNeverRevivesRevokedBiometrics() async throws {
+        let target = try store(at: directory(), access: .biometryCurrentSet, supportedAlgorithms: [.p256, .mlkem768])
+        let first = try await fixture(target)
+        let box = first.box
+        let archivePassword = "Synthetic independent archive password"
+        try await target.enableBiometrics(first, password: password)
+
+        // A second replica supplies actual missing revisions for both merges.
+        let baseline = try await target.export(first, password: archivePassword, authorization: .biometrics)
+        let replica = try store(at: directory(), access: .biometryCurrentSet)
+        let preview = try await replica.inspect(baseline, password: archivePassword)
+        let replicaBox = try await replica.restore(preview, newPassword: password)
+        let remote = try await replica.unlock(replicaBox, password: password)
+        try await replica.enableBiometrics(remote, password: password)
+        func snapshot(adding title: String) async throws -> Data {
+            try await replica.save(Entry(kind: .note, title: title, secret: "Synthetic"), item: UUID(), parents: [], session: remote)
+            return try await replica.export(remote, password: archivePassword, authorization: .biometrics)
+        }
+        let older = try await snapshot(adding: "First")
+        let newer = try await snapshot(adding: "Second")
+
+        func mergeIntoLockedTarget(_ archive: Data) async throws {
+            await target.lock(box)
+            let locked = try await target.inspect(archive, password: archivePassword)
+            XCTAssertEqual(locked.route, .unlock(box))
+            let merge = try await target.unlockForRestore(locked, password: password)
+            XCTAssertEqual(merge.route, .merge(box))
+            XCTAssertEqual(merge.addedRevisions, 1)
+            _ = try await target.restore(merge)
+        }
+
+        try await target.enableBiometrics(first, password: password, algorithm: .mlkem768)
+        let replacement = try await target.readDeviceEnvelope(box)
+        try await mergeIntoLockedTarget(older)
+        let afterMerge = try await target.readDeviceEnvelope(box)
+        XCTAssertEqual(afterMerge, replacement)
+        let active = try await target.biometricUnlock(box)
+        try await target.disableBiometrics(active)
+        // Merge the target's own pre-revocation backup as well as a remote backup with new revisions.
+        let localBackup = try await target.inspect(baseline, password: archivePassword)
+        XCTAssertEqual(localBackup.route, .merge(box))
+        _ = try await target.restore(localBackup)
+        let afterOwnBackup = try await target.readDeviceEnvelope(box)
+        XCTAssertNil(afterOwnBackup)
+        try await mergeIntoLockedTarget(newer)
+        let afterRevocation = try await target.readDeviceEnvelope(box)
+        XCTAssertNil(afterRevocation)
+        await expect(.deviceRequired) { _ = try await target.biometricUnlock(box) }
+        let recovered = try await target.unlock(box, password: password)
+        let rows = try await target.heads(recovered)
+        XCTAssertEqual(Set(rows.compactMap { $0.value?.title }), ["First", "Second"])
+    }
+
     func testMnemonicRevealRequiresBiometricsBeforeUnwrapping() async throws {
         let unwraps = OSAllocatedUnfairLock(initialState: 0)
         let target = try store(at: directory(), access: .biometryCurrentSet, beforeUnwrap: { [prompt] context in
@@ -192,10 +393,10 @@ final class LocalUnlockIntegrationTests: XCTestCase {
         try await target.authorizeWalletDraft(session)
         try await target.authorizeWalletDraft(session, title: " Synthetic wallet ")
         let policies = await prompt.policies
-        XCTAssertEqual(policies, Array(repeating: .deviceOwnerAuthenticationWithBiometrics, count: 5))
+        XCTAssertEqual(policies, Array(repeating: .deviceOwnerAuthenticationWithBiometrics, count: 6))
         let reasons = await prompt.reasons
         XCTAssertEqual(Array(reasons.suffix(2)), ["查看「Fixture / 钱包草稿」的助记词", "查看「Fixture / Synthetic wallet」的助记词"])
-        XCTAssertEqual(unwraps.withLock { $0 }, 3)
+        XCTAssertEqual(unwraps.withLock { $0 }, 4)
     }
 
     func testLegacyVaultRequiresExplicitOptInAndMacUnlockCannotAuthorizeSensitiveUse() async throws {

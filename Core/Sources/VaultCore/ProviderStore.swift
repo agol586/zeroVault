@@ -24,6 +24,12 @@ private struct ProviderEntry: Codable {
     let identity: ProviderIdentity
     let sealed: Data
     var pending: Bool
+
+    init(identity: ProviderIdentity, entry: Entry, key: SymmetricKey, pending: Bool) throws {
+        self.identity = identity
+        self.pending = pending
+        sealed = try Cipher.seal(JSONEncoder().encode(entry), key: key, domain: "provider-entry/1/" + identity.id)
+    }
 }
 private struct ProviderBox: Codable {
     let box: Box
@@ -58,7 +64,7 @@ public final class ProviderStore: Sendable {
                                  catalogKey: DirectoryKey.load(service: "ZeroVault.Provider.Index.v1", group: keys))
     }
     init(file: URL, catalogKey: SymmetricKey,
-         supportsEnvelope: @escaping @Sendable (DeviceEnvelope) -> Bool = { $0.isAvailableOnThisDevice }) throws {
+         supportsEnvelope: @escaping @Sendable (DeviceEnvelope) -> Bool = { $0.isAvailable(for: .autoFill) }) throws {
         self.file = file
         self.catalogKey = catalogKey
         self.supportsEnvelope = supportsEnvelope
@@ -93,7 +99,7 @@ public final class ProviderStore: Sendable {
         guard !supportsEnvelope(old.device) else { return nil }
         return (try hostKey(old, vek: vek), old.device)
     }
-    private func projected(_ r: Revision, box: Box, key: SymmetricKey, pending: Bool) throws -> ProviderEntry? {
+    private func candidate(_ r: Revision, box: Box) throws -> (identity: ProviderIdentity, entry: Entry)? {
         guard let entry = r.value, [.login,.totp,.passkey].contains(entry.kind), let service = entry.service else { return nil }
         let passkey = try entry.kind == .passkey ? VaultPasskey(entry: entry) : nil
         guard passkey?.isAvailableOnThisDevice != false else { return nil }
@@ -101,8 +107,7 @@ public final class ProviderStore: Sendable {
                                             domain: CredentialDomain.normalize(service), user: entry.username,
                                             credentialID: passkey?.credentialID, userHandle: passkey?.userHandle,
                                             passkeyAlgorithmIdentifier: passkey?.algorithmIdentifier)
-        let sealed = try Cipher.seal(JSONEncoder().encode(entry), key: key, domain: "provider-entry/1/" + identity.id)
-        return ProviderEntry(identity: identity, sealed: sealed, pending: pending)
+        return (identity, entry)
     }
     private func decrypt(_ row: ProviderEntry, key: SymmetricKey) throws -> Entry {
         try JSONDecoder().decode(Entry.self, from: Cipher.open(row.sealed, key: key, domain: "provider-entry/1/" + row.identity.id))
@@ -110,7 +115,7 @@ public final class ProviderStore: Sendable {
     public func value(_ identity: ProviderIdentity, context: LAContext) throws -> Entry {
         let db = try Database(file)
         guard let snapshot = try load(identity.box, db: db) else { throw VaultError.changed }
-        let key = try snapshot.device.unwrap(for: identity.box, context: context)
+        let key = try snapshot.device.unwrap(for: identity.box, context: context, purpose: .autoFill)
         return try db.transaction {
             guard let box = try load(identity.box, db: db), box.generation == snapshot.generation,
                   let row = box.entries.first(where: { $0.identity == identity }) else { throw VaultError.changed }
@@ -131,7 +136,7 @@ public final class ProviderStore: Sendable {
                          context: LAContext, hardwareBound: Bool = false, algorithm: PasskeyAlgorithm = .es256) throws -> VaultPasskey {
         try register(box: box, rp: rp, user: user, handle: handle, excluding: excluding,
                      hardwareContext: hardwareBound ? context : nil, algorithm: algorithm) { device in
-            try device.unwrap(for: box, context: context)
+            try device.unwrap(for: box, context: context, purpose: .autoFill)
         }
     }
     func register(box: Box, rp: String, user: String, handle: Data, excluding: Set<Data>,
@@ -140,7 +145,8 @@ public final class ProviderStore: Sendable {
         let db = try Database(file)
         guard let snapshot = try load(box, db: db) else { throw VaultError.changed }
         let key = try unlock(snapshot.device)
-        let passkey = try VaultPasskey(rp: rp, userHandle: handle, algorithm: algorithm, hardwareContext: hardwareContext)
+        let hardware = hardwareContext.map { (context: $0, deviceName: SigningDeviceStatus.localName(catalogKey: catalogKey)) }
+        let passkey = try VaultPasskey(rp: rp, userHandle: handle, algorithm: algorithm, hardware: hardware)
         try db.transaction {
             guard var current = try load(box, db: db), current.generation == snapshot.generation else { throw VaultError.changed }
             // Check exclusions across all enabled boxes in the same index transaction.
@@ -153,8 +159,8 @@ public final class ProviderStore: Sendable {
             }
             guard !excluded else { throw VaultError.duplicate }
             let revision = try Revision(id: UUID(), item: UUID(), parents: [], value: passkey.entry(user: user))
-            guard let row = try projected(revision, box: box, key: key, pending: true) else { throw VaultError.invalid }
-            current.entries.append(row)
+            guard let candidate = try candidate(revision, box: box) else { throw VaultError.invalid }
+            current.entries.append(try ProviderEntry(identity: candidate.identity, entry: candidate.entry, key: key, pending: true))
             current.generation = UUID()
             try write(current, db: db)
         }
@@ -175,19 +181,16 @@ public final class ProviderStore: Sendable {
         } else {
             throw VaultError.changed
         }
-        let wrap = try Cipher.seal(key.withUnsafeBytes { Data($0) }, key: vek, domain: "provider-host/1/" + box.id.uuidString)
         let groups = Dictionary(grouping: heads, by: \.item)
-        let candidates = groups.values.compactMap { group -> UUID? in
-            guard group.count == 1, let value = group[0].value, value.service != nil,
-                  [.login,.totp,.passkey].contains(value.kind) else { return nil }
-            if value.kind == .passkey, (try? VaultPasskey(entry: value).isAvailableOnThisDevice) == false { return nil }
-            return group[0].id
+        let candidates = try groups.values.compactMap { group in
+            group.count == 1 ? try candidate(group[0], box: box) : nil
         }
         if fresh == nil, let old, !old.entries.contains(where: \.pending),
-           Set(candidates) == Set(old.entries.map { $0.identity.revision }) { return }
-        let rows = try groups.values.compactMap { group in
-            group.count == 1 ? try projected(group[0], box: box, key: key, pending: false) : nil
+           Set(candidates.map { $0.identity.revision }) == Set(old.entries.map { $0.identity.revision }) { return }
+        let rows = try candidates.map {
+            try ProviderEntry(identity: $0.identity, entry: $0.entry, key: key, pending: false)
         }
+        let wrap = try Cipher.seal(key.withUnsafeBytes { Data($0) }, key: vek, domain: "provider-host/1/" + box.id.uuidString)
         try db.transaction {
             let current = try load(box, db: db)
             guard current?.generation == old?.generation else { throw VaultError.changed }
@@ -260,7 +263,7 @@ extension OfflineStore {
             let projectionKey = material.key
             let reason = "允许系统凭据扩展使用「" + session.box.name + "」中匹配服务的凭据？"
             let device = try await withSensitiveContext(session, reason: reason) { [deviceUnlock] context in
-                try await deviceUnlock.wrap(session.box, projectionKey, context, .biometryCurrentSet)
+                try await deviceUnlock.wrap(session.box, projectionKey, context, .autoFill, .p256)
             }
             fresh = ProviderEnrollment(key: projectionKey, device: device, replacing: material.replacing)
         }

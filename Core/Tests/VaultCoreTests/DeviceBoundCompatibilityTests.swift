@@ -158,6 +158,11 @@ final class DeviceBoundCompatibilityTests: XCTestCase {
         XCTAssertEqual(restored.first { $0.id == earlySSH.id }?.value?.secret, secret)
         XCTAssertEqual(restored.first { $0.value?.title == hardwarePasskey.title }?.value, hardwarePasskey)
 
+        for entry in restored.compactMap(\.value).filter(\.isDeviceBound) {
+            let status = await entry.signingDeviceStatus()
+            XCTAssertEqual(status, SigningDeviceStatus(boundDeviceName: nil, isAvailableOnThisDevice: false))
+        }
+
         let oldRow = try XCTUnwrap(oldRows.first { $0.id == earlySSH.id })
         var oldValue = try XCTUnwrap(oldRow.value)
         oldValue.title = "Renamed in old reader"
