@@ -28,4 +28,5 @@
 - 真机上试 Touch ID 和 Face ID 的启用、取消、休眠中断和重新录入。再试软件与 SEP SSH 签名、锁箱后的原命令续接、后台待确认、取消和超时后的历史记录，以及 `zv` 批准后变量是否进了子进程。[开发者资产](developer-assets.md)
 - 用同团队、同容器、同账号的两台设备试推送。两端断网后修改同一条目，重连后核对两个版本。再试一端删一端改、同时改主密码和切换账号。[逐箱同步](cloud-sync.md)
 - 在浏览器和 App 试密码、通行密钥与验证码填充。覆盖退出宿主、从两个箱选择同域凭据、取消和删除。移动端另测生物识别、KDF 耗时、切到后台、窄屏和 VoiceOver。[设计基线](design.md)
+- 在 iPhone 和 iPad 核对主屏幕图标与窄屏条目列表。在完整工作区检查列表选中态、设备状态的悬停提示和 VoiceOver 朗读。[界面和图标](../specs/interface-icons/spec.md)
 - macOS 做 Developer ID 签名和公证。iPhone/iPad 通过 TestFlight 试用签名版。
