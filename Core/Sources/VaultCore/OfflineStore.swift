@@ -470,7 +470,7 @@ public actor OfflineStore {
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.calendar = Calendar(identifier: .gregorian)
         formatter.timeZone = .current
-        formatter.dateFormat = "yyyyMMdd_HHmmssSSS"
+        formatter.dateFormat = "yyyyMMdd_HHmmss"
         let suffix = "-" + formatter.string(from: exportedAt) + ".zvbackup"
         var name = s.box.name
         while name.utf8.count + suffix.utf8.count > 255 { name.removeLast() }

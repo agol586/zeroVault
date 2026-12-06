@@ -534,7 +534,7 @@ final class OfflineTests: XCTestCase {
         let first = try await b.inspect(Data(contentsOf: renamed), password: "Synthetic fixture backup passphrase")
         XCTAssertEqual(first.route, .new)
         XCTAssertEqual(first.exportedAt, exportTime)
-        XCTAssertEqual(file.filename, "工作-20261206_153045125.zvbackup")
+        XCTAssertEqual(file.filename, "工作-20261206_153045.zvbackup")
         XCTAssertEqual(first.sourceID, box.id)
         XCTAssertEqual(first.changes.map(\.title), [label])
         XCTAssertEqual(first.changes.map(\.kind), [.added])
