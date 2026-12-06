@@ -66,7 +66,7 @@ final class DeviceBoundCompatibilityTests: XCTestCase {
         }
     }
 
-    func testOpenSSHVerifiesTheOwnerAuthorizedSEPSigningPath() async throws {
+    func testOpenSSHResumesOriginalRequestThroughLockedAgent() async throws {
         let directory = URL(fileURLWithPath: "/private/tmp").appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let fixture = P256.Signing.PrivateKey()
@@ -86,13 +86,25 @@ final class DeviceBoundCompatibilityTests: XCTestCase {
         XCTAssertEqual(SSHSigningPolicy.biometrics.access, .biometryCurrentSet)
         let store = try OfflineStore(directory: directory.appendingPathComponent("vault"), directoryKey: .init(size: .bits256),
                                      deviceUnlock: operations)
-        let session = try await store.createAndUnlock(name: "Fixture", password: "A synthetic owner signing phrase")
+        let password = "A synthetic owner signing phrase"
+        let session = try await store.createAndUnlock(name: "Fixture", password: password)
         let item = UUID()
         try await store.save(Entry(kind: .ssh, title: "Test SEP", secret: secret), item: item, parents: [], session: session)
-        let sockets = try DeveloperSockets(directory: directory.appendingPathComponent("s"), store: store, session: session)
+        let identities = try await OfflineStore.sshAgentIdentities(store.heads(session), includeComments: false)
+        await store.lock(session.box)
+        let sockets = try DeveloperSockets(directory: directory.appendingPathComponent("s"), store: store,
+                                           sshReply: { packet, peer in
+            if packet.first == 13 { XCTAssertTrue(peer.initiatedByVault) }
+            return try await store.agentReply(packet, box: session.box, identities: identities, peer: peer.identifier,
+                                       revealComments: false) { request in
+                XCTAssertEqual(request.box, session.box)
+                return try await store.unlock(request.box, password: password)
+            }
+        }, cliSession: { nil })
         defer { sockets.stop() }
-        try await sockets.testSignature(publicKey: SSHIdentity(secret).authorizedKey)
-        let events = try await store.sshAudit(session, item: item)
+        try await sockets.testSignature(publicKey: SSHIdentity(secret).authorizedKey, userInitiated: true)
+        let reopened = try await store.unlock(session.box, password: password)
+        let events = try await store.sshAudit(reopened, item: item)
         XCTAssertEqual(events.map(\.process), ["com.apple.ssh-add"])
         XCTAssertEqual(events.map(\.result), [.signed])
         XCTAssertEqual(events.first?.fingerprint, try SSHIdentity(secret).fingerprint)

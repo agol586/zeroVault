@@ -629,8 +629,97 @@ final class LocalUnlockIntegrationTests: XCTestCase {
         XCTAssertEqual(try listed.word(), 2)
         await prompt.next { await vault.lock(session.box) }
         await expect(.locked) { _ = try await vault.agentReply(packet, session: session, peer: "synthetic.ssh") }
-        let retainedEvents = await vault.sshSigningEvents
-        XCTAssertTrue(retainedEvents.isEmpty, "A pending signature must not repopulate the audit after lock")
+        await expect(.locked) { _ = try await vault.sshAudit(session, item: item) }
+        let reopened = try await vault.unlock(session.box, password: password)
+        let retained = try await vault.sshAudit(reopened, item: item)
+        XCTAssertEqual(retained.map(\.result), [.cancelled, .changed, .cancelled])
+    }
+
+    func testLockedSSHRequestUsesFreshApprovalAndPersistsEncryptedOutcomes() async throws {
+        let root = directory()
+        let vault = try store(at: root, access: .biometryCurrentSet)
+        let initial = try await fixture(vault)
+        let item = UUID()
+        let peer = "synthetic.ssh.approval"
+        let secret = try SSHIdentity.generate(.ed25519)
+        let identity = try SSHIdentity(secret)
+        try await vault.save(Entry(kind: .ssh, title: "SSH fixture", secret: secret), item: item, parents: [], session: initial)
+        try await vault.enableBiometrics(initial, password: password)
+        let identities = try await OfflineStore.sshAgentIdentities(vault.heads(initial), includeComments: false)
+        let message = Data("Synthetic request".utf8)
+        let packet = Data([13]) + SSHWire.field(identity.publicBlob) + SSHWire.field(message) + SSHWire.word(0)
+        await vault.lock(initial.box)
+
+        let list = try await vault.agentReply(Data([11]), box: initial.box, identities: identities, peer: peer,
+                                              revealComments: false) { _ in
+            XCTFail("Enumerating public keys must not ask for approval")
+            throw SSHAgentRequest.End.refused
+        }
+        var keys = SSHReader(data: list)
+        XCTAssertEqual(try keys.take(1), Data([12]))
+        XCTAssertEqual(try keys.word(), 1)
+        XCTAssertEqual(try keys.field(), identity.publicBlob)
+        XCTAssertEqual(try keys.string(), "")
+
+        for result in [SSHAgentRequest.End.refused, .timedOut] {
+            do {
+                _ = try await vault.agentReply(packet, box: initial.box, identities: identities, peer: peer,
+                                               revealComments: false) { _ in throw result }
+                XCTFail("An unapproved request must not sign")
+            } catch let error as SSHAgentRequest.End { XCTAssertEqual(error, result) }
+        }
+        await expect(.locked) { _ = try await vault.sshAudit(initial, item: item) }
+
+        let signature = try await vault.agentReply(packet, box: initial.box, identities: identities, peer: peer,
+                                                   revealComments: false) { [password] request in
+            XCTAssertEqual(request.box, initial.box)
+            XCTAssertEqual(request.process, peer)
+            XCTAssertEqual(request.fingerprint, identity.fingerprint)
+            return try await vault.unlock(request.box, password: password)
+        }
+        var reply = SSHReader(data: signature)
+        XCTAssertEqual(try reply.take(1), Data([14]))
+        XCTAssertFalse(try reply.field().isEmpty)
+
+        await vault.lockAll()
+        let reopened = try store(at: root)
+        let active = try await reopened.unlock(initial.box, password: password)
+        let events = try await reopened.sshAudit(active, item: item)
+        XCTAssertEqual(events.map(\.result), [.signed, .timedOut, .refused])
+        let boxHistory = try await reopened.sshAudit(active)
+        XCTAssertEqual(boxHistory, events)
+        XCTAssertTrue(events.allSatisfy { $0.process == peer && $0.fingerprint == identity.fingerprint })
+        let db = try Database(await reopened.url(initial.box.name))
+        var sealed = try XCTUnwrap(db.sshAudit())
+        XCTAssertNil(sealed.range(of: Data(peer.utf8)))
+        XCTAssertNil(sealed.range(of: Data(identity.fingerprint.utf8)))
+        sealed[sealed.startIndex] ^= 1
+        try db.setSSHAudit(sealed)
+        await expect(.authentication) { _ = try await reopened.sshAudit(active, item: item) }
+        XCTAssertEqual(try db.sshAudit(), sealed)
+        let revisions = try await reopened.heads(active)
+        XCTAssertEqual(revisions.map(\.item), [item])
+    }
+
+    func testEmptySSHAuditBlobIsRejectedAndPreserved() async throws {
+        let vault = try store(at: directory())
+        let session = try await fixture(vault)
+        let secret = try SSHIdentity.generate(.ed25519)
+        let entry = Entry(kind: .ssh, title: "SSH fixture", secret: secret)
+        let item = UUID()
+        try await vault.save(entry, item: item, parents: [], session: session)
+        let path = await vault.url(session.box.name)
+        let db = try Database(path)
+        try db.setSSHAudit(Data())
+        let original = try Data(contentsOf: path)
+
+        await expect(.authentication) { _ = try await vault.sshAudit(session) }
+        let identity = try SSHIdentity(secret)
+        let packet = Data([13]) + SSHWire.field(identity.publicBlob) + SSHWire.field(Data([1])) + SSHWire.word(0)
+        await expect(.authentication) {
+            _ = try await vault.agentReply(packet, session: session, peer: "synthetic.ssh")
+        }
+        XCTAssertEqual(try Data(contentsOf: path), original)
     }
 
     func testRevokingSSHViewPreservesUnavailableMacLoginEnvelope() async throws {

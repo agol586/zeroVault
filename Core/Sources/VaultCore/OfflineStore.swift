@@ -62,7 +62,6 @@ public actor OfflineStore {
     let deviceUnlock: DeviceUnlockOperations
     let now: @Sendable () -> Date
     private var sessions: [UUID: (Session, SessionKey)] = [:]
-    private(set) var sshSigningEvents: [Session: [SSHSigningEvent]] = [:]
     private var authentication: [UUID: LAContext] = [:]
     private var pending: (id: UUID, archive: Archive, history: History, asCopy: Bool)?
     private var restoreAuthorization: Session?
@@ -204,14 +203,12 @@ public actor OfflineStore {
         let protectedKey = try SessionKey(key)
         invalidateAuthorization(for: box)
         let session = Session(token: UUID(), box: box)
-        if let old = sessions.updateValue((session, protectedKey), forKey: box.id) {
-            sshSigningEvents[old.0] = nil
-        }
+        sessions[box.id] = (session, protectedKey)
         return session
     }
-    func recordSSHSigning(_ event: SSHSigningEvent, session: Session) {
+    public func endSession(_ session: Session) {
         guard sessions[session.box.id]?.0 == session else { return }
-        sshSigningEvents[session] = [event] + (sshSigningEvents[session] ?? []).prefix(99)
+        lock(session.box)
     }
 
     func key(_ s: Session) throws -> SymmetricKey {
@@ -327,14 +324,12 @@ public actor OfflineStore {
     public func lock(_ box: Box) {
         invalidateAuthorization(for: box)
         sessions[box.id] = nil
-        sshSigningEvents = sshSigningEvents.filter { $0.key.box.id != box.id }
         cancelRestore()
     }
     public func lockAll() {
         for context in authentication.values { context.invalidate() }
         authentication.removeAll()
         sessions.removeAll()
-        sshSigningEvents.removeAll()
         cancelRestore()
     }
     public func heads(_ s: Session) throws -> [Revision] {

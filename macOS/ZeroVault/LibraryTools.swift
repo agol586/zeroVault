@@ -774,6 +774,13 @@ struct VaultMenu: View {
             }.disabled(model.busy || model.panel != nil || model.exporting)
         }
         if let session = model.session { Button("锁定「" + session.box.name + "」") { model.lock() } }
+        if !model.sshRequests.isEmpty {
+            Menu("SSH 待确认（\(model.sshRequests.count)）") {
+                ForEach(model.sshRequests) { request in
+                    Button(request.process + " · " + request.requestID) { model.presentSSHRequest(request) }
+                }
+            }
+        }
         Divider()
         Button("退出 ZeroVault", action: quit)
     }

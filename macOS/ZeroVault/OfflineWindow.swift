@@ -105,14 +105,171 @@ struct BackupDocument: FileDocument {
     var cloud: CloudVaultSync?
     private(set) var cloudConfigurationInvalid = false
     #if os(macOS)
-    @Published var sockets: DeveloperSockets?
-    func startSockets() {
+    @Published private(set) var sockets: DeveloperSockets?
+    @Published private(set) var sshRequests: [SSHAgentRequest] = []
+    @Published private(set) var approvingSSH = false
+    @Published private(set) var sshApprovalError: String?
+    private var sshSocketID: UUID?
+    private var sshIdentities: [SSHAgentIdentity] = []
+    private var sshWaiters: [UUID: CheckedContinuation<Session, Error>] = [:]
+    private var sshTimeouts: [UUID: Task<Void, Never>] = [:]
+    private var sshPresentedID: UUID?
+    private var sshSigningID: UUID?
+    private var sshApprovalTask: Task<Void, Never>?
+    private var sshPanel: NSPanel?
+    private var screenLocked = false
+    private var sleeping = false
+    private var desktopSessionActive = true
+    private var desktopCanPromptSSH: Bool { !screenLocked && !sleeping && desktopSessionActive }
+    private var desktopNotifications: [AnyCancellable] = []
+    private var autoLockTimer: AnyCancellable?
+
+    func startSockets(directory: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("zv")) {
         guard sockets == nil, let session, let store else { return }
         do {
-            let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("zv")
-            sockets = try DeveloperSockets(directory: root, trustedCLIHashes: BundledCLIIdentity.cdHashes,
-                                           store: store, session: session)
+            let box = session.box, id = UUID()
+            let identities = try OfflineStore.sshAgentIdentities(heads, boxName: box.name)
+            sockets = try DeveloperSockets(directory: directory, trustedCLIHashes: BundledCLIIdentity.cdHashes,
+                                           store: store, sshReply: { [weak self] packet, peer in
+                guard let self else { throw VaultError.locked }
+                return try await self.sshReply(packet, peer: peer, box: box, socketID: id)
+            }, cliSession: { [weak self] in await self?.sshSession(socketID: id, box: box) })
+            sshSocketID = id
+            sshIdentities = identities
         } catch { self.error = error.localizedDescription }
+    }
+
+    fileprivate func stopSockets() {
+        sockets?.stop()
+        sockets = nil
+        sshSocketID = nil
+        sshIdentities = []
+        cancelSSHRequests()
+    }
+
+    private func sshSession(socketID: UUID, box: Box) -> Session? {
+        guard sshSocketID == socketID, selected == box, session?.box == box else { return nil }
+        return session
+    }
+
+    private func sshReply(_ packet: Data, peer: SSHAgentPeer, box: Box, socketID: UUID) async throws -> Data {
+        guard sshSocketID == socketID, selected == box, let store else { throw VaultError.locked }
+        let id = UUID()
+        defer { if sshSigningID == id { sshSigningID = nil } }
+        let inForeground = packet.first == 13 &&
+            peer.isForeground(applicationPID: NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0)
+        return try await store.agentReply(packet, box: box, identities: sshIdentities, peer: peer.identifier,
+                                          revealComments: session?.box == box, id: id) { [weak self] request in
+            guard let self else { throw VaultError.locked }
+            if peer.initiatedByVault, let session = await self.sshSession(socketID: socketID, box: box) {
+                return session
+            }
+            return try await self.waitForSSHApproval(request, socketID: socketID, foreground: inForeground)
+        }
+    }
+
+    private func waitForSSHApproval(_ request: SSHAgentRequest, socketID: UUID, foreground: Bool) async throws -> Session {
+        guard sshSocketID == socketID, selected == request.box else { throw VaultError.locked }
+        guard sshWaiters.count < 4 else { throw SSHAgentRequest.End.refused }
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                sshWaiters[request.id] = continuation
+                sshRequests.append(request)
+                sshTimeouts[request.id] = Task { [weak self] in
+                    do { try await Task.sleep(for: .seconds(45)) } catch { return }
+                    self?.finishSSHRequest(request.id, result: .failure(SSHAgentRequest.End.timedOut))
+                }
+                if foreground { presentSSHRequest(request) }
+            }
+        } onCancel: { [weak self] in
+            Task { @MainActor in self?.finishSSHRequest(request.id, result: .failure(CancellationError())) }
+        }
+    }
+
+    func presentSSHRequest(_ request: SSHAgentRequest) {
+        guard desktopCanPromptSSH, sshPresentedID == nil, sshSigningID == nil,
+              sshWaiters[request.id] != nil else { return }
+        sshPresentedID = request.id
+        sshApprovalError = nil
+        let window = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 400, height: 245),
+                             styleMask: [.titled], backing: .buffered, defer: false)
+        window.title = "SSH 签名请求"
+        window.contentViewController = NSHostingController(rootView: SSHApprovalView(model: self, request: request))
+        window.isReleasedWhenClosed = false
+        window.hidesOnDeactivate = false
+        window.center()
+        sshPanel = window
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    func rejectSSHRequest(_ request: SSHAgentRequest) {
+        finishSSHRequest(request.id, result: .failure(SSHAgentRequest.End.refused))
+    }
+
+    func approveSSHRequest(_ request: SSHAgentRequest, password: String?, allowMacPassword: Bool) {
+        guard sshPresentedID == request.id, sshWaiters[request.id] != nil, desktopCanPromptSSH,
+              !busy, !approvingSSH, let store else { return }
+        let started = epoch
+        let barrier = pendingLock
+        sshApprovalError = nil
+        approvingSSH = true
+        sshApprovalTask = Task { [weak self] in
+            guard let self else { return }
+            var unlocked: Session?
+            do {
+                await barrier?.value
+                try Task.checkCancellation()
+                let approved: Session
+                if let session = self.session, session.box == request.box {
+                    approved = session
+                } else {
+                    if let password { approved = try await store.unlock(request.box, password: password) }
+                    else { approved = try await store.unlockDevice(request.box, allowMacPassword: allowMacPassword) }
+                    unlocked = approved
+                    let contents = try await store.contents(approved)
+                    try Task.checkCancellation()
+                    guard self.epoch == started, self.selected == request.box, self.desktopCanPromptSSH,
+                          self.sshWaiters[request.id] != nil else { throw VaultError.locked }
+                    self.show(contents, session: approved)
+                }
+                self.lastActivity = Date()
+                self.sshSigningID = request.id
+                self.sshApprovalTask = nil
+                self.finishSSHRequest(request.id, result: .success(approved))
+            } catch {
+                if let unlocked { await store.endSession(unlocked) }
+                if let code = (error as? LAError)?.code, [.userCancel, .systemCancel, .appCancel].contains(code) {
+                    self.finishSSHRequest(request.id, result: .failure(CancellationError()))
+                } else if self.sshPresentedID == request.id {
+                    self.approvingSSH = false
+                    self.sshApprovalTask = nil
+                    self.sshApprovalError = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func finishSSHRequest(_ id: UUID, result: Result<Session, Error>) {
+        guard let continuation = sshWaiters.removeValue(forKey: id) else { return }
+        sshTimeouts.removeValue(forKey: id)?.cancel()
+        sshRequests.removeAll { $0.id == id }
+        if sshPresentedID == id {
+            sshApprovalTask?.cancel()
+            sshApprovalTask = nil
+            sshPresentedID = nil
+            approvingSSH = false
+            sshApprovalError = nil
+            sshPanel?.orderOut(nil)
+            sshPanel = nil
+        }
+        continuation.resume(with: result)
+    }
+
+    private func cancelSSHRequests() {
+        sshSigningID = nil
+        for request in sshRequests { finishSSHRequest(request.id, result: .failure(CancellationError())) }
     }
     #endif
     @Published private(set) var loadingDirectory = false
@@ -133,6 +290,26 @@ struct BackupDocument: FileDocument {
 
     init(clipboard: NSPasteboard = .general) {
         self.clipboard = clipboard
+        autoLockTimer = Timer.publish(every: 5, on: .main, in: .common).autoconnect().sink { [weak self] _ in
+            self?.tick()
+        }
+        let distributed = DistributedNotificationCenter.default()
+        let workspace = NSWorkspace.shared.notificationCenter
+        let events: [(AnyPublisher<Notification, Never>, ReferenceWritableKeyPath<OfflineWorkspace, Bool>, Bool)] = [
+            (distributed.publisher(for: Notification.Name("com.apple.screenIsLocked")).eraseToAnyPublisher(), \.screenLocked, true),
+            (distributed.publisher(for: Notification.Name("com.apple.screenIsUnlocked")).eraseToAnyPublisher(), \.screenLocked, false),
+            (workspace.publisher(for: NSWorkspace.willSleepNotification).eraseToAnyPublisher(), \.sleeping, true),
+            (workspace.publisher(for: NSWorkspace.didWakeNotification).eraseToAnyPublisher(), \.sleeping, false),
+            (workspace.publisher(for: NSWorkspace.sessionDidResignActiveNotification).eraseToAnyPublisher(), \.desktopSessionActive, false),
+            (workspace.publisher(for: NSWorkspace.sessionDidBecomeActiveNotification).eraseToAnyPublisher(), \.desktopSessionActive, true)
+        ]
+        desktopNotifications = events.map { publisher, property, value in
+            publisher.receive(on: DispatchQueue.main).sink { [weak self] _ in
+                guard let self else { return }
+                self[keyPath: property] = value
+                if !self.desktopCanPromptSSH { self.lock() }
+            }
+        }
     }
     #endif
 
@@ -228,6 +405,9 @@ struct BackupDocument: FileDocument {
     // Apply UI changes only if the originating window session is still current.
     func run(_ operation: @escaping (OfflineStore) async throws -> (@MainActor () -> Void)) {
         guard let store, !busy else { return }
+        #if os(macOS)
+        guard !approvingSSH else { return }
+        #endif
         let started = epoch
         let barrier = pendingLock
         lastActivity = Date()
@@ -291,7 +471,9 @@ struct BackupDocument: FileDocument {
         let core = store
         pendingLock = Task { await previous?.value; await core?.lockAll() }
         #if os(macOS)
-        sockets?.stop(); sockets = nil
+        sockets?.disconnectClients()
+        cancelSSHRequests()
+        sshIdentities = sshIdentities.map(\.publicOnly)
         #endif
         epoch = UUID()
         panel = nil
@@ -307,12 +489,45 @@ struct BackupDocument: FileDocument {
     }
     func select(_ box: Box) {
         guard selected != box else { return }
+        #if os(macOS)
+        stopSockets()
+        #endif
         lock()
         selected = box
     }
+    func restoreBackup(_ preview: RestorePreview, alias: String, password: String) {
+        run { store in
+            let box = try await store.restore(preview, alias: alias, newPassword: password)
+            let boxes = try await store.list()
+            return {
+                if case .merge = preview.route, !preview.hasChanges {
+                    self.select(box)
+                    self.panel = nil
+                    self.message = "「" + box.name + "」已是最新。"
+                    return
+                }
+                if self.selected == box { self.lock() } else { self.select(box) }
+                self.boxes = boxes
+                self.message = preview.conflicts > 0
+                    ? "已恢复「" + box.name + "」。解锁后可在条目列表查看冲突。"
+                    : "已恢复「" + box.name + "」，解锁后可查看条目。"
+            }
+        }
+    }
+
     func show(_ contents: VaultContents, session: Session, afterEdit: Bool = false) {
         self.session = session
+        let previousHeads = heads
         heads = contents.heads
+        #if os(macOS)
+        if sockets != nil {
+            let ids = Set((heads + previousHeads).filter { $0.value?.kind == .ssh }.map(\.item))
+            let current = heads.filter { ids.contains($0.item) }
+            if current != previousHeads.filter({ ids.contains($0.item) }) || sshIdentities.isEmpty {
+                sshIdentities = (try? OfflineStore.sshAgentIdentities(current, boxName: session.box.name)) ?? []
+            }
+        }
+        #endif
         deletedTitles = contents.deletedTitles
         var notices: [String] = []
         if contents.unreadableRevisions > 0 { notices.append("有修订未通过验证。可查看完整条目，原库已保留。") }
@@ -598,7 +813,9 @@ struct OfflineWindow: View {
     @State private var deletingEntry: Revision?
     @FocusState private var entrySearchFocused: Bool
     #endif
+    #if !os(macOS)
     private let timer = Timer.publish(every: 5, on: .main, in: .common).autoconnect()
+    #endif
 
     private var visibleGroups: [(item: UUID, versions: [Revision])] {
         let groups = model.allGroups.filter { group in
@@ -1252,7 +1469,7 @@ struct OfflineWindow: View {
 
     private var desktopSidebarFooter: some View {
         VStack(alignment: .leading, spacing: 5) {
-            if model.session != nil {
+            if model.session != nil || model.sockets != nil {
                 HStack(spacing: 4) {
                     Button { showingDeveloper = true } label: {
                         connectionLabel("本机 SSH 与 CLI", status: model.sockets == nil ? "代理未启动" : "代理运行中",
@@ -1268,9 +1485,13 @@ struct OfflineWindow: View {
                 }
                 .padding(8)
                 .background(.quaternary.opacity(0.65), in: RoundedRectangle(cornerRadius: 10))
-                .confirmationDialog("停止本机代理并锁定当前保险箱？", isPresented: $confirmingAgentStop) {
-                    Button("停止并锁定") { model.lock() }
-                    Button("取消", role: .cancel) {}
+                if !model.sshRequests.isEmpty {
+                    Menu {
+                        ForEach(model.sshRequests) { request in
+                            Button(request.process + " · " + request.requestID) { model.presentSSHRequest(request) }
+                        }
+                    } label: { Label("SSH 待确认（\(model.sshRequests.count)）", systemImage: "signature") }
+                    .padding(.horizontal, 8)
                 }
             }
             HStack(spacing: 4) {
@@ -1294,6 +1515,10 @@ struct OfflineWindow: View {
         .buttonStyle(.plain)
         .padding(.horizontal, 10).padding(.vertical, 8)
         .disabled(!model.ready || model.busy)
+        .confirmationDialog("停止本机代理并锁定当前保险箱？", isPresented: $confirmingAgentStop) {
+            Button("停止并锁定") { model.stopSockets(); model.lock() }
+            Button("取消", role: .cancel) {}
+        }
     }
     #endif
 
@@ -1884,7 +2109,9 @@ struct OfflineWindow: View {
         .onChange(of: model.cloudDomainEnabled) { _, _ in
             if domainFilter == .local || domainFilter == .cloud { domainFilter = nil }
         }
+        #if !os(macOS)
         .onReceive(timer) { _ in model.tick() }
+        #endif
         .onChange(of: phase) { _, phase in
             if phase != .active { revealedLogin = nil }
             if phase == .background { model.lock() }
@@ -1895,9 +2122,6 @@ struct OfflineWindow: View {
             deletingEntry = nil
             confirmingAgentStop = false
         }
-        .onReceive(DistributedNotificationCenter.default().publisher(for: Notification.Name("com.apple.screenIsLocked"))) { _ in model.lock() }
-        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.willSleepNotification)) { _ in model.lock() }
-        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.sessionDidResignActiveNotification)) { _ in model.lock() }
         .onAppear {
             if eventMonitor == nil {
                 eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .scrollWheel]) { event in
@@ -2947,7 +3171,7 @@ private struct OfflineForm: View {
                 let boxes = try await store.list()
                 return {
                     #if os(macOS)
-                    model.sockets?.stop(); model.sockets = nil
+                    model.stopSockets()
                     #endif
                     model.clearClipboard()
                     model.selected = session.box
@@ -3062,25 +3286,7 @@ private struct OfflineForm: View {
                 }
                 return
             }
-            let alias = name
-            model.run { store in
-                let box = try await store.restore(preview, alias: alias, newPassword: password)
-                let boxes = try await store.list()
-                return {
-                    if case .merge = preview.route, !preview.hasChanges {
-                        model.select(box)
-                        model.panel = nil
-                        model.message = "「" + box.name + "」已是最新。"
-                        return
-                    }
-                    model.lock()
-                    model.boxes = boxes
-                    model.selected = box
-                    model.message = preview.conflicts > 0
-                        ? "已恢复「" + box.name + "」。解锁后可在条目列表查看冲突。"
-                        : "已恢复「" + box.name + "」，解锁后可查看条目。"
-                }
-            }
+            model.restoreBackup(preview, alias: name, password: password)
         }
     }
 }
@@ -3606,7 +3812,7 @@ private struct SSHSignatureAction: View {
             guard let sockets = model.sockets else { return }
             let publicKey = key.authorizedKey(comment: nil)
             model.run { _ in
-                try await sockets.testSignature(publicKey: publicKey)
+                try await sockets.testSignature(publicKey: publicKey, userInitiated: true)
                 return { model.message = "「" + title + "」已通过 OpenSSH 签名验证。" }
             }
         } label: {
@@ -3625,21 +3831,82 @@ private struct SSHSignatureAction: View {
     }
 }
 
+private struct SSHApprovalView: View {
+    @ObservedObject var model: OfflineWorkspace
+    let request: SSHAgentRequest
+    @State private var password = ""
+    @State private var allowsMacPassword = false
+    @State private var canUseDevice = false
+    @FocusState private var passwordFocused: Bool
+
+    private var unlocked: Bool { model.session?.box == request.box }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label("允许本次 SSH 签名？", systemImage: "signature")
+                .font(.headline).accessibilityAddTraits(.isHeader)
+            LabeledContent("调用进程", value: request.process)
+            LabeledContent("保险箱", value: request.box.name)
+            LabeledContent("公钥指纹") { Text(request.fingerprint).font(.system(.caption, design: .monospaced)) }
+            LabeledContent("请求", value: request.requestID)
+            if !unlocked {
+                SecureField("保险箱主密码", text: $password)
+                    .focused($passwordFocused)
+                    .onSubmit { if !password.isEmpty { approve(password: password) } }
+            }
+            if let error = model.sshApprovalError { Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.secondary) }
+            HStack {
+                Button("拒绝") { model.rejectSSHRequest(request) }.keyboardShortcut(.cancelAction)
+                Spacer()
+                if model.approvingSSH { ProgressView().controlSize(.small).accessibilityLabel("正在解锁") }
+                if !unlocked && canUseDevice {
+                    Button(allowsMacPassword ? "用 Mac 验证并允许" : "用 Touch ID 并允许") { approve(password: nil) }
+                        .disabled(model.busy || model.approvingSSH)
+                }
+                Button(unlocked ? "允许本次" : "解锁并允许本次") { approve(password: unlocked ? nil : password) }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(model.busy || model.approvingSSH || !unlocked && password.isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 420)
+        .task {
+            passwordFocused = !unlocked
+            guard !unlocked, let store = model.store,
+                  let status = try? await store.localUnlockStatus(request.box), !status.requiresMasterPassword
+            else { return }
+            let enrollment = try? await store.biometricEnrollment(request.box)
+            guard !Task.isCancelled else { return }
+            allowsMacPassword = status.allowsMacPassword
+            canUseDevice = allowsMacPassword || enrollment?.isAvailableOnThisDevice == true && OfflineStore.biometricsAvailable
+        }
+    }
+
+    private func approve(password: String?) {
+        model.approveSSHRequest(request, password: password, allowMacPassword: allowsMacPassword)
+        self.password = ""
+    }
+}
+
 private struct SSHSigningAudit: View {
     let session: Session
-    let item: UUID
+    let item: UUID?
     @ObservedObject var model: OfflineWorkspace
     @State private var events: [SSHSigningEvent] = []
+    @State private var auditUnavailable = false
 
     var body: some View {
         VaultDetailSection {
             HStack {
-                Label("SSH Agent 实时签名审计日志", systemImage: "checklist").font(.headline)
+                Label("SSH 签名历史", systemImage: "checklist").font(.headline)
                 Spacer()
                 Text("共 " + String(events.count) + " 条记录").font(.caption).foregroundStyle(.secondary)
             }
-            if events.isEmpty {
-                Label("当前会话暂无签名请求", systemImage: "clock")
+            if auditUnavailable {
+                Label("暂时无法读取签名历史", systemImage: "exclamationmark.circle").foregroundStyle(.secondary)
+            } else if events.isEmpty {
+                Label("暂无签名记录", systemImage: "clock")
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(12).vaultInsetPanel()
@@ -3665,8 +3932,11 @@ private struct SSHSigningAudit: View {
         }
         .task(id: session) {
             while !Task.isCancelled {
-                guard let store = model.store, let latest = try? await store.sshAudit(session, item: item) else { return }
-                if !Task.isCancelled { events = latest }
+                guard let store = model.store else { return }
+                let latest = try? await store.sshAudit(session, item: item)
+                guard !Task.isCancelled, model.session == session else { return }
+                if auditUnavailable != (latest == nil) { auditUnavailable = latest == nil }
+                if let latest, latest != events { events = latest }
                 do { try await Task.sleep(for: .seconds(1)) } catch { return }
             }
         }
@@ -3675,6 +3945,8 @@ private struct SSHSigningAudit: View {
     private func resultLabel(_ result: SSHSigningEvent.Result) -> String {
         switch result {
         case .signed: "签名成功"
+        case .refused: "已拒绝"
+        case .timedOut: "请求超时"
         case .cancelled: "授权已取消"
         case .authenticationFailed: "身份验证失败"
         case .enrollmentRequired: "本箱未启用生物识别"
@@ -3696,6 +3968,7 @@ private struct SSHSigningAudit: View {
 private struct DeveloperSettings: View {
     @ObservedObject var model: OfflineWorkspace
     @Environment(\.dismiss) private var dismiss
+    @State private var showingAudit = false
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             VaultHeading(title: "本机 SSH 与 CLI", subtitle: model.selected?.name ?? "", symbol: "terminal", color: VaultPalette.steel)
@@ -3707,14 +3980,29 @@ private struct DeveloperSettings: View {
                 Text(Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/zv").path).monospaced().textSelection(.enabled)
                 Text("ZV_SOCKET").font(.headline)
                 Text(sockets.cliURL.path).monospaced().textSelection(.enabled)
-                Button("停止并锁定") { model.lock(); dismiss() }
+                Button("停止并锁定") { model.stopSockets(); model.lock(); dismiss() }
             } else {
                 Text("仅当前箱可用。签名和变量注入需要已启用的设备生物识别，每次请求单独授权。")
                 Button("启动本机代理") { model.startSockets() }
             }
+            if model.session != nil {
+                Button("查看 SSH 签名历史") { showingAudit = true }
+            }
             if let error = model.error { Text(error).foregroundStyle(.red) }
             HStack { Spacer(); Button("完成") { dismiss() }.keyboardShortcut(.cancelAction) }
         }.padding(24).frame(width: 480)
+        .sheet(isPresented: $showingAudit) {
+            if let session = model.session {
+                VStack(alignment: .trailing, spacing: 12) {
+                    ScrollView { SSHSigningAudit(session: session, item: nil, model: model) }
+                    Button("完成") { showingAudit = false }.keyboardShortcut(.cancelAction)
+                }
+                .padding(24)
+                .frame(width: 480, height: 420)
+                .modifier(SheetPrivacy())
+            }
+        }
+        .onChange(of: model.session) { _, _ in showingAudit = false }
     }
 }
 #endif

@@ -3,7 +3,30 @@ import Foundation
 import Security
 import Darwin
 
-/// The listening sockets belong to one unlocked session and live inside its app container.
+public struct SSHAgentPeer: Sendable {
+    public let identifier: String
+    public let initiatedByVault: Bool
+    let pid: pid_t
+
+    public func isForeground(applicationPID: pid_t) -> Bool {
+        guard applicationPID > 1, var info = Self.processInfo(pid),
+              info.e_tpgid != 0, info.e_tpgid == info.pbi_pgid else { return false }
+        for _ in 0..<32 {
+            if info.pbi_pid == applicationPID { return true }
+            guard info.pbi_ppid > 1, let parent = Self.processInfo(pid_t(info.pbi_ppid)) else { return false }
+            info = parent
+        }
+        return false
+    }
+
+    private static func processInfo(_ pid: pid_t) -> proc_bsdinfo? {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        return proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size ? info : nil
+    }
+}
+
+/// The listeners stay up while enabled. Each SSH request receives its own authorization.
 public final class DeveloperSockets: @unchecked Sendable {
     public let agentURL: URL
     public let cliURL: URL
@@ -12,13 +35,23 @@ public final class DeveloperSockets: @unchecked Sendable {
     private var listeners: [DispatchSourceRead] = []
     private let guardLock = NSLock()
     private var clients = Set<Int32>()
+    private var userInitiatedTests = Set<pid_t>()
     private var stopped = false
     private var bound: [URL] = []
     private let cliRequirements: [SecRequirement]
     private let store: OfflineStore
-    private let session: Session
+    private let sshReply: @Sendable (Data, SSHAgentPeer) async throws -> Data
+    private let cliSession: @Sendable () async -> Session?
 
-    public init(directory: URL, trustedCLIHashes: Set<String> = [], store: OfflineStore, session: Session) throws {
+    public convenience init(directory: URL, trustedCLIHashes: Set<String> = [], store: OfflineStore, session: Session) throws {
+        try self.init(directory: directory, trustedCLIHashes: trustedCLIHashes, store: store,
+                      sshReply: { packet, peer in try await store.agentReply(packet, session: session, peer: peer.identifier) },
+                      cliSession: { session })
+    }
+
+    public init(directory: URL, trustedCLIHashes: Set<String> = [], store: OfflineStore,
+                sshReply: @escaping @Sendable (Data, SSHAgentPeer) async throws -> Data,
+                cliSession: @escaping @Sendable () async -> Session?) throws {
         cliRequirements = try trustedCLIHashes.map { hash in
             guard hash.utf8.count == 40, hash.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
                 throw VaultError.authentication
@@ -29,7 +62,8 @@ public final class DeveloperSockets: @unchecked Sendable {
             return requirement
         }
         self.store = store
-        self.session = session
+        self.sshReply = sshReply
+        self.cliSession = cliSession
         agentURL = directory.appendingPathComponent("agent.sock")
         cliURL = directory.appendingPathComponent("cli.sock")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -51,12 +85,18 @@ public final class DeveloperSockets: @unchecked Sendable {
         for url in bound { unlink(url.path) }
     }
 
+    public func disconnectClients() {
+        guardLock.lock()
+        defer { guardLock.unlock() }
+        for fd in clients { shutdown(fd, SHUT_RDWR) }
+    }
+
     /// OpenSSH generates a challenge, requests an agent signature and verifies it
     /// with the supplied public key. Only the public identity crosses stdin.
-    public func testSignature(publicKey: String) async throws {
+    public func testSignature(publicKey: String, userInitiated: Bool = false) async throws {
         let line = try SSHPublicIdentity(publicKey).authorizedKey
         let socket = agentURL.path
-        try await Task.detached {
+        try await Task.detached { [self] in
             let process = Process(), input = Pipe()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-add")
             process.arguments = ["-T", "/dev/stdin"]
@@ -65,7 +105,12 @@ public final class DeveloperSockets: @unchecked Sendable {
             process.standardOutput = FileHandle.nullDevice
             process.standardError = FileHandle.nullDevice
             try process.run()
-            defer { try? input.fileHandleForWriting.close() }
+            let pid = process.processIdentifier
+            if userInitiated { setUserInitiatedTest(pid, enabled: true) }
+            defer {
+                if userInitiated { setUserInitiatedTest(pid, enabled: false) }
+                try? input.fileHandleForWriting.close()
+            }
             try input.fileHandleForWriting.write(contentsOf: Data((line + "\n").utf8))
             try input.fileHandleForWriting.close()
             process.waitUntilExit()
@@ -128,7 +173,7 @@ public final class DeveloperSockets: @unchecked Sendable {
             setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout)))
             setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, 4)
             do {
-                let peer = try verifyPeer(fd, agent: agent)
+                _ = try verifyPeer(fd, agent: agent)
                 repeat {
                     var size = try SSHReader(data: readBytes(4, fd: fd))
                     let count = try Int(size.word())
@@ -143,31 +188,43 @@ public final class DeveloperSockets: @unchecked Sendable {
                         }
                     }
                     let done = DispatchSemaphore(value: 0)
-                    Task { [self] in
+                    let task = Task { [self] in
                         defer { done.signal() }
                         let response: Data
                         do {
-                            if agent { response = try await self.store.agentReply(packet, session: self.session, peer: peer) }
+                            let peer = try self.verifyPeer(fd, agent: agent)
+                            if agent { response = try await self.sshReply(packet, peer) }
                             else {
+                                guard let session = await self.cliSession() else { throw VaultError.locked }
                                 let request = try JSONDecoder().decode(RunRequest.self, from: packet)
-                                let values = try await self.store.releaseEnvironment(request, session: self.session)
+                                let values = try await self.store.releaseEnvironment(request, session: session)
                                 _ = try self.verifyPeer(fd, agent: false)
                                 response = try JSONEncoder().encode(["values": values])
                             }
                         } catch { response = agent ? Data([5]) : Data("{}".utf8) }
+                        guard !Task.isCancelled else { return }
                         try? self.sendBytes(SSHWire.field(response), fd: fd)
                     }
-                    done.wait()
+                    while done.wait(timeout: .now() + .milliseconds(200)) == .timedOut {
+                        if self.peerDisconnected(fd) {
+                            task.cancel()
+                            done.wait()
+                            return
+                        }
+                    }
                 } while agent
             } catch { return }
         }
     }
-    private func verifyPeer(_ fd: Int32, agent: Bool) throws -> String {
+    private func verifyPeer(_ fd: Int32, agent: Bool) throws -> SSHAgentPeer {
         var uid: uid_t = 0, gid: gid_t = 0, token = audit_token_t()
         var length = socklen_t(MemoryLayout.size(ofValue: token))
         guard getpeereid(fd, &uid, &gid) == 0, uid == getuid(),
               getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &length) == 0,
               length == MemoryLayout<audit_token_t>.size else { throw VaultError.authentication }
+        var pid: pid_t = 0
+        length = socklen_t(MemoryLayout<pid_t>.size)
+        guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &length) == 0, pid > 0 else { throw VaultError.authentication }
         let audit = withUnsafeBytes(of: token) { Data($0) }
         var code: SecCode?
         let attrs = [kSecGuestAttributeAudit as String: audit] as CFDictionary
@@ -177,13 +234,36 @@ public final class DeveloperSockets: @unchecked Sendable {
                 var requirement: SecRequirement?
                 guard SecRequirementCreateWithString(("anchor apple and identifier \"" + identifier + "\"") as CFString, [], &requirement) == errSecSuccess,
                       let requirement else { throw VaultError.authentication }
-                if SecCodeCheckValidity(code, [], requirement) == errSecSuccess { return identifier }
+                if SecCodeCheckValidity(code, [], requirement) == errSecSuccess {
+                    let initiated = identifier == "com.apple.ssh-add" && isUserInitiatedTest(pid)
+                    return SSHAgentPeer(identifier: identifier, initiatedByVault: initiated, pid: pid)
+                }
             }
         } else if cliRequirements.contains(where: { SecCodeCheckValidity(code, [], $0) == errSecSuccess }) {
-            return "zv"
+            return SSHAgentPeer(identifier: "zv", initiatedByVault: false, pid: pid)
         }
         throw VaultError.authentication
     }
+    private func setUserInitiatedTest(_ pid: pid_t, enabled: Bool) {
+        guardLock.lock()
+        defer { guardLock.unlock() }
+        if enabled { userInitiatedTests.insert(pid) } else { userInitiatedTests.remove(pid) }
+    }
+
+    private func isUserInitiatedTest(_ pid: pid_t) -> Bool {
+        guardLock.lock()
+        defer { guardLock.unlock() }
+        return userInitiatedTests.contains(pid)
+    }
+
+    private func peerDisconnected(_ fd: Int32) -> Bool {
+        var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        guard poll(&descriptor, 1, 0) > 0 else { return false }
+        if descriptor.revents & Int16(POLLERR | POLLHUP | POLLNVAL) != 0 { return true }
+        var byte: UInt8 = 0
+        return recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT) == 0
+    }
+
     private func readBytes(_ count: Int, fd: Int32) throws -> Data {
         var data = Data(count: count)
         try data.withUnsafeMutableBytes { buffer in

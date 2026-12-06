@@ -255,6 +255,90 @@ final class WorkspaceIntegrationTests: XCTestCase {
         XCTAssertEqual(model.heads.first?.value?.isFavorite, false)
     }
 
+    func testWorkspaceAutoLocksAnExpiredSessionWithoutAWindow() async throws {
+        let (model, store, initial) = try await fixture()
+        model.lock()
+        model.unlock(password: password)
+        try await waitForOperation(model)
+        let session = try XCTUnwrap(model.session)
+        XCTAssertEqual(session.box, initial.box)
+
+        // The SSH approval panel also installs its session through show(_:session:).
+        model.lastActivity = Date().addingTimeInterval(-Double(model.autoLockMinutes * 60))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(7))
+        while model.session != nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertNil(model.session, "An expired session must lock even when there is no workspace window")
+        guard model.session == nil else { return }
+        while (try? await store.heads(session)) != nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        do {
+            _ = try await store.heads(session)
+            XCTFail("Automatic locking must revoke the core session")
+        } catch VaultError.locked {}
+    }
+
+    func testRestoringIntoAnotherVaultStopsThePreviousAgent() async throws {
+        let (model, store, source) = try await fixture()
+        let root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        model.startSockets(directory: root)
+        let sockets = try XCTUnwrap(model.sockets, model.error ?? "")
+        defer { sockets.stop() }
+
+        let backup = try await store.export(source, password: password, authorization: .masterPassword(password))
+        let preview = try await store.inspect(backup, password: password, asCopy: true)
+        model.restoreBackup(preview, alias: "Restored fixture", password: password)
+        try await waitForOperation(model)
+
+        XCTAssertNil(model.error)
+        XCTAssertEqual(model.selected?.name, "Restored fixture")
+        XCTAssertNotEqual(model.selected?.id, source.box.id)
+        XCTAssertNil(model.session)
+        XCTAssertNil(model.sockets)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sockets.agentURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sockets.cliURL.path))
+    }
+
+    func testLockedWorkspaceQueuesBackgroundSSHRequestAndAuditsRejection() async throws {
+        let (model, store, session) = try await fixture()
+        let root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let secret = try SSHIdentity.generate(.ecdsa)
+        let item = UUID()
+        try await store.save(Entry(kind: .ssh, title: "SSH fixture", secret: secret), item: item, parents: [], session: session)
+        model.show(try await store.contents(session), session: session)
+        model.startSockets(directory: root)
+        let sockets = try XCTUnwrap(model.sockets, model.error ?? "")
+        defer { sockets.stop() }
+
+        model.lock()
+        XCTAssertTrue(model.sockets === sockets)
+        let publicKey = try SSHIdentity(secret).authorizedKey
+        let client = Task { try await sockets.testSignature(publicKey: publicKey) }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while model.sshRequests.isEmpty && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let request = try XCTUnwrap(model.sshRequests.first)
+        XCTAssertEqual(request.box, session.box)
+        XCTAssertNil(model.session)
+        model.rejectSSHRequest(request)
+        do {
+            try await client.value
+            XCTFail("The original SSH client must receive failure")
+        } catch AssetError.signatureTest {}
+        XCTAssertTrue(model.sshRequests.isEmpty)
+
+        model.unlock(password: password)
+        try await waitForOperation(model)
+        let active = try XCTUnwrap(model.session)
+        let events = try await store.sshAudit(active, item: item)
+        XCTAssertEqual(events.map(\.result), [.refused])
+    }
+
     func testPrivateKeySettingCanBeSavedWithoutEnablingVaultPasswordUnlock() async throws {
         let device = DeviceUnlockOperations(evaluate: { _, policy, _ in
             XCTAssertEqual(policy, .deviceOwnerAuthentication)

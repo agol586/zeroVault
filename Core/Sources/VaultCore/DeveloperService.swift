@@ -9,16 +9,18 @@ public struct RunRequest: Codable, Sendable {
     public let argv: [String]
     public let cwd: String
 }
-public struct SSHSigningEvent: Identifiable, Sendable {
-    public let id = UUID()
+public struct SSHSigningEvent: Codable, Equatable, Identifiable, Sendable {
+    public let id: UUID
     public let item: UUID
     public let process: String
-    public enum Result: Sendable {
-        case signed, cancelled, authenticationFailed, enrollmentRequired, changed, failed
+    public enum Result: String, Codable, Sendable {
+        case signed, refused, cancelled, timedOut, authenticationFailed, enrollmentRequired, changed, failed
 
         init(error: Error) {
             switch error {
-            case is CancellationError: self = .cancelled
+            case SSHAgentRequest.End.refused: self = .refused
+            case SSHAgentRequest.End.timedOut: self = .timedOut
+            case is CancellationError, VaultError.locked: self = .cancelled
             case let error as LAError:
                 switch error.code {
                 case .userCancel, .systemCancel, .appCancel: self = .cancelled
@@ -41,6 +43,47 @@ public struct SSHSigningEvent: Identifiable, Sendable {
     public let usedCertificate: Bool
 }
 
+public struct SSHAgentRequest: Identifiable, Sendable {
+    public enum End: LocalizedError {
+        case refused, timedOut
+
+        public var errorDescription: String? {
+            switch self {
+            case .refused: "已拒绝 SSH 签名。"
+            case .timedOut: "SSH 签名请求已超时。"
+            }
+        }
+    }
+
+    public let id: UUID
+    public let box: Box
+    public let process: String
+    public let fingerprint: String
+    public let requestID: String
+}
+
+public struct SSHAgentIdentity: Sendable {
+    let item: UUID
+    let revision: UUID
+    let blob: Data
+    let fingerprint: String
+    let algorithm: String
+    let policy: SSHSigningPolicy?
+    let certificate: Bool
+    let available: Bool
+    let comment: String
+    public var publicOnly: Self {
+        Self(item: item, revision: revision, blob: blob, fingerprint: fingerprint, algorithm: algorithm,
+             policy: policy, certificate: certificate, available: available, comment: "")
+    }
+
+}
+
+private struct SSHAuditLog: Codable {
+    var version = 1
+    var events: [SSHSigningEvent] = []
+}
+
 extension OfflineStore {
     public func generateHardwareSSHKey(_ session: Session, title: String, policy: SSHSigningPolicy = .biometrics) async throws -> String {
         try await withSensitiveContext(session, reason: "生成 SEP 密钥「\(title)」") { context in
@@ -48,9 +91,36 @@ extension OfflineStore {
         }
     }
 
-    public func sshAudit(_ session: Session, item: UUID) throws -> [SSHSigningEvent] {
+    public func sshAudit(_ session: Session, item: UUID? = nil) throws -> [SSHSigningEvent] {
         _ = try key(session)
-        return sshSigningEvents[session, default: []].filter { $0.item == item }
+        let db = try Database(url(session.box.name))
+        let events = try readSSHAudit(db, box: session.box).events
+        guard let item else { return events }
+        return events.filter { $0.item == item }
+    }
+
+    private func sshAuditKey(_ box: Box) -> (SymmetricKey, String) {
+        let domain = "ssh-audit/1/" + box.id.uuidString
+        return (HKDF<SHA256>.deriveKey(inputKeyMaterial: directoryKey, info: Data(domain.utf8), outputByteCount: 32), domain)
+    }
+
+    private func readSSHAudit(_ db: Database, box: Box) throws -> SSHAuditLog {
+        guard let sealed = try db.sshAudit() else { return SSHAuditLog() }
+        let (key, domain) = sshAuditKey(box)
+        let log = try JSONDecoder().decode(SSHAuditLog.self, from: Cipher.open(sealed, key: key, domain: domain))
+        guard log.version == 1 else { throw VaultError.version }
+        return log
+    }
+
+    private func recordSSHSigning(_ event: SSHSigningEvent, box: Box) throws {
+        let db = try Database(url(box.name))
+        _ = try readHeader(db, box: box)
+        try db.transaction {
+            var log = try readSSHAudit(db, box: box)
+            log.events = [event] + log.events.prefix(99)
+            let (key, domain) = sshAuditKey(box)
+            try db.setSSHAudit(Cipher.seal(JSONEncoder().encode(log), key: key, domain: domain))
+        }
     }
 
     static func sshSigningReason(peer: String, box: String, title: String, fingerprint: String, requestID: String) -> String {
@@ -66,61 +136,92 @@ extension OfflineStore {
             return group[0]
         }
     }
+    public nonisolated static func sshAgentIdentities(_ heads: [Revision], includeComments: Bool = true, boxName: String? = nil) throws -> [SSHAgentIdentity] {
+        try Dictionary(grouping: heads, by: \.item).values.flatMap { revisions -> [SSHAgentIdentity] in
+            guard revisions.count == 1, let revision = revisions.first, let entry = revision.value,
+                  entry.kind == .ssh else { return [] }
+            let identity = try SSHIdentity(entry.secret)
+            let certificate = try identity.certificateBlob(entry.sshCertificate)
+            let comment = includeComments ? SSHIdentity.normalizedComment(entry.sshComment ?? identity.importedComment) : nil
+            return [identity.publicBlob, certificate].compactMap { $0 }.map { blob in
+                SSHAgentIdentity(item: revision.item, revision: revision.id, blob: blob,
+                                 fingerprint: identity.fingerprint, algorithm: identity.algorithm,
+                                 policy: identity.enclaveSigningPolicy, certificate: blob == certificate,
+                                 available: identity.isAvailableOnThisDevice, comment: includeComments ? (comment.flatMap { $0.isEmpty ? nil : $0 } ?? (boxName.map { $0 + " / " + entry.title } ?? entry.title)) : "")
+            }
+        }
+    }
+
     public func agentReply(_ packet: Data, session: Session, peer: String) async throws -> Data {
-        var r = SSHReader(data: packet)
-        switch try r.take(1).first {
+        let identities = try Self.sshAgentIdentities(heads(session), boxName: session.box.name)
+        return try await agentReply(packet, box: session.box, identities: identities, peer: peer,
+                                    revealComments: true) { _ in session }
+    }
+
+    public func agentReply(_ packet: Data, box: Box, identities: [SSHAgentIdentity], peer: String,
+                           revealComments: Bool, id: UUID = UUID(), authorize: @Sendable (SSHAgentRequest) async throws -> Session) async throws -> Data {
+        var reader = SSHReader(data: packet)
+        switch try reader.take(1).first {
         case 11:
-            guard r.offset == packet.count else { throw AssetError.key }
-            let keys = try usable(.ssh, session).flatMap { revision -> [Data] in
-                guard let entry = revision.value else { return [] }
-                let key = try SSHIdentity(entry.secret)
-                guard key.isAvailableOnThisDevice else { return [] }
-                let blobs = try [key.publicBlob, key.certificateBlob(entry.sshCertificate)].compactMap { $0 }
-                let comment = SSHIdentity.normalizedComment(entry.sshComment ?? key.importedComment)
-                let label = comment.flatMap { $0.isEmpty ? nil : $0 } ?? (session.box.name + " / " + entry.title)
-                return blobs.map { SSHWire.field($0) + SSHWire.text(label) }
+            guard reader.offset == packet.count else { throw AssetError.key }
+            let keys = identities.filter(\.available).map {
+                SSHWire.field($0.blob) + SSHWire.text(revealComments ? $0.comment : "")
             }
             return Data([12]) + SSHWire.word(keys.count) + keys.reduce(Data(), +)
         case 13:
-            let blob = try r.field(), message = try r.field(), flags = try r.word()
-            guard r.offset == packet.count else { throw AssetError.key }
-            let matches = try usable(.ssh, session).filter {
-                guard let value = $0.value else { return false }
-                let key = try SSHIdentity(value.secret)
-                return try key.publicBlob == blob || key.certificateBlob(value.sshCertificate) == blob
+            let blob = try reader.field(), message = try reader.field(), flags = try reader.word()
+            guard reader.offset == packet.count else { throw AssetError.key }
+            let matches = identities.filter { $0.blob == blob }
+            guard matches.count == 1, let target = matches.first else { throw AssetError.key }
+            let request = SSHAgentRequest(id: id, box: box, process: peer, fingerprint: target.fingerprint,
+                                          requestID: String(Data(SHA256.hash(data: packet)).base64EncodedString().prefix(12)))
+            func record(_ result: SSHSigningEvent.Result) throws {
+                try recordSSHSigning(SSHSigningEvent(id: request.id, item: target.item, process: peer, time: now(),
+                    result: result, requestID: request.requestID, fingerprint: target.fingerprint,
+                    keyAlgorithm: target.algorithm, enclavePolicy: target.policy, usedCertificate: target.certificate), box: box)
             }
-            guard matches.count == 1, let selected = matches.first, let entry = selected.value else { throw AssetError.key }
-            let identity = try SSHIdentity(entry.secret)
-            let requestID = String(Data(SHA256.hash(data: packet)).base64EncodedString().prefix(12))
-            let reason = Self.sshSigningReason(peer: peer, box: session.box.name, title: entry.title,
-                                               fingerprint: identity.fingerprint, requestID: requestID)
-            func record(_ result: SSHSigningEvent.Result) {
-                let event = SSHSigningEvent(item: selected.item, process: peer, time: now(), result: result,
-                                            requestID: requestID, fingerprint: identity.fingerprint,
-                                            keyAlgorithm: identity.algorithm, enclavePolicy: identity.enclaveSigningPolicy,
-                                            usedCertificate: blob != identity.publicBlob)
-                recordSSHSigning(event, session: session)
-            }
+            let signature: Data
             do {
-                let signature: Data
-                if let policy = identity.enclaveSigningPolicy {
-                    signature = try await withSensitiveContext(session, reason: reason) { [deviceUnlock] context in
-                        try await deviceUnlock.authenticate(context, policy: policy.authentication, reason: reason)
-                        return try deviceUnlock.signSSH(entry.secret, message, flags, context)
-                    }
-                } else {
-                    try await approveSensitiveUse(session, reason: reason, promptForBiometrics: true)
-                    signature = try identity.signature(for: message, flags: flags)
-                }
-                guard try usable(.ssh, session).contains(selected) else { throw VaultError.changed }
-                record(.signed)
-                return Data([14]) + SSHWire.field(signature)
+                try Task.checkCancellation()
+                let session = try await authorize(request)
+                try Task.checkCancellation()
+                guard session.box == box else { throw VaultError.changed }
+                signature = try await signSSH(target, message: message, flags: flags, request: request, session: session)
+                try Task.checkCancellation()
+                _ = try key(session)
             } catch {
-                record(.init(error: error))
+                try record(.init(error: error))
                 throw error
             }
+            try record(.signed)
+            return Data([14]) + SSHWire.field(signature)
         default: return Data([5])
         }
+    }
+
+    private func signSSH(_ target: SSHAgentIdentity, message: Data, flags: UInt32,
+                         request: SSHAgentRequest, session: Session) async throws -> Data {
+        let current = try usable(.ssh, session)
+        let matches = try Self.sshAgentIdentities(current, includeComments: false).filter { $0.blob == target.blob }
+        guard matches.count == 1, matches.first?.revision == target.revision,
+              let selected = current.first(where: { $0.id == target.revision && $0.item == target.item }),
+              let entry = selected.value else { throw VaultError.changed }
+        let identity = try SSHIdentity(entry.secret)
+        let reason = Self.sshSigningReason(peer: request.process, box: session.box.name, title: entry.title,
+                                           fingerprint: identity.fingerprint, requestID: request.requestID)
+        let signature: Data
+        if let policy = identity.enclaveSigningPolicy {
+            signature = try await withSensitiveContext(session, reason: reason) { [deviceUnlock] context in
+                try await deviceUnlock.authenticate(context, policy: policy.authentication, reason: reason)
+                return try deviceUnlock.signSSH(entry.secret, message, flags, context)
+            }
+        } else {
+            try await approveSensitiveUse(session, reason: reason, promptForBiometrics: true)
+            try Task.checkCancellation()
+            signature = try identity.signature(for: message, flags: flags)
+        }
+        guard try usable(.ssh, session).contains(selected) else { throw VaultError.changed }
+        return signature
     }
 
     public func revealProtected(_ revision: Revision, session: Session) async throws -> Entry {

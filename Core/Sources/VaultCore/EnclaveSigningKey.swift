@@ -6,7 +6,7 @@ import Security
 import SystemConfiguration
 #endif
 
-public enum SSHSigningPolicy: String, Sendable {
+public enum SSHSigningPolicy: String, Codable, Sendable {
     case biometrics, deviceOwner
 
     var access: SecAccessControlCreateFlags {

@@ -71,7 +71,12 @@ struct ZeroVaultApp: App {
                 SidebarCommands()
                 VaultCommands()
             }
-        MenuBarExtra("ZeroVault", systemImage: "lock.shield") { VaultMenu(model: offline) }
+        MenuBarExtra {
+            VaultMenu(model: offline)
+        } label: {
+            Label("ZeroVault", systemImage: offline.sshRequests.isEmpty ? "lock.shield" : "lock.shield.fill")
+                .accessibilityLabel(offline.sshRequests.isEmpty ? "ZeroVault" : "ZeroVault，\(offline.sshRequests.count) 个待确认的 SSH 请求")
+        }
         #else
         WindowGroup { OfflineWindow() }
         #endif
