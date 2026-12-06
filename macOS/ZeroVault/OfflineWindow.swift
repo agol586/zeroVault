@@ -718,9 +718,7 @@ struct OfflineWindow: View {
                 let value = revision?.value
                 let type = value?.typeAppearance ?? .deleted
                 let favorite = group.versions.contains { $0.value?.isFavorite == true }
-                #if os(macOS)
                 let badgeDomain = value.map { domain(for: $0) }
-                #endif
                 NavigationLink(value: group.item) {
                     HStack(alignment: .top, spacing: 10) {
                         VaultGlyph(symbol: type.symbol, color: type.color, size: 32)
@@ -730,19 +728,13 @@ struct OfflineWindow: View {
                                     .font(.body.weight(.semibold)).lineLimit(2)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                 if favorite {
-                                    Image(systemName: "star.fill").font(.caption).foregroundStyle(.primary)
-                                        .accessibilityLabel("已收藏")
+                                    VaultStatusIcon(title: "已收藏", symbol: "star.fill").foregroundStyle(.primary)
                                 }
-                                #if os(macOS)
                                 if let badgeDomain {
-                                    AssetDomainBadge(domain: badgeDomain, compact: true)
+                                    AssetDomainBadge(domain: badgeDomain, compact: true).fixedSize()
                                 }
-                                #endif
                             }
-                            entryRowMetadata(type: type, revision: revision, conflicted: group.versions.count > 1)
-                            #if !os(macOS)
-                            VaultTagPreview(tags: Entry.uniqueTags(group.versions.flatMap { $0.value?.tags ?? [] }))
-                            #endif
+                            entryRowMetadata(type: type, revision: revision, versions: group.versions)
                         }
                     }.padding(.vertical, 7).contentShape(Rectangle())
                     #if os(macOS)
@@ -894,67 +886,55 @@ struct OfflineWindow: View {
     }
     #endif
 
-    private func librarySummary(_ entry: Entry, revision: Revision) -> String {
+    private func librarySummary(_ entry: Entry) -> String {
         switch entry.kind {
-        case .ssh where entry.isDeviceBound: return "ecdsa-sha2-nistp256"
         case .ssh: return entry.sshComment ?? ""
         case .hardware:
             guard let inventory = entry.hardware else { return "" }
-            return [inventory.serial.isEmpty ? "" : "序列号 #" + inventory.serial, inventory.services]
-                .filter { !$0.isEmpty }.joined(separator: " · ")
+            return inventory.serial.isEmpty ? inventory.services : "#" + inventory.serial
         case .seed:
             let count = entry.secret.split(whereSeparator: \.isWhitespace).count
-            return "BIP-39 · " + String(count) + " 词"
+            return "\(count) 词"
         case .environment:
             guard let variables = try? EnvironmentSet.parse(entry.secret) else { return "" }
-            return String(variables.count) + " 个变量 · zv run"
+            return "\(variables.count) 个变量"
         default:
-            let warning = entry.kind == .login ? model.passwordWarnings[revision.id] : nil
-            let service = entry.service == entry.username ? nil : entry.service
-            return [warning, entry.username, service].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+            let title = entry.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            return [entry.username, entry.service ?? ""]
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty && $0.caseInsensitiveCompare(title) != .orderedSame } ?? ""
         }
     }
 
-    @ViewBuilder private func entryRowMetadata(type: EntryTypeAppearance, revision: Revision?, conflicted: Bool) -> some View {
-        let entry = revision?.value
-        let text = VStack(alignment: .leading, spacing: 3) {
-            if !conflicted || entry != nil {
-                HStack(alignment: .firstTextBaseline, spacing: 5) {
-                    VaultEntryTypeCaption(type: type)
-                        .lineLimit(conflicted ? nil : 1)
-                        .layoutPriority(1)
-                    if !conflicted, let entry, let revision {
-                        let summary = librarySummary(entry, revision: revision)
-                        if !summary.isEmpty {
-                            Text("· " + summary).lineLimit(1)
-                        }
-                    }
+    private func entryRowMetadata(type: EntryTypeAppearance, revision: Revision?, versions: [Revision]) -> some View {
+        let conflicted = versions.count > 1
+        return HStack(alignment: .firstTextBaseline, spacing: 5) {
+            VaultEntryTypeCaption(type: type).lineLimit(1).layoutPriority(1)
+            if conflicted {
+                VaultBadge(title: "冲突", symbol: "arrow.triangle.branch")
+                    .fixedSize().accessibilityLabel("版本冲突").help("版本冲突")
+            } else if let revision, let entry = revision.value {
+                if entry.isDeviceBound {
+                    SigningDeviceLabel(entry: entry, compact: true).id(revision.id)
+                }
+                if let warning = model.passwordWarnings[revision.id] {
+                    VaultStatusIcon(title: "密码告警：" + warning, symbol: "exclamationmark.triangle")
                 }
             }
-            if !conflicted, let entry, entry.isDeviceBound, let revision {
-                SigningDeviceLabel(entry: entry).id(revision.id)
+            #if !os(macOS)
+            let tags = Entry.uniqueTags(versions.flatMap { $0.value?.tags ?? [] })
+            if !tags.isEmpty {
+                Label("\(tags.count)", systemImage: "tag")
+                    .fixedSize().accessibilityLabel("\(tags.count) 个标签")
             }
-            if conflicted {
-                Label("版本冲突", systemImage: "arrow.triangle.branch")
+            #endif
+            if !conflicted, let entry = revision?.value {
+                let summary = librarySummary(entry)
+                if !summary.isEmpty {
+                    Text("· " + summary).lineLimit(1)
+                }
             }
         }.font(.caption).foregroundStyle(.secondary)
-        #if os(macOS)
-        text
-        #else
-        if let entry {
-            let badge = AssetDomainBadge(domain: domain(for: entry))
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 4) {
-                    text.fixedSize(horizontal: true, vertical: false)
-                    Spacer(minLength: 4)
-                    badge.fixedSize(horizontal: true, vertical: false)
-                }
-                VStack(alignment: .leading, spacing: 4) { text; badge }
-            }
-        } else {
-            text
-        }
-        #endif
     }
 
     private func sidebarSelectionMark(_ selected: Bool) -> some View {
@@ -3206,16 +3186,22 @@ private struct CloudSettings: View {
 private struct SigningDeviceLabel: View {
     let entry: Entry
     var localDeviceName: String? = nil
+    var compact = false
     @State private var status: SigningDeviceStatus?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             if let status {
-                Label(status.caption, systemImage: status.isAvailableOnThisDevice ? "checkmark.circle" : "lock.slash")
-                if !status.isAvailableOnThisDevice, let localDeviceName {
-                    Text("当前设备：" + localDeviceName).font(.caption).foregroundStyle(.secondary)
+                let symbol = status.isAvailableOnThisDevice ? "checkmark.circle" : "lock.slash"
+                if compact {
+                    VaultStatusIcon(title: status.availability, symbol: symbol, tooltip: status.caption)
+                } else {
+                    Label(status.caption, systemImage: symbol)
+                    if !status.isAvailableOnThisDevice, let localDeviceName {
+                        Text("当前设备：" + localDeviceName).font(.caption).foregroundStyle(.secondary)
+                    }
                 }
-            } else {
+            } else if !compact {
                 Text("正在检查设备绑定…").foregroundStyle(.secondary)
             }
         }
@@ -3229,8 +3215,9 @@ private struct SigningDeviceLabel: View {
 }
 
 extension SigningDeviceStatus {
+    var availability: String { isAvailableOnThisDevice ? "本机可用" : "本机不可用" }
+
     var caption: String {
-        let availability = isAvailableOnThisDevice ? "本机可用" : "本机不可用"
         if let boundDeviceName { return availability + " · 绑定设备：" + boundDeviceName }
         return isAvailableOnThisDevice ? availability : availability + " · 未记录绑定设备名称"
     }

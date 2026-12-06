@@ -74,27 +74,17 @@ struct VaultTagBadge: View {
     }
 }
 
-struct VaultTagPreview: View {
-    let tags: [String]
+struct VaultStatusIcon: View {
+    let title: String
+    let symbol: String
+    var tooltip: String? = nil
 
     var body: some View {
-        if !tags.isEmpty {
-            ViewThatFits(in: .horizontal) {
-                if tags.count > 1 { badges(2).fixedSize(horizontal: true, vertical: false) }
-                badges(1)
-            }
-        }
-    }
-
-    private func badges(_ count: Int) -> some View {
-        HStack(spacing: 4) {
-            ForEach(tags.prefix(count), id: \.self) { VaultTagBadge(name: $0) }
-            if tags.count > count {
-                let remaining = tags.count - count
-                Text("+\(remaining)").font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
-                    .fixedSize().accessibilityLabel("另有 \(remaining) 个标签")
-            }
-        }
+        Image(systemName: symbol)
+            .font(.caption.weight(.medium))
+            .fixedSize()
+            .accessibilityLabel(title)
+            .help(tooltip ?? title)
     }
 }
 
