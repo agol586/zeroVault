@@ -20,6 +20,7 @@ xcuserdata/
 *.zvbackup
 /macOS/Signing/Cloud.local.xcconfig
 
+.archfy/
 .agents/
 .specify/*
 !.specify/memory/
