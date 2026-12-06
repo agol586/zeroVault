@@ -2,11 +2,13 @@
   "version": 2,
   "skills": {
     "archify": {
-      "source": "tt-a1i/archify",
-      "commit": "8509a3d63e763b4d454ea9aafa1f939545fcb1ea",
-      "sourceType": "github",
+      "commit": "0bca221f87be336615c56f1e93dcb16a038e5ec7",
+      "computedHash": "5d6a94230174984c336272946a9121c72c834d686461f9cbbd03898ca23672ba",
+      "installMode": "copy",
+      "ref": "v3.3.4",
       "skillPath": "archify/SKILL.md",
-      "computedHash": "dcc4821a0dd36701d56e571910de4e20ca99a036810a3ba4d4261b0f078ad7a1"
+      "source": "tt-a1i/archify",
+      "sourceType": "github"
     },
     "ask-matt": {
       "source": "mattpocock/skills",
