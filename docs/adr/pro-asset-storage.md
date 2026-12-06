@@ -10,17 +10,17 @@ SEP SSH 密钥和设备绑定通行密钥由原设备的 Secure Enclave 签名�
 
 解码保存算法标识及载荷，签名和解封各自在执行前检查本机支持。不可用的通行密钥仍可随修订同步和备份，系统填充跳过不可用项。不可用的本机设备信封由用户重新授权替换。重设系统填充时，宿主用解锁会话访问原凭据副本密钥，再创建新的设备信封，保留待导入的凭据。
 
-### 生物识别信封的 ML-KEM-768 套件
+### 设备信封的 ML-KEM-768 套件
 
-V1 的 `sep-mlkem768` 在 `protectedKey` 保存 SEP 的密封私钥表示，在 `peer` 保存 1088 字节的封装密文。绑定串为 `ZeroVault/device/1/sep-mlkem768/<UUID>/biometric-unlock` 的 UTF-8 字节。UUID 使用 Foundation 的大写带连字符形式，无结尾斜杠或换行。以解封共享秘密为 HKDF-SHA256 输入，使用空盐、绑定串作为 info，派生 32 字节密钥。`wrapped` 是 CryptoKit AES-256-GCM 的 combined 表示，认证数据使用同一绑定串。调用方指定预期用途，其他用途拒绝此套件。P-256 沿用原派生和认证域。[固定派生夹具](../../Core/Tests/VaultCoreTests/MLKEMEnvelopeTests.swift)
+V1 的 `sep-mlkem768` 在 `protectedKey` 保存 SEP 的密封私钥表示，在 `peer` 保存 1088 字节的封装密文。绑定串为 `ZeroVault/device/1/sep-mlkem768/<UUID>/<purpose>` 的 UTF-8 字节。UUID 使用 Foundation 的大写带连字符形式，无结尾斜杠或换行。以解封共享秘密为 HKDF-SHA256 输入，使用空盐、绑定串作为 info，派生 32 字节密钥。`wrapped` 是 CryptoKit AES-256-GCM 的 combined 表示，认证数据使用同一绑定串。用途由调用方指定，编码为 `biometric-unlock`、`mac-unlock`、`ssh-private-key` 或 `autofill`。以其他用途解封时认证失败。P-256 沿用原派生和认证域。[固定派生夹具](../../Core/Tests/VaultCoreTests/MLKEMEnvelopeTests.swift)
 
-登记使用 `WhenUnlockedThisDeviceOnly`、`.privateKeyUsage` 和 `.biometryCurrentSet`。确认主密码和生物识别后，重新打开密封引用并核对解出的 VEK，再复核会话、主密码信封和原授权记录后提交。重新登记只替换该设备上该箱的生物识别信封。其他设备或用途若仍可解开同一 VEK，其保护强度单独评估。
+按用途设置访问约束，重新打开密封引用并核对解出的 VEK、SSH 验证值或 AutoFill 副本密钥后提交。Mac 设置还复核会话、主密码信封和原授权记录。其他设备或用途若仍可解开同一 VEK，其保护强度单独评估。
 
 ## SSH 授权
 
 SEP SSH 密钥创建时固定访问约束。旧记录以及硬件通行密钥使用 `.biometryCurrentSet`。Mac 上新建的 SSH 密钥可选 `.userPresence`，以便合盖时使用登录密码。代理逐次验证密钥的策略，并使用同一授权上下文签名。
 
-软件 SSH 签名要求生物识别与本箱 VEK。代理在返回签名前核对会话和条目修订，按会话记录最近 100 次成功签名。软件私钥的查看与复制使用独立授权。[设备信封](../offline-format.md#设备信封)
+软件 SSH 签名要求生物识别与本箱 VEK。代理在返回签名前核对会话和条目修订，按会话在内存保留最近 100 个匹配到唯一密钥的签名请求及其结果，锁箱时清空。软件私钥的查看与复制使用独立授权。[设备信封](../offline-format.md#设备信封)
 
 ## 离线钱包
 

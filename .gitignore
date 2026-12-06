@@ -6,6 +6,7 @@ xcuserdata/
 
 # Swift and Go build output
 .build/
+/Core/.external/
 /build/
 /bin/
 

@@ -57,7 +57,12 @@ final class DeviceBoundCompatibilityTests: XCTestCase {
                 XCTFail("Cancelled consent must not sign")
             } catch let error as LAError { XCTAssertEqual(error.code, .userCancel) }
             let events = try await store.sshAudit(session, item: item)
-            XCTAssertTrue(events.isEmpty)
+            XCTAssertEqual(events.map(\.result), [.cancelled])
+            let event = try XCTUnwrap(events.first)
+            XCTAssertEqual(event.enclavePolicy, allowsPassword ? .deviceOwner : .biometrics)
+            XCTAssertEqual(event.keyAlgorithm, identity.algorithm)
+            XCTAssertEqual(event.requestID, String(Data(SHA256.hash(data: packet)).base64EncodedString().prefix(12)))
+            XCTAssertFalse(event.usedCertificate)
         }
     }
 
@@ -89,6 +94,8 @@ final class DeviceBoundCompatibilityTests: XCTestCase {
         try await sockets.testSignature(publicKey: SSHIdentity(secret).authorizedKey)
         let events = try await store.sshAudit(session, item: item)
         XCTAssertEqual(events.map(\.process), ["com.apple.ssh-add"])
+        XCTAssertEqual(events.map(\.result), [.signed])
+        XCTAssertEqual(events.first?.fingerprint, try SSHIdentity(secret).fingerprint)
     }
     #endif
 

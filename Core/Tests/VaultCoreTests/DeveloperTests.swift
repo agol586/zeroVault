@@ -188,6 +188,9 @@ final class DeveloperTests: XCTestCase {
             let signature = try frame.field()
             XCTAssertEqual(frame.offset, frame.data.count)
             switch algorithm {
+            case .mldsa44Ed25519:
+                XCTAssertEqual(try pub.field().count, 1344)
+                XCTAssertEqual(signature.count, 2484)
             case .ed25519:
                 let ed = try Curve25519.Signing.PublicKey(rawRepresentation: pub.field())
                 XCTAssertTrue(ed.isValidSignature(signature, for: message))
@@ -215,15 +218,14 @@ final class DeveloperTests: XCTestCase {
     func testSSHSigningPromptDistinguishesKeyAndRequest() throws {
         let first = try SSHIdentity(SSHIdentity.generate(.ed25519))
         let second = try SSHIdentity(SSHIdentity.generate(.ed25519))
-        func prompt(_ identity: SSHIdentity, packet: Data) -> String {
+        func prompt(_ identity: SSHIdentity, requestID: String) -> String {
             OfflineStore.sshSigningReason(peer: "com.apple.ssh", box: "Fixture", title: "SSH",
-                                          fingerprint: identity.fingerprint, packet: packet)
+                                          fingerprint: identity.fingerprint, requestID: requestID)
         }
-        let packet = Data([13, 1])
-        let reason = prompt(first, packet: packet)
+        let reason = prompt(first, requestID: "request1")
         XCTAssertTrue(reason.hasPrefix("允许 ssh 用「Fixture / SSH」签名一次？"))
-        XCTAssertNotEqual(reason, prompt(second, packet: packet))
-        XCTAssertNotEqual(reason, prompt(first, packet: Data([13, 2])))
+        XCTAssertNotEqual(reason, prompt(second, requestID: "request1"))
+        XCTAssertNotEqual(reason, prompt(first, requestID: "request2"))
     }
 
     func testSoftwareSSHPrivateKeyExportPreservesKeyIdentity() throws {
@@ -235,7 +237,7 @@ final class DeveloperTests: XCTestCase {
             let restored = try SSHIdentity(exported)
             XCTAssertEqual(restored.publicBlob, original.publicBlob)
             XCTAssertTrue(exported.hasSuffix("\n"))
-            if algorithm == .ed25519 {
+            if algorithm == .ed25519 || algorithm == .mldsa44Ed25519 {
                 XCTAssertTrue(exported.hasPrefix("-----BEGIN OPENSSH PRIVATE KEY-----\n"))
                 XCTAssertEqual(restored.importedComment, comment)
                 let importedSource = exported.replacingOccurrences(of: "\n", with: "\r\n")
@@ -248,10 +250,17 @@ final class DeveloperTests: XCTestCase {
             let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
             defer { try? FileManager.default.removeItem(at: directory) }
+            let keygen: URL
+            if algorithm == .mldsa44Ed25519 {
+                guard let bin = ProcessInfo.processInfo.environment["ZV_OPENSSH_DIR"] else { continue }
+                keygen = URL(fileURLWithPath: bin).appendingPathComponent("ssh-keygen")
+            } else {
+                keygen = URL(fileURLWithPath: "/usr/bin/ssh-keygen")
+            }
             let fifo = directory.appendingPathComponent("fixture")
             XCTAssertEqual(mkfifo(fifo.path, 0o600), 0)
             let reader = Process(), output = Pipe()
-            reader.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-keygen")
+            reader.executableURL = keygen
             reader.arguments = ["-y", "-f", fifo.path]
             reader.standardOutput = output
             try reader.run()
@@ -356,13 +365,20 @@ final class DeveloperTests: XCTestCase {
         let (status, output) = try list()
         XCTAssertEqual(status, 0, output)
         XCTAssertEqual(output, try SSHIdentity(key).authorizedKey(comment: entry.sshComment) + "\n")
+        let composite = try Entry(kind: .ssh, title: "Composite fixture", secret: SSHIdentity.generate(.mldsa44Ed25519))
+        try await store.save(composite, item: UUID(), parents: [], session: session)
+        let mixed = try list()
+        XCTAssertEqual(mixed.0, 0)
+        XCTAssertTrue(mixed.1.contains(output), "A composite identity must not hide another key from the system client")
         // This fixture has no device authorization. A real OpenSSH test must fail.
         do {
             try await sockets.testSignature(publicKey: SSHIdentity(key).authorizedKey)
             XCTFail("Accepted an unauthorized signing request")
         } catch AssetError.signatureTest {}
         let events = try await store.sshAudit(session, item: item)
-        XCTAssertTrue(events.isEmpty)
+        XCTAssertEqual(events.map(\.result), [.enrollmentRequired])
+        XCTAssertEqual(events.first?.fingerprint, try SSHIdentity(key).fingerprint)
+        XCTAssertNil(events.first?.enclavePolicy)
         await store.lockAll()
         do {
             _ = try await store.revealSSHPrivateKey(revision, session: session)

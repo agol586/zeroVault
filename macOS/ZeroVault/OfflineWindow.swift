@@ -26,10 +26,12 @@ private extension UTType {
 struct BackupDocument: FileDocument {
     static var readableContentTypes: [UTType] { [.vaultBackup] }
     let data: Data
-    init(_ data: Data) { self.data = data }
+    let filename: String?
+    init(_ export: (data: Data, filename: String)) { data = export.data; filename = export.filename }
     init(configuration: ReadConfiguration) throws {
         guard let data = configuration.file.regularFileContents else { throw VaultError.io }
         self.data = data
+        filename = configuration.file.preferredFilename
     }
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper { FileWrapper(regularFileWithContents: data) }
 }
@@ -556,7 +558,10 @@ struct OfflineWindow: View {
     #else
     @StateObject private var model = OfflineWorkspace()
     #endif
-    @State private var credentialEnabled = false
+    @State private var credentialEnvelopeID: String?
+    @State private var confirmingAutoFill = false
+    @State private var autoFillAlgorithm = DeviceEnvelopeAlgorithm.p256
+    @State private var autoFillPassword = ""
     @State private var showingDeveloper = false
     @State private var securityTool: SecurityTool?
     @State private var nextToolAction: (() -> Void)?
@@ -1702,6 +1707,16 @@ struct OfflineWindow: View {
     }
     #endif
 
+    private func setAutoFill(_ session: Session, enabled: Bool, algorithm: DeviceEnvelopeAlgorithm? = nil, password: String? = nil) {
+        model.run { core in
+            let updated = try await core.setCredentials(session, enabled: enabled, algorithm: algorithm, password: password)
+            return {
+                credentialEnvelopeID = enabled ? algorithm?.rawValue : nil
+                if !updated { model.message = "本箱设置已保存，系统填充建议将在下次解锁时重试更新。" }
+            }
+        }
+    }
+
     var operationsMenu: some View {
         Menu {
             Button("新建保险箱…") { model.panel = .create }.keyboardShortcut("n", modifiers: [.command,.shift])
@@ -1711,12 +1726,15 @@ struct OfflineWindow: View {
                 Picker("自动锁定「" + session.box.name + "」", selection: Binding(get: { model.autoLockMinutes }, set: { model.autoLockMinutes = $0 })) {
                     ForEach(OfflineWorkspace.lockIntervals, id: \.self) { Text(String($0) + " 分钟").tag($0) }
                 }
-                Button(credentialEnabled ? "停用本箱系统填充" : "启用本箱系统填充…") {
-                    let enable = !credentialEnabled
-                    model.run { core in
-                        let updated = try await core.setCredentials(session, enabled: enable)
-                        return { credentialEnabled = enable; if !updated { model.message = "本箱设置已保存，系统填充建议将在下次解锁时重试更新。" } }
+                Menu("本箱系统填充") {
+                    ForEach(DeviceEnvelopeAlgorithm.allCases.filter(\.canAttemptEnrollment), id: \.self) { algorithm in
+                        Button((credentialEnvelopeID == algorithm.rawValue ? "重新登记 " : "使用 ") + algorithm.displayName) {
+                            autoFillPassword = ""
+                            autoFillAlgorithm = algorithm
+                            confirmingAutoFill = true
+                        }
                     }
+                    if credentialEnvelopeID != nil { Button("停用") { setAutoFill(session, enabled: false) } }
                 }.disabled((Bundle.main.object(forInfoDictionaryKey: "ZeroVaultAppGroup") as? String ?? "").isEmpty)
             }
             Button("安全健康度…") { openTool(.audit) }.disabled(model.session == nil)
@@ -1839,11 +1857,13 @@ struct OfflineWindow: View {
             Task { await model.synchronize(active) }
         }
         .task(id: model.session) {
-            credentialEnabled = false
+            confirmingAutoFill = false
+            autoFillPassword = ""
+            credentialEnvelopeID = nil
             guard let active = model.session else { return }
-            let enabled = (try? await model.store?.credentialsEnabled(active)) == true
+            let enrolled = try? await model.store?.credentialEnvelopeIdentifier(active)
             guard !Task.isCancelled else { return }
-            credentialEnabled = enabled
+            credentialEnvelopeID = enrolled
             await model.refreshCloudDomain(active)
             guard model.cloud != nil else { return }
             while !Task.isCancelled {
@@ -1927,6 +1947,16 @@ struct OfflineWindow: View {
 
     private var presentingTools: some View {
         activeWorkspace
+        .alert("登记本箱系统填充", isPresented: $confirmingAutoFill, presenting: model.session) { session in
+            SecureField("当前保险箱主密码", text: $autoFillPassword)
+            Button("取消", role: .cancel) { autoFillPassword = "" }
+            Button("登记") {
+                setAutoFill(session, enabled: true, algorithm: autoFillAlgorithm, password: autoFillPassword)
+                autoFillPassword = ""
+            }.disabled(autoFillPassword.isEmpty)
+        } message: { session in
+            Text("输入「" + session.box.name + "」的主密码以登记 " + autoFillAlgorithm.displayName + "。")
+        }
         .sheet(isPresented: $showingVersions) {
             if let session = model.session, let item = model.itemID {
                 VersionHistory(model: model, session: session, item: item) {
@@ -2020,7 +2050,7 @@ struct OfflineWindow: View {
             } catch { if (error as NSError).code != NSUserCancelledError { model.error = error.localizedDescription } }
         }
         .fileExporter(isPresented: $model.exporting, document: model.document, contentType: .vaultBackup,
-                      defaultFilename: (model.selected?.name ?? "ZeroVault") + ".zvbackup") { result in
+                      defaultFilename: model.document?.filename) { result in
             model.document = nil
             switch result {
             case .success(let url): model.message = "已保存 " + url.lastPathComponent + " · " + Date().formatted(date: .abbreviated, time: .shortened)
@@ -2048,6 +2078,8 @@ struct OfflineWindow: View {
 final class MacUnlockForm {
     var allowsPassword = false
     var allowsSSHPrivateKeyPassword = false
+    var loginAlgorithm: DeviceEnvelopeAlgorithm? = .p256
+    var sshAlgorithm: DeviceEnvelopeAlgorithm? = .p256
     var interval = MasterConfirmationInterval.never
     var masterPassword = ""
     private(set) var loaded = false
@@ -2059,6 +2091,8 @@ final class MacUnlockForm {
             let status = try await store.localUnlockStatus(session.box)
             allowsSSHPrivateKeyPassword = status.allowsSSHPrivateKeyPassword
             allowsPassword = status.allowsMacPassword
+            loginAlgorithm = status.allowsMacPassword ? status.loginAlgorithm : .p256
+            sshAlgorithm = status.allowsSSHPrivateKeyPassword ? status.sshAlgorithm : .p256
             interval = status.interval
             loaded = true
         } catch { failure = error.localizedDescription }
@@ -2072,11 +2106,12 @@ final class MacUnlockForm {
         let allowPrivateKey = allowsSSHPrivateKeyPassword
         let allow = allowsPassword
         let period = interval
+        let login = loginAlgorithm, ssh = sshAlgorithm
         masterPassword = ""
         failure = nil
         model.run { core in
             do {
-                try await core.configureLocalUnlock(session, password: password, allowMacPassword: allow, interval: period, allowSSHPrivateKeyPassword: allowPrivateKey)
+                try await core.configureLocalUnlock(session, password: password, allowMacPassword: allow, interval: period, allowSSHPrivateKeyPassword: allowPrivateKey, loginAlgorithm: login, sshAlgorithm: ssh)
                 return onSaved
             } catch {
                 return { self.failure = error.localizedDescription }
@@ -2099,6 +2134,8 @@ private struct MacUnlockSettings: View {
             Text("知道这台 Mac 登录密码的人也能打开这个保险箱。此设置只适用于这台 Mac。")
                 .font(.callout).foregroundStyle(.secondary)
             Toggle("允许用 Mac 登录密码查看或复制软件 SSH 私钥", isOn: $form.allowsSSHPrivateKeyPassword)
+            if form.allowsPassword { algorithmPicker("解锁算法", selection: $form.loginAlgorithm) }
+            if form.allowsSSHPrivateKeyPassword { algorithmPicker("私钥授权算法", selection: $form.sshAlgorithm) }
             Picker("再次要求保险箱主密码", selection: $form.interval) {
                 Text("每 14 天").tag(MasterConfirmationInterval.twoWeeks)
                 Text("每 30 天").tag(MasterConfirmationInterval.thirtyDays)
@@ -2120,9 +2157,32 @@ private struct MacUnlockSettings: View {
         .task { await form.load(model: model, session: session) }
     }
 
+    private func algorithmPicker(_ title: String, selection: Binding<DeviceEnvelopeAlgorithm?>) -> some View {
+        Picker(title, selection: selection) {
+            if selection.wrappedValue?.canAttemptEnrollment != true {
+                Text("保留当前算法（本机不可用）").tag(selection.wrappedValue)
+            }
+            ForEach(DeviceEnvelopeAlgorithm.allCases.filter(\.canAttemptEnrollment), id: \.self) { algorithm in
+                Text(algorithm.displayName).tag(Optional(algorithm))
+            }
+        }
+    }
+
     private func save() { form.save(model: model, session: session) { onSaved(form.allowsSSHPrivateKeyPassword); dismiss() } }
 }
 #endif
+
+private struct EnvelopeAlgorithmPicker: View {
+    let title: String
+    @Binding var selection: DeviceEnvelopeAlgorithm
+    var body: some View {
+        Picker(title, selection: $selection) {
+            ForEach(DeviceEnvelopeAlgorithm.allCases.filter(\.canAttemptEnrollment), id: \.self) { algorithm in
+                Text(algorithm.displayName).tag(algorithm)
+            }
+        }
+    }
+}
 
 struct SSHStoragePicker: View {
     @Binding var hardware: Bool
@@ -2384,11 +2444,7 @@ private struct OfflineForm: View {
     private var walletBiometricsReady: Bool { !model.usesSampleStore && OfflineStore.biometricsAvailable && deviceEnabled }
 
     private var biometricAlgorithmPicker: some View {
-        Picker("生物识别解锁算法", selection: $biometricAlgorithm) {
-            ForEach(DeviceEnvelopeAlgorithm.allCases.filter(\.canAttemptEnrollment), id: \.self) { algorithm in
-                Text(algorithm.displayName).tag(algorithm)
-            }
-        }.disabled(model.busy)
+        EnvelopeAlgorithmPicker(title: "生物识别解锁算法", selection: $biometricAlgorithm).disabled(model.busy)
     }
 
     private func enableBiometrics(closePanel: Bool) {
@@ -2710,7 +2766,7 @@ private struct OfflineForm: View {
                 case .backup:
                     Section("备份内容") {
                         LabeledContent("当前条目", value: String(model.groups.count))
-                        LabeledContent("建议文件名", value: (model.selected?.name ?? "ZeroVault") + ".zvbackup")
+                        LabeledContent("文件名", value: "箱名和导出时间（本地时间）")
                     }
                     Section("验证导出身份") {
                         if deviceEnabled { Toggle("使用当前主密码验证导出", isOn: $useMasterForBackup) }
@@ -3007,8 +3063,8 @@ private struct OfflineForm: View {
             guard let session = model.session else { return }
             let authorization: BackupAuthorization = (deviceEnabled && !useMasterForBackup) ? .biometrics : .masterPassword(current)
             model.run { store in
-                let data = try await store.export(session, password: password, authorization: authorization)
-                return { model.panel = nil; model.document = BackupDocument(data) }
+                let file = try await store.exportFile(session, password: password, authorization: authorization)
+                return { model.panel = nil; model.document = BackupDocument(file) }
             }
         case .restore(let data):
             guard let preview else {
@@ -3596,25 +3652,28 @@ private struct SSHSigningAudit: View {
                 Text("共 " + String(events.count) + " 条记录").font(.caption).foregroundStyle(.secondary)
             }
             if events.isEmpty {
-                Label("当前会话暂无成功签名记录", systemImage: "clock")
+                Label("当前会话暂无签名请求", systemImage: "clock")
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(12).vaultInsetPanel()
             } else {
-                VStack(spacing: 0) {
-                    ForEach(events.prefix(12)) { event in
-                        LabeledContent {
-                            HStack(spacing: 8) {
-                                Text("已授权").font(.caption.weight(.medium)).foregroundStyle(.green)
-                                Text(event.time.formatted(date: .omitted, time: .standard)).monospacedDigit()
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    ForEach(events) { event in
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack {
+                                Text(resultLabel(event.result)).fontWeight(.medium)
+                                Spacer()
+                                Text(event.time.formatted(date: .abbreviated, time: .standard)).monospacedDigit()
                             }
-                        } label: {
-                            Label(event.process, systemImage: "checkmark.circle.fill")
-                                .symbolRenderingMode(.multicolor)
+                            Text(event.process + " · " + event.keyAlgorithm + (event.usedCertificate ? " · SSH 证书" : ""))
+                            Text(policyLabel(event.enclavePolicy) + " · 请求 " + event.requestID)
+                            Text(event.fingerprint).font(.caption.monospaced()).textSelection(.enabled)
                         }
+                        .font(.caption)
+                        if event.id != events.last?.id { Divider() }
                     }
                 }
-                .padding(.horizontal, 12).vaultInsetPanel()
+                .padding(12).vaultInsetPanel()
             }
         }
         .task(id: session) {
@@ -3625,6 +3684,26 @@ private struct SSHSigningAudit: View {
             }
         }
     }
+
+    private func resultLabel(_ result: SSHSigningEvent.Result) -> String {
+        switch result {
+        case .signed: "签名成功"
+        case .cancelled: "授权已取消"
+        case .authenticationFailed: "身份验证失败"
+        case .enrollmentRequired: "本箱未启用生物识别"
+        case .changed: "授权或条目已变更"
+        case .failed: "签名失败"
+        }
+    }
+
+    private func policyLabel(_ policy: SSHSigningPolicy?) -> String {
+        switch policy {
+        case nil: "软件密钥 · 生物识别"
+        case .biometrics: "SEP · 生物识别"
+        case .deviceOwner: "SEP · 生物识别或 Mac 登录密码"
+        }
+    }
+
 }
 
 private struct DeveloperSettings: View {

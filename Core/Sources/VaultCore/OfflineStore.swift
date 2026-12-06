@@ -62,7 +62,7 @@ public actor OfflineStore {
     let deviceUnlock: DeviceUnlockOperations
     let now: @Sendable () -> Date
     private var sessions: [UUID: (Session, SessionKey)] = [:]
-    var sshSigningEvents: [Session: [SSHSigningEvent]] = [:]
+    private(set) var sshSigningEvents: [Session: [SSHSigningEvent]] = [:]
     private var authentication: [UUID: LAContext] = [:]
     private var pending: (id: UUID, archive: Archive, history: History, asCopy: Bool)?
     private var restoreAuthorization: Session?
@@ -202,13 +202,18 @@ public actor OfflineStore {
     }
     private func startSession(_ box: Box, key: SymmetricKey) throws -> Session {
         let protectedKey = try SessionKey(key)
-        authentication.removeValue(forKey: box.id)?.invalidate()
+        invalidateAuthorization(for: box)
         let session = Session(token: UUID(), box: box)
         if let old = sessions.updateValue((session, protectedKey), forKey: box.id) {
             sshSigningEvents[old.0] = nil
         }
         return session
     }
+    func recordSSHSigning(_ event: SSHSigningEvent, session: Session) {
+        guard sessions[session.box.id]?.0 == session else { return }
+        sshSigningEvents[session] = [event] + (sshSigningEvents[session] ?? []).prefix(99)
+    }
+
     func key(_ s: Session) throws -> SymmetricKey {
         guard let (current, key) = sessions[s.box.id], current == s else { throw VaultError.locked }
         return key.temporaryKey()
@@ -220,6 +225,10 @@ public actor OfflineStore {
         authentication[box.id] = context
         return context
     }
+    func invalidateAuthorization(for box: Box) {
+        authentication.removeValue(forKey: box.id)?.invalidate()
+    }
+
     func isCurrentContext(_ context: LAContext, for box: Box) -> Bool {
         authentication[box.id] === context
     }
@@ -282,7 +291,7 @@ public actor OfflineStore {
     }
     public func disableBiometrics(_ s: Session) throws {
         _ = try key(s)
-        authentication.removeValue(forKey: s.box.id)?.invalidate()
+        invalidateAuthorization(for: s.box)
         try saveDeviceEnvelope(nil, for: s.box)
         DeviceEnvelope.removeLegacy(s.box)
     }
@@ -316,7 +325,7 @@ public actor OfflineStore {
         return try startSession(box, key: vek)
     }
     public func lock(_ box: Box) {
-        authentication.removeValue(forKey: box.id)?.invalidate()
+        invalidateAuthorization(for: box)
         sessions[box.id] = nil
         sshSigningEvents = sshSigningEvents.filter { $0.key.box.id != box.id }
         cancelRestore()
@@ -436,6 +445,10 @@ public actor OfflineStore {
         }
     }
     public func export(_ s: Session, password: String, authorization: BackupAuthorization) async throws -> Data {
+        try await exportFile(s, password: password, authorization: authorization).data
+    }
+
+    public func exportFile(_ s: Session, password: String, authorization: BackupAuthorization) async throws -> (data: Data, filename: String) {
         try VaultPasswordPolicy.validate(password)
         switch authorization {
         case .masterPassword(let current):
@@ -448,12 +461,22 @@ public actor OfflineStore {
         try Task.checkCancellation()
         let vek = try key(s)
         let revisions = try history(Database(url(s.box.name)), s.box, vek)
-        let archive = Archive(exportedAt: Date(), version: 1, box: s.box, vek: vek.withUnsafeBytes { Data($0) }, revisions: Array(revisions.byID.values))
+        let exportedAt = now()
+        let archive = Archive(exportedAt: exportedAt, version: 1, box: s.box, vek: vek.withUnsafeBytes { Data($0) }, revisions: Array(revisions.byID.values))
         let envelope = try Envelope(JSONEncoder().encode(archive), password: password, domain: "zvbackup/1")
         let data = try JSONEncoder().encode(envelope)
         guard data.count <= Self.archiveLimit else { throw VaultError.invalid }
-        return data
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = .current
+        formatter.dateFormat = "yyyyMMdd_HHmmssSSS"
+        let suffix = "-" + formatter.string(from: exportedAt) + ".zvbackup"
+        var name = s.box.name
+        while name.utf8.count + suffix.utf8.count > 255 { name.removeLast() }
+        return (data, name + suffix)
     }
+
     public func inspect(_ data: Data, password: String, asCopy: Bool = false) throws -> RestorePreview {
         cancelRestore()
         guard data.count <= Self.archiveLimit else { throw VaultError.invalid }

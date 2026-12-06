@@ -15,15 +15,13 @@ public enum DeviceEnvelopeAlgorithm: String, Codable, CaseIterable, Sendable {
         case .mlkem768: return MLKEM768DeviceKeyEstablishment()
         }
     }
-
-    func supports(_ purpose: DeviceEnvelopePurpose) -> Bool {
-        self == .p256 || purpose == .biometricUnlock
-    }
 }
 
 enum DeviceEnvelopePurpose: String {
     case biometricUnlock = "biometric-unlock"
-    case macUnlock, sshPrivateKey, autoFill
+    case macUnlock = "mac-unlock"
+    case sshPrivateKey = "ssh-private-key"
+    case autoFill = "autofill"
 
     var access: SecAccessControlCreateFlags {
         switch self {

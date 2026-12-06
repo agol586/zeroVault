@@ -12,7 +12,7 @@ AES-GCM 使用 CryptoKit 的随机 nonce 和 combined 表示。主密码信封�
 
 ## 设备信封
 
-本机信封默认使用 Secure Enclave P-256。逐箱生物识别解锁也可选择 ML-KEM-768，两种套件均使用 HKDF-SHA256。新 V1 信封显式写入算法。[套件编码](adr/pro-asset-storage.md#生物识别信封的-ml-kem-768-套件)
+本机信封默认使用 Secure Enclave P-256。下表四种用途均可在支持设备上逐箱选择 ML-KEM-768，两种套件均使用 HKDF-SHA256。新 V1 信封显式写入算法。[套件编码](adr/pro-asset-storage.md#设备信封的-ml-kem-768-套件)
 
 箱内授权记录用目录密钥和箱 ID 认证加密，保存在 SQLite 的 `device_authorization` 表中。AutoFill 信封保存在本机凭据副本库。两处都排除在备份和同步之外。设备信封使用 `WhenUnlockedThisDeviceOnly` 和 `.privateKeyUsage`。
 
@@ -35,7 +35,7 @@ AES-GCM 使用 CryptoKit 的随机 nonce 和 combined 表示。主密码信封�
 
 ## 备份与恢复
 
-`.zvbackup` v1 用独立口令和随机盐做认证加密。清单里有箱名、VaultID、VEK、修订和可选的导出时间。导出时要再验证主密码或设备身份。有备份口令就能恢复内容。文件名可能带出箱名。
+`.zvbackup` v1 用独立口令和随机盐做认证加密。清单里有箱名、VaultID、VEK、修订和可选的导出时间。导出时要再验证主密码或设备身份。有备份口令就能恢复内容。默认文件名包含箱名及本地导出时间，精确到毫秒，例如 `工作-20261206_153045125.zvbackup`。改名后仍可恢复，恢复预览从加密清单读取导出时间。
 
 - 验完整份备份和修订图后才显示预览。VaultID 和 VEK 都相同才能按同源合并，合并时保留双方修订和冲突。同名但来源不同，另取一个名字恢复。
 - 独立副本有新的 VaultID、VEK 和主密码，里面仍有备份中的历史。换恢复方式时作废旧预览，撤销本次临时解锁。新设备要重新启用生物识别。

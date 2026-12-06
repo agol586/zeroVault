@@ -106,6 +106,9 @@ public struct SSHIdentity {
         if value.hasPrefix(Self.enclavePrefix) {
             guard let data = Data(base64Encoded: String(value.dropFirst(Self.enclavePrefix.count))) else { throw AssetError.key }
             key = try SSHEnclaveKey(reference: JSONDecoder().decode(EnclaveSigningKey.self, from: data))
+        } else if value.hasPrefix(SSHCompositeKey.storagePrefix),
+                  let seeds = Data(base64Encoded: String(value.dropFirst(SSHCompositeKey.storagePrefix.count))) {
+            key = try SSHCompositeKey(seeds: seeds)
         } else if value.hasPrefix(SSHEd25519Key.storagePrefix),
                   let seed = Data(base64Encoded: String(value.dropFirst(SSHEd25519Key.storagePrefix.count))) {
             key = try SSHEd25519Key(key: Curve25519.Signing.PrivateKey(rawRepresentation: seed))

@@ -52,6 +52,13 @@ struct EnclaveSigningKey: Codable, Equatable, Sendable {
     private let allowsDevicePassword: Bool?
     var signingPolicy: SSHSigningPolicy { allowsDevicePassword == true ? .deviceOwner : .biometrics }
 
+    init(sealed: Data, publicPoint: Data, deviceName: String) {
+        self.sealed = sealed
+        self.publicPoint = publicPoint
+        boundDeviceName = deviceName
+        allowsDevicePassword = nil
+    }
+
     init(context: LAContext, deviceName: String, policy: SSHSigningPolicy = .biometrics) throws {
         guard policy.isAvailable else { throw VaultError.deviceRequired }
         guard let access = SecAccessControlCreateWithFlags(nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly,

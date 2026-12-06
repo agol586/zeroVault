@@ -212,7 +212,7 @@ private struct ProviderPicker: View {
             let excludedIDs = excluded, rp = identity.relyingPartyIdentifier, user = identity.userName, handle = identity.userHandle
             show(boxes.isEmpty ? "请先在 ZeroVault 为保险箱启用系统填充" : "为 " + rp + " 选择保险箱", boxes.flatMap { box in
                 options.map { hardwareBound, algorithm in
-                    Selection(title: box.name + (hardwareBound ? " · SEP 本机通行密钥" : " · 软件通行密钥")) {
+                    Selection(title: box.name + (hardwareBound ? " · SEP 本机通行密钥" : " · 软件通行密钥") + " · " + algorithm.displayName) {
                         self.perform(reason: "为 " + rp + " 的 " + user + " 创建通行密钥", operation: { context in
                             try store.register(box: box, rp: rp, user: user, handle: handle, excluding: excludedIDs,
                                                context: context, hardwareBound: hardwareBound, algorithm: algorithm)

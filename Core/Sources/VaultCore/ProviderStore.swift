@@ -16,7 +16,8 @@ public struct ProviderIdentity: Codable, Equatable, Sendable, Identifiable {
     public var id: String { box.id.uuidString + "/" + revision.uuidString }
 
     fileprivate var hasSupportedAlgorithm: Bool {
-        kind != .passkey || PasskeyAlgorithm(rawValue: passkeyAlgorithmIdentifier ?? PasskeyAlgorithm.es256.rawValue) != nil
+        kind != .passkey || PasskeyAlgorithm(rawValue: passkeyAlgorithmIdentifier ?? PasskeyAlgorithm.es256.rawValue)?
+            .signing.isAvailableForRegistration(hardwareBound: false) == true
     }
 }
 
@@ -64,7 +65,7 @@ public final class ProviderStore: Sendable {
                                  catalogKey: DirectoryKey.load(service: "ZeroVault.Provider.Index.v1", group: keys))
     }
     init(file: URL, catalogKey: SymmetricKey,
-         supportsEnvelope: @escaping @Sendable (DeviceEnvelope) -> Bool = { $0.isAvailable(for: .autoFill) }) throws {
+         supportsEnvelope: @escaping @Sendable (DeviceEnvelope) -> Bool = { $0.isAvailable }) throws {
         self.file = file
         self.catalogKey = catalogKey
         self.supportsEnvelope = supportsEnvelope
@@ -94,9 +95,11 @@ public final class ProviderStore: Sendable {
 
     func isConfigured(_ box: Box) throws -> Bool { try all().contains { $0.box == box } }
 
-    func enrollmentMaterial(for box: Box, vek: SymmetricKey) throws -> (key: SymmetricKey, replacing: DeviceEnvelope?)? {
+    func enrollment(for box: Box) throws -> DeviceEnvelope? { try load(box, db: Database(file))?.device }
+
+    func enrollmentMaterial(for box: Box, vek: SymmetricKey, algorithm: DeviceEnvelopeAlgorithm?) throws -> (key: SymmetricKey, replacing: DeviceEnvelope?)? {
         guard let old = try load(box, db: Database(file)) else { return (.init(size: .bits256), nil) }
-        guard !supportsEnvelope(old.device) else { return nil }
+        guard algorithm != nil || !supportsEnvelope(old.device) else { return nil }
         return (try hostKey(old, vek: vek), old.device)
     }
     private func candidate(_ r: Revision, box: Box) throws -> (identity: ProviderIdentity, entry: Entry)? {
@@ -113,22 +116,33 @@ public final class ProviderStore: Sendable {
         try JSONDecoder().decode(Entry.self, from: Cipher.open(row.sealed, key: key, domain: "provider-entry/1/" + row.identity.id))
     }
     public func value(_ identity: ProviderIdentity, context: LAContext) throws -> Entry {
+        try credential(identity) { try $0.unwrap(for: identity.box, context: context, purpose: .autoFill) }.value
+    }
+    private func currentEntry(_ identity: ProviderIdentity, authorizedBy device: DeviceEnvelope, in db: Database) throws -> ProviderEntry {
+        guard let box = try load(identity.box, db: db), box.device == device,
+              let entry = box.entries.first(where: { $0.identity == identity }) else { throw VaultError.changed }
+        return entry
+    }
+
+    private func credential(_ identity: ProviderIdentity, unlock: (DeviceEnvelope) throws -> SymmetricKey) throws -> (value: Entry, device: DeviceEnvelope) {
         let db = try Database(file)
-        guard let snapshot = try load(identity.box, db: db) else { throw VaultError.changed }
-        let key = try snapshot.device.unwrap(for: identity.box, context: context, purpose: .autoFill)
-        return try db.transaction {
-            guard let box = try load(identity.box, db: db), box.generation == snapshot.generation,
-                  let row = box.entries.first(where: { $0.identity == identity }) else { throw VaultError.changed }
-            return try decrypt(row, key: key)
-        }
+        guard let device = try load(identity.box, db: db)?.device else { throw VaultError.changed }
+        let key = try unlock(device)
+        let entry = try currentEntry(identity, authorizedBy: device, in: db)
+        return try (decrypt(entry, key: key), device)
     }
     public func assertion(_ identity: ProviderIdentity, clientDataHash: Data, context: LAContext) throws -> (authData: Data, signature: Data) {
-        guard identity.kind == .passkey else { throw VaultError.invalid }
-        let passkey = try VaultPasskey(entry: value(identity, context: context))
-        let result = try passkey.assertion(rp: identity.domain, clientDataHash: clientDataHash, context: context)
-        guard try load(identity.box, db: Database(file))?.entries.contains(where: { $0.identity == identity }) == true else {
-            throw VaultError.changed
+        try assertion(identity, unlock: { try $0.unwrap(for: identity.box, context: context, purpose: .autoFill) }) {
+            try $0.assertion(rp: identity.domain, clientDataHash: clientDataHash, context: context)
         }
+    }
+
+    func assertion(_ identity: ProviderIdentity, unlock: (DeviceEnvelope) throws -> SymmetricKey,
+                   sign: (VaultPasskey) throws -> (authData: Data, signature: Data)) throws -> (authData: Data, signature: Data) {
+        guard identity.kind == .passkey else { throw VaultError.invalid }
+        let credential = try credential(identity, unlock: unlock)
+        let result = try sign(VaultPasskey(entry: credential.value))
+        _ = try currentEntry(identity, authorizedBy: credential.device, in: Database(file))
         return result
     }
 
@@ -251,27 +265,37 @@ public final class ProviderStore: Sendable {
 }
 
 extension OfflineStore {
+    public func credentialEnvelopeIdentifier(_ session: Session) throws -> String? {
+        _ = try key(session)
+        return try provider?.enrollment(for: session.box)?.algorithmIdentifier
+    }
     public func credentialsEnabled(_ session: Session) throws -> Bool {
         _ = try key(session)
         return try provider?.boxes().contains(session.box) == true
     }
-    public func setCredentials(_ session: Session, enabled: Bool) async throws -> Bool {
+    public func setCredentials(_ session: Session, enabled: Bool, algorithm: DeviceEnvelopeAlgorithm? = nil, password: String? = nil) async throws -> Bool {
         guard let provider else { throw VaultError.keychain }
         let vek = try key(session)
+        if !enabled { invalidateAuthorization(for: session.box) }
         var fresh: ProviderEnrollment?
-        if enabled, let material = try provider.enrollmentMaterial(for: session.box, vek: vek) {
+        var confirmedMaster: Envelope?
+        if enabled, let material = try provider.enrollmentMaterial(for: session.box, vek: vek, algorithm: algorithm) {
+            guard let password else { throw VaultError.authentication }
+            let master = try readHeader(Database(url(session.box.name)), box: session.box).master
+            guard try masterKey(master, for: session.box, password: password) == vek else { throw VaultError.authentication }
+            confirmedMaster = master
             let projectionKey = material.key
             let reason = "允许系统凭据扩展使用「" + session.box.name + "」中匹配服务的凭据？"
-            let device = try await withSensitiveContext(session, reason: reason) { [deviceUnlock] context in
-                try await deviceUnlock.wrap(session.box, projectionKey, context, .autoFill, .p256)
+            let device = try await withSensitiveContext(session, reason: reason) { context in
+                try await self.verifiedEnvelope(session.box, material: projectionKey, context: context, purpose: .autoFill, algorithm: algorithm ?? .p256)
             }
             fresh = ProviderEnrollment(key: projectionKey, device: device, replacing: material.replacing)
         }
-        try refreshPublishedCredentials(session, fresh: fresh)
+        try refreshPublishedCredentials(session, fresh: fresh, confirmedMaster: confirmedMaster)
         if !enabled { try provider.disable(session.box) }
         do { try await provider.updateSystemIdentities(); return true } catch { return false }
     }
-    func refreshPublishedCredentials(_ s: Session, fresh: ProviderEnrollment? = nil) throws {
+    func refreshPublishedCredentials(_ s: Session, fresh: ProviderEnrollment? = nil, confirmedMaster: Envelope? = nil) throws {
         guard let provider, try fresh != nil || provider.isConfigured(s.box) else { return }
         let vek = try key(s)
         let db = try Database(url(s.box.name))
@@ -287,6 +311,7 @@ extension OfflineStore {
             }
         }
         try db.transaction {
+            if let confirmedMaster, try readHeader(db, box: s.box).master != confirmedMaster { throw VaultError.changed }
             let graph = try history(db, s.box, vek)
             try provider.enable(s.box, vek: vek, heads: graph.heads(), imported: Set(graph.byID.keys), fresh: fresh)
         }

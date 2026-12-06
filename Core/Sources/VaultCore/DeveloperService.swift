@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import LocalAuthentication
 
 public struct RunRequest: Codable, Sendable {
     public let version: Int
@@ -12,7 +13,32 @@ public struct SSHSigningEvent: Identifiable, Sendable {
     public let id = UUID()
     public let item: UUID
     public let process: String
+    public enum Result: Sendable {
+        case signed, cancelled, authenticationFailed, enrollmentRequired, changed, failed
+
+        init(error: Error) {
+            switch error {
+            case is CancellationError: self = .cancelled
+            case let error as LAError:
+                switch error.code {
+                case .userCancel, .systemCancel, .appCancel: self = .cancelled
+                default: self = .authenticationFailed
+                }
+            case VaultError.deviceRequired: self = .enrollmentRequired
+            case VaultError.changed: self = .changed
+            case VaultError.authentication: self = .authenticationFailed
+            default: self = .failed
+            }
+        }
+    }
+
     public let time: Date
+    public let result: Result
+    public let requestID: String
+    public let fingerprint: String
+    public let keyAlgorithm: String
+    public let enclavePolicy: SSHSigningPolicy?
+    public let usedCertificate: Bool
 }
 
 extension OfflineStore {
@@ -27,10 +53,9 @@ extension OfflineStore {
         return sshSigningEvents[session, default: []].filter { $0.item == item }
     }
 
-    static func sshSigningReason(peer: String, box: String, title: String, fingerprint: String, packet: Data) -> String {
+    static func sshSigningReason(peer: String, box: String, title: String, fingerprint: String, requestID: String) -> String {
         let process = peer.hasPrefix("com.apple.") ? String(peer.dropFirst("com.apple.".count)) : peer
         let keyID = fingerprint.dropFirst("SHA256:".count).prefix(12)
-        let requestID = Data(SHA256.hash(data: packet)).base64EncodedString().prefix(12)
         return "允许 \(process) 用「\(box) / \(title)」签名一次？\n指纹 \(keyID) · 请求 \(requestID)"
     }
 
@@ -66,23 +91,34 @@ extension OfflineStore {
             }
             guard matches.count == 1, let selected = matches.first, let entry = selected.value else { throw AssetError.key }
             let identity = try SSHIdentity(entry.secret)
+            let requestID = String(Data(SHA256.hash(data: packet)).base64EncodedString().prefix(12))
             let reason = Self.sshSigningReason(peer: peer, box: session.box.name, title: entry.title,
-                                               fingerprint: identity.fingerprint, packet: packet)
-            let signature: Data
-            if let policy = identity.enclaveSigningPolicy {
-                signature = try await withSensitiveContext(session, reason: reason) { [deviceUnlock] context in
-                    try await deviceUnlock.authenticate(context, policy: policy.authentication, reason: reason)
-                    return try deviceUnlock.signSSH(entry.secret, message, flags, context)
-                }
-            } else {
-                try await approveSensitiveUse(session, reason: reason, promptForBiometrics: true)
-                signature = try identity.signature(for: message, flags: flags)
+                                               fingerprint: identity.fingerprint, requestID: requestID)
+            func record(_ result: SSHSigningEvent.Result) {
+                let event = SSHSigningEvent(item: selected.item, process: peer, time: now(), result: result,
+                                            requestID: requestID, fingerprint: identity.fingerprint,
+                                            keyAlgorithm: identity.algorithm, enclavePolicy: identity.enclaveSigningPolicy,
+                                            usedCertificate: blob != identity.publicBlob)
+                recordSSHSigning(event, session: session)
             }
-            guard try usable(.ssh, session).contains(selected) else { throw VaultError.changed }
-            var events = sshSigningEvents[session, default: []]
-            events.insert(SSHSigningEvent(item: selected.item, process: peer, time: Date()), at: 0)
-            sshSigningEvents[session] = Array(events.prefix(100))
-            return Data([14]) + SSHWire.field(signature)
+            do {
+                let signature: Data
+                if let policy = identity.enclaveSigningPolicy {
+                    signature = try await withSensitiveContext(session, reason: reason) { [deviceUnlock] context in
+                        try await deviceUnlock.authenticate(context, policy: policy.authentication, reason: reason)
+                        return try deviceUnlock.signSSH(entry.secret, message, flags, context)
+                    }
+                } else {
+                    try await approveSensitiveUse(session, reason: reason, promptForBiometrics: true)
+                    signature = try identity.signature(for: message, flags: flags)
+                }
+                guard try usable(.ssh, session).contains(selected) else { throw VaultError.changed }
+                record(.signed)
+                return Data([14]) + SSHWire.field(signature)
+            } catch {
+                record(.init(error: error))
+                throw error
+            }
         default: return Data([5])
         }
     }

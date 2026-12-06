@@ -13,8 +13,10 @@ let package = Package(
                             .define("USE_BIP32_CACHE", to: "0"),
                             .define("blake2b", to: "zv_wallet_blake2b"),
                             .define("blake2b_init_param", to: "zv_wallet_blake2b_init_param")]),
+        .target(name: "CMLDSA44", exclude: ["UPSTREAM.md"],
+                cSettings: [.headerSearchPath("../../.external")]),
         .systemLibrary(name: "CSQLite"),
-        .target(name: "VaultCore", dependencies: ["CArgon2", "CSQLite", "CWallet"], resources: [.copy("Wordlists")]),
+        .target(name: "VaultCore", dependencies: ["CArgon2", "CSQLite", "CWallet", "CMLDSA44"], resources: [.copy("Wordlists")]),
         .testTarget(name: "VaultCoreTests", dependencies: ["VaultCore"])
     ]
 )

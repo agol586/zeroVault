@@ -6,8 +6,9 @@
 2. 在 Mac 上新建 SEP 密钥时，「每次签名授权」可选「仅 Touch ID」或「Touch ID 或 Mac 登录密码」。后者支持合盖工作时签名。已有 SEP 密钥保留创建时的策略。若要更换，创建新密钥，先在服务器登记新公钥并验证连接。点「模拟 git push / SSH 签名」可让系统 `ssh-add -T` 向本机代理请求签名并验签。
 3. 软件 SSH 密钥默认通过本箱生物识别授权。在「保险箱操作 → 本机解锁设置」可单独开启「允许用 Mac 登录密码查看或复制软件 SSH 私钥」。每次查看或复制都要重新通过系统验证，预览最长保留 20 秒。该权限只用于查看和复制。
 4. 要从终端使用，在「本机 SSH 与 CLI」启动代理，把窗口里的路径设为 `SSH_AUTH_SOCK`。运行 `/usr/bin/ssh-add -L` 查看公钥和注释。授权窗口显示本地进程、短指纹和本次请求标识。远端主机请在 SSH 客户端核对。
+5. 在 SSH 密钥详情查看本会话的签名请求。每条显示完成时间、本地进程、请求标识、公钥指纹、密钥算法、授权方式和结果。证书请求另有标记。全箱合计保留最近 100 条，锁箱即清空。
 
-可以生成 Ed25519、ECDSA P-256 和 RSA 3072 软件密钥。导入支持 Ed25519 种子、未加密的 OpenSSH Ed25519/P-256、P-256 PEM、PKCS#1 RSA，以及未加密的 PKCS#8 Ed25519/RSA/P-256。用户证书可附在对应的私钥条目上，公钥和证书也可单独保存。RSA 签名用 SHA-256 或 SHA-512。
+可以生成 Ed25519、ECDSA P-256、RSA 3072 和 ML-DSA-44 + Ed25519 软件密钥。导入支持 Ed25519 种子、未加密的 OpenSSH Ed25519、P-256 和 `ssh-mldsa44-ed25519`、P-256 PEM、PKCS#1 RSA，以及未加密的 PKCS#8 Ed25519/RSA/P-256。用户证书可附在对应的私钥条目上，公钥和证书也可单独保存。RSA 签名用 SHA-256 或 SHA-512。复合身份经 Agent 登录需要 Apple 签名的系统 SSH 客户端和服务器都支持标准标识 `ssh-mldsa44-ed25519`。
 
 用 `zv` 时，把 `ZV_SOCKET` 设为 CLI 套接字路径，把应用里的 `zv` 所在目录加到 `PATH`。`zv --help` 可查看参数。试下面的命令前，在「工作」箱中建一个叫「开发」的环境变量集，填入 `APP_MODE=fixture`。也可以用 `ZV_VAULT` 和 `ZV_SET` 传箱名和变量集名。
 
@@ -39,4 +40,4 @@ zv run --vault 工作 --set 开发 -- /bin/sh -c 'test "$APP_MODE" = fixture'
 | `ZV_HOST_ENTITLEMENTS` | 仅配置填充时，使用 `Signing/Host.entitlements`（macOS）或 `Signing/Host-iOS.entitlements`（iOS） |
 | `ZV_PROVIDER_ENTITLEMENTS` | `Signing/CredentialProvider.entitlements` |
 
-先在系统设置里启用 ZeroVault 自动填充，再在解锁的箱里点「启用本箱系统填充」。给登录和 TOTP 条目填上对应的域名。系统只能看到匹配且没有冲突的条目，扩展里的秘密副本受本箱设备授权保护。通行密钥支持 ES256。系统验证码填充需要 macOS 15 或 iOS/iPadOS 18 及以上。[真机验收](implementation-roadmap.md#待验收)
+先在系统设置里启用 ZeroVault 自动填充，再在解锁的箱里打开「本箱系统填充」，选择设备信封算法并输入当前保险箱主密码。给登录和 TOTP 条目填上对应的域名。系统只能看到匹配且没有冲突的条目，扩展里的秘密副本受本箱设备授权保护。通行密钥支持 ES256。在 macOS 26 或 iOS 26 及以上，扩展也能处理网站提供的 ML-DSA-65（`-49`），浏览器端支持情况见[后量子验收记录](../specs/post-quantum/tasks.md#0310-实施与验收状态)。系统验证码填充需要 macOS 15 或 iOS/iPadOS 18 及以上。[真机验收](implementation-roadmap.md#待验收)

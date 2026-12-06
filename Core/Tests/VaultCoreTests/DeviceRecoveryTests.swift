@@ -32,7 +32,7 @@ private struct RecoveryDevice {
             let binding = DeviceEnvelopeBinding(boxID: box.id, algorithm: algorithm, purpose: purpose)
             return try SymmetricKey(data: Cipher.open(envelope.wrapped, key: wrappingKey, domain: binding.authenticationDomain))
         }, supportsEnvelope: { envelope, purpose in
-            envelope.protectedKey == unlockReference && envelope.algorithm?.supports(purpose) == true
+            envelope.protectedKey == unlockReference && envelope.algorithm != nil
         }, signSSH: { secret, message, flags, _ in
             let prefix = "sep-p256:"
             guard flags == 0, secret.hasPrefix(prefix), let data = Data(base64Encoded: String(secret.dropFirst(prefix.count))) else {
@@ -53,6 +53,17 @@ private struct RecoveryDevice {
         let sealed = try AES.GCM.SealedBox(combined: reference.sealed)
         let scalar = try AES.GCM.open(sealed, using: wrappingKey, authenticating: reference.publicPoint)
         return try P256.Signing.PrivateKey(rawRepresentation: scalar).signature(for: message)
+    }
+
+    @available(macOS 26, iOS 26, *)
+    var mldsaSigning: MLDSA65PasskeySigning {
+        MLDSA65PasskeySigning(openEnclave: { reference, _ in
+            let sealed = try AES.GCM.SealedBox(combined: reference.sealed)
+            let seed = try AES.GCM.open(sealed, using: wrappingKey, authenticating: reference.publicPoint)
+            let key = try MLDSA65.PrivateKey(seedRepresentation: seed, publicKey: nil)
+            guard key.publicKey.rawRepresentation == reference.publicPoint else { throw VaultError.authentication }
+            return { try key.signature(for: $0) }
+        })
     }
 
     func credentials() throws -> (ssh: Entry, passkey: Entry) {
@@ -172,6 +183,51 @@ final class DeviceRecoveryTests: XCTestCase {
         try await assertForeignCredentials(credentials, from: owner, on: other, in: target, session: local)
     }
 
+    func testSoftwareMLDSAPasskeySignsAfterForeignBackupRestore() async throws {
+        guard #available(macOS 26, iOS 26, *) else { throw XCTSkip("CryptoKit ML-DSA requires OS 26") }
+        let original = try VaultPasskey(rp: "portable.example", userHandle: Data([3]), algorithm: .mldsa65)
+        let registered = try MLDSA65.PublicKey(rawRepresentation: original.attestation().suffix(1952))
+        let owner = RecoveryDevice(), recipient = RecoveryDevice()
+        let key = try MLDSA65.PrivateKey()
+        let point = key.publicKey.rawRepresentation
+        let sealed = try XCTUnwrap(AES.GCM.seal(key.seedRepresentation, using: owner.wrappingKey, authenticating: point).combined)
+        let reference = EnclaveSigningKey(sealed: sealed, publicPoint: point, deviceName: owner.deviceName)
+        var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(original)) as? [String: Any])
+        fields.removeValue(forKey: "privateScalar")
+        fields["credentialID"] = try Cipher.random(32).base64EncodedString()
+        fields["enclave"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(reference))
+        let foreign = try JSONDecoder().decode(VaultPasskey.self, from: JSONSerialization.data(withJSONObject: fields))
+        let boundPublicKey = try MLDSA65.PublicKey(rawRepresentation: foreign.attestation().suffix(1952))
+        let challenge = try Cipher.random(32)
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        defer { context.invalidate() }
+        XCTAssertTrue(owner.mldsaSigning.isAvailableOnThisDevice(.enclave(reference)))
+        let sourceProof = try foreign.assertion(rp: foreign.rp, clientDataHash: challenge, context: context, using: owner.mldsaSigning)
+        XCTAssertTrue(boundPublicKey.isValidSignature(sourceProof.signature, for: sourceProof.authData + challenge))
+        let archive = try await exportBackup(of: [original.entry(user: "fixture"), foreign.entry(user: "bound")], on: owner)
+        let provider = try ProviderStore(file: temporaryURL(), catalogKey: recipient.catalogKey, supportsEnvelope: { _ in true })
+        let target = try store(on: recipient, provider: provider)
+        let session = try await restoreBackup(archive, in: target)
+        let heads = try await target.heads(session)
+        let entries = heads.compactMap(\.value)
+        let hardware = try XCTUnwrap(entries.first { $0.isDeviceBound })
+        let status = await hardware.signingDeviceStatus()
+        XCTAssertEqual(status, SigningDeviceStatus(boundDeviceName: owner.deviceName, isAvailableOnThisDevice: false))
+        let unavailable = try VaultPasskey(entry: hardware)
+        XCTAssertEqual(unavailable, foreign)
+        XCTAssertFalse(recipient.mldsaSigning.isAvailableOnThisDevice(.enclave(reference)))
+        XCTAssertThrowsError(try unavailable.assertion(rp: foreign.rp, clientDataHash: challenge, context: context, using: recipient.mldsaSigning)) {
+            guard case CryptoKitError.authenticationFailure = $0 else { return XCTFail("Unexpected signing error: \($0)") }
+        }
+        _ = try await target.setCredentials(session, enabled: true, password: newMaster)
+        XCTAssertEqual(try provider.identities().compactMap(\.credentialID), [original.credentialID])
+        let restored = try VaultPasskey(entry: XCTUnwrap(entries.first { !$0.isDeviceBound }))
+        XCTAssertEqual(restored.credentialID, original.credentialID)
+        let proof = try restored.assertion(rp: original.rp, clientDataHash: challenge)
+        XCTAssertTrue(registered.isValidSignature(proof.signature, for: proof.authData + challenge))
+    }
+
     func testSameDeviceRestoreVerifiesSSHSignatureWithOriginalPublicKey() async throws {
         let owner = RecoveryDevice()
         let publicKey = owner.signer.publicKey
@@ -199,15 +255,18 @@ final class DeviceRecoveryTests: XCTestCase {
     func testRealSEPResignsRestoredPasskeyOnOriginalDevice() async throws {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["ZV_TEST_REAL_SEP"] == "1",
                           "Interactive test: set ZV_TEST_REAL_SEP=1 on the enrolled device")
+        try await assertRealSEPRestore(algorithm: .es256)
+        if #available(macOS 26, iOS 26, *) { try await assertRealSEPRestore(algorithm: .mldsa65) }
+    }
+
+    private func assertRealSEPRestore(algorithm: PasskeyAlgorithm) async throws {
         let context = LAContext()
         context.localizedReason = "验证 ZeroVault 合成通行密钥的备份恢复"
         defer { context.invalidate() }
-        let passkey = try VaultPasskey(rp: "recovery.example", userHandle: Data([1]), hardware: (context, "Synthetic original device"))
+        let passkey = try VaultPasskey(rp: "recovery.example", userHandle: Data([1]), algorithm: algorithm, hardware: (context, "Synthetic original device"))
         let entry = try passkey.entry(user: "synthetic")
         struct Credential: Decodable { let enclave: EnclaveSigningKey }
         let publicPoint = try JSONDecoder().decode(Credential.self, from: JSONEncoder().encode(passkey)).enclave.publicPoint
-        let publicKey = try P256.Signing.PublicKey(x963Representation: publicPoint)
-
         let catalog = SymmetricKey(size: .bits256)
         let source = try OfflineStore(directory: temporaryURL(), directoryKey: catalog)
         let origin = try await source.createAndUnlock(name: "Real SEP fixture", password: master)
@@ -226,7 +285,15 @@ final class DeviceRecoveryTests: XCTestCase {
         authorization.localizedReason = "验证恢复后的合成通行密钥签名"
         let challenge = try Cipher.random(32)
         let assertion = try recovered.assertion(rp: passkey.rp, clientDataHash: challenge, context: authorization)
-        XCTAssertTrue(try publicKey.isValidSignature(.init(derRepresentation: assertion.signature), for: assertion.authData + challenge))
+        switch algorithm {
+        case .es256:
+            let key = try P256.Signing.PublicKey(x963Representation: publicPoint)
+            XCTAssertTrue(try key.isValidSignature(.init(derRepresentation: assertion.signature), for: assertion.authData + challenge))
+        case .mldsa65:
+            guard #available(macOS 26, iOS 26, *) else { throw VaultError.unsupportedAlgorithm }
+            let key = try MLDSA65.PublicKey(rawRepresentation: publicPoint)
+            XCTAssertTrue(key.isValidSignature(assertion.signature, for: assertion.authData + challenge))
+        }
     }
 
     func testForeignSyncKeepsBoundRecordsAndOffersOnlyUsableCredentials() async throws {

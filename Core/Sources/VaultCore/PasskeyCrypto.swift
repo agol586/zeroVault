@@ -4,6 +4,14 @@ import LocalAuthentication
 
 public enum PasskeyAlgorithm: Int, Codable, Sendable {
     case es256 = -7
+    case mldsa65 = -49
+
+    public var displayName: String {
+        switch self {
+        case .es256: return "ES256"
+        case .mldsa65: return "ML-DSA-65"
+        }
+    }
 
     /// Registration offers are ordered by the relying party's preference.
     public static func preferred(from offered: [Int], hardwareBound: Bool) -> Self? {
@@ -15,6 +23,7 @@ public enum PasskeyAlgorithm: Int, Codable, Sendable {
     var signing: any PasskeySigning {
         switch self {
         case .es256: return ES256PasskeySigning()
+        case .mldsa65: return MLDSA65PasskeySigning()
         }
     }
 }

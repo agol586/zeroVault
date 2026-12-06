@@ -259,11 +259,11 @@ final class WorkspaceIntegrationTests: XCTestCase {
         let device = DeviceUnlockOperations(evaluate: { _, policy, _ in
             XCTAssertEqual(policy, .deviceOwnerAuthentication)
             return true
-        }, wrap: { box, _, _, purpose, algorithm in
+        }, wrap: { box, key, _, purpose, algorithm in
             XCTAssertEqual(purpose, .sshPrivateKey)
             XCTAssertEqual(algorithm, .p256)
-            return DeviceEnvelope(version: 1, boxID: box.id, protectedKey: Data(), peer: Data(), wrapped: Data())
-        }, enrollmentState: { nil })
+            return DeviceEnvelope(version: 1, boxID: box.id, protectedKey: Data(), peer: Data(), wrapped: key.withUnsafeBytes { Data($0) })
+        }, unwrap: { envelope, _, _, _ in SymmetricKey(data: envelope.wrapped) }, enrollmentState: { nil })
         let (model, _, session) = try await fixture(deviceUnlock: device)
         let form = MacUnlockForm()
         await form.load(model: model, session: session)

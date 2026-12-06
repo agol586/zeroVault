@@ -91,7 +91,7 @@ final class LocalUnlockIntegrationTests: XCTestCase {
                 return try SymmetricKey(data: Cipher.open(envelope.wrapped, key: wrappingKey, domain: box.id.uuidString))
             },
             supportsEnvelope: { envelope, purpose in
-                envelope.algorithm.map { supportedAlgorithms.contains($0) && $0.supports(purpose) } == true
+                envelope.algorithm.map { supportedAlgorithms.contains($0) } == true
             },
             enrollmentState: { nil }
         )
@@ -142,12 +142,12 @@ final class LocalUnlockIntegrationTests: XCTestCase {
         XCTAssertNil(unavailable?.algorithm)
         await prompt.next { throw LAError(.userCancel) }
         do {
-            try await target.configureLocalUnlock(reopened, password: password, allowMacPassword: true, interval: .never)
+            try await target.configureLocalUnlock(reopened, password: password, allowMacPassword: true, interval: .never, loginAlgorithm: .p256)
             XCTFail("Cancelled consent must not replace the envelope")
         } catch let error as LAError { XCTAssertEqual(error.code, .userCancel) }
         let cancelled = try await target.currentUnlockEnvelope(box, allowMacPassword: true)
         XCTAssertEqual(cancelled, unavailable)
-        try await target.configureLocalUnlock(reopened, password: password, allowMacPassword: true, interval: .never)
+        try await target.configureLocalUnlock(reopened, password: password, allowMacPassword: true, interval: .never, loginAlgorithm: .p256)
         let shortcut = try await target.currentUnlockEnvelope(box, allowMacPassword: true)
         let untouched = try await target.readDeviceEnvelope(box)
         XCTAssertEqual(shortcut?.algorithm, .p256)
@@ -599,9 +599,82 @@ final class LocalUnlockIntegrationTests: XCTestCase {
         XCTAssertFalse(backup.isEmpty)
     }
 
+    func testCompositeAgentRefusesCancelledChangedAndLockedRequests() async throws {
+        let vault = try store(at: directory(), access: .biometryCurrentSet)
+        let session = try await fixture(vault)
+        let item = UUID()
+        let entry = try Entry(kind: .ssh, title: "Composite fixture", secret: SSHIdentity.generate(.mldsa44Ed25519))
+        try await vault.save(entry, item: item, parents: [], session: session)
+        let second = try Entry(kind: .ssh, title: "Independent fixture", secret: SSHIdentity.generate(.ed25519))
+        try await vault.save(second, item: UUID(), parents: [], session: session)
+        try await vault.enableBiometrics(session, password: password)
+        let packet = try Data([13]) + SSHWire.field(SSHIdentity(entry.secret).publicBlob) + SSHWire.field(Data([1])) + SSHWire.word(0)
+        let heads = try await vault.heads(session)
+        let rev = try XCTUnwrap(heads.first { $0.item == item })
+        await prompt.next { throw LAError(.userCancel) }
+        do {
+            _ = try await vault.agentReply(packet, session: session, peer: "synthetic.ssh")
+            XCTFail("Cancelled consent returned a signature")
+        } catch let error as LAError { XCTAssertEqual(error.code, .userCancel) }
+        await prompt.next {
+            var renamed = entry
+            renamed.title = "Renamed during consent"
+            try await vault.save(renamed, item: item, parents: [rev.id], session: session)
+        }
+        await expect(.changed) { _ = try await vault.agentReply(packet, session: session, peer: "synthetic.ssh") }
+        let events = try await vault.sshAudit(session, item: item)
+        XCTAssertEqual(events.map(\.result), [.changed, .cancelled])
+        var listed = try await SSHReader(data: vault.agentReply(Data([11]), session: session, peer: "synthetic.ssh"))
+        XCTAssertEqual(try listed.take(1), Data([12]))
+        XCTAssertEqual(try listed.word(), 2)
+        await prompt.next { await vault.lock(session.box) }
+        await expect(.locked) { _ = try await vault.agentReply(packet, session: session, peer: "synthetic.ssh") }
+        let retainedEvents = await vault.sshSigningEvents
+        XCTAssertTrue(retainedEvents.isEmpty, "A pending signature must not repopulate the audit after lock")
+    }
+
+    func testRevokingSSHViewPreservesUnavailableMacLoginEnvelope() async throws {
+        let url = directory()
+        let source = try store(at: url, supportedAlgorithms: [.p256, .mlkem768])
+        let session = try await fixture(source)
+        let box = session.box
+        try await source.configureLocalUnlock(session, password: password, allowMacPassword: true, interval: .never,
+                                              allowSSHPrivateKeyPassword: true, loginAlgorithm: .mlkem768, sshAlgorithm: .p256)
+        let original = try await source.currentUnlockEnvelope(box, allowMacPassword: true)
+        XCTAssertEqual(original?.algorithm, .mlkem768)
+        await source.lock(box)
+        let limited = try store(at: url, supportedAlgorithms: [.p256])
+        let active = try await limited.unlock(box, password: password)
+        try await limited.configureLocalUnlock(active, password: password, allowMacPassword: true, interval: .twoWeeks,
+                                               allowSSHPrivateKeyPassword: false, loginAlgorithm: .mlkem768)
+        let preserved = try await limited.currentUnlockEnvelope(box, allowMacPassword: true)
+        let revoked = try await limited.sshPrivateKeyEnvelope(box)
+        XCTAssertEqual(preserved, original)
+        XCTAssertNil(revoked)
+    }
+
+    func testMacLoginAlgorithmSurvivesReopenAndRequiresFreshMasterConfirmation() async throws {
+        let url = directory()
+        let settings = try store(at: url, supportedAlgorithms: [.p256, .mlkem768])
+        let session = try await fixture(settings)
+        try await settings.configureLocalUnlock(session, password: password, allowMacPassword: true, interval: .never,
+                                               allowSSHPrivateKeyPassword: true, loginAlgorithm: .mlkem768, sshAlgorithm: .p256)
+        await settings.lock(session.box)
+        let reopened = try store(at: url, supportedAlgorithms: [.p256, .mlkem768])
+        let status = try await reopened.localUnlockStatus(session.box)
+        XCTAssertEqual(status.loginAlgorithm, .mlkem768)
+        XCTAssertEqual(status.sshAlgorithm, .p256)
+        let active = try await reopened.unlockDevice(session.box, allowMacPassword: true)
+        try await reopened.configureLocalUnlock(active, password: password, allowMacPassword: true, interval: .twoWeeks,
+                                               loginAlgorithm: .mlkem768)
+        await reopened.lock(active.box)
+        clock.withLock { $0 = $0.addingTimeInterval(14 * 86_400) }
+        await expect(.masterConfirmationRequired) { _ = try await reopened.unlockDevice(active.box, allowMacPassword: true) }
+    }
+
     func testPrivateKeyAccessWithoutTouchIDRequiresFreshConsentAndLeavesAgentUnchanged() async throws {
         let url = directory()
-        let store = try store(at: url)
+        let store = try store(at: url, supportedAlgorithms: [.mlkem768])
         let session = try await fixture(store)
         let source = try SSHIdentity.generate(.ed25519)
         let identity = try SSHIdentity(source)
@@ -611,7 +684,7 @@ final class LocalUnlockIntegrationTests: XCTestCase {
         let rows = try await store.heads(session)
         let revision = try XCTUnwrap(rows.first)
         try await store.configureLocalUnlock(session, password: password, allowMacPassword: false,
-                                             interval: .never, allowSSHPrivateKeyPassword: true)
+                                             interval: .never, allowSSHPrivateKeyPassword: true, sshAlgorithm: .mlkem768)
         let proof = try await store.sshPrivateKeyEnvelope(session.box)
         let wrapped = try XCTUnwrap(proof).wrapped
         let material = try Cipher.open(wrapped, key: wrappingKey, domain: session.box.id.uuidString)

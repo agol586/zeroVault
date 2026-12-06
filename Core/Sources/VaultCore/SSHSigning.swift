@@ -4,6 +4,7 @@ import LocalAuthentication
 import Security
 
 public enum SSHAlgorithm: String, CaseIterable {
+    case mldsa44Ed25519 = "ML-DSA-44 + Ed25519"
     case ed25519 = "Ed25519"
     case ecdsa = "ECDSA P-256"
     case rsa = "RSA 3072"
@@ -17,6 +18,7 @@ public enum SSHAlgorithm: String, CaseIterable {
 
     var format: any SSHKeyFormat.Type {
         switch self {
+        case .mldsa44Ed25519: return SSHCompositeKey.self
         case .ed25519: return SSHEd25519Key.self
         case .ecdsa: return SSHECDSAKey.self
         case .rsa: return SSHRSAKey.self

@@ -20,7 +20,7 @@ X-Wing 将 ML-KEM-768 与 X25519 组合。CryptoKit 为它提供独立接口；�
 
 - **传输。** 目标 KEX 为 `mlkem768x25519-sha256`。客户端与服务器完成协商，Agent 负责后续用户签名。握手日志中的 KEX、服务器主机密钥和用户身份算法各自说明不同的保护范围。[OpenSSH 后量子说明](https://www.openssh.org/pq.html) · [RFC 10042](https://www.rfc-editor.org/rfc/rfc10042.html)
 - **用户签名。** 目标为 OpenSSH 10.6 的 `ssh-mldsa44-ed25519`。本机 10.5p1 仅列带 `@openssh.com` 后缀的实验签名标识。实现需固定目标构建，核对复合公钥编码、签名输入、ML-DSA 上下文和双组件验证。草案中的裸复合公钥为 1344 字节，签名为 2484 字节，SSH 帧另计。[OpenSSH 10.6](https://www.openssh.org/txt/release-10.6) · [IETF SSH 复合签名草案](https://datatracker.ietf.org/doc/html/draft-ietf-sshm-composite-sigs-01)
-- **实现依赖。** 此次核对的 Apple SDK 提供 ML-DSA-65／87，缺少 ML-DSA-44。候选后端须支持协议要求的上下文，在 Apple 目标上可构建、分发和更新，并能与参考实现互验。OpenSSL EVP 是可评估的候选。[OpenSSL ML-DSA 签名接口](https://docs.openssl.org/3.5/man7/EVP_SIGNATURE-ML-DSA/)
+- **实现依赖。** 此次核对的 Apple SDK 提供 ML-DSA-65／87，缺少 ML-DSA-44。Alpha 固定使用 OpenSSH 10.6p1 分发的 libcrux 可移植 C 实现处理 ML-DSA-44，经 CryptoKit 生成 Ed25519 组件。升级时需复跑 OpenSSH 双组件验签和登录测试。[源码版本与许可证](../../Core/Sources/CMLDSA44/UPSTREAM.md)
 
 ## 通行密钥选 ML-DSA-65
 

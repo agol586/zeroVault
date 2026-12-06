@@ -496,7 +496,12 @@ final class OfflineTests: XCTestCase {
     #endif
 
     func testBackupBranchesAndAtomicPreview() async throws {
-        let devices = try (0..<3).map { _ in try OfflineStore(directory: directory(), directoryKey: SymmetricKey(size: .bits256)) }
+        let exportTime = try XCTUnwrap(DateComponents(calendar: Calendar(identifier: .gregorian), timeZone: .current,
+                                                     year: 2026, month: 12, day: 6, hour: 15, minute: 30,
+                                                     second: 45, nanosecond: 125_000_000).date)
+        let devices = try (0..<3).map { _ in
+            try OfflineStore(directory: directory(), directoryKey: SymmetricKey(size: .bits256), now: { exportTime })
+        }
         let a = devices[0], b = devices[1], c = devices[2]
         let box = try await a.create(name: "工作", password: "Synthetic fixture alpha passphrase")
         let sa = try await a.unlock(box, password: "Synthetic fixture alpha passphrase")
@@ -504,7 +509,8 @@ final class OfflineTests: XCTestCase {
         try await a.save(note, item: item, parents: [], session: sa)
         let heads = try await a.heads(sa)
         let parent = try XCTUnwrap(heads.first?.id)
-        let base = try await a.export(sa, password: "Synthetic fixture backup passphrase", authorization: .masterPassword("Synthetic fixture alpha passphrase"))
+        let file = try await a.exportFile(sa, password: "Synthetic fixture backup passphrase", authorization: .masterPassword("Synthetic fixture alpha passphrase"))
+        let base = file.data
         XCTAssertNil(base.range(of: Data(label.utf8)))
         await expect(.authentication) { _ = try await b.inspect(base, password: "wrong") }
         var encoded = try XCTUnwrap(JSONSerialization.jsonObject(with: base) as? [String: Any])
@@ -521,13 +527,14 @@ final class OfflineTests: XCTestCase {
         XCTAssertTrue(untouched.isEmpty)
         let media = try directory()
         try FileManager.default.createDirectory(at: media, withIntermediateDirectories: true)
-        let originalFile = media.appendingPathComponent("工作.zvbackup")
+        let originalFile = media.appendingPathComponent(file.filename)
         let renamed = media.appendingPathComponent("renamed.zvbackup")
         try base.write(to: originalFile, options: .atomic)
         try FileManager.default.moveItem(at: originalFile, to: renamed)
         let first = try await b.inspect(Data(contentsOf: renamed), password: "Synthetic fixture backup passphrase")
         XCTAssertEqual(first.route, .new)
-        XCTAssertNotNil(first.exportedAt)
+        XCTAssertEqual(first.exportedAt, exportTime)
+        XCTAssertEqual(file.filename, "工作-20261206_153045125.zvbackup")
         XCTAssertEqual(first.sourceID, box.id)
         XCTAssertEqual(first.changes.map(\.title), [label])
         XCTAssertEqual(first.changes.map(\.kind), [.added])

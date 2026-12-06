@@ -65,7 +65,11 @@ final class MLKEMEnvelopeTests: XCTestCase {
         XCTAssertThrowsError(try open(Box(id: UUID(), name: box.name)))
         XCTAssertThrowsError(try open(box, algorithm: .p256))
         for purpose in [DeviceEnvelopePurpose.autoFill, .macUnlock, .sshPrivateKey] {
-            XCTAssertThrowsError(try open(box, purpose: purpose)) { XCTAssertEqual($0 as? VaultError, .unsupportedAlgorithm) }
+            XCTAssertThrowsError(try open(box, purpose: purpose)) { XCTAssertEqual($0 as? VaultError, .authentication) }
+            let scoped = try DeviceEnvelope.make(box: box, keyMaterial: vek, context: context,
+                                                 purpose: purpose, algorithm: .mlkem768, using: device)
+            XCTAssertEqual(try scoped.unwrap(for: box, context: context, purpose: purpose, using: device), vek)
+            XCTAssertThrowsError(try scoped.unwrap(for: box, context: context, purpose: .biometricUnlock, using: device))
         }
         let otherDevice = try SoftwareMLKEMDevice(key: .generate())
         XCTAssertThrowsError(try envelope.unwrap(for: box, context: context, purpose: .biometricUnlock, using: otherDevice))
