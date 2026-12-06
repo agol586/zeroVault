@@ -230,12 +230,13 @@ struct PasswordReview: View {
             if embedded {
                 let entries = model.groups.compactMap { $0.versions.compactMap(\.value).first }
                 let sepCount = entries.count(where: \.isDeviceBound)
+                let softwareDomain: AssetDomainBadge.Domain = model.cloudDomainEnabled ? .cloud : .local
                 VaultDetailSurface {
                     HStack(alignment: .top, spacing: 10) {
                         auditMetric("待处理问题", count: findings.count + missingMFA.count, symbol: "exclamationmark.shield", tint: .teal)
                         auditMetric("SEP 硬件密钥", count: sepCount, symbol: "cpu", tint: .orange)
-                        auditMetric(model.cloudDomainEnabled ? "CloudKit E2EE" : "本机加密", count: entries.count - sepCount,
-                                    symbol: model.cloudDomainEnabled ? "icloud" : "lock", tint: .blue)
+                        auditMetric(softwareDomain == .cloud ? "CloudKit E2EE" : softwareDomain.rawValue, count: entries.count - sepCount,
+                                    symbol: softwareDomain.symbol, tint: .blue)
                     }
                     VaultDetailSection(title: "密码风险 · \(findings.count)") {
                         VStack(alignment: .leading, spacing: 0) { passwordRows(findings) }
@@ -546,7 +547,7 @@ struct AssetDomainBadge: View {
             switch self {
             case .enclave: "cpu"
             case .cloud: "icloud"
-            case .local: "lock"
+            case .local: "internaldrive"
             }
         }
         var color: Color {
