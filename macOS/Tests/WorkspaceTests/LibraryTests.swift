@@ -251,7 +251,7 @@ final class LibraryTests: XCTestCase {
         XCTAssertNotEqual(editableTextFields.first?.alignment, .right)
 
         XCTAssertEqual(secureFields.count, 2)
-        XCTAssertTrue(secureFields.allSatisfy { $0.contentType == .newPassword })
+        XCTAssertTrue(secureFields.allSatisfy { $0.contentType == VaultTextContentType.plainText })
         XCTAssertTrue(secureFields.allSatisfy { $0.alignment != .right })
     }
 
@@ -321,7 +321,10 @@ final class LibraryTests: XCTestCase {
         XCTAssertTrue(plainFields.allSatisfy(\.isBezeled))
 
         XCTAssertEqual(secureFields.count, 3)
-        XCTAssertEqual(secureFields.map(\.contentType), [.password, .newPassword, VaultTextContentType.plainText])
+        XCTAssertEqual(
+            secureFields.map(\.contentType),
+            [VaultTextContentType.plainText, VaultTextContentType.plainText, VaultTextContentType.plainText]
+        )
         XCTAssertTrue(secureFields.allSatisfy { $0.alignment != .right })
         XCTAssertTrue(secureFields.allSatisfy(\.isBezeled))
 

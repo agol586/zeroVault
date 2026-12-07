@@ -475,6 +475,9 @@ struct VaultFormField<Trailing: View>: View {
     @ViewBuilder private var maskedControl: some View {
         let base = SecureField(label, text: $text, prompt: promptText)
         let styled = applyIdentifier(base)
+        #if os(macOS)
+        styled.vaultPlainTextInput()
+        #else
         switch kind {
         case .password:
             styled.textContentType(.password)
@@ -483,6 +486,7 @@ struct VaultFormField<Trailing: View>: View {
         case .secret, .plainText, .username:
             styled.vaultPlainTextInput()
         }
+        #endif
     }
 
     @ViewBuilder private var plainControl: some View {
@@ -909,9 +913,9 @@ extension View {
         modifier(VaultActionStyle(prominent: prominent))
     }
 
-    /// Marks a plain-text or non-credential field with a custom non-username content type
-    /// so macOS/iOS Password AutoFill does not heuristically pair it as a username field
-    /// for an adjacent SecureField and clear or overwrite its text.
+    /// Marks a field with a custom non-credential content type so macOS/iOS Password AutoFill
+    /// neither pairs plain-text fields as usernames nor attaches the system Password AutoFill
+    /// popover to ZeroVault's own password fields.
     func vaultPlainTextInput() -> some View {
         textContentType(VaultTextContentType.plainText)
     }

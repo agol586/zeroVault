@@ -102,17 +102,26 @@ final class WorkspaceIntegrationTests: XCTestCase {
         let window = NSWindow(contentViewController: root)
         window.setContentSize(NSSize(width: 1050, height: 640))
         defer { window.contentViewController = nil }
-        func hasSecureField(_ view: NSView) -> Bool {
-            view is NSSecureTextField || view.subviews.contains(where: hasSecureField)
+        func firstSecureField(_ view: NSView) -> NSSecureTextField? {
+            if let field = view as? NSSecureTextField { return field }
+            for subview in view.subviews {
+                if let match = firstSecureField(subview) { return match }
+            }
+            return nil
         }
         let deadline = ContinuousClock.now.advanced(by: .seconds(5))
-        while !hasSecureField(root.view), ContinuousClock.now < deadline {
+        while firstSecureField(root.view) == nil, ContinuousClock.now < deadline {
             root.view.layoutSubtreeIfNeeded()
             try await Task.sleep(for: .milliseconds(20))
         }
         XCTAssertEqual(model.selected, session.box)
         XCTAssertNil(model.session)
-        XCTAssertTrue(hasSecureField(root.view), "A locked vault without a shortcut must mount its password field")
+        let passwordField = try XCTUnwrap(firstSecureField(root.view), "A locked vault without a shortcut must mount its password field")
+        XCTAssertEqual(
+            passwordField.contentType,
+            VaultTextContentType.plainText,
+            "Locked vault master password field must opt out of macOS system Password AutoFill"
+        )
         let toolbar = try XCTUnwrap(window.toolbar)
         XCTAssertEqual(toolbar.items.filter { $0.label == "保险箱操作" }.count, 1)
         let appearance = try XCTUnwrap(toolbar.items.first { $0.label == "切换外观" })

@@ -115,7 +115,9 @@ struct MacUnlockSettings: View {
             }
             Text(L("周期从上次验证主密码开始计算，到期后的下一次解锁需要主密码。"))
                 .font(.callout).foregroundStyle(.secondary)
-            SecureField(L("当前保险箱主密码"), text: $form.masterPassword).onSubmit(save)
+            SecureField(L("当前保险箱主密码"), text: $form.masterPassword)
+                .vaultPlainTextInput()
+                .onSubmit(save)
             if let failure = form.failure { Text(failure).foregroundStyle(.red) }
             HStack {
                 Spacer()

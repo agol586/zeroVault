@@ -602,7 +602,7 @@ struct VaultWindow: View {
     private var presentingTools: some View {
         activeWorkspace
         .alert(L("登记本箱系统填充"), isPresented: $confirmingAutoFill, presenting: model.session) { session in
-            SecureField(L("当前保险箱主密码"), text: $autoFillPassword)
+            SecureField(L("当前保险箱主密码"), text: $autoFillPassword).vaultPlainTextInput()
             Button(L("取消"), role: .cancel) { autoFillPassword = "" }
             Button(L("登记")) {
                 setAutoFill(session, enabled: true, algorithm: autoFillAlgorithm, password: autoFillPassword)

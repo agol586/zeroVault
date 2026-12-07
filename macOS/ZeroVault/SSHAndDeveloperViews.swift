@@ -224,6 +224,7 @@ struct SSHApprovalView: View {
             LabeledContent(L("请求"), value: request.requestID)
             if !unlocked {
                 SecureField(L("保险箱主密码"), text: $password)
+                    .vaultPlainTextInput()
                     .focused($passwordFocused)
                     .onSubmit { if !password.isEmpty { approve(password: password) } }
             }

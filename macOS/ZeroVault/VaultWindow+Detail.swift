@@ -52,7 +52,7 @@ extension VaultWindow {
                     Text(L("当前无法使用生物识别，请输入保险箱主密码。"))
                         .font(.callout).foregroundStyle(.secondary)
                 }
-                SecureField(L("主密码"), text: $password).textContentType(.password)
+                SecureField(L("主密码"), text: $password).vaultPlainTextInput()
                     .textFieldStyle(.roundedBorder).focused($passwordFocused)
                     .onSubmit(unlock)
                     .task {
@@ -88,6 +88,10 @@ extension VaultWindow {
         .onChange(of: phase, initial: true) { _, phase in
             if phase == .active {
                 unlockGate.activate(hasTypedPassword: !password.isEmpty, biometricsAvailable: VaultStore.biometricsAvailable)
+            } else {
+                #if os(macOS)
+                passwordFocused = false
+                #endif
             }
         }
     }
