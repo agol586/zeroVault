@@ -18,6 +18,21 @@
 		F40000000000000000000004 /* VaultPresentation.swift in Sources */ = {isa = PBXBuildFile; fileRef = F40000000000000000000003 /* VaultPresentation.swift */; };
 		F40000000000000000000007 /* VaultMark.swift in Sources */ = {isa = PBXBuildFile; fileRef = F40000000000000000000006 /* VaultMark.swift */; };
 		F40000000000000000000009 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = F40000000000000000000008 /* Assets.xcassets */; };
+		F50000000000000000000002 /* Localization.swift in Sources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000001 /* Localization.swift */; };
+		F50000000000000000000003 /* Localization.swift in Sources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000001 /* Localization.swift */; };
+		F50000000000000000000005 /* VaultWorkspace.swift in Sources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000004 /* VaultWorkspace.swift */; };
+		F50000000000000000000007 /* UnlockViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000006 /* UnlockViews.swift */; };
+		F50000000000000000000009 /* VaultForm.swift in Sources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000008 /* VaultForm.swift */; };
+		F5000000000000000000000B /* EntryDetailViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = F5000000000000000000000A /* EntryDetailViews.swift */; };
+		F5000000000000000000000D /* SSHAndDeveloperViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = F5000000000000000000000C /* SSHAndDeveloperViews.swift */; };
+		F5000000000000000000000F /* EnvironmentAndAutoFillViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = F5000000000000000000000E /* EnvironmentAndAutoFillViews.swift */; };
+		F50000000000000000000011 /* VaultWindow+EntryList.swift in Sources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000010 /* VaultWindow+EntryList.swift */; };
+		F50000000000000000000013 /* VaultWindow+Sidebar.swift in Sources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000012 /* VaultWindow+Sidebar.swift */; };
+		F50000000000000000000015 /* VaultWindow+Detail.swift in Sources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000014 /* VaultWindow+Detail.swift */; };
+		F50000000000000000000024 /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000022 /* Localizable.strings */; };
+		F50000000000000000000025 /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000023 /* InfoPlist.strings */; };
+		F50000000000000000000026 /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000022 /* Localizable.strings */; };
+		F50000000000000000000027 /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000023 /* InfoPlist.strings */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -57,6 +72,20 @@
 		F40000000000000000000005 /* Signing/Defaults.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Signing/Defaults.xcconfig; sourceTree = SOURCE_ROOT; };
 		F40000000000000000000006 /* VaultMark.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultMark.swift; sourceTree = "<group>"; };
 		F40000000000000000000008 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		F50000000000000000000001 /* Localization.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Localization.swift; sourceTree = "<group>"; };
+		F50000000000000000000004 /* VaultWorkspace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultWorkspace.swift; sourceTree = "<group>"; };
+		F50000000000000000000006 /* UnlockViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UnlockViews.swift; sourceTree = "<group>"; };
+		F50000000000000000000008 /* VaultForm.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultForm.swift; sourceTree = "<group>"; };
+		F5000000000000000000000A /* EntryDetailViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EntryDetailViews.swift; sourceTree = "<group>"; };
+		F5000000000000000000000C /* SSHAndDeveloperViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SSHAndDeveloperViews.swift; sourceTree = "<group>"; };
+		F5000000000000000000000E /* EnvironmentAndAutoFillViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EnvironmentAndAutoFillViews.swift; sourceTree = "<group>"; };
+		F50000000000000000000010 /* VaultWindow+EntryList.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "VaultWindow+EntryList.swift"; sourceTree = "<group>"; };
+		F50000000000000000000012 /* VaultWindow+Sidebar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "VaultWindow+Sidebar.swift"; sourceTree = "<group>"; };
+		F50000000000000000000014 /* VaultWindow+Detail.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "VaultWindow+Detail.swift"; sourceTree = "<group>"; };
+		F5000000000000000000001E /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "Resources/zh-Hans.lproj/Localizable.strings"; sourceTree = SOURCE_ROOT; };
+		F5000000000000000000001F /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = "Resources/en.lproj/Localizable.strings"; sourceTree = SOURCE_ROOT; };
+		F50000000000000000000020 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "Resources/zh-Hans.lproj/InfoPlist.strings"; sourceTree = SOURCE_ROOT; };
+		F50000000000000000000021 /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = "Resources/en.lproj/InfoPlist.strings"; sourceTree = SOURCE_ROOT; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -93,6 +122,8 @@
 			children = (
 				F40000000000000000000005 /* Signing/Defaults.xcconfig */,
 				F3000000000000000000000B /* CredentialProvider/CredentialProviderController.swift */,
+				F50000000000000000000022 /* Localizable.strings */,
+				F50000000000000000000023 /* InfoPlist.strings */,
 				E387B6713C1756FF98C6ADA6 /* ZeroVault */,
 				65EE053C840152B6BD2FE9F0 /* Products */,
 			);
@@ -104,10 +135,20 @@
 				66D732BB30C3BA3A009398AF /* ZeroVault.entitlements */,
 				F40000000000000000000008 /* Assets.xcassets */,
 				F20000000000000000000002 /* BundledCLIIdentity.swift */,
+				F50000000000000000000001 /* Localization.swift */,
 				F40000000000000000000006 /* VaultMark.swift */,
 				F40000000000000000000003 /* VaultPresentation.swift */,
 				F40000000000000000000001 /* LibraryTools.swift */,
+				F50000000000000000000004 /* VaultWorkspace.swift */,
+				F50000000000000000000006 /* UnlockViews.swift */,
+				F50000000000000000000008 /* VaultForm.swift */,
+				F5000000000000000000000A /* EntryDetailViews.swift */,
+				F5000000000000000000000C /* SSHAndDeveloperViews.swift */,
+				F5000000000000000000000E /* EnvironmentAndAutoFillViews.swift */,
 				F10000000000000000000005 /* VaultWindow.swift */,
+				F50000000000000000000010 /* VaultWindow+EntryList.swift */,
+				F50000000000000000000012 /* VaultWindow+Sidebar.swift */,
+				F50000000000000000000014 /* VaultWindow+Detail.swift */,
 				3B2FCA3CD94F5B3E9DA10BFD /* ZeroVaultApp.swift */,
 			);
 			path = ZeroVault;
@@ -145,6 +186,7 @@
 			buildPhases = (
 				F30000000000000000000005 /* Sources */,
 				F30000000000000000000006 /* Frameworks */,
+				F50000000000000000000028 /* Resources */,
 			);
 			buildRules = (
 			);
@@ -194,6 +236,17 @@
 			buildActionMask = 2147483647;
 			files = (
 				F40000000000000000000009 /* Assets.xcassets in Resources */,
+				F50000000000000000000024 /* Localizable.strings in Resources */,
+				F50000000000000000000025 /* InfoPlist.strings in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		F50000000000000000000028 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				F50000000000000000000026 /* Localizable.strings in Resources */,
+				F50000000000000000000027 /* InfoPlist.strings in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -227,10 +280,20 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				F50000000000000000000002 /* Localization.swift in Sources */,
 				F40000000000000000000004 /* VaultPresentation.swift in Sources */,
 				F40000000000000000000007 /* VaultMark.swift in Sources */,
 				F40000000000000000000002 /* LibraryTools.swift in Sources */,
+				F50000000000000000000005 /* VaultWorkspace.swift in Sources */,
+				F50000000000000000000007 /* UnlockViews.swift in Sources */,
+				F50000000000000000000009 /* VaultForm.swift in Sources */,
+				F5000000000000000000000B /* EntryDetailViews.swift in Sources */,
+				F5000000000000000000000D /* SSHAndDeveloperViews.swift in Sources */,
+				F5000000000000000000000F /* EnvironmentAndAutoFillViews.swift in Sources */,
 				F10000000000000000000006 /* VaultWindow.swift in Sources */,
+				F50000000000000000000011 /* VaultWindow+EntryList.swift in Sources */,
+				F50000000000000000000013 /* VaultWindow+Sidebar.swift in Sources */,
+				F50000000000000000000015 /* VaultWindow+Detail.swift in Sources */,
 				1A4C0D37CDB559B4AAE2E0F2 /* ZeroVaultApp.swift in Sources */,
 				F20000000000000000000003 /* BundledCLIIdentity.swift in Sources */,
 			);
@@ -240,11 +303,33 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				F50000000000000000000003 /* Localization.swift in Sources */,
 				F30000000000000000000009 /* CredentialProvider/CredentialProviderController.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXSourcesBuildPhase section */
+
+/* Begin PBXVariantGroup section */
+		F50000000000000000000022 /* Localizable.strings */ = {
+			isa = PBXVariantGroup;
+			children = (
+				F5000000000000000000001E /* zh-Hans */,
+				F5000000000000000000001F /* en */,
+			);
+			name = Localizable.strings;
+			sourceTree = "<group>";
+		};
+		F50000000000000000000023 /* InfoPlist.strings */ = {
+			isa = PBXVariantGroup;
+			children = (
+				F50000000000000000000020 /* zh-Hans */,
+				F50000000000000000000021 /* en */,
+			);
+			name = InfoPlist.strings;
+			sourceTree = "<group>";
+		};
+/* End PBXVariantGroup section */
 
 /* Begin PBXTargetDependency section */
 		F3000000000000000000000E /* PBXTargetDependency */ = {

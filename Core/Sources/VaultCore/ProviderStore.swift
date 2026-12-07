@@ -56,10 +56,17 @@ public final class ProviderStore: Sendable {
     let file: URL
     let catalogKey: SymmetricKey
     private let supportsEnvelope: @Sendable (DeviceEnvelope) -> Bool
-    public static func configured() throws -> ProviderStore? {
-        let info = Bundle.main.infoDictionary ?? [:]
+    public static func configuredGroups(in bundle: Bundle = .main) -> (appGroup: String, keychainGroup: String)? {
+        let info = bundle.infoDictionary ?? [:]
         guard let group = info["ZeroVaultAppGroup"] as? String, !group.isEmpty, !group.contains("$"),
               let keys = info["ZeroVaultKeychainGroup"] as? String, !keys.isEmpty, !keys.contains("$") else { return nil }
+        return (group, keys)
+    }
+
+    public static var isEnvironmentConfigured: Bool { configuredGroups() != nil }
+
+    public static func configured() throws -> ProviderStore? {
+        guard let (group, keys) = configuredGroups() else { return nil }
         guard let directory = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) else { throw VaultError.keychain }
         return try ProviderStore(file: directory.appendingPathComponent("Provider-v1.sqlite"),
                                  catalogKey: DirectoryKey.load(service: "ZeroVault.Provider.Index.v1", group: keys))

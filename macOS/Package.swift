@@ -4,13 +4,16 @@ import PackageDescription
 // Compile the same window and menu sources for unhosted tests, without starting the app.
 let package = Package(
     name: "ZeroVaultWorkspace",
+    defaultLocalization: "zh-Hans",
     platforms: [.macOS(.v14)],
     dependencies: [.package(path: "../Core")],
     targets: [
         .executableTarget(name: "ZeroVaultWorkspace", dependencies: [.product(name: "VaultCore", package: "Core")],
                           path: ".", exclude: ["Tests", "CredentialProvider", "Signing", "ZeroVault.xcodeproj",
-                                               "ZeroVault/Info.plist", "ZeroVault/ZeroVault.entitlements", "ZeroVault/Assets.xcassets"],
-                          sources: ["ZeroVault", "TestSupport/BundledCLIIdentity.swift"]),
+                                               "ZeroVault/Info.plist", "ZeroVault/ZeroVault.entitlements",
+                                               "ZeroVault/Assets.xcassets"],
+                          sources: ["ZeroVault", "TestSupport/BundledCLIIdentity.swift"],
+                          resources: [.process("Resources")]),
         .testTarget(name: "WorkspaceTests", dependencies: ["ZeroVaultWorkspace", .product(name: "VaultCore", package: "Core")])
     ]
 )

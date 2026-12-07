@@ -60,12 +60,17 @@ struct ZeroVaultApp: App {
     #endif
     #if os(macOS)
     @StateObject private var workspace = VaultWorkspace()
-
+    @AppStorage(AppLanguage.storageKey) private var languageRaw = AppLanguage.system.rawValue
     #endif
 
     var body: some Scene {
         #if os(macOS)
-        Window("ZeroVault", id: "vault") { VaultWindow(model: workspace).frame(minWidth: 720, minHeight: 450) }
+        let activeLanguage = AppLanguage(rawValue: languageRaw) ?? .system
+        let _ = L10n.setOverride(activeLanguage)
+        Window("ZeroVault", id: "vault") {
+            VaultWindow(model: workspace)
+                .frame(minWidth: 720, minHeight: 450)
+        }
             .defaultSize(width: 1400, height: 806)
             .commands {
                 SidebarCommands()
@@ -73,9 +78,13 @@ struct ZeroVaultApp: App {
             }
         MenuBarExtra {
             VaultMenu(model: workspace)
+                .environment(\.locale, activeLanguage.locale)
+                .environment(\.appLanguage, activeLanguage)
         } label: {
             Label("ZeroVault", systemImage: workspace.sshRequests.isEmpty ? "lock.shield" : "lock.shield.fill")
-                .accessibilityLabel(workspace.sshRequests.isEmpty ? "ZeroVault" : "ZeroVault，\(workspace.sshRequests.count) 个待确认的 SSH 请求")
+                .accessibilityLabel(workspace.sshRequests.isEmpty
+                    ? "ZeroVault"
+                    : L("ZeroVault，%d 个待确认的 SSH 请求", workspace.sshRequests.count))
         }
         #else
         WindowGroup { VaultWindow() }
@@ -102,26 +111,28 @@ extension FocusedValues {
 
 private struct VaultCommands: Commands {
     @FocusedValue(\.vaultActions) private var actions
+    @AppStorage(AppLanguage.storageKey) private var languageRaw = AppLanguage.system.rawValue
     var body: some Commands {
+        let _ = L10n.setOverride(AppLanguage(rawValue: languageRaw) ?? .system)
         CommandGroup(replacing: .newItem) {
-            Button("新建条目…") { actions?.create() }
+            Button(L("新建条目…")) { actions?.create() }
                 .keyboardShortcut("n").disabled(actions?.model.session == nil)
-            Button("新建保险箱…") { actions?.model.panel = .create }
+            Button(L("新建保险箱…")) { actions?.model.panel = .create }
                 .keyboardShortcut("n", modifiers: [.command, .shift]).disabled(actions == nil)
         }
-        CommandMenu("保险箱") {
+        CommandMenu(L("保险箱")) {
             if let actions {
-                Picker("切换保险箱", selection: Binding(get: { actions.model.selected?.id }, set: { id in
+                Picker(L("切换保险箱"), selection: Binding(get: { actions.model.selected?.id }, set: { id in
                     if let box = actions.model.boxes.first(where: { $0.id == id }) { actions.model.select(box) }
                 })) {
                     ForEach(actions.model.boxes) { box in Text(box.name).tag(Optional(box.id)) }
                 }.disabled(actions.model.boxes.isEmpty)
-                Button("命令面板", action: actions.command).keyboardShortcut("k").disabled(actions.model.session == nil)
-                Button("搜索当前保险箱", action: actions.search).keyboardShortcut("f").disabled(actions.model.heads.isEmpty)
-                Button("锁定当前保险箱") { actions.model.lock() }.keyboardShortcut("l").disabled(actions.model.session == nil)
+                Button(L("命令面板"), action: actions.command).keyboardShortcut("k").disabled(actions.model.session == nil)
+                Button(L("搜索当前保险箱"), action: actions.search).keyboardShortcut("f").disabled(actions.model.heads.isEmpty)
+                Button(L("锁定当前保险箱")) { actions.model.lock() }.keyboardShortcut("l").disabled(actions.model.session == nil)
                 Divider()
-                Button("导出当前箱备份…") { actions.model.panel = .backup }.disabled(actions.model.session == nil)
-                Button("从备份恢复…", action: actions.restore)
+                Button(L("导出当前箱备份…")) { actions.model.panel = .backup }.disabled(actions.model.session == nil)
+                Button(L("从备份恢复…"), action: actions.restore)
             }
         }
     }

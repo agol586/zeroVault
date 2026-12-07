@@ -16,7 +16,7 @@ private struct ProviderPicker: View {
         VStack(alignment: .leading, spacing: 12) {
             Label("ZeroVault", systemImage: "lock.shield").font(.subheadline).foregroundStyle(.secondary)
             Text(title).font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
-            if authenticating { ProgressView("正在验证身份") }
+            if authenticating { ProgressView(L("正在验证身份")) }
             if !choices.isEmpty {
                 List(choices.indices, id: \.self) { index in
                     Button(action: choices[index].action) {
@@ -31,7 +31,7 @@ private struct ProviderPicker: View {
             }
             Spacer(minLength: 0)
             Divider()
-            HStack { Spacer(); Button("取消", action: cancel).keyboardShortcut(.cancelAction) }
+            HStack { Spacer(); Button(L("取消"), action: cancel).keyboardShortcut(.cancelAction) }
         }.padding(20)
     }
 }
@@ -134,7 +134,7 @@ private struct ProviderPicker: View {
                 }
                 return row.kind == kind && (services.isEmpty || hosts.contains(row.domain))
             }
-            show(rows.isEmpty ? "没有已授权的匹配凭据" : "选择要使用的凭据", rows.map { row in
+            show(rows.isEmpty ? L("没有已授权的匹配凭据") : L("选择要使用的凭据"), rows.map { row in
                 Selection(title: row.domain + " · " + row.user + " · " + row.box.name) {
                     self.provide(row, store: store, hash: parameters?.clientDataHash)
                 }
@@ -171,7 +171,7 @@ private struct ProviderPicker: View {
         } catch { cancel(.credentialIdentityNotFound) }
     }
     private func provide(_ row: ProviderIdentity, store: ProviderStore, hash: Data?) {
-        let reason = "为 " + row.domain + " 使用「" + row.box.name + "」中的 " + row.user
+        let reason = L("为 %@ 使用「%@」中的 %@", row.domain, row.box.name, row.user)
         if row.kind == .passkey {
             guard let hash, let userHandle = row.userHandle, let credentialID = row.credentialID else {
                 cancel(.failed); return
@@ -210,10 +210,11 @@ private struct ProviderPicker: View {
             var excluded = Set<Data>()
             if #available(macOS 15, iOS 18, *) { excluded = Set((request.excludedCredentials ?? []).map(\.credentialID)) }
             let excludedIDs = excluded, rp = identity.relyingPartyIdentifier, user = identity.userName, handle = identity.userHandle
-            show(boxes.isEmpty ? "请先在 ZeroVault 为保险箱启用系统填充" : "为 " + rp + " 选择保险箱", boxes.flatMap { box in
+            show(boxes.isEmpty ? L("请先在 ZeroVault 为保险箱启用系统填充") : L("为 %@ 选择保险箱", rp), boxes.flatMap { box in
                 options.map { hardwareBound, algorithm in
-                    Selection(title: box.name + (hardwareBound ? " · SEP 本机通行密钥" : " · 软件通行密钥") + " · " + algorithm.displayName) {
-                        self.perform(reason: "为 " + rp + " 的 " + user + " 创建通行密钥", operation: { context in
+                    let kindLabel = hardwareBound ? L("SEP 本机通行密钥") : L("软件通行密钥")
+                    return Selection(title: L("%@ · %@ · %@", box.name, kindLabel, algorithm.displayName)) {
+                        self.perform(reason: L("为 %@ 的 %@ 创建通行密钥", rp, user), operation: { context in
                             try store.register(box: box, rp: rp, user: user, handle: handle, excluding: excludedIDs,
                                                context: context, hardwareBound: hardwareBound, algorithm: algorithm)
                         }) { passkey in

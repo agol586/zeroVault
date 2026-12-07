@@ -27,31 +27,31 @@ struct VersionHistory: View {
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            VaultHeading(title: "版本历史", subtitle: session.box.name, symbol: "clock.arrow.circlepath")
+            VaultHeading(title: L("版本历史"), subtitle: session.box.name, symbol: "clock.arrow.circlepath")
             let hasConflict = rows.filter(\.isHead).count > 1
             List(rows) { row in
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
                         Text(row.title)
-                        if row.isHead { Text("当前版本").font(.caption).foregroundStyle(.secondary) }
-                        if row.isDeleted { Image(systemName: "trash").accessibilityLabel("已删除") }
+                        if row.isHead { Text(L("当前版本")).font(.caption).foregroundStyle(.secondary) }
+                        if row.isDeleted { Image(systemName: "trash").accessibilityLabel(L("已删除")) }
                     }
-                    Text((row.createdAt?.formatted() ?? "时间未记录") + " · " + row.id.uuidString.prefix(8)).font(.caption).foregroundStyle(.secondary)
+                    Text((row.createdAt?.formatted() ?? L("时间未记录")) + " · " + row.id.uuidString.prefix(8)).font(.caption).foregroundStyle(.secondary)
                     if !row.isDeleted && (!row.isHead || hasConflict) {
-                        Button("恢复此版本…") { selected = row; confirming = true }
+                        Button(L("恢复此版本…")) { selected = row; confirming = true }
                     } else if row.isDeleted && row.isHead && hasConflict {
-                        Button("保留删除…") { selected = row; confirming = true }
+                        Button(L("保留删除…")) { selected = row; confirming = true }
                     }
                 }
             }
             if let problem { Text(problem).foregroundStyle(.red) }
-            HStack { Spacer(); Button("完成") { dismiss() }.keyboardShortcut(.cancelAction) }
+            HStack { Spacer(); Button(L("完成")) { dismiss() }.keyboardShortcut(.cancelAction) }
         }
         .padding().frame(minWidth: 300, minHeight: 320)
         .disabled(working).interactiveDismissDisabled(working)
         .task { await reload() }
-        .confirmationDialog("将所选版本保存为当前版本？", isPresented: $confirming) {
-            Button(selected?.isDeleted == true ? "确认删除" : "恢复版本") {
+        .confirmationDialog(L("将所选版本保存为当前版本？"), isPresented: $confirming) {
+            Button(selected?.isDeleted == true ? L("确认删除") : L("恢复版本")) {
                 guard let selected, let store = model.store else { return }
                 let parents = Set(rows.filter(\.isHead).map(\.id))
                 working = true
@@ -66,8 +66,8 @@ struct VersionHistory: View {
                     } catch { problem = error.localizedDescription; await reload() }
                 }
             }
-            Button("取消", role: .cancel) {}
-        } message: { Text("历史版本会保留。") }
+            Button(L("取消"), role: .cancel) {}
+        } message: { Text(L("历史版本会保留。")) }
     }
 }
 
@@ -77,9 +77,9 @@ struct PasswordStrengthAssessment: Equatable {
 
         var label: String {
             switch self {
-            case .weak: "较弱"
-            case .fair: "一般"
-            case .strong: "强"
+            case .weak: L("较弱")
+            case .fair: L("一般")
+            case .strong: L("强")
             }
         }
 
@@ -105,15 +105,15 @@ struct PasswordStrengthAssessment: Equatable {
         if password.unicodeScalars.contains(where: { !CharacterSet.alphanumerics.contains($0) }) { classes += 1 }
 
         if length < 12 {
-            return Self(level: .weak, summary: "\(length) 位 · 建议至少 12 位")
+            return Self(level: .weak, summary: L("%d 位 · 建议至少 12 位", length))
         }
         if length >= 16 && classes >= 3 {
-            return Self(level: .strong, summary: "\(length) 位 · 强度良好")
+            return Self(level: .strong, summary: L("%d 位 · 强度良好", length))
         }
         if classes >= 2 {
-            return Self(level: .fair, summary: "\(length) 位 · 可增加长度或字符种类")
+            return Self(level: .fair, summary: L("%d 位 · 可增加长度或字符种类", length))
         }
-        return Self(level: .weak, summary: "\(length) 位 · 字符种类单一")
+        return Self(level: .weak, summary: L("%d 位 · 字符种类单一", length))
     }
 }
 
@@ -131,8 +131,8 @@ struct LoginPasswordField: View {
     }
 
     var body: some View {
-        VaultFormField("密码", text: $password, prompt: "输入密码", kind: .newPassword, revealable: true, revealLabel: "密码") {
-            VaultCopyAction("复制当前输入的密码") { copy(password) }
+        VaultFormField(L("密码"), text: $password, prompt: L("输入密码"), kind: .newPassword, revealable: true, revealLabel: L("密码")) {
+            VaultCopyAction(L("复制当前输入的密码")) { copy(password) }
                 .disabled(password.isEmpty)
         }
         if let assessment = PasswordStrengthAssessment.evaluate(password) {
@@ -151,29 +151,29 @@ struct LoginPasswordField: View {
                     .foregroundStyle(assessment.level == .strong ? .secondary : tint)
             }
             .accessibilityElement(children: .combine)
-            .accessibilityLabel("密码强度：" + assessment.level.label + "，" + assessment.summary)
+            .accessibilityLabel(L("密码强度：%@，%@", assessment.level.label, assessment.summary))
         }
-        Menu("生成随机密码") {
-            Button("24 位字母、数字和符号") { requestPassword(symbols: true) }
-            Button("24 位字母和数字") { requestPassword(symbols: false) }
+        Menu(L("生成随机密码")) {
+            Button(L("24 位字母、数字和符号")) { requestPassword(symbols: true) }
+            Button(L("24 位字母和数字")) { requestPassword(symbols: false) }
         }
-        .confirmationDialog("替换编辑框中的密码？", isPresented: $replacing) {
-            Button("生成并替换") { password = LoginPasswordGenerator.generate(includingSymbols: includeSymbols) }
-            Button("取消", role: .cancel) {}
-        } message: { Text("保存更改后才会更新保险箱条目。网站密码需在对应服务中修改。") }
+        .confirmationDialog(L("替换编辑框中的密码？"), isPresented: $replacing) {
+            Button(L("生成并替换")) { password = LoginPasswordGenerator.generate(includingSymbols: includeSymbols) }
+            Button(L("取消"), role: .cancel) {}
+        } message: { Text(L("保存更改后才会更新保险箱条目。网站密码需在对应服务中修改。")) }
     }
 }
 
 private extension PasswordFinding {
     var reasons: String {
         var labels: [String] = []
-        if short { labels.append("少于 12 个字符") }
+        if short { labels.append(L("少于 12 个字符")) }
         switch pattern {
-        case .repetition: labels.append("字符片段重复")
-        case .sequence: labels.append("连续字母或数字")
+        case .repetition: labels.append(L("字符片段重复"))
+        case .sequence: labels.append(L("连续字母或数字"))
         case nil: break
         }
-        if reused { labels.append("跨条目复用") }
+        if reused { labels.append(L("跨条目复用")) }
         return labels.joined(separator: " · ")
     }
 }
@@ -206,7 +206,10 @@ struct PasswordReview: View {
                 if let directory { count = try await PasswordAudit.offlineBreachCount(password: entry.secret, directory: directory) }
                 else { count = try await PasswordAudit.breachCount(password: entry.secret) }
                 guard !Task.isCancelled, requestID == token, model.session == session else { return }
-                result = (directory == nil ? "联网查询" : "本地哈希库") + (count == 0 ? "未收录此密码。" : "记录此密码出现 " + String(count) + " 次。")
+                let source = directory == nil ? L("联网查询") : L("本地哈希库")
+                result = count == 0
+                    ? L("%@未收录此密码。", source)
+                    : L("%@记录此密码出现 %d 次。", source, count)
             } catch {
                 if !Task.isCancelled, requestID == token { result = error.localizedDescription }
             }
@@ -214,7 +217,7 @@ struct PasswordReview: View {
         }
     }
     @ViewBuilder private func passwordRows(_ findings: [PasswordFinding]) -> some View {
-        if findings.isEmpty { Label("未发现弱密码或跨条目复用", systemImage: "checkmark.circle") }
+        if findings.isEmpty { Label(L("未发现弱密码或跨条目复用"), systemImage: "checkmark.circle") }
         ForEach(findings) { finding in
             if embedded {
                 HStack(spacing: 12) {
@@ -223,7 +226,7 @@ struct PasswordReview: View {
                         Text(finding.reasons).font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 0)
-                    Button("前往修复") { repairPassword(finding.id) }.buttonStyle(.bordered)
+                    Button(L("前往修复")) { repairPassword(finding.id) }.buttonStyle(.bordered)
                 }.padding(.vertical, 6)
             } else {
                 Button {
@@ -231,27 +234,27 @@ struct PasswordReview: View {
                     repairPassword(finding.id)
                 } label: {
                     LabeledContent(finding.title, value: finding.reasons)
-                }.accessibilityHint("前往编辑或处理冲突")
+                }.accessibilityHint(L("前往编辑或处理冲突"))
             }
         }
     }
 
     @ViewBuilder private func mfaRows(_ missing: [Revision]) -> some View {
-        if missing.isEmpty { Label("未发现缺少 MFA 记录的登录条目", systemImage: "checkmark.circle") }
+        if missing.isEmpty { Label(L("未发现缺少 MFA 记录的登录条目"), systemImage: "checkmark.circle") }
         ForEach(missing) { row in
             if let entry = row.value {
                 if embedded {
                     HStack(spacing: 12) {
                         Label(entry.title, systemImage: "shield")
                         Spacer(minLength: 0)
-                        Button("添加动态验证码") { addMFA(entry) }.buttonStyle(.bordered)
+                        Button(L("添加动态验证码")) { addMFA(entry) }.buttonStyle(.bordered)
                     }.padding(.vertical, 6)
                 } else {
                     Button {
                         dismiss()
                         addMFA(entry)
                     } label: {
-                        LabeledContent(entry.title, value: "添加动态验证码")
+                        LabeledContent(entry.title, value: L("添加动态验证码"))
                     }
                 }
             }
@@ -260,12 +263,12 @@ struct PasswordReview: View {
 
     private var breachLookup: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Picker("检查泄露记录", selection: $selected) {
-                Text("选择登录条目").tag(nil as UUID?)
+            Picker(L("检查泄露记录"), selection: $selected) {
+                Text(L("选择登录条目")).tag(nil as UUID?)
                 ForEach(model.heads.filter { $0.value?.kind == .login }) { r in Text(r.value?.title ?? "").tag(Optional(r.id)) }
             }.onChange(of: selected) { _, _ in cancelQuery() }
-            Button("选择本地 SHA-1 前缀目录…") { pickingDirectory = true }.disabled(selected == nil || job != nil)
-            Button("向 Pwned Passwords 查询哈希前 5 位") { lookup(directory: nil) }.disabled(selected == nil || job != nil)
+            Button(L("选择本地 SHA-1 前缀目录…")) { pickingDirectory = true }.disabled(selected == nil || job != nil)
+            Button(L("向 Pwned Passwords 查询哈希前 5 位")) { lookup(directory: nil) }.disabled(selected == nil || job != nil)
             if job != nil { ProgressView().controlSize(.small) }
             if let result { Text(result) }
         }
@@ -285,7 +288,7 @@ struct PasswordReview: View {
     var body: some View {
         let findings = PasswordAudit.findings(model.heads)
         let missingMFA = PasswordAudit.loginsWithoutSavedMFA(model.heads)
-        let heading = VaultHeading(title: "安全健康度", subtitle: model.selected?.name ?? "", symbol: "checkmark.shield")
+        let heading = VaultHeading(title: L("安全健康度"), subtitle: model.selected?.name ?? "", symbol: "checkmark.shield")
         return Group {
             #if os(macOS)
             if embedded {
@@ -294,24 +297,24 @@ struct PasswordReview: View {
                 let softwareDomain: AssetDomainBadge.Domain = model.cloudDomainEnabled ? .cloud : .local
                 VaultDetailSurface {
                     HStack(alignment: .top, spacing: 10) {
-                        auditMetric("待处理问题", count: findings.count + missingMFA.count, symbol: "exclamationmark.shield", tint: .teal)
-                        auditMetric("SEP 硬件密钥", count: sepCount, symbol: "cpu", tint: .orange)
-                        auditMetric(softwareDomain == .cloud ? "CloudKit E2EE" : softwareDomain.rawValue, count: entries.count - sepCount,
+                        auditMetric(L("待处理问题"), count: findings.count + missingMFA.count, symbol: "exclamationmark.shield", tint: .teal)
+                        auditMetric(L("SEP 硬件密钥"), count: sepCount, symbol: "cpu", tint: .orange)
+                        auditMetric(softwareDomain == .cloud ? "CloudKit E2EE" : softwareDomain.localizedTitle, count: entries.count - sepCount,
                                     symbol: softwareDomain.symbol, tint: .blue)
                     }
-                    VaultDetailSection(title: "密码风险 · \(findings.count)") {
+                    VaultDetailSection(title: L("密码风险 · %d", findings.count)) {
                         VStack(alignment: .leading, spacing: 0) { passwordRows(findings) }
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(12).vaultInsetPanel().buttonStyle(.borderless)
                     }
-                    VaultDetailSection(title: "缺少 MFA 记录 · \(missingMFA.count)") {
+                    VaultDetailSection(title: L("缺少 MFA 记录 · %d", missingMFA.count)) {
                         VStack(alignment: .leading, spacing: 0) { mfaRows(missingMFA) }
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(12).vaultInsetPanel().buttonStyle(.borderless)
-                        Text("按本箱的域名和账号匹配。服务的 MFA 设置以网站为准。")
+                        Text(L("按本箱的域名和账号匹配。服务的 MFA 设置以网站为准。"))
                             .font(.caption).foregroundStyle(.secondary)
                     }
-                    VaultDetailSection(title: "检查密码泄露记录") { breachLookup }
+                    VaultDetailSection(title: L("检查密码泄露记录")) { breachLookup }
                 }
                 .safeAreaInset(edge: .top, spacing: 0) {
                     heading.padding(.horizontal, 24).padding(.vertical, 13)
@@ -336,17 +339,17 @@ struct PasswordReview: View {
         VStack(alignment: .leading, spacing: 14) {
             heading
             List {
-                Section("密码风险 · \(findings.count)") { passwordRows(findings) }
+                Section(L("密码风险 · %d", findings.count)) { passwordRows(findings) }
                 Section {
                     mfaRows(missingMFA)
                 } header: {
-                    Text("缺少 MFA 记录 · \(missingMFA.count)")
+                    Text(L("缺少 MFA 记录 · %d", missingMFA.count))
                 } footer: {
-                    Text("按服务域名和账号匹配本箱的动态验证码或通行密钥。服务的 MFA 设置以网站为准。")
+                    Text(L("按服务域名和账号匹配本箱的动态验证码或通行密钥。服务的 MFA 设置以网站为准。"))
                 }
             }.frame(minHeight: 160)
             breachLookup
-            HStack { Spacer(); Button("完成") { dismiss() }.keyboardShortcut(.cancelAction) }
+            HStack { Spacer(); Button(L("完成")) { dismiss() }.keyboardShortcut(.cancelAction) }
         }
         .padding(24)
         #if os(macOS)
@@ -357,6 +360,7 @@ struct PasswordReview: View {
 struct VaultSecretGenerator: View {
     private enum Mode: String, CaseIterable {
         case password = "随机密码", phrase = "易记词组", apiKey = "API 密钥"
+        var localizedTitle: String { L(rawValue) }
     }
     private struct Options: Equatable {
         var mode = Mode.password
@@ -396,8 +400,8 @@ struct VaultSecretGenerator: View {
     }
 
     private var modePicker: some View {
-        Picker("类型", selection: $options.mode) {
-            ForEach(Mode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+        Picker(L("类型"), selection: $options.mode) {
+            ForEach(Mode.allCases, id: \.self) { Text($0.localizedTitle).tag($0) }
         }.pickerStyle(.segmented)
     }
 
@@ -405,29 +409,29 @@ struct VaultSecretGenerator: View {
         switch options.mode {
         case .password:
             if embedded {
-                LabeledContent("密码长度", value: "\(options.length) 字符")
+                LabeledContent(L("密码长度"), value: L("%d 字符", options.length))
                 Slider(value: Binding(get: { Double(options.length) }, set: { options.length = Int($0) }), in: 12...64, step: 1) {
-                    Text("密码长度")
+                    Text(L("密码长度"))
                 }.labelsHidden()
             } else {
-                Stepper("长度 · \(options.length) 字符", value: $options.length, in: 12...64)
+                Stepper(L("长度 · %d 字符", options.length), value: $options.length, in: 12...64)
             }
-            Toggle("包含符号", isOn: $options.symbols)
-        case .phrase: Stepper("词数 · \(options.words)", value: $options.words, in: 3...12)
-        case .apiKey: Stepper("随机字节 · \(options.bytes)", value: $options.bytes, in: 16...64)
+            Toggle(L("包含符号"), isOn: $options.symbols)
+        case .phrase: Stepper(L("词数 · %d", options.words), value: $options.words, in: 3...12)
+        case .apiKey: Stepper(L("随机字节 · %d", options.bytes), value: $options.bytes, in: 16...64)
         }
     }
 
     private var generatorResult: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 8) {
-                Text(output.isEmpty ? "点击重新生成" : output)
+                Text(output.isEmpty ? L("点击重新生成") : output)
                     .font(embedded ? .title3.monospaced().weight(.medium) : .body.monospaced())
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
-                VaultIconAction("重新生成", systemImage: "arrow.clockwise") { regenerate() }
-                VaultCopyAction("复制生成结果") { model.copySecret(output) }
+                VaultIconAction(L("重新生成"), systemImage: "arrow.clockwise") { regenerate() }
+                VaultCopyAction(L("复制生成结果")) { model.copySecret(output) }
                     .disabled(output.isEmpty)
             }
             if let error { Text(error).foregroundStyle(.red) }
@@ -435,11 +439,11 @@ struct VaultSecretGenerator: View {
     }
 
     private var entropyLabel: some View {
-        LabeledContent("生成熵", value: entropy.formatted(.number.precision(.fractionLength(1))) + " bit")
+        LabeledContent(L("生成熵"), value: entropy.formatted(.number.precision(.fractionLength(1))) + " bit")
     }
 
     var body: some View {
-        let heading = VaultHeading(title: "密码与密钥生成器", subtitle: "在本机随机生成", symbol: "wand.and.stars", color: VaultPalette.steel)
+        let heading = VaultHeading(title: L("密码与密钥生成器"), subtitle: L("在本机随机生成"), symbol: "wand.and.stars", color: VaultPalette.steel)
         return Group {
             #if os(macOS)
             if embedded {
@@ -475,13 +479,13 @@ struct VaultSecretGenerator: View {
             heading
             Form {
                 modePicker
-                Section("生成选项") {
+                Section(L("生成选项")) {
                     generatorOptions
                     entropyLabel
                 }
-                Section("结果") { generatorResult }
+                Section(L("结果")) { generatorResult }
             }.formStyle(.grouped)
-            HStack { Spacer(); Button("完成") { dismiss() }.keyboardShortcut(.cancelAction) }
+            HStack { Spacer(); Button(L("完成")) { dismiss() }.keyboardShortcut(.cancelAction) }
         }
         .padding(24)
         #if os(macOS)
@@ -552,7 +556,7 @@ struct VaultCommandPalette: View {
     }
 
     private var commandSearch: some View {
-        TextField("搜索条目或输入命令", text: $query)
+        TextField(L("搜索条目或输入命令"), text: $query)
             .focused($searchFocused)
             .accessibilityIdentifier("commands.search")
             .onChange(of: query) { _, _ in highlighted = 0 }
@@ -625,12 +629,12 @@ struct VaultCommandPalette: View {
         let hasActions = matches.first?.isEntry == false
         VStack(alignment: .leading, spacing: 12) {
             #if os(macOS)
-            Text("命令面板").font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
+            Text(L("命令面板")).font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
             HStack(spacing: 9) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
                 commandSearch.textFieldStyle(.plain)
                 if !query.isEmpty {
-                    VaultIconAction("清除搜索", systemImage: "xmark.circle.fill") { query = "" }
+                    VaultIconAction(L("清除搜索"), systemImage: "xmark.circle.fill") { query = "" }
                 }
             }
             .padding(.horizontal, 12).padding(.vertical, 7)
@@ -640,7 +644,7 @@ struct VaultCommandPalette: View {
                     .allowsHitTesting(false)
             }
             #else
-            VaultHeading(title: "命令面板", subtitle: "", symbol: "command", color: VaultPalette.steel)
+            VaultHeading(title: L("命令面板"), subtitle: "", symbol: "command", color: VaultPalette.steel)
             commandSearch.textFieldStyle(.roundedBorder)
             #endif
             if matches.isEmpty {
@@ -651,13 +655,13 @@ struct VaultCommandPalette: View {
                         VStack(alignment: .leading, spacing: 3) {
                             ForEach(Array(matches.enumerated()), id: \.offset) { index, command in
                                 if index == 0 && hasActions {
-                                    Text("快捷操作")
+                                    Text(L("快捷操作"))
                                         .font(.caption.weight(.semibold))
                                         .foregroundStyle(.secondary)
                                         .padding(.horizontal, 8).padding(.top, 2).padding(.bottom, 1)
                                 }
                                 if index == firstEntryIndex {
-                                    Text("保险箱条目")
+                                    Text(L("保险箱条目"))
                                         .font(.caption.weight(.semibold))
                                         .foregroundStyle(.secondary)
                                         .padding(.horizontal, 8)
@@ -673,12 +677,12 @@ struct VaultCommandPalette: View {
             }
             HStack {
                 #if os(macOS)
-                Text("↑↓ 选择 · ⏎ 执行 · Esc 关闭")
+                Text(L("↑↓ 选择 · ⏎ 执行 · Esc 关闭"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 #endif
                 Spacer()
-                Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(L("关闭")) { dismiss() }.keyboardShortcut(.cancelAction)
             }
         }.padding(20)
         #if os(macOS)
@@ -691,6 +695,7 @@ struct VaultCommandPalette: View {
 struct AssetDomainBadge: View {
     enum Domain: String {
         case enclave = "SEP", cloud = "iCloud CloudKit E2EE", local = "本机加密"
+        var localizedTitle: String { L(rawValue) }
         var symbol: String {
             switch self {
             case .enclave: "cpu"
@@ -722,14 +727,14 @@ struct AssetDomainBadge: View {
                 Image(systemName: domain.symbol)
                     .font(.caption.weight(.medium))
                     .foregroundStyle(foreground)
-                    .help(domain.rawValue)
+                    .help(domain.localizedTitle)
             } else {
-                VaultBadge(title: expanded && domain == .enclave ? "Secure Enclave 硬件隔离（不可导出）" : domain.rawValue, symbol: showsSymbol && !compact ? domain.symbol : nil,
+                VaultBadge(title: expanded && domain == .enclave ? L("Secure Enclave 硬件隔离（不可导出）") : domain.localizedTitle, symbol: showsSymbol && !compact ? domain.symbol : nil,
                            foreground: foreground, tint: domain.color)
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(domain == .enclave ? "SEP Secure Enclave 硬件密钥" : domain.rawValue)
+        .accessibilityLabel(domain == .enclave ? L("SEP Secure Enclave 硬件密钥") : domain.localizedTitle)
     }
 }
 
@@ -762,7 +767,7 @@ struct LoginTimeCodeCard: View {
             let urgent = current.remaining <= 5
             let accentColor: Color = contrast == .increased ? .primary : (urgent ? VaultPalette.token : VaultPalette.verification)
             let copiedColor: Color = contrast == .increased ? .primary : VaultPalette.teal
-            let heading = Label("动态验证码 (TOTP)", systemImage: "clock.arrow.circlepath")
+            let heading = Label(L("动态验证码 (TOTP)"), systemImage: "clock.arrow.circlepath")
                 .font(.headline).foregroundStyle(VaultPalette.verification)
             let currentCode = VStack(alignment: .leading, spacing: 3) {
                 Button {
@@ -784,8 +789,8 @@ struct LoginTimeCodeCard: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain).foregroundStyle(accentColor)
-                .accessibilityLabel("复制当前验证码").accessibilityValue(current.code)
-                .help("点击复制当前验证码")
+                .accessibilityLabel(L("复制当前验证码")).accessibilityValue(current.code)
+                .help(L("点击复制当前验证码"))
                 HStack(spacing: 5) {
                     ZStack {
                         Circle().stroke(.quaternary, lineWidth: 2)
@@ -796,13 +801,13 @@ struct LoginTimeCodeCard: View {
                     }
                     .frame(width: 13, height: 13)
                     .accessibilityHidden(true)
-                    Text(copiedToken != nil ? "已复制 · 剩余 \(current.remaining) 秒" : "剩余 \(current.remaining) 秒")
+                    Text(copiedToken != nil ? L("已复制 · 剩余 %d 秒", current.remaining) : L("剩余 %d 秒", current.remaining))
                         .font(.caption).monospacedDigit()
                         .foregroundStyle(urgent ? accentColor : .secondary)
                 }
             }
             let nextCode = VStack(alignment: .leading, spacing: 2) {
-                Text("下一周期").font(.caption)
+                Text(L("下一周期")).font(.caption)
                 Text(formatted(token.code(at: token.expiration(at: tick.date)))).monospaced()
             }.foregroundStyle(.secondary)
             let codes = HStack(spacing: 16) { currentCode; nextCode }
@@ -855,8 +860,8 @@ struct MnemonicGrid: View {
 
 struct HoldToRevealSecret: View {
     let secret: String
-    var title = "按住查看明文"
-    var hiddenLabel = "助记词已隐藏"
+    var title = L("按住查看明文")
+    var hiddenLabel = L("助记词已隐藏")
     var wordCount: Int? = nil
     @State private var pressing = false
     @FocusState private var focused: Bool
@@ -867,7 +872,7 @@ struct HoldToRevealSecret: View {
         let activeReveal = pressing && phase == .active
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
-                Label(activeReveal ? "正在显示明文（松开隐藏）" : title,
+                Label(activeReveal ? L("正在显示明文（松开隐藏）") : title,
                       systemImage: activeReveal ? "eye.fill" : "eye")
                     .font(.callout.weight(.medium))
                     .foregroundStyle(activeReveal ? Color.white : Color.primary)
@@ -884,7 +889,7 @@ struct HoldToRevealSecret: View {
                     .contentShape(Rectangle())
                     .focusable()
                     .focused($focused)
-                    .accessibilityHint("按住按钮或聚焦后按住空格键显示，松开即刻隐藏")
+                    .accessibilityHint(L("按住按钮或聚焦后按住空格键显示，松开即刻隐藏"))
                     .onKeyPress(.space, phases: [.down, .up]) { press in
                         withAnimation(VaultMotion.gentle(reduceMotion: reduceMotion)) {
                             pressing = press.phase == .down && phase == .active
@@ -898,7 +903,7 @@ struct HoldToRevealSecret: View {
                     }
                 #if os(macOS)
                 if !activeReveal {
-                    Text("按住按钮或聚焦后按住空格键")
+                    Text(L("按住按钮或聚焦后按住空格键"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -937,7 +942,7 @@ struct WalletAddressRow: View {
             HStack(spacing: 5) {
                 Text(address).font(.callout.monospaced()).fixedSize(horizontal: false, vertical: true)
                 if let copy {
-                    VaultCopyAction("复制 " + chain.rawValue + " 收款地址", action: copy)
+                    VaultCopyAction(L("复制 %@ 收款地址", chain.rawValue), action: copy)
                 }
             }
         } label: {
@@ -968,14 +973,15 @@ struct VaultMenu: View {
     @ObservedObject var model: VaultWorkspace
     var quit: () -> Void = { NSApp.terminate(nil) }
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.appLanguage) private var appLanguage
     private func showWindow() {
         openWindow(id: "vault")
         NSApp.activate(ignoringOtherApps: true)
     }
     var body: some View {
-        Button("打开 ZeroVault", action: showWindow)
+        Button(L("打开 ZeroVault"), action: showWindow)
         if !model.boxes.isEmpty {
-            Menu("切换保险箱") {
+            Menu(L("切换保险箱")) {
                 ForEach(model.boxes) { box in
                     Button {
                         model.select(box)
@@ -984,16 +990,16 @@ struct VaultMenu: View {
                 }
             }.disabled(model.busy || model.panel != nil || model.exporting)
         }
-        if let session = model.session { Button("锁定「" + session.box.name + "」") { model.lock() } }
+        if let session = model.session { Button(L("锁定「%@」", session.box.name)) { model.lock() } }
         if !model.sshRequests.isEmpty {
-            Menu("SSH 待确认（\(model.sshRequests.count)）") {
+            Menu(L("SSH 待确认（%d）", model.sshRequests.count)) {
                 ForEach(model.sshRequests) { request in
                     Button(request.process + " · " + request.requestID) { model.presentSSHRequest(request) }
                 }
             }
         }
         Divider()
-        Button("退出 ZeroVault", action: quit)
+        Button(L("退出 ZeroVault"), action: quit)
     }
 }
 #endif

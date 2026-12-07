@@ -106,4 +106,147 @@ final class MenuTests: XCTestCase {
         root.performActionForItem(at: root.index(of: item))
         XCTAssertEqual(calls, 1)
     }
+
+    func testOperationsMenuReplacesBoxAutoFillWithSystemEnvironmentCheck() async throws {
+        guard #available(macOS 14.4, *) else { throw XCTSkip("NSHostingMenu requires macOS 14.4") }
+        let model = VaultWorkspace()
+        model.ready = true
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let store = try VaultStore(directory: url, directoryKey: .init(size: .bits256))
+        let session = try await store.createAndUnlock(name: "Env check box", password: "Synthetic env check passphrase")
+
+        for unlocked in [false, true] {
+            model.session = unlocked ? session : nil
+            let window = VaultWindow(model: model, autoFillEnvironmentConfigured: false, autoFillAlgorithms: [.p256, .mlkem768])
+            let root = menu(window.operationsMenu)
+            let entries = try XCTUnwrap(root.items.first?.submenu)
+            XCTAssertNil(entries.item(withTitle: "本箱系统填充"))
+            let envItem = try XCTUnwrap(entries.item(withTitle: "系统环境检测…"))
+            XCTAssertNil(envItem.submenu)
+            XCTAssertTrue(envItem.isEnabled)
+        }
+    }
+
+    func testSystemEnvironmentReportCoversCapabilitiesHardwareAndAlgorithms() {
+        let localDev = SystemEnvironmentReport.evaluate(
+            appGroup: nil,
+            keychainGroup: nil,
+            systemAutoFillEnabled: false,
+            hasUnlockedBox: true,
+            enrolledAutoFillAlgorithmID: nil,
+            cloudContainerID: "$(ZV_CLOUD_CONTAINER)",
+            cloudConnected: false,
+            cloudConfigurationInvalid: false,
+            secureEnclaveAvailable: true,
+            biometricsAvailable: true,
+            availableEnvelopeAlgorithms: [.p256, .mlkem768],
+            es256PasskeyAvailable: true,
+            mldsa65PasskeyAvailable: true
+        )
+        let localItems = Dictionary(uniqueKeysWithValues: localDev.sections.flatMap(\.items).map { ($0.id, $0) })
+        XCTAssertEqual(localItems["group"]?.supported, false)
+        XCTAssertEqual(localItems["autofill"]?.supported, false)
+        XCTAssertEqual(localItems["passkey-registration"]?.supported, false)
+        XCTAssertTrue(localItems["passkey-registration"]?.summary.contains("不可手动新建") == true)
+        XCTAssertEqual(localItems["icloud"]?.supported, false)
+        XCTAssertEqual(localItems["sep"]?.supported, true)
+        XCTAssertEqual(localItems["biometrics"]?.supported, true)
+        XCTAssertEqual(localItems["envelope-p256"]?.supported, true)
+        XCTAssertEqual(localItems["envelope-mlkem768"]?.supported, true)
+        XCTAssertEqual(localItems["ssh-algorithms"]?.supported, true)
+        XCTAssertEqual(localItems["passkey-algorithms"]?.supported, true)
+
+        let signed = SystemEnvironmentReport.evaluate(
+            appGroup: "group.com.agol586.zerovault",
+            keychainGroup: "TEAMID.com.agol586.zerovault",
+            systemAutoFillEnabled: true,
+            hasUnlockedBox: true,
+            enrolledAutoFillAlgorithmID: DeviceEnvelopeAlgorithm.mlkem768.rawValue,
+            cloudContainerID: "iCloud.com.agol586.zerovault",
+            cloudConnected: true,
+            cloudConfigurationInvalid: false,
+            secureEnclaveAvailable: true,
+            biometricsAvailable: false,
+            availableEnvelopeAlgorithms: [.p256, .mlkem768],
+            es256PasskeyAvailable: true,
+            mldsa65PasskeyAvailable: false
+        )
+        let signedItems = Dictionary(uniqueKeysWithValues: signed.sections.flatMap(\.items).map { ($0.id, $0) })
+        XCTAssertEqual(signedItems["group"]?.supported, true)
+        XCTAssertEqual(signedItems["autofill"]?.supported, true)
+        XCTAssertEqual(signedItems["passkey-registration"]?.supported, true)
+        XCTAssertTrue(signedItems["autofill"]?.summary.contains("ML-KEM-768") == true)
+        XCTAssertEqual(signedItems["icloud"]?.supported, true)
+        XCTAssertEqual(signedItems["biometrics"]?.supported, false)
+        XCTAssertEqual(signedItems["passkey-algorithms"]?.supported, true)
+    }
+
+    func testEntryAutoFillStatusCoversGuidanceAndEligibilityStates() {
+        let sshEntry = Entry(kind: .ssh, title: "SSH", secret: "synthetic-key")
+        XCTAssertNil(EntryAutoFillStatus.evaluate(entry: sshEntry, hasConflict: false, environmentConfigured: true,
+                                                  enrolledAlgorithmID: DeviceEnvelopeAlgorithm.p256.rawValue,
+                                                  availableAlgorithms: [.p256, .mlkem768]))
+
+        var login = Entry(kind: .login, title: "Example", username: "user@example.com", secret: "synthetic-password")
+        XCTAssertEqual(
+            EntryAutoFillStatus.evaluate(entry: login, hasConflict: false, environmentConfigured: false,
+                                         enrolledAlgorithmID: nil, availableAlgorithms: [.p256, .mlkem768]),
+            .unavailableBuild
+        )
+        XCTAssertEqual(
+            EntryAutoFillStatus.evaluate(entry: login, hasConflict: true, environmentConfigured: true,
+                                         enrolledAlgorithmID: DeviceEnvelopeAlgorithm.p256.rawValue,
+                                         availableAlgorithms: [.p256]),
+            .conflict
+        )
+        XCTAssertEqual(
+            EntryAutoFillStatus.evaluate(entry: login, hasConflict: false, environmentConfigured: true,
+                                         enrolledAlgorithmID: DeviceEnvelopeAlgorithm.p256.rawValue,
+                                         availableAlgorithms: [.p256]),
+            .missingDomain
+        )
+
+        login.service = "https://Example.COM/login"
+        XCTAssertEqual(
+            EntryAutoFillStatus.evaluate(entry: login, hasConflict: false, environmentConfigured: true,
+                                         enrolledAlgorithmID: DeviceEnvelopeAlgorithm.p256.rawValue,
+                                         availableAlgorithms: [.p256]),
+            .missingDomain
+        )
+
+        login.service = "Example.COM"
+        XCTAssertEqual(
+            EntryAutoFillStatus.evaluate(entry: login, hasConflict: false, environmentConfigured: true,
+                                         enrolledAlgorithmID: nil, availableAlgorithms: [.p256, .mlkem768]),
+            .boxNotEnrolled(hasSupportedAlgorithm: true)
+        )
+        XCTAssertEqual(
+            EntryAutoFillStatus.evaluate(entry: login, hasConflict: false, environmentConfigured: true,
+                                         enrolledAlgorithmID: nil, availableAlgorithms: []),
+            .boxNotEnrolled(hasSupportedAlgorithm: false)
+        )
+        XCTAssertEqual(
+            EntryAutoFillStatus.evaluate(entry: login, hasConflict: false, environmentConfigured: true,
+                                         enrolledAlgorithmID: DeviceEnvelopeAlgorithm.mlkem768.rawValue,
+                                         availableAlgorithms: [.p256]),
+            .enrolledAlgorithmUnavailable("ML-KEM-768")
+        )
+        XCTAssertEqual(
+            EntryAutoFillStatus.evaluate(entry: login, hasConflict: false, environmentConfigured: true,
+                                         enrolledAlgorithmID: DeviceEnvelopeAlgorithm.mlkem768.rawValue,
+                                         availableAlgorithms: [.p256, .mlkem768]),
+            .ready(algorithmName: "ML-KEM-768", domain: "example.com")
+        )
+
+        var passkey = Entry(kind: .passkey, title: "Passkey", username: "user@example.com", secret: "synthetic")
+        passkey.service = "example.com"
+        XCTAssertEqual(
+            EntryAutoFillStatus.evaluate(entry: passkey, hasConflict: false, environmentConfigured: true,
+                                         enrolledAlgorithmID: DeviceEnvelopeAlgorithm.p256.rawValue,
+                                         availableAlgorithms: [.p256],
+                                         isPasskeyAvailableOnThisDevice: false),
+            .unavailablePasskey
+        )
+    }
 }

@@ -69,7 +69,7 @@ struct VaultTagBadge: View {
     var body: some View {
         VaultBadge(title: name, wrap: wrap)
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel("标签，" + name)
+            .accessibilityLabel(L("标签，%@", name))
             .help(name)
     }
 }
@@ -130,8 +130,8 @@ struct EntryTypeAppearance {
     let symbol: String
     let color: Color
 
-    static let enclaveSSH = Self(title: "硬件 SSH", symbol: "cpu", color: VaultPalette.brass)
-    static let deleted = Self(title: "已删除", symbol: "trash", color: .secondary)
+    static let enclaveSSH = Self(title: L("硬件 SSH"), symbol: "cpu", color: VaultPalette.brass)
+    static let deleted = Self(title: L("已删除"), symbol: "trash", color: .secondary)
 }
 
 extension Entry.Kind {
@@ -148,7 +148,7 @@ extension Entry.Kind {
         case .totp: ("timer", VaultPalette.verification)
         case .passkey: ("person.badge.key", VaultPalette.passkey)
         }
-        return EntryTypeAppearance(title: label, symbol: symbol, color: color)
+        return EntryTypeAppearance(title: localizedLabel, symbol: symbol, color: color)
     }
 }
 
@@ -171,7 +171,7 @@ extension Entry {
 
     func matchesLibrarySearch(_ query: String, verifiedAddresses: WalletAddresses?) -> Bool {
         guard !query.isEmpty else { return true }
-        var fields = [title, username, service ?? "", kind.label, sshComment ?? ""] + tags
+        var fields = [title, username, service ?? "", kind.label, kind.localizedLabel, sshComment ?? ""] + tags
         if let hardware { fields.append(hardware.serial) }
         if let verifiedAddresses {
             fields += [verifiedAddresses.eth, verifiedAddresses.sol, verifiedAddresses.btc]
@@ -433,7 +433,7 @@ struct VaultFormField<Trailing: View>: View {
         prompt: String? = nil,
         kind: VaultFormFieldKind = .plainText,
         revealable: Bool = false,
-        revealLabel: String = "内容",
+        revealLabel: String = L("内容"),
         monospacedWhenRevealed: Bool = true,
         fieldIdentifier: String? = nil,
         controlWidth: CGFloat = VaultFormField<EmptyView>.defaultControlWidth,
@@ -515,7 +515,7 @@ struct VaultFormField<Trailing: View>: View {
     @ViewBuilder private var revealButton: some View {
         if revealable {
             VaultIconAction(
-                revealed ? "隐藏" + revealLabel : "显示" + revealLabel,
+                revealed ? L("隐藏%@", revealLabel) : L("显示%@", revealLabel),
                 systemImage: revealed ? "eye.slash" : "eye"
             ) {
                 revealed.toggle()
@@ -583,7 +583,7 @@ extension VaultFormField where Trailing == EmptyView {
         prompt: String? = nil,
         kind: VaultFormFieldKind = .plainText,
         revealable: Bool = false,
-        revealLabel: String = "内容",
+        revealLabel: String = L("内容"),
         monospacedWhenRevealed: Bool = true,
         fieldIdentifier: String? = nil,
         controlWidth: CGFloat = VaultFormField<EmptyView>.defaultControlWidth
@@ -704,7 +704,7 @@ struct VaultCopyAction: View {
     var body: some View {
         let feedbackColor: Color = contrast == .increased ? .primary : VaultPalette.teal
         VaultIconAction(
-            copied ? "已复制" : title,
+            copied ? L("已复制") : title,
             systemImage: copied ? "checkmark" : "doc.on.doc",
             color: copied ? feedbackColor : color
         ) {
@@ -713,7 +713,7 @@ struct VaultCopyAction: View {
                 copiedToken = UUID()
             }
         }
-        .accessibilityValue(copied ? "已复制" : "")
+        .accessibilityValue(copied ? L("已复制") : "")
         .task(id: copiedToken) {
             guard copiedToken != nil else { return }
             try? await Task.sleep(for: .milliseconds(1400))
@@ -765,9 +765,9 @@ struct VaultFilterChip: View {
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(accessibilityRemoveLabel ?? ("清除筛选：" + title))
+        .accessibilityLabel(accessibilityRemoveLabel ?? L("清除筛选：%@", title))
         #if os(macOS)
-        .help("点击移除筛选：" + title)
+        .help(L("点击移除筛选：%@", title))
         .onHover { over in
             withAnimation(VaultMotion.gentle(reduceMotion: reduceMotion)) { hovering = over }
         }
