@@ -405,10 +405,13 @@ enum VaultFormFieldKind: Equatable {
 }
 
 /// Deep shared form input module for grouped SwiftUI `Form`s across macOS and iOS.
-/// Centralizes macOS leading alignment (preventing right-aligned trailing-space hiding),
-/// Password AutoFill content-type isolation, optional masked-value reveal with auto-hide
-/// when leaving the active scene, and trailing accessory layout.
+/// Follows macOS HIG grouped-Form conventions: leading label, trailing rounded-border control
+/// column with consistent width so controls align with Pickers/Toggles, leading text alignment
+/// inside the input box (keeping trailing spaces visible), Password AutoFill isolation,
+/// and optional masked-value reveal with auto-hide when leaving the active scene.
 struct VaultFormField<Trailing: View>: View {
+    static var defaultControlWidth: CGFloat { 260 }
+
     let label: String
     @Binding var text: String
     let prompt: String?
@@ -417,6 +420,7 @@ struct VaultFormField<Trailing: View>: View {
     let revealLabel: String
     let monospacedWhenRevealed: Bool
     let fieldIdentifier: String?
+    let controlWidth: CGFloat
     private let hasTrailing: Bool
     @ViewBuilder let trailing: () -> Trailing
 
@@ -432,6 +436,7 @@ struct VaultFormField<Trailing: View>: View {
         revealLabel: String = "内容",
         monospacedWhenRevealed: Bool = true,
         fieldIdentifier: String? = nil,
+        controlWidth: CGFloat = VaultFormField<EmptyView>.defaultControlWidth,
         @ViewBuilder trailing: @escaping () -> Trailing
     ) {
         self.label = label
@@ -442,6 +447,7 @@ struct VaultFormField<Trailing: View>: View {
         self.revealLabel = revealLabel
         self.monospacedWhenRevealed = monospacedWhenRevealed
         self.fieldIdentifier = fieldIdentifier
+        self.controlWidth = controlWidth
         self.hasTrailing = Trailing.self != EmptyView.self
         self.trailing = trailing
     }
@@ -518,22 +524,36 @@ struct VaultFormField<Trailing: View>: View {
         }
     }
 
+    @ViewBuilder private var styledInput: some View {
+        #if os(macOS)
+        inputControl
+            .labelsHidden()
+            .textFieldStyle(.roundedBorder)
+            .multilineTextAlignment(.leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        #else
+        inputControl
+            .labelsHidden()
+            .multilineTextAlignment(.leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        #endif
+    }
+
     @ViewBuilder private var controlRow: some View {
-        if revealable || hasTrailing {
-            HStack(spacing: 6) {
-                inputControl
-                    .labelsHidden()
-                    .multilineTextAlignment(.leading)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                revealButton
-                trailing()
+        Group {
+            if revealable || hasTrailing {
+                HStack(spacing: 6) {
+                    styledInput
+                    revealButton
+                    trailing()
+                }
+            } else {
+                styledInput
             }
-        } else {
-            inputControl
-                .labelsHidden()
-                .multilineTextAlignment(.leading)
-                .frame(maxWidth: .infinity, alignment: .leading)
         }
+        #if os(macOS)
+        .frame(width: controlWidth, alignment: .trailing)
+        #endif
     }
 
     var body: some View {
@@ -565,7 +585,8 @@ extension VaultFormField where Trailing == EmptyView {
         revealable: Bool = false,
         revealLabel: String = "内容",
         monospacedWhenRevealed: Bool = true,
-        fieldIdentifier: String? = nil
+        fieldIdentifier: String? = nil,
+        controlWidth: CGFloat = VaultFormField<EmptyView>.defaultControlWidth
     ) {
         self.init(
             label,
@@ -576,6 +597,7 @@ extension VaultFormField where Trailing == EmptyView {
             revealLabel: revealLabel,
             monospacedWhenRevealed: monospacedWhenRevealed,
             fieldIdentifier: fieldIdentifier,
+            controlWidth: controlWidth,
             trailing: { EmptyView() }
         )
     }

@@ -318,9 +318,18 @@ final class LibraryTests: XCTestCase {
         XCTAssertEqual(plainFields[0].contentType, VaultTextContentType.plainText)
         XCTAssertNil(plainFields[1].contentType)
         XCTAssertTrue(plainFields.allSatisfy { $0.alignment != .right })
+        XCTAssertTrue(plainFields.allSatisfy(\.isBezeled))
 
         XCTAssertEqual(secureFields.count, 3)
         XCTAssertEqual(secureFields.map(\.contentType), [.password, .newPassword, VaultTextContentType.plainText])
         XCTAssertTrue(secureFields.allSatisfy { $0.alignment != .right })
+        XCTAssertTrue(secureFields.allSatisfy(\.isBezeled))
+
+        let leadingEdges = (plainFields + secureFields).map { field in
+            field.convert(field.bounds, to: host.view).minX
+        }
+        if let firstEdge = leadingEdges.first {
+            XCTAssertTrue(leadingEdges.allSatisfy { abs($0 - firstEdge) < 1 })
+        }
     }
 }

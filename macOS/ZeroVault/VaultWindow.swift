@@ -2970,7 +2970,7 @@ struct VaultForm: View {
             let importButton = Button("从文件导入私钥…") { importingCertificate = false; choosingSSHFile = true }
                 .buttonStyle(.borderless)
             #if os(macOS)
-            VaultFormField("私钥", text: $text, prompt: "粘贴私钥", kind: .secret, fieldIdentifier: "ssh.import.privateKey") {
+            VaultFormField("私钥", text: $text, prompt: "粘贴私钥", kind: .secret, fieldIdentifier: "ssh.import.privateKey", controlWidth: 340) {
                 importButton.fixedSize()
             }
             .focused($focusedField, equals: .secret)
@@ -2988,7 +2988,7 @@ struct VaultForm: View {
             .disabled(savedSecret.isEmpty)
         #if os(macOS)
         if isNewEntry {
-            VaultFormField(label, text: $certificate, prompt: "粘贴证书内容") {
+            VaultFormField(label, text: $certificate, prompt: "粘贴证书内容", controlWidth: 340) {
                 importButton.buttonStyle(.borderless).fixedSize()
             }
         } else {
