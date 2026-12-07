@@ -23,7 +23,7 @@ final class WalletTests: XCTestCase {
 
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let store = try OfflineStore(directory: directory, directoryKey: .init(size: .bits256))
+        let store = try VaultStore(directory: directory, directoryKey: .init(size: .bits256))
         let session = try await store.createAndUnlock(name: "Fixture", password: "Synthetic fixture wallet-test passphrase")
         let item = UUID()
         let entryToSave = draft.verifiedEntry(title: "Test cold wallet", tags: ["wallet"])
@@ -57,7 +57,7 @@ final class WalletTests: XCTestCase {
     func testWalletCannotBeSavedOrVerifiedWithoutABiometricEnvelope() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let store = try OfflineStore(directory: directory, directoryKey: .init(size: .bits256))
+        let store = try VaultStore(directory: directory, directoryKey: .init(size: .bits256))
         let session = try await store.createAndUnlock(name: "Unverified", password: "Synthetic fixture wallet-test passphrase")
         let draft = try WalletDraft(wordCount: 12)
         let item = UUID()
@@ -85,8 +85,8 @@ final class WalletTests: XCTestCase {
     func testRestoredWalletAddressesMustMatchItsMnemonic() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let source = try OfflineStore(directory: directory.appendingPathComponent("source"), directoryKey: .init(size: .bits256))
-        let target = try OfflineStore(directory: directory.appendingPathComponent("target"), directoryKey: .init(size: .bits256))
+        let source = try VaultStore(directory: directory.appendingPathComponent("source"), directoryKey: .init(size: .bits256))
+        let target = try VaultStore(directory: directory.appendingPathComponent("target"), directoryKey: .init(size: .bits256))
         let password = "Synthetic fixture wallet passphrase"
         let backupPassword = "Synthetic fixture wallet backup"
         let session = try await source.createAndUnlock(name: "Wallet backup", password: password)

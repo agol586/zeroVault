@@ -76,7 +76,7 @@ struct SyncDelta: Codable {
 
 enum MasterAction { case keep, upload, download }
 
-extension OfflineStore {
+extension VaultStore {
     private func inboxDomain(_ box: Box, _ state: SyncState) -> String {
         "cloud-inbox/1/" + box.id.uuidString + "/" + state.generation.uuidString + "/" + state.account
     }

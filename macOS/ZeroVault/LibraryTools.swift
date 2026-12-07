@@ -11,7 +11,7 @@ struct SheetPrivacy: ViewModifier {
 }
 
 struct VersionHistory: View {
-    @ObservedObject var model: OfflineWorkspace
+    @ObservedObject var model: VaultWorkspace
     let session: Session
     let item: UUID
     let didRestore: () -> Void
@@ -118,7 +118,7 @@ private extension PasswordFinding {
 }
 
 struct PasswordReview: View {
-    @ObservedObject var model: OfflineWorkspace
+    @ObservedObject var model: VaultWorkspace
     var embedded = false
     let repairPassword: (UUID) -> Void
     let addMFA: (Entry) -> Void
@@ -304,7 +304,7 @@ struct VaultSecretGenerator: View {
         var bytes = 32
         var symbols = true
     }
-    @ObservedObject var model: OfflineWorkspace
+    @ObservedObject var model: VaultWorkspace
     var embedded = false
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var phase
@@ -755,11 +755,11 @@ struct WalletAddressRows: View {
 
 #if os(macOS)
 struct VaultMenu: View {
-    @ObservedObject var model: OfflineWorkspace
+    @ObservedObject var model: VaultWorkspace
     var quit: () -> Void = { NSApp.terminate(nil) }
     @Environment(\.openWindow) private var openWindow
     private func showWindow() {
-        openWindow(id: "offline")
+        openWindow(id: "vault")
         NSApp.activate(ignoringOtherApps: true)
     }
     var body: some View {

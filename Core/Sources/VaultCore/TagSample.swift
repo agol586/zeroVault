@@ -2,11 +2,11 @@
 import CryptoKit
 import Foundation
 
-extension OfflineStore {
+extension VaultStore {
     /// Ephemeral synthetic data for exploring tags in the Debug app.
-    public static func tagSample() async throws -> (OfflineStore, Session, UUID) {
+    public static func tagSample() async throws -> (VaultStore, Session, UUID) {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        let store = try OfflineStore(directory: directory, directoryKey: SymmetricKey(size: .bits256))
+        let store = try VaultStore(directory: directory, directoryKey: SymmetricKey(size: .bits256))
         let session = try await store.createAndUnlock(name: "工程团队 · 示例", password: "tag-demo-passphrase")
         let rows: [(Entry.Kind, String, String, [String])] = [
             (.login, "代码托管", "synthetic-login", ["工程", "生产"]),
@@ -29,9 +29,9 @@ extension OfflineStore {
     }
 
     /// Isolated data for walking through the native Pro workspace.
-    public static func proSample() async throws -> (OfflineStore, Session, UUID) {
+    public static func proSample() async throws -> (VaultStore, Session, UUID) {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        let store = try OfflineStore(directory: directory, directoryKey: SymmetricKey(size: .bits256))
+        let store = try VaultStore(directory: directory, directoryKey: SymmetricKey(size: .bits256))
         let session = try await store.createAndUnlock(name: "ZeroVault Pro · 示例", password: "pro-demo-passphrase")
         let wallet = UUID()
         for (count, name) in [(24, "Main Cold Treasury"), (12, "DeFi Hot Wallet")] {
@@ -69,7 +69,7 @@ extension OfflineStore {
             try await store.save(entry, item: UUID(), parents: [], session: session)
         }
 
-        if OfflineStore.biometricsAvailable {
+        if VaultStore.biometricsAvailable {
             let item = UUID(), title = "MacBook Pro M4 — Production Bastion"
             if let key = try? await store.generateHardwareSSHKey(session, title: title) {
                 try await store.save(Entry(kind: .ssh, title: title, secret: key), item: item, parents: [], session: session)

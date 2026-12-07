@@ -1,4 +1,4 @@
-# 离线保险箱 v1
+# 保险箱格式 v1
 
 ## 目录和密钥
 
@@ -58,6 +58,6 @@ AES-GCM 使用 CryptoKit 的随机 nonce 和 combined 表示。主密码信封�
 
 若原设备已抹掉、换过硬件或重新录入了生物信息，即使拿回同一台机器，也需实际验证密封表示和原访问约束。箱的生物识别授权失效时，用主密码重新启用。若某个 SSH 或通行密钥的原私钥永久不可用，需要通过对应服务的其他登录或恢复方式登记新公钥。重新授权保险箱只恢复开箱能力。
 
-以上场景覆盖 ZeroVault 的 `.zvbackup` 和 CloudKit 私有数据库。整机 iCloud 备份、Finder 备份恢复及 iCloud 钥匙串遵循 Apple 各自的规则，未作为本项目的恢复路径验收。[恢复实现](../Core/Sources/VaultCore/OfflineStore.swift) · [CloudKit 导入与提交](../Core/Sources/VaultCore/SyncStore.swift) · [首批真机验收](../specs/post-quantum/tasks.md#首批双设备验收脚本)
+以上场景覆盖 ZeroVault 的 `.zvbackup` 和 CloudKit 私有数据库。整机 iCloud 备份、Finder 备份恢复及 iCloud 钥匙串遵循 Apple 各自的规则，未作为本项目的恢复路径验收。[恢复实现](../Core/Sources/VaultCore/VaultStore.swift) · [CloudKit 导入与提交](../Core/Sources/VaultCore/SyncStore.swift) · [首批真机验收](../specs/post-quantum/tasks.md#首批双设备验收脚本)
 
 Argon2 使用 20190702 标签的便携源码，构建无需下载依赖。[上游提交](https://github.com/P-H-C/phc-winner-argon2/tree/62358ba2123abd17fccf2a108a301d4b52c01a7c) · [许可证](../Core/Sources/CArgon2/LICENSE)

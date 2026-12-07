@@ -72,7 +72,7 @@ final class LocalUnlockIntegrationTests: XCTestCase {
     private func store(at url: URL, access expectedAccess: SecAccessControlCreateFlags = .userPresence,
                        supportedAlgorithms: Set<DeviceEnvelopeAlgorithm> = [.p256],
                        beforeWrap: @escaping @Sendable () async throws -> Void = {},
-                       beforeUnwrap: @escaping @Sendable (LAContext) async throws -> Void = { _ in }) throws -> OfflineStore {
+                       beforeUnwrap: @escaping @Sendable (LAContext) async throws -> Void = { _ in }) throws -> VaultStore {
         let operations = DeviceUnlockOperations(
             evaluate: { [prompt] context, policy, reason in
                 try await prompt.evaluate(policy, reason: reason, context: ObjectIdentifier(context))
@@ -95,11 +95,11 @@ final class LocalUnlockIntegrationTests: XCTestCase {
             },
             enrollmentState: { nil }
         )
-        return try OfflineStore(directory: url, directoryKey: directoryKey, deviceUnlock: operations,
+        return try VaultStore(directory: url, directoryKey: directoryKey, deviceUnlock: operations,
                                 now: { [clock] in clock.withLock { $0 } })
     }
 
-    private func fixture(_ store: OfflineStore, name: String = "Fixture") async throws -> Session {
+    private func fixture(_ store: VaultStore, name: String = "Fixture") async throws -> Session {
         let session = try await store.createAndUnlock(name: name, password: password)
         // Write the pre-feature local format explicitly, avoiding the legacy system Keychain.
         let db = try Database(await store.url(name))
@@ -176,7 +176,7 @@ final class LocalUnlockIntegrationTests: XCTestCase {
         let faulty = DeviceUnlockOperations(evaluate: { _, _, _ in true }, wrap: { box, _, _, _, algorithm in
             DeviceEnvelope(version: 1, boxID: box.id, protectedKey: Data(), peer: Data(), wrapped: Data(), algorithm: algorithm)
         }, unwrap: { _, _, _, _ in SymmetricKey(size: .bits256) })
-        let failing = try OfflineStore(directory: url, directoryKey: directoryKey, deviceUnlock: faulty)
+        let failing = try VaultStore(directory: url, directoryKey: directoryKey, deviceUnlock: faulty)
         let active = try await failing.unlock(session.box, password: password)
         await expect(.authentication) { try await failing.enableBiometrics(active, password: password, algorithm: .mlkem768) }
         let retained = try await original.readDeviceEnvelope(session.box)
@@ -237,12 +237,12 @@ final class LocalUnlockIntegrationTests: XCTestCase {
             try envelope.unwrap(for: box, context: context, purpose: purpose, using: software)
         })
         let sourceDirectoryKey = SymmetricKey(size: .bits256)
-        let a = try OfflineStore(directory: url, directoryKey: sourceDirectoryKey, deviceUnlock: ops)
+        let a = try VaultStore(directory: url, directoryKey: sourceDirectoryKey, deviceUnlock: ops)
         let first = try await a.createAndUnlock(name: "Synthetic ML-KEM box", password: password)
         let box = first.box
         try await a.enableBiometrics(first, password: password, algorithm: .mlkem768)
         await a.lock(box)
-        let reopened = try OfflineStore(directory: url, directoryKey: sourceDirectoryKey, deviceUnlock: ops)
+        let reopened = try VaultStore(directory: url, directoryKey: sourceDirectoryKey, deviceUnlock: ops)
         let source = try await reopened.biometricUnlock(box)
         let id = UUID()
         let login = Entry(kind: .login, title: "Synthetic login", secret: "Synthetic passphrase")
@@ -645,7 +645,7 @@ final class LocalUnlockIntegrationTests: XCTestCase {
         let identity = try SSHIdentity(secret)
         try await vault.save(Entry(kind: .ssh, title: "SSH fixture", secret: secret), item: item, parents: [], session: initial)
         try await vault.enableBiometrics(initial, password: password)
-        let identities = try await OfflineStore.sshAgentIdentities(vault.heads(initial), includeComments: false)
+        let identities = try await VaultStore.sshAgentIdentities(vault.heads(initial), includeComments: false)
         let message = Data("Synthetic request".utf8)
         let packet = Data([13]) + SSHWire.field(identity.publicBlob) + SSHWire.field(message) + SSHWire.word(0)
         await vault.lock(initial.box)

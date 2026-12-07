@@ -77,7 +77,7 @@ extension Entry {
     }
 }
 
-extension OfflineStore {
+extension VaultStore {
     public func authorizeWalletDraft(_ session: Session, title: String = "") async throws {
         let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let name = title.isEmpty ? "钱包草稿" : title

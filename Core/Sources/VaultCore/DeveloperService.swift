@@ -86,7 +86,7 @@ private struct SSHAuditLog: Codable {
     var events: [SSHSigningEvent] = []
 }
 
-extension OfflineStore {
+extension VaultStore {
     public func generateHardwareSSHKey(_ session: Session, title: String, policy: SSHSigningPolicy = .biometrics) async throws -> String {
         try await withSensitiveContext(session, reason: "生成 SEP 密钥「\(title)」") { context in
             try SSHIdentity.generateEnclave(context: context, deviceName: self.signingDeviceName, policy: policy)

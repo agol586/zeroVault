@@ -27,15 +27,15 @@ final class MenuTests: XCTestCase {
 
     func testOperationsAreGroupedAndReflectTheSession() async throws {
         guard #available(macOS 14.4, *) else { throw XCTSkip("NSHostingMenu requires macOS 14.4") }
-        let model = OfflineWorkspace()
+        let model = VaultWorkspace()
         model.ready = true
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: url) }
-        let store = try OfflineStore(directory: url, directoryKey: .init(size: .bits256))
+        let store = try VaultStore(directory: url, directoryKey: .init(size: .bits256))
         let session = try await store.createAndUnlock(name: "Menu fixture", password: "Synthetic workspace menu passphrase")
         for unlocked in [false, true] {
             model.session = unlocked ? session : nil
-            let root = menu(OfflineWindow(model: model).operationsMenu)
+            let root = menu(VaultWindow(model: model).operationsMenu)
             XCTAssertEqual(root.items.count, 1)
             let entries = try XCTUnwrap(root.items.first?.submenu)
             let header = try XCTUnwrap(entries.items.firstIndex { $0.title == "备份与恢复" && $0.isSectionHeader })
@@ -54,11 +54,11 @@ final class MenuTests: XCTestCase {
 
     func testVaultSwitcherOnlyListsVaultsAndSelectsTheTarget() throws {
         guard #available(macOS 14.4, *) else { throw XCTSkip("NSHostingMenu requires macOS 14.4") }
-        let model = OfflineWorkspace()
+        let model = VaultWorkspace()
         let a = Box(id: UUID(), name: "First"), b = Box(id: UUID(), name: "Second")
         model.boxes = [a, b]
         model.selected = a
-        let root = menu(OfflineWindow(model: model).sidebarBoxMenu)
+        let root = menu(VaultWindow(model: model).sidebarBoxMenu)
         let choices = try XCTUnwrap(root.items.first?.submenu)
         XCTAssertEqual(choices.items.map(\.title), [a.name, b.name])
         choices.performActionForItem(at: 1)
@@ -70,7 +70,7 @@ final class MenuTests: XCTestCase {
         let suite = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        let model = OfflineWorkspace()
+        let model = VaultWorkspace()
         let box = Box(id: UUID(), name: "Locked")
         model.ready = true
         for selected in [nil, box] {
@@ -78,7 +78,7 @@ final class MenuTests: XCTestCase {
             model.boxes = selected == nil ? [] : [box]
             var currentChoice = "跟随系统"
             for (name, value, scheme) in [("深色", "dark", ColorScheme.dark as ColorScheme?), ("浅色", "light", .light), ("跟随系统", "system", nil)] {
-                let window = OfflineWindow(model: model, appearanceStore: defaults)
+                let window = VaultWindow(model: model, appearanceStore: defaults)
                 let root = menu(window.appearanceMenu)
                 let choices = try XCTUnwrap(root.items.first?.submenu)
                 let items = choices.items.filter { !$0.isSeparatorItem }
@@ -89,7 +89,7 @@ final class MenuTests: XCTestCase {
                 XCTAssertTrue(item.isEnabled)
                 choices.performActionForItem(at: choices.index(of: item))
                 XCTAssertEqual(defaults.string(forKey: "workspaceAppearance"), value)
-                XCTAssertEqual(OfflineWindow(model: model, appearanceStore: defaults).preferredAppearance, scheme)
+                XCTAssertEqual(VaultWindow(model: model, appearanceStore: defaults).preferredAppearance, scheme)
                 currentChoice = name
             }
         }
@@ -97,7 +97,7 @@ final class MenuTests: XCTestCase {
 
     func testQuitIsAvailableWithNoOpenVaultEvenWhenBusy() throws {
         guard #available(macOS 14.4, *) else { throw XCTSkip("NSHostingMenu requires macOS 14.4") }
-        let model = OfflineWorkspace()
+        let model = VaultWorkspace()
         model.busy = true
         var calls = 0
         let root = menu(VaultMenu(model: model, quit: { calls += 1 }))

@@ -54,7 +54,7 @@ private struct Archive: Codable {
     let revisions: [Revision]
 }
 
-public actor OfflineStore {
+public actor VaultStore {
     private let directory: URL
     let provider: ProviderStore?
     public nonisolated let signingDeviceName: String

@@ -98,7 +98,7 @@
           "label": "订阅查询和创建"
         },
         {
-          "path": "macOS/ZeroVault/OfflineWindow.swift",
+          "path": "macOS/ZeroVault/VaultWindow.swift",
           "line": 576,
           "end_line": 607,
           "label": "前台同步落点"

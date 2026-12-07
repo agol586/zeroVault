@@ -10,7 +10,7 @@ import VaultCore
               let container = Bundle.main.object(forInfoDictionaryKey: "ZeroVaultCloudContainer") as? String,
               notification.containerIdentifier == container else { return false }
         let root = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: false)
-        let core = try OfflineStore(directory: root.appendingPathComponent("ZeroVault/Offline"))
+        let core = try VaultStore(directory: root.appendingPathComponent("ZeroVault/Vaults"))
         let cloud = try CloudVaultSync(containerID: container, store: core)
         let received = try await cloud.receivePush(zoneName: zone.zoneName)
         NotificationCenter.default.post(name: .zeroVaultCloudChanged, object: zone.zoneName)
@@ -59,33 +59,33 @@ struct ZeroVaultApp: App {
     @UIApplicationDelegateAdaptor(VaultAppDelegate.self) private var appDelegate
     #endif
     #if os(macOS)
-    @StateObject private var offline = OfflineWorkspace()
+    @StateObject private var workspace = VaultWorkspace()
 
     #endif
 
     var body: some Scene {
         #if os(macOS)
-        Window("ZeroVault", id: "offline") { OfflineWindow(model: offline).frame(minWidth: 720, minHeight: 450) }
+        Window("ZeroVault", id: "vault") { VaultWindow(model: workspace).frame(minWidth: 720, minHeight: 450) }
             .defaultSize(width: 1400, height: 806)
             .commands {
                 SidebarCommands()
                 VaultCommands()
             }
         MenuBarExtra {
-            VaultMenu(model: offline)
+            VaultMenu(model: workspace)
         } label: {
-            Label("ZeroVault", systemImage: offline.sshRequests.isEmpty ? "lock.shield" : "lock.shield.fill")
-                .accessibilityLabel(offline.sshRequests.isEmpty ? "ZeroVault" : "ZeroVault，\(offline.sshRequests.count) 个待确认的 SSH 请求")
+            Label("ZeroVault", systemImage: workspace.sshRequests.isEmpty ? "lock.shield" : "lock.shield.fill")
+                .accessibilityLabel(workspace.sshRequests.isEmpty ? "ZeroVault" : "ZeroVault，\(workspace.sshRequests.count) 个待确认的 SSH 请求")
         }
         #else
-        WindowGroup { OfflineWindow() }
+        WindowGroup { VaultWindow() }
         #endif
     }
 }
 
 #if os(macOS)
 struct VaultWindowActions {
-    let model: OfflineWorkspace
+    let model: VaultWorkspace
     let search: () -> Void
     let restore: () -> Void
     let create: () -> Void

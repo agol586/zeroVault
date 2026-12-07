@@ -56,7 +56,7 @@ final class CompositeSSHInteropTests: XCTestCase {
             DeviceEnvelope(version: 1, boxID: box.id, protectedKey: Data(), peer: Data(),
                            wrapped: key.withUnsafeBytes { Data($0) }, algorithm: algorithm)
         }, unwrap: { envelope, _, _, _ in SymmetricKey(data: envelope.wrapped) })
-        let vault = try OfflineStore(directory: root.appendingPathComponent("boxes"), directoryKey: .init(size: .bits256), deviceUnlock: ops)
+        let vault = try VaultStore(directory: root.appendingPathComponent("boxes"), directoryKey: .init(size: .bits256), deviceUnlock: ops)
         let password = "Synthetic composite interop fixture"
         let session = try await vault.createAndUnlock(name: "Fixture", password: password)
         try await vault.enableBiometrics(session, password: password)

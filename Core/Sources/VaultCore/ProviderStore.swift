@@ -264,7 +264,7 @@ public final class ProviderStore: Sendable {
     }
 }
 
-extension OfflineStore {
+extension VaultStore {
     public func credentialEnvelopeIdentifier(_ session: Session) throws -> String? {
         _ = try key(session)
         return try provider?.enrollment(for: session.box)?.algorithmIdentifier

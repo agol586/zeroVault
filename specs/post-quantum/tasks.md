@@ -17,7 +17,7 @@
 
 ## 01–02 验证状态
 
-01、02 已接入 Alpha。自动化覆盖信封篡改、授权撤销、写入失败、同步重放和重新登记。独立副本验证新箱 ID 和 VEK，旧备份合并验证已撤销授权不会恢复。[ML-KEM 夹具](../../Core/Tests/VaultCoreTests/MLKEMEnvelopeTests.swift) · [本机授权](../../Core/Tests/VaultCoreTests/LocalUnlockTests.swift) · [备份](../../Core/Tests/VaultCoreTests/OfflineTests.swift) · [AutoFill](../../Core/Tests/VaultCoreTests/ProviderTests.swift)
+01、02 已接入 Alpha。自动化覆盖信封篡改、授权撤销、写入失败、同步重放和重新登记。独立副本验证新箱 ID 和 VEK，旧备份合并验证已撤销授权不会恢复。[ML-KEM 夹具](../../Core/Tests/VaultCoreTests/MLKEMEnvelopeTests.swift) · [本机授权](../../Core/Tests/VaultCoreTests/LocalUnlockTests.swift) · [备份](../../Core/Tests/VaultCoreTests/VaultStoreTests.swift) · [AutoFill](../../Core/Tests/VaultCoreTests/ProviderTests.swift)
 
 2026-12-06 在 macOS 27.2.1、Xcode 27.2 验证了 macOS ad-hoc 和 iOS 无签名构建，均含凭据扩展。真实 SEP 生物识别、双机 iCloud 往返和性能数据待验收。
 
@@ -53,7 +53,7 @@
 
 ## 首批双设备验收脚本
 
-设备绑定与快捷解锁的预期见[SEP 场景表](../../docs/offline-format.md#sep-在恢复和同步后的行为)。两台设备使用同一 Alpha。A 支持 SEP ML-KEM-768，B 使用 P-256 或主密码。合成箱内放入普通登录、验证码、可用通行密钥、A 创建的 SEP SSH 和通行密钥，以及 B 无法使用的算法记录。
+设备绑定与快捷解锁的预期见[SEP 场景表](../../docs/vault-format.md#sep-在恢复和同步后的行为)。两台设备使用同一 Alpha。A 支持 SEP ML-KEM-768，B 使用 P-256 或主密码。合成箱内放入普通登录、验证码、可用通行密钥、A 创建的 SEP SSH 和通行密钥，以及 B 无法使用的算法记录。
 
 1. **A 启用并重开。** 检查新信封为 V1 且带明确的 `algorithm`。锁箱并重启，实际用 Touch ID／Face ID 解锁。
 2. **将保险箱数据从 A 同步到 B。** 验证 B 首次开箱前没有 A 的生物识别信封。在 B 用主密码开箱，核对两类 SEP 条目均显示「本机不可用」及 A 的绑定设备名称。若启用快捷解锁，B 在自己的 SEP 内生成新私钥，并为同一箱的根密钥创建本机信封。

@@ -26,7 +26,7 @@ final class LibraryTests: XCTestCase {
         XCTAssertEqual(entries.filter(LibraryCollection.enclaveSSH.contains), [enclave])
         XCTAssertEqual(entries.filter(LibraryCollection.softwareSSH.contains), [software])
         XCTAssertEqual(entries.filter(LibraryCollection.developerSecrets.contains), [env, token])
-        let model = OfflineWorkspace()
+        let model = VaultWorkspace()
         model.heads = entries.map { revision($0) } + [revision(nil)]
         XCTAssertEqual(model.groups.compactMap { $0.versions.first?.value }, [enclave, software, token, env])
     }
@@ -76,7 +76,7 @@ final class LibraryTests: XCTestCase {
     func testClipboardClearsAnExpiringCodeAndPreservesNewerContents() async throws {
         let pasteboard = NSPasteboard.withUniqueName()
         defer { pasteboard.releaseGlobally() }
-        let model = OfflineWorkspace(clipboard: pasteboard)
+        let model = VaultWorkspace(clipboard: pasteboard)
 
         model.copySecret("123456", expiresAt: Date().addingTimeInterval(0.25))
         XCTAssertEqual(pasteboard.string(forType: .string), "123456")

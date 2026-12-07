@@ -26,13 +26,13 @@
       "sublabel": "校验独立备份口令",
       "sources": [
         {
-          "path": "Core/Sources/VaultCore/OfflineStore.swift",
+          "path": "Core/Sources/VaultCore/VaultStore.swift",
           "line": 442,
           "end_line": 463,
           "label": "导出授权与独立加密"
         },
         {
-          "path": "Core/Sources/VaultCore/OfflineStore.swift",
+          "path": "Core/Sources/VaultCore/VaultStore.swift",
           "line": 475,
           "end_line": 488,
           "label": "恢复前完整校验"
@@ -46,7 +46,7 @@
       "sublabel": "同源、同密钥或独立副本",
       "sources": [
         {
-          "path": "Core/Sources/VaultCore/OfflineStore.swift",
+          "path": "Core/Sources/VaultCore/VaultStore.swift",
           "line": 490,
           "end_line": 523,
           "label": "恢复目标与临时会话"
@@ -60,19 +60,19 @@
       "sublabel": "绑定会话及本地修订",
       "sources": [
         {
-          "path": "Core/Sources/VaultCore/OfflineStore.swift",
+          "path": "Core/Sources/VaultCore/VaultStore.swift",
           "line": 525,
           "end_line": 557,
           "label": "恢复预览绑定"
         },
         {
-          "path": "macOS/ZeroVault/OfflineWindow.swift",
+          "path": "macOS/ZeroVault/VaultWindow.swift",
           "line": 2983,
           "end_line": 3012,
           "label": "预览和改为副本"
         },
         {
-          "path": "macOS/ZeroVault/OfflineWindow.swift",
+          "path": "macOS/ZeroVault/VaultWindow.swift",
           "line": 3273,
           "end_line": 3289,
           "label": "解锁及提交入口"
@@ -86,19 +86,19 @@
       "sublabel": "清除预览与临时会话",
       "sources": [
         {
-          "path": "Core/Sources/VaultCore/OfflineStore.swift",
+          "path": "Core/Sources/VaultCore/VaultStore.swift",
           "line": 559,
           "end_line": 585,
           "label": "复核并提交"
         },
         {
-          "path": "Core/Sources/VaultCore/OfflineStore.swift",
+          "path": "Core/Sources/VaultCore/VaultStore.swift",
           "line": 152,
           "end_line": 175,
           "label": "新箱原子发布"
         },
         {
-          "path": "macOS/ZeroVault/OfflineWindow.swift",
+          "path": "macOS/ZeroVault/VaultWindow.swift",
           "line": 490,
           "end_line": 515,
           "label": "恢复后切箱关闭旧 Agent"
@@ -112,7 +112,7 @@
       "sublabel": "修正口令或更换文件",
       "sources": [
         {
-          "path": "Core/Sources/VaultCore/OfflineStore.swift",
+          "path": "Core/Sources/VaultCore/VaultStore.swift",
           "line": 475,
           "end_line": 488,
           "label": "预览之前核验备份"
@@ -126,13 +126,13 @@
       "sublabel": "等待重新核对目标",
       "sources": [
         {
-          "path": "macOS/ZeroVault/OfflineWindow.swift",
+          "path": "macOS/ZeroVault/VaultWindow.swift",
           "line": 3061,
           "end_line": 3069,
           "label": "重新核对目标并刷新界面"
         },
         {
-          "path": "Core/Sources/VaultCore/OfflineStore.swift",
+          "path": "Core/Sources/VaultCore/VaultStore.swift",
           "line": 559,
           "end_line": 576,
           "label": "预览不一致即拒绝"

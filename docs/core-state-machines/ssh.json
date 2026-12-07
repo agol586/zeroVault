@@ -52,19 +52,19 @@
       "sublabel": "每个请求单独排队",
       "sources": [
         {
-          "path": "macOS/ZeroVault/OfflineWindow.swift",
+          "path": "macOS/ZeroVault/VaultWindow.swift",
           "line": 155,
           "end_line": 187,
           "label": "请求绑定、45 秒超时"
         },
         {
-          "path": "macOS/ZeroVault/OfflineWindow.swift",
+          "path": "macOS/ZeroVault/VaultWindow.swift",
           "line": 211,
           "end_line": 250,
           "label": "解锁、重试及确认"
         },
         {
-          "path": "macOS/ZeroVault/OfflineWindow.swift",
+          "path": "macOS/ZeroVault/VaultWindow.swift",
           "line": 254,
           "end_line": 273,
           "label": "单次结算与清理"
@@ -84,7 +84,7 @@
           "label": "复核修订及认证签名"
         },
         {
-          "path": "Core/Sources/VaultCore/OfflineStore.swift",
+          "path": "Core/Sources/VaultCore/VaultStore.swift",
           "line": 270,
           "end_line": 287,
           "label": "敏感操作上下文与时限"
@@ -124,7 +124,7 @@
       "sublabel": "拒绝、超时、取消或过期",
       "sources": [
         {
-          "path": "macOS/ZeroVault/OfflineWindow.swift",
+          "path": "macOS/ZeroVault/VaultWindow.swift",
           "line": 171,
           "end_line": 187,
           "label": "等待上限和结束事件"

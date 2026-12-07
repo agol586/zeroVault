@@ -3,7 +3,7 @@ import CryptoKit
 import LocalAuthentication
 @testable import VaultCore
 
-final class OfflineTests: XCTestCase {
+final class VaultStoreTests: XCTestCase {
     func testV1DeviceEnvelopeWritesAlgorithmAndPreservesUnsupportedIdentifier() throws {
         let original = DeviceEnvelope(version: 1, boxID: UUID(), protectedKey: Data([1]), peer: Data([2]), wrapped: Data([3]))
         let encoded = try JSONEncoder().encode(original)
@@ -42,7 +42,7 @@ final class OfflineTests: XCTestCase {
         catch { XCTFail("Unexpected error \(error)", file: file, line: line) }
     }
     func testNewPassphrasePolicyPreservesLegacyUnlockAndRestoreRetry() async throws {
-        let store = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
+        let store = try VaultStore(directory: directory(), directoryKey: .init(size: .bits256))
         for weak in ["x", "passwordpassword", "aaaaaaaaaaaaaaaa"] {
             await expect(.weakPassword) { _ = try await store.create(name: "Rejected", password: weak) }
         }
@@ -61,7 +61,7 @@ final class OfflineTests: XCTestCase {
 
         let backupPassword = "Synthetic fixture export passphrase"
         let backup = try await store.export(session, password: backupPassword, authorization: .masterPassword(legacyPassword))
-        let target = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
+        let target = try VaultStore(directory: directory(), directoryKey: .init(size: .bits256))
         let preview = try await target.inspect(backup, password: backupPassword)
         await expect(.weakPassword) { _ = try await target.restore(preview, newPassword: "x") }
         let newPassword = "Synthetic fixture recovery passphrase"
@@ -72,7 +72,7 @@ final class OfflineTests: XCTestCase {
     }
 
     func testDisablingBiometricsRevokesPendingAuthorization() async throws {
-        let store = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
+        let store = try VaultStore(directory: directory(), directoryKey: .init(size: .bits256))
         let session = try await store.createAndUnlock(name: "Authorization", password: "Synthetic fixture authorization passphrase")
         let context = await store.context(for: session.box, reason: "Synthetic lock fixture")
         let initial = await store.isCurrentContext(context, for: session.box)
@@ -87,13 +87,13 @@ final class OfflineTests: XCTestCase {
         let directory = try directory()
         let directoryKey = SymmetricKey(size: .bits256)
         let password = "Synthetic device envelope fixture passphrase"
-        let store = try OfflineStore(directory: directory, directoryKey: directoryKey)
+        let store = try VaultStore(directory: directory, directoryKey: directoryKey)
         let session = try await store.createAndUnlock(name: "Device fixture", password: password)
         let box = session.box
         let envelope = DeviceEnvelope(version: 1, boxID: box.id, protectedKey: Data([1]), peer: Data([2]), wrapped: Data([3]))
         try await store.saveDeviceEnvelope(envelope, for: box)
 
-        let reopened = try OfflineStore(directory: directory, directoryKey: directoryKey)
+        let reopened = try VaultStore(directory: directory, directoryKey: directoryKey)
         let saved = try await reopened.readDeviceEnvelope(box)
         XCTAssertEqual(saved?.wrapped, envelope.wrapped)
         XCTAssertEqual(saved?.boxID, box.id)
@@ -107,7 +107,7 @@ final class OfflineTests: XCTestCase {
         let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: archive) as? [String: Any])
         // The V1 backup must not acquire local authorization or directory-key fields, even if restore ignores them.
         XCTAssertEqual(Set(fields.keys), ["version", "exportedAt", "box", "vek", "revisions"])
-        let restoredStore = try OfflineStore(directory: self.directory(), directoryKey: .init(size: .bits256))
+        let restoredStore = try VaultStore(directory: self.directory(), directoryKey: .init(size: .bits256))
         let preview = try await restoredStore.inspect(backup, password: password)
         let restored = try await restoredStore.restore(preview, newPassword: password)
         let restoredDatabase = try await Database(restoredStore.url(restored.name))
@@ -125,7 +125,7 @@ final class OfflineTests: XCTestCase {
     }
 
     func testPrivateKeysAreImmutableAcrossEditsDeletionHistoryAndReplay() async throws {
-        let store = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
+        let store = try VaultStore(directory: directory(), directoryKey: .init(size: .bits256))
         let session = try await store.createAndUnlock(name: "合成箱", password: "Synthetic fixture fixture passphrase")
         let ssh = try Entry(kind: .ssh, title: "SSH", secret: SSHIdentity.generate(.ed25519))
         let replacement = try Entry(kind: .ssh, title: "other", secret: SSHIdentity.generate(.ed25519))
@@ -154,7 +154,7 @@ final class OfflineTests: XCTestCase {
 
         // Model a previously released writer that allowed replacing an SSH key.
         let baseline = try await store.export(session, password: "Synthetic fixture backup passphrase", authorization: .masterPassword("Synthetic fixture fixture passphrase"))
-        let old = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
+        let old = try VaultStore(directory: directory(), directoryKey: .init(size: .bits256))
         let preview = try await old.inspect(baseline, password: "Synthetic fixture backup passphrase")
         let box = try await old.restore(preview, newPassword: "Synthetic fixture old passphrase")
         let local = try await old.unlock(box, password: "Synthetic fixture old passphrase")
@@ -203,7 +203,7 @@ final class OfflineTests: XCTestCase {
     func testRestartLockPasswordAndCiphertext() async throws {
         let folder = try directory()
         let catalog = SymmetricKey(size: .bits256)
-        let source = try OfflineStore(directory: folder, directoryKey: catalog)
+        let source = try VaultStore(directory: folder, directoryKey: catalog)
         let session = try await source.createAndUnlock(name: " Work ", password: "Synthetic fixture p1 passphrase")
         let box = session.box
         await expect(.duplicate) { _ = try await source.create(name: "WORK", password: "Synthetic fixture p2 passphrase") }
@@ -221,7 +221,7 @@ final class OfflineTests: XCTestCase {
         await source.lockAll()
         await expect(.locked) { _ = try await source.heads(session) }
         await expect(.locked) { try await source.save(nil, item: item, parents: [], session: session) }
-        let reopened = try OfflineStore(directory: folder, directoryKey: catalog)
+        let reopened = try VaultStore(directory: folder, directoryKey: catalog)
         let boxes = try await reopened.list()
         XCTAssertEqual(boxes, [box])
         await expect(.authentication) { _ = try await reopened.unlock(box, password: "Synthetic fixture p1 passphrase") }
@@ -247,7 +247,7 @@ final class OfflineTests: XCTestCase {
         await expect(.invalid) { _ = try await reopened.versions(of: item, session: fresh) }
     }
     func testIndependentCopyFromLockedSourceUsesFreshIdentityAndFullHistory() async throws {
-        let store = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
+        let store = try VaultStore(directory: directory(), directoryKey: .init(size: .bits256))
         let source = try await store.createAndUnlock(name: "Work", password: "Synthetic fixture original passphrase")
         let item = UUID()
         try await store.save(note, item: item, parents: [], session: source)
@@ -289,7 +289,7 @@ final class OfflineTests: XCTestCase {
     }
 
     func testTagsSurviveBackupAndReplaysFromOlderWriters() async throws {
-        let store = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
+        let store = try VaultStore(directory: directory(), directoryKey: .init(size: .bits256))
         let session = try await store.createAndUnlock(name: "合成标签库", password: "Synthetic fixture fixture passphrase")
         var entry = note
         entry.tags = [" 工程 ", "Release", "release", "", "工程"]
@@ -313,7 +313,7 @@ final class OfflineTests: XCTestCase {
         XCTAssertThrowsError(try graph.insert(replay(olderEntry)))
 
         let backup = try await store.export(session, password: "Synthetic fixture backup passphrase", authorization: .masterPassword("Synthetic fixture fixture passphrase"))
-        let target = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
+        let target = try VaultStore(directory: directory(), directoryKey: .init(size: .bits256))
         let plan = try await target.inspect(backup, password: "Synthetic fixture backup passphrase")
         let box = try await target.restore(plan, newPassword: "Synthetic fixture other passphrase")
         let opened = try await target.unlock(box, password: "Synthetic fixture other passphrase")
@@ -326,7 +326,7 @@ final class OfflineTests: XCTestCase {
     }
 
     func testIndependentCopyAfterLocalAuthenticationDamage() async throws {
-        let store = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
+        let store = try VaultStore(directory: directory(), directoryKey: .init(size: .bits256))
         let source = try await store.createAndUnlock(name: "Damaged", password: "Synthetic fixture original passphrase")
         try await store.save(note, item: UUID(), parents: [], session: source)
         let revisions = try await store.heads(source)
@@ -352,7 +352,7 @@ final class OfflineTests: XCTestCase {
     }
 
     func testFreshExportAuthorizationAndLegacyArchive() async throws {
-        let store = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
+        let store = try VaultStore(directory: directory(), directoryKey: .init(size: .bits256))
         let session = try await store.createAndUnlock(name: "fixture", password: "Synthetic fixture master passphrase")
         var entry = note
         entry.isFavorite = true
@@ -372,7 +372,7 @@ final class OfflineTests: XCTestCase {
         archive["revisions"] = revisions
         archive.removeValue(forKey: "exportedAt")
         let legacy = try Envelope(JSONSerialization.data(withJSONObject: archive), password: "backup", domain: "zvbackup/1")
-        let newDevice = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
+        let newDevice = try VaultStore(directory: directory(), directoryKey: .init(size: .bits256))
         let preview = try await newDevice.inspect(JSONEncoder().encode(legacy), password: "backup")
         XCTAssertNil(preview.exportedAt)
         let box = try await newDevice.restore(preview, newPassword: "Synthetic fixture new passphrase")
@@ -404,8 +404,8 @@ final class OfflineTests: XCTestCase {
         await expect(.locked) { _ = try await store.export(session, password: "Synthetic fixture backup passphrase", authorization: .masterPassword("Synthetic fixture master passphrase")) }
     }
     func testResolvedConcurrentDeletionsKeepOriginalTitle() async throws {
-        let a = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
-        let b = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
+        let a = try VaultStore(directory: directory(), directoryKey: .init(size: .bits256))
+        let b = try VaultStore(directory: directory(), directoryKey: .init(size: .bits256))
         let source = try await a.createAndUnlock(name: "History", password: "Synthetic fixture pw passphrase")
         let item = UUID()
         try await a.save(note, item: item, parents: [], session: source)
@@ -433,7 +433,7 @@ final class OfflineTests: XCTestCase {
         XCTAssertEqual(preview.changes.map(\.kind), [.deleted])
     }
     func testVersionHistoryRecoversDeletionAndRejectsStaleSelection() async throws {
-        let store = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
+        let store = try VaultStore(directory: directory(), directoryKey: .init(size: .bits256))
         let s = try await store.createAndUnlock(name: "History", password: "Synthetic fixture test passphrase")
         let item = UUID()
         try await store.save(note, item: item, parents: [], session: s)
@@ -461,8 +461,8 @@ final class OfflineTests: XCTestCase {
 
     #if os(macOS)
     func testMergeWriteFailurePreservesTargetAndAllowsRetry() async throws {
-        let a = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
-        let b = try OfflineStore(directory: directory(), directoryKey: .init(size: .bits256))
+        let a = try VaultStore(directory: directory(), directoryKey: .init(size: .bits256))
+        let b = try VaultStore(directory: directory(), directoryKey: .init(size: .bits256))
         let source = try await a.createAndUnlock(name: "Retry", password: "Synthetic fixture pw passphrase")
         let empty = try await a.export(source, password: "Synthetic fixture b passphrase", authorization: .masterPassword("Synthetic fixture pw passphrase"))
         let initial = try await b.inspect(empty, password: "Synthetic fixture b passphrase")
@@ -500,7 +500,7 @@ final class OfflineTests: XCTestCase {
                                                      year: 2026, month: 12, day: 6, hour: 15, minute: 30,
                                                      second: 45, nanosecond: 125_000_000).date)
         let devices = try (0..<3).map { _ in
-            try OfflineStore(directory: directory(), directoryKey: SymmetricKey(size: .bits256), now: { exportTime })
+            try VaultStore(directory: directory(), directoryKey: SymmetricKey(size: .bits256), now: { exportTime })
         }
         let a = devices[0], b = devices[1], c = devices[2]
         let box = try await a.create(name: "工作", password: "Synthetic fixture alpha passphrase")

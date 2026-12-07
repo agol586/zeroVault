@@ -5,7 +5,7 @@ import LocalAuthentication
 import UniformTypeIdentifiers
 import VaultCore
 
-enum OfflinePanel: Identifiable {
+enum VaultPanel: Identifiable {
     case create, edit(UUID, [Revision]), backup, restore(Data), password, biometrics
     var id: String {
         switch self {
@@ -36,7 +36,7 @@ struct BackupDocument: FileDocument {
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper { FileWrapper(regularFileWithContents: data) }
 }
 
-@MainActor final class OfflineWorkspace: ObservableObject {
+@MainActor final class VaultWorkspace: ObservableObject {
     @Published var boxes: [Box] = []
     @Published var selected: Box?
     @Published var session: Session? {
@@ -85,7 +85,7 @@ struct BackupDocument: FileDocument {
     private(set) var passwordWarnings: [UUID: String] = [:]
     @Published var deletedTitles: [UUID:String] = [:]
     @Published var itemID: UUID?
-    @Published var panel: OfflinePanel?
+    @Published var panel: VaultPanel?
     @Published var error: String?
     @Published var busy = false
     @Published var cloudBusy = false
@@ -132,7 +132,7 @@ struct BackupDocument: FileDocument {
         guard sockets == nil, let session, let store else { return }
         do {
             let box = session.box, id = UUID()
-            let identities = try OfflineStore.sshAgentIdentities(heads, boxName: box.name)
+            let identities = try VaultStore.sshAgentIdentities(heads, boxName: box.name)
             sockets = try DeveloperSockets(directory: directory, trustedCLIHashes: BundledCLIIdentity.cdHashes,
                                            store: store, sshReply: { [weak self] packet, peer in
                 guard let self else { throw VaultError.locked }
@@ -323,7 +323,7 @@ struct BackupDocument: FileDocument {
     @Published var exporting = false
     @Published var message: String?
     @Published var epoch = UUID()
-    var store: OfflineStore?
+    var store: VaultStore?
     var lastActivity = Date()
     private var pendingLock: Task<Void, Never>?
 
@@ -340,7 +340,7 @@ struct BackupDocument: FileDocument {
         }
         let distributed = DistributedNotificationCenter.default()
         let workspace = NSWorkspace.shared.notificationCenter
-        let events: [(AnyPublisher<Notification, Never>, ReferenceWritableKeyPath<OfflineWorkspace, Bool>, Bool)] = [
+        let events: [(AnyPublisher<Notification, Never>, ReferenceWritableKeyPath<VaultWorkspace, Bool>, Bool)] = [
             (distributed.publisher(for: Notification.Name("com.apple.screenIsLocked")).eraseToAnyPublisher(), \.screenLocked, true),
             (distributed.publisher(for: Notification.Name("com.apple.screenIsUnlocked")).eraseToAnyPublisher(), \.screenLocked, false),
             (workspace.publisher(for: NSWorkspace.willSleepNotification).eraseToAnyPublisher(), \.sleeping, true),
@@ -421,7 +421,7 @@ struct BackupDocument: FileDocument {
             let proSample = CommandLine.arguments.contains("--pro-sample")
             let tagSample = Bundle.main.bundleIdentifier == "local.zerovault.tagsdemo" || CommandLine.arguments.contains("--tag-sample")
             if proSample || tagSample {
-                let (sample, session, item) = try await (proSample ? OfflineStore.proSample() : OfflineStore.tagSample())
+                let (sample, session, item) = try await (proSample ? VaultStore.proSample() : VaultStore.tagSample())
                 usesSampleStore = true
                 store = sample
                 boxes = [session.box]
@@ -434,13 +434,13 @@ struct BackupDocument: FileDocument {
             #endif
             let root = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                                    appropriateFor: nil, create: true)
-            let db = try OfflineStore(directory: root.appendingPathComponent("ZeroVault/Offline"))
+            let db = try VaultStore(directory: root.appendingPathComponent("ZeroVault/Vaults"))
             let container = Bundle.main.object(forInfoDictionaryKey: "ZeroVaultCloudContainer") as? String
             try await loadDirectory(db, cloudContainerID: container)
         } catch { self.error = error.localizedDescription }
     }
 
-    func loadDirectory(_ db: OfflineStore, cloudContainerID: String?) async throws {
+    func loadDirectory(_ db: VaultStore, cloudContainerID: String?) async throws {
         boxes = try await db.list()
         selected = boxes.first
         store = db
@@ -451,7 +451,7 @@ struct BackupDocument: FileDocument {
         ready = true
     }
     // Apply UI changes only if the originating window session is still current.
-    func run(_ operation: @escaping (OfflineStore) async throws -> (@MainActor () -> Void)) {
+    func run(_ operation: @escaping (VaultStore) async throws -> (@MainActor () -> Void)) {
         guard let store, !busy else { return }
         #if os(macOS)
         guard !approvingSSH else { return }
@@ -492,8 +492,8 @@ struct BackupDocument: FileDocument {
         }
     }
 
-    func runMnemonicReveal(biometricStatus: @escaping () -> DeviceBiometricsStatus = { OfflineStore.biometricStatus },
-                           _ operation: @escaping (OfflineStore) async throws -> (@MainActor () -> Void)) {
+    func runMnemonicReveal(biometricStatus: @escaping () -> DeviceBiometricsStatus = { VaultStore.biometricStatus },
+                           _ operation: @escaping (VaultStore) async throws -> (@MainActor () -> Void)) {
         #if os(macOS)
         run { core in
             guard biometricStatus() != .unavailable else {
@@ -578,7 +578,7 @@ struct BackupDocument: FileDocument {
             let ids = Set((heads + previousHeads).filter { $0.value?.kind == .ssh }.map(\.item))
             let current = heads.filter { ids.contains($0.item) }
             if current != previousHeads.filter({ ids.contains($0.item) }) || sshIdentities.isEmpty {
-                sshIdentities = (try? OfflineStore.sshAgentIdentities(current, boxName: session.box.name)) ?? []
+                sshIdentities = (try? VaultStore.sshAgentIdentities(current, boxName: session.box.name)) ?? []
                 if sshIdentityFiles != nil { publishSSHIdentityFiles(for: session.box) }
             }
         }
@@ -596,7 +596,7 @@ struct BackupDocument: FileDocument {
         }
     }
     func unlockDevice(_ box: Box, gate: UnlockGate,
-                      biometricsAvailable: @escaping () -> Bool = { OfflineStore.biometricsAvailable },
+                      biometricsAvailable: @escaping () -> Bool = { VaultStore.biometricsAvailable },
                       updateGate: @escaping (UnlockGate) -> Void) {
         run { core in
             let session: Session
@@ -799,7 +799,7 @@ enum LibraryCollection: Hashable {
 }
 #endif
 
-struct OfflineWindow: View {
+struct VaultWindow: View {
     private enum TagGroup: Hashable {
         case all, untagged, named(String)
 
@@ -820,13 +820,13 @@ struct OfflineWindow: View {
         }
     }
     #if os(macOS)
-    @ObservedObject var model: OfflineWorkspace
-    init(model: OfflineWorkspace, appearanceStore: UserDefaults? = nil) {
+    @ObservedObject var model: VaultWorkspace
+    init(model: VaultWorkspace, appearanceStore: UserDefaults? = nil) {
         self.model = model
         _appearance = AppStorage(wrappedValue: "system", "workspaceAppearance", store: appearanceStore)
     }
     #else
-    @StateObject private var model = OfflineWorkspace()
+    @StateObject private var model = VaultWorkspace()
     #endif
     @State private var credentialEnvelopeID: String?
     @State private var confirmingAutoFill = false
@@ -1648,7 +1648,7 @@ struct OfflineWindow: View {
         }.disabled(model.busy).navigationTitle("解锁保险箱")
         .onChange(of: phase, initial: true) { _, phase in
             if phase == .active {
-                unlockGate.activate(hasTypedPassword: !password.isEmpty, biometricsAvailable: OfflineStore.biometricsAvailable)
+                unlockGate.activate(hasTypedPassword: !password.isEmpty, biometricsAvailable: VaultStore.biometricsAvailable)
             }
         }
     }
@@ -1928,7 +1928,7 @@ struct OfflineWindow: View {
     }
 
     private func edit(_ revision: Revision, among versions: [Revision]) {
-        let panel = OfflinePanel.edit(revision.item, [revision] + versions.filter { $0.id != revision.id })
+        let panel = VaultPanel.edit(revision.item, [revision] + versions.filter { $0.id != revision.id })
         let entry = revision.value
         let needsAuthorization = entry?.kind == .hardware || (entry?.kind == .seed && entry?.walletAddresses == nil)
         if needsAuthorization, let session = model.session {
@@ -1984,7 +1984,7 @@ struct OfflineWindow: View {
             Divider()
             if let session = model.session {
                 Picker("自动锁定「" + session.box.name + "」", selection: Binding(get: { model.autoLockMinutes }, set: { model.autoLockMinutes = $0 })) {
-                    ForEach(OfflineWorkspace.lockIntervals, id: \.self) { Text(String($0) + " 分钟").tag($0) }
+                    ForEach(VaultWorkspace.lockIntervals, id: \.self) { Text(String($0) + " 分钟").tag($0) }
                 }
                 Menu("本箱系统填充") {
                     ForEach(DeviceEnvelopeAlgorithm.allCases.filter(\.canAttemptEnrollment), id: \.self) { algorithm in
@@ -1999,7 +1999,7 @@ struct OfflineWindow: View {
             }
             Button("安全健康度…") { openTool(.audit) }.disabled(model.session == nil)
             Button("iCloud 同步…") { showingCloud = true }
-            if let session = model.session, OfflineStore.biometricsAvailable {
+            if let session = model.session, VaultStore.biometricsAvailable {
                 if biometricEnrollment != nil {
                     Button("重新设置本箱生物识别…") { model.panel = .biometrics }
                     Button("关闭本箱生物识别") {
@@ -2288,7 +2288,7 @@ struct OfflineWindow: View {
             if model.document != nil { model.exporting = true }
             Task { await model.store?.cancelRestore() }
         }) { panel in
-            OfflineForm(panel: panel, model: model, biometricEnrollment: $biometricEnrollment, suggestedTag: {
+            VaultForm(panel: panel, model: model, biometricEnrollment: $biometricEnrollment, suggestedTag: {
                 if case .named(let name) = tagGroup { return name }
                 return nil
             }(), mfaContext: mfaEditor, onCreate: { item in
@@ -2303,8 +2303,8 @@ struct OfflineWindow: View {
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
                 let file = try FileHandle(forReadingFrom: url)
                 defer { try? file.close() }
-                guard let data = try file.read(upToCount: OfflineStore.archiveLimit + 1),
-                      !data.isEmpty, data.count <= OfflineStore.archiveLimit else { throw VaultError.invalid }
+                guard let data = try file.read(upToCount: VaultStore.archiveLimit + 1),
+                      !data.isEmpty, data.count <= VaultStore.archiveLimit else { throw VaultError.invalid }
                 model.panel = .restore(data)
             } catch { if (error as NSError).code != NSUserCancelledError { model.error = error.localizedDescription } }
         }
@@ -2344,7 +2344,7 @@ final class MacUnlockForm {
     private(set) var loaded = false
     private(set) var failure: String?
 
-    func load(model: OfflineWorkspace, session: Session) async {
+    func load(model: VaultWorkspace, session: Session) async {
         do {
             guard let store = model.store else { throw VaultError.locked }
             let status = try await store.localUnlockStatus(session.box)
@@ -2359,7 +2359,7 @@ final class MacUnlockForm {
 
     func canSave(busy: Bool) -> Bool { loaded && !masterPassword.isEmpty && !busy }
 
-    func save(model: OfflineWorkspace, session: Session, onSaved: @escaping @MainActor () -> Void) {
+    func save(model: VaultWorkspace, session: Session, onSaved: @escaping @MainActor () -> Void) {
         guard canSave(busy: model.busy) else { return }
         let password = masterPassword
         let allowPrivateKey = allowsSSHPrivateKeyPassword
@@ -2380,7 +2380,7 @@ final class MacUnlockForm {
 }
 
 private struct MacUnlockSettings: View {
-    @ObservedObject var model: OfflineWorkspace
+    @ObservedObject var model: VaultWorkspace
     let session: Session
     let onSaved: (Bool) -> Void
     @Environment(\.dismiss) private var dismiss
@@ -2483,11 +2483,11 @@ struct WalletDraftState {
     }
 }
 
-private struct OfflineForm: View {
+private struct VaultForm: View {
     private enum SSHKeySource { case generate, importKey }
 
-    let panel: OfflinePanel
-    @ObservedObject var model: OfflineWorkspace
+    let panel: VaultPanel
+    @ObservedObject var model: VaultWorkspace
     @Binding var biometricEnrollment: BiometricEnrollment?
     private var deviceEnabled: Bool { biometricEnrollment?.isAvailableOnThisDevice == true }
     let suggestedTag: String?
@@ -2700,7 +2700,7 @@ private struct OfflineForm: View {
         } set: { sshComment = $0 }
     }
 
-    private var walletBiometricsReady: Bool { !model.usesSampleStore && OfflineStore.biometricsAvailable && deviceEnabled }
+    private var walletBiometricsReady: Bool { !model.usesSampleStore && VaultStore.biometricsAvailable && deviceEnabled }
 
     private var biometricAlgorithmPicker: some View {
         EnvelopeAlgorithmPicker(title: "生物识别解锁算法", selection: $biometricAlgorithm).disabled(model.busy)
@@ -2748,7 +2748,7 @@ private struct OfflineForm: View {
                     Text("导入助记词").tag(false)
                 }.pickerStyle(.segmented).disabled(model.busy)
                 if generateWallet {
-                    if let problem = OfflineWorkspace.mnemonicBiometricsGuidance(for: OfflineStore.biometricStatus) {
+                    if let problem = VaultWorkspace.mnemonicBiometricsGuidance(for: VaultStore.biometricStatus) {
                         Label(problem, systemImage: "lock")
                             .accessibilityIdentifier("wallet.recoveryUnavailable")
                     } else if !deviceEnabled {
@@ -2949,7 +2949,7 @@ private struct OfflineForm: View {
                                 if choice == .ssh {
                                     sshKeySource = .generate
                                     signingPolicy = .biometrics
-                                    hardwareSSH = OfflineStore.biometricsAvailable
+                                    hardwareSSH = VaultStore.biometricsAvailable
                                 }
                                 kind = choice
                             }
@@ -3347,7 +3347,7 @@ private struct OfflineForm: View {
 }
 
 private struct CloudSettings: View {
-    @ObservedObject var model: OfflineWorkspace
+    @ObservedObject var model: VaultWorkspace
     @Environment(\.dismiss) private var dismiss
     @State private var enabled = false
     @State private var name = ""
@@ -3433,7 +3433,7 @@ private struct CloudSettings: View {
         }
     }
 
-    private func sync(_ session: Session, store: OfflineStore, enable: Bool = false, choice: PasswordChoice = .automatic) {
+    private func sync(_ session: Session, store: VaultStore, enable: Bool = false, choice: PasswordChoice = .automatic) {
         working = true
         problem = nil
         Task {
@@ -3487,7 +3487,7 @@ extension SigningDeviceStatus {
 private struct AssetSummary: View {
     let entry: Entry
     let revision: Revision
-    @ObservedObject var model: OfflineWorkspace
+    @ObservedObject var model: VaultWorkspace
     let deviceEnabled: Bool
     let allowsSSHPrivateKeyPassword: Bool
     let singleVersion: Bool
@@ -3504,7 +3504,7 @@ private struct AssetSummary: View {
         #if os(macOS)
         return "使用 Touch ID 查看助记词…"
         #else
-        return OfflineWindow.biometricLabel.title + " 解锁助记词"
+        return VaultWindow.biometricLabel.title + " 解锁助记词"
         #endif
     }
 
@@ -3512,7 +3512,7 @@ private struct AssetSummary: View {
         Button(revealTitle) {
             if revealed != nil { revealed = nil; return }
             guard let session = model.session else { return }
-            let operation: (OfflineStore) async throws -> (@MainActor () -> Void) = { core in
+            let operation: (VaultStore) async throws -> (@MainActor () -> Void) = { core in
                 let value = try await core.revealProtected(revision, session: session)
                 return { revealed = value }
             }
@@ -3598,7 +3598,7 @@ private struct AssetSummary: View {
     private func accessSSHPrivateKey(copy: Bool) {
         guard canAccessSSHPrivateKey, singleVersion, let session = model.session else { return }
         #if os(macOS)
-        if !allowsSSHPrivateKeyPassword && !OfflineStore.biometricsAvailable {
+        if !allowsSSHPrivateKeyPassword && !VaultStore.biometricsAvailable {
             model.error = "当前无法使用 Touch ID。请在「保险箱操作 → 本机解锁设置」中允许用 Mac 登录密码访问软件 SSH 私钥，再重试。"
             return
         }
@@ -3647,7 +3647,7 @@ private struct AssetSummary: View {
                 if let privateKeyPreview {
                     HoldToRevealSecret(secret: privateKeyPreview, title: "按住查看私钥", hiddenLabel: "私钥已隐藏")
                 }
-            } else if OfflineStore.biometricsAvailable {
+            } else if VaultStore.biometricsAvailable {
                 Button("启用生物识别以访问私钥…") { model.panel = .biometrics }
             } else {
                 #if os(macOS)
@@ -3700,7 +3700,7 @@ private struct AssetSummary: View {
         if !model.usesSampleStore {
             if deviceEnabled {
                 reveal.buttonStyle(.borderedProminent).tint(VaultPalette.accent)
-            } else if let guidance = OfflineWorkspace.mnemonicBiometricsGuidance(for: OfflineStore.biometricStatus) {
+            } else if let guidance = VaultWorkspace.mnemonicBiometricsGuidance(for: VaultStore.biometricStatus) {
                 Label(guidance, systemImage: "lock").foregroundStyle(.secondary)
             } else {
                 Button("启用生物识别…") { model.panel = .biometrics }
@@ -3795,7 +3795,7 @@ private struct AssetSummary: View {
                 Label("收款地址与助记词无法核对，请检查备份来源。", systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.secondary)
             } else if entry.walletAddresses != nil && !entry.hasWalletRecoveryVerification {
-                if OfflineStore.biometricsAvailable, deviceEnabled, let session = model.session {
+                if VaultStore.biometricsAvailable, deviceEnabled, let session = model.session {
                     Button("验证助记词访问后显示收款地址…") {
                         model.run { store in
                             try await store.verifyWalletRecovery(revision, session: session)
@@ -3821,7 +3821,7 @@ private struct SSHSignatureBanner: View {
     let key: SSHIdentity
     let title: String
     let deviceEnabled: Bool
-    @ObservedObject var model: OfflineWorkspace
+    @ObservedObject var model: VaultWorkspace
 
     var body: some View {
         let signingHelp: String = switch key.enclaveSigningPolicy {
@@ -3860,7 +3860,7 @@ private struct SSHSignatureAction: View {
     let key: SSHIdentity
     let title: String
     let deviceEnabled: Bool
-    @ObservedObject var model: OfflineWorkspace
+    @ObservedObject var model: VaultWorkspace
 
     private var setupRequired: Bool { !key.isDeviceBound && !deviceEnabled }
 
@@ -3888,14 +3888,14 @@ private struct SSHSignatureAction: View {
         .buttonStyle(.borderedProminent)
         .tint(VaultPalette.accent)
         .accessibilityIdentifier("ssh.sign")
-        .disabled(model.busy || !key.isAvailableOnThisDevice || (setupRequired && !OfflineStore.biometricsAvailable))
+        .disabled(model.busy || !key.isAvailableOnThisDevice || (setupRequired && !VaultStore.biometricsAvailable))
         .help(setupRequired ? "软件密钥签名需要先为此保险箱启用生物识别。" :
               key.isAvailableOnThisDevice ? "使用 ssh-add -T 进行本机签名验证" : "此硬件密钥需要在创建它的设备上使用")
     }
 }
 
 private struct SSHApprovalView: View {
-    @ObservedObject var model: OfflineWorkspace
+    @ObservedObject var model: VaultWorkspace
     let request: SSHAgentRequest
     @State private var password = ""
     @State private var allowsMacPassword = false
@@ -3954,7 +3954,7 @@ private struct SSHApprovalView: View {
             let enrollment = try? await store.biometricEnrollment(request.box)
             guard !Task.isCancelled else { return }
             allowsMacPassword = status.allowsMacPassword
-            canUseDevice = allowsMacPassword || enrollment?.isAvailableOnThisDevice == true && OfflineStore.biometricsAvailable
+            canUseDevice = allowsMacPassword || enrollment?.isAvailableOnThisDevice == true && VaultStore.biometricsAvailable
         }
     }
 
@@ -3967,7 +3967,7 @@ private struct SSHApprovalView: View {
 private struct SSHSigningAudit: View {
     let session: Session
     let item: UUID?
-    @ObservedObject var model: OfflineWorkspace
+    @ObservedObject var model: VaultWorkspace
     @State private var events: [SSHSigningEvent] = []
     @State private var auditUnavailable = false
 
@@ -4041,7 +4041,7 @@ private struct SSHSigningAudit: View {
 }
 
 private struct DeveloperSettings: View {
-    @ObservedObject var model: OfflineWorkspace
+    @ObservedObject var model: VaultWorkspace
     @Environment(\.dismiss) private var dismiss
     @State private var showingAudit = false
     @State private var choosingKnownHosts = false

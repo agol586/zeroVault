@@ -45,18 +45,18 @@ public final class DeveloperSockets: @unchecked Sendable {
     private var stopped = false
     private var bound: [URL] = []
     private let cliRequirements: [SecRequirement]
-    private let store: OfflineStore
+    private let store: VaultStore
     private let publicKeyFiles: SSHPublicKeyFiles
     private let sshReply: @Sendable (Data, SSHAgentPeer) async throws -> Data
     private let cliSession: @Sendable () async -> Session?
 
-    public convenience init(directory: URL, trustedCLIHashes: Set<String> = [], store: OfflineStore, session: Session) throws {
+    public convenience init(directory: URL, trustedCLIHashes: Set<String> = [], store: VaultStore, session: Session) throws {
         try self.init(directory: directory, trustedCLIHashes: trustedCLIHashes, store: store,
                       sshReply: { packet, peer in try await store.agentReply(packet, session: session, peer: peer.identifier) },
                       cliSession: { session })
     }
 
-    public init(directory: URL, trustedCLIHashes: Set<String> = [], store: OfflineStore,
+    public init(directory: URL, trustedCLIHashes: Set<String> = [], store: VaultStore,
                 sshReply: @escaping @Sendable (Data, SSHAgentPeer) async throws -> Data,
                 cliSession: @escaping @Sendable () async -> Session?) throws {
         cliRequirements = try trustedCLIHashes.map { hash in

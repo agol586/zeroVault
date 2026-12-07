@@ -183,7 +183,7 @@ private struct DeviceAuthorization: Codable {
     var macUnlock: MacUnlockPolicy?
 }
 
-extension OfflineStore {
+extension VaultStore {
     private func localAuthorization(_ box: Box, in db: Database) throws -> DeviceAuthorization? {
         try decodeAuthorization(db.deviceAuthorization(), for: box)
     }

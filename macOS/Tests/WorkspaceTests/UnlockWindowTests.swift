@@ -56,13 +56,13 @@ final class UnlockPageTests: XCTestCase {
 final class WorkspaceIntegrationTests: XCTestCase {
     private let password = "Synthetic workspace regression phrase"
 
-    private func fixture(deviceUnlock: DeviceUnlockOperations = .init()) async throws -> (OfflineWorkspace, OfflineStore, Session) {
+    private func fixture(deviceUnlock: DeviceUnlockOperations = .init()) async throws -> (VaultWorkspace, VaultStore, Session) {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         addTeardownBlock { try? FileManager.default.removeItem(at: url) }
-        let store = try OfflineStore(directory: url, directoryKey: .init(size: .bits256), deviceUnlock: deviceUnlock)
+        let store = try VaultStore(directory: url, directoryKey: .init(size: .bits256), deviceUnlock: deviceUnlock)
         let session = try await store.createAndUnlock(name: "Workspace fixture", password: password)
         try await store.saveDeviceEnvelope(nil, for: session.box)
-        let model = OfflineWorkspace()
+        let model = VaultWorkspace()
         model.store = store
         model.ready = true
         model.boxes = [session.box]
@@ -71,7 +71,7 @@ final class WorkspaceIntegrationTests: XCTestCase {
         return (model, store, session)
     }
 
-    private func waitForOperation(_ model: OfflineWorkspace) async throws {
+    private func waitForOperation(_ model: VaultWorkspace) async throws {
         let deadline = ContinuousClock.now.advanced(by: .seconds(10))
         while model.busy && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
         XCTAssertFalse(model.busy, "The workspace must release its busy state so the user can retry")
@@ -79,7 +79,7 @@ final class WorkspaceIntegrationTests: XCTestCase {
 
     func testInvalidCloudContainerLeavesLocalVaultAvailable() async throws {
         let (_, store, session) = try await fixture()
-        let model = OfflineWorkspace()
+        let model = VaultWorkspace()
 
         try await model.loadDirectory(store, cloudContainerID: "iCloud.$(UNRESOLVED_CONTAINER)")
 
@@ -98,7 +98,7 @@ final class WorkspaceIntegrationTests: XCTestCase {
         _ = NSApplication.shared
         let (model, _, session) = try await fixture()
         model.lock()
-        let root = NSHostingController(rootView: OfflineWindow(model: model).environment(\.scenePhase, .active))
+        let root = NSHostingController(rootView: VaultWindow(model: model).environment(\.scenePhase, .active))
         let window = NSWindow(contentViewController: root)
         window.setContentSize(NSSize(width: 1050, height: 640))
         defer { window.contentViewController = nil }
@@ -195,8 +195,8 @@ final class WorkspaceIntegrationTests: XCTestCase {
         let (model, _, _) = try await fixture()
         var status = DeviceBiometricsStatus.unavailable
         let guidance = "查看助记词需要 Touch ID。请打开 Mac 上盖或使用已配对的 Touch ID 键盘，然后重试。"
-        XCTAssertEqual(OfflineWorkspace.mnemonicBiometricsGuidance(for: .unavailable), guidance)
-        XCTAssertNil(OfflineWorkspace.mnemonicBiometricsGuidance(for: .available))
+        XCTAssertEqual(VaultWorkspace.mnemonicBiometricsGuidance(for: .unavailable), guidance)
+        XCTAssertNil(VaultWorkspace.mnemonicBiometricsGuidance(for: .available))
 
         model.runMnemonicReveal(biometricStatus: { status }) { _ in
             XCTFail("Must not start authentication without Touch ID")

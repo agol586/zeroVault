@@ -87,9 +87,9 @@ final class ProviderTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let catalog = SymmetricKey(size: .bits256)
-        let source = try OfflineStore(directory: root.appendingPathComponent("source"), directoryKey: catalog)
+        let source = try VaultStore(directory: root.appendingPathComponent("source"), directoryKey: catalog)
         let provider = try ProviderStore(file: root.appendingPathComponent("index"), catalogKey: catalog, supportsEnvelope: { $0.algorithm != nil })
-        let target = try OfflineStore(directory: root.appendingPathComponent("target"), directoryKey: catalog, provider: provider)
+        let target = try VaultStore(directory: root.appendingPathComponent("target"), directoryKey: catalog, provider: provider)
         let password = "Synthetic fixture local vault passphrase"
         let sourceSession = try await source.createAndUnlock(name: "Fixture", password: password)
         let account = "synthetic-account"
@@ -138,7 +138,7 @@ final class ProviderTests: XCTestCase {
         XCTAssertTrue(sourceHeads.compactMap(\.value).contains(renamed))
 
         let archive = try await target.export(session, password: password, authorization: .masterPassword(password))
-        let recovery = try OfflineStore(directory: root.appendingPathComponent("restored"), directoryKey: catalog)
+        let recovery = try VaultStore(directory: root.appendingPathComponent("restored"), directoryKey: catalog)
         let preview = try await recovery.inspect(archive, password: password)
         let restored = try await recovery.restore(preview, newPassword: password)
         let restoredSession = try await recovery.unlock(restored, password: password)
@@ -183,7 +183,7 @@ final class ProviderTests: XCTestCase {
             XCTAssertEqual(algorithm, .p256)
             return DeviceEnvelope(version: 1, boxID: box.id, protectedKey: Data([1]), peer: Data(), wrapped: Data())
         }, unwrap: { _, _, _, _ in projection })
-        let vault = try OfflineStore(directory: root.appendingPathComponent("vault"), directoryKey: catalog,
+        let vault = try VaultStore(directory: root.appendingPathComponent("vault"), directoryKey: catalog,
                                      provider: index, deviceUnlock: operations)
         let password = "Synthetic fixture local vault passphrase"
         let first = try await vault.createAndUnlock(name: "First", password: password)
@@ -242,7 +242,7 @@ final class ProviderTests: XCTestCase {
         }, unwrap: { envelope, box, context, purpose in
             try envelope.unwrap(for: box, context: context, purpose: purpose, using: device)
         })
-        let vault = try OfflineStore(directory: root.appendingPathComponent("vault"), directoryKey: catalog, provider: host, deviceUnlock: ops)
+        let vault = try VaultStore(directory: root.appendingPathComponent("vault"), directoryKey: catalog, provider: host, deviceUnlock: ops)
         let password = "Synthetic ML-KEM registration fixture"
         let session = try await vault.createAndUnlock(name: "Fixture", password: password)
         let box = session.box
@@ -276,7 +276,7 @@ final class ProviderTests: XCTestCase {
         let catalog = SymmetricKey(size: .bits256)
         let password = "Synthetic original vault password"
         let boxes = root.appendingPathComponent("boxes")
-        let writer = try OfflineStore(directory: boxes, directoryKey: catalog)
+        let writer = try VaultStore(directory: boxes, directoryKey: catalog)
         let writerSession = try await writer.createAndUnlock(name: "Fixture", password: password)
         let box = writerSession.box
         let projection = SymmetricKey(size: .bits256)
@@ -286,7 +286,7 @@ final class ProviderTests: XCTestCase {
             try await writer.changePassword(writerSession, current: password, new: "Synthetic rotated vault password")
             return DeviceEnvelope(version: 1, boxID: box.id, protectedKey: Data([2]), peer: Data(), wrapped: Data(), algorithm: algorithm)
         }, unwrap: { _, _, _, _ in projection })
-        let vault = try OfflineStore(directory: boxes, directoryKey: catalog, provider: host, deviceUnlock: ops)
+        let vault = try VaultStore(directory: boxes, directoryKey: catalog, provider: host, deviceUnlock: ops)
         let session = try await vault.unlock(box, password: password)
         try await vault.refreshPublishedCredentials(session, fresh: ProviderEnrollment(key: projection, device: old))
         do {
@@ -348,7 +348,7 @@ final class ProviderTests: XCTestCase {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let file = root.appendingPathComponent("index"), catalog = SymmetricKey(size: .bits256)
         let index = try ProviderStore(file: file, catalogKey: catalog, supportsEnvelope: { $0.algorithm != nil })
-        let vault = try OfflineStore(directory: root.appendingPathComponent("boxes"), directoryKey: .init(size: .bits256), provider: index)
+        let vault = try VaultStore(directory: root.appendingPathComponent("boxes"), directoryKey: .init(size: .bits256), provider: index)
         let projection = SymmetricKey(size: .bits256)
         func publish(_ session: Session) async throws {
             let device = DeviceEnvelope(version: 1, boxID: session.box.id, protectedKey: Data(), peer: Data(), wrapped: Data())

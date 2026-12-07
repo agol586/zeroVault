@@ -42,7 +42,7 @@ final class DeviceBoundCompatibilityTests: XCTestCase {
                 XCTAssertEqual(policy, allowsPassword ? .deviceOwnerAuthentication : .deviceOwnerAuthenticationWithBiometrics)
                 throw LAError(.userCancel)
             })
-            let store = try OfflineStore(directory: directory, directoryKey: .init(size: .bits256), deviceUnlock: operations)
+            let store = try VaultStore(directory: directory, directoryKey: .init(size: .bits256), deviceUnlock: operations)
             let session = try await store.createAndUnlock(name: "Fixture", password: "A synthetic SEP signing phrase")
             let point = P256.Signing.PrivateKey().publicKey.x963Representation
             var fields: [String: Any] = ["sealed": Data([1]).base64EncodedString(), "publicPoint": point.base64EncodedString()]
@@ -84,13 +84,13 @@ final class DeviceBoundCompatibilityTests: XCTestCase {
         })
         XCTAssertEqual(SSHSigningPolicy.deviceOwner.access, .userPresence)
         XCTAssertEqual(SSHSigningPolicy.biometrics.access, .biometryCurrentSet)
-        let store = try OfflineStore(directory: directory.appendingPathComponent("vault"), directoryKey: .init(size: .bits256),
+        let store = try VaultStore(directory: directory.appendingPathComponent("vault"), directoryKey: .init(size: .bits256),
                                      deviceUnlock: operations)
         let password = "A synthetic owner signing phrase"
         let session = try await store.createAndUnlock(name: "Fixture", password: password)
         let item = UUID()
         try await store.save(Entry(kind: .ssh, title: "Test SEP", secret: secret), item: item, parents: [], session: session)
-        let identities = try await OfflineStore.sshAgentIdentities(store.heads(session), includeComments: false)
+        let identities = try await VaultStore.sshAgentIdentities(store.heads(session), includeComments: false)
         await store.lock(session.box)
         let sockets = try DeveloperSockets(directory: directory.appendingPathComponent("s"), store: store,
                                            sshReply: { packet, peer in
@@ -114,7 +114,7 @@ final class DeviceBoundCompatibilityTests: XCTestCase {
     func testMixedVaultKeepsLegacySSHAndAutofillUsable() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let store = try OfflineStore(directory: directory, directoryKey: .init(size: .bits256))
+        let store = try VaultStore(directory: directory, directoryKey: .init(size: .bits256))
         let session = try await store.createAndUnlock(name: "Compatibility", password: "Synthetic fixture fixture passphrase")
         let key = try await store.key(session)
         let point = P256.Signing.PrivateKey().publicKey.x963Representation

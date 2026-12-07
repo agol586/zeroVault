@@ -93,8 +93,8 @@ final class DeviceRecoveryTests: XCTestCase {
         return url
     }
 
-    private func store(on device: RecoveryDevice, provider: ProviderStore? = nil) throws -> OfflineStore {
-        try OfflineStore(directory: temporaryURL(), directoryKey: device.catalogKey, provider: provider, deviceUnlock: device.operations)
+    private func store(on device: RecoveryDevice, provider: ProviderStore? = nil) throws -> VaultStore {
+        try VaultStore(directory: temporaryURL(), directoryKey: device.catalogKey, provider: provider, deviceUnlock: device.operations)
     }
 
     private func signingRequest(for entry: Entry, message: Data) throws -> Data {
@@ -103,7 +103,7 @@ final class DeviceRecoveryTests: XCTestCase {
     }
 
     private func assertForeignCredentials(_ expected: (ssh: Entry, passkey: Entry), from owner: RecoveryDevice, on recipient: RecoveryDevice,
-                                          in store: OfflineStore, session: Session,
+                                          in store: VaultStore, session: Session,
                                           file: StaticString = #filePath, line: UInt = #line) async throws {
         let entries = try await store.heads(session).compactMap(\.value)
         let ssh = try XCTUnwrap(entries.first { $0 == expected.ssh }, file: file, line: line)
@@ -161,7 +161,7 @@ final class DeviceRecoveryTests: XCTestCase {
         return try await source.export(session, password: backupPassword, authorization: .biometrics)
     }
 
-    private func restoreBackup(_ archive: Data, in target: OfflineStore) async throws -> Session {
+    private func restoreBackup(_ archive: Data, in target: VaultStore) async throws -> Session {
         let plan = try await target.inspect(archive, password: backupPassword)
         XCTAssertEqual(plan.route, .new)
         let box = try await target.restore(plan, newPassword: newMaster)
@@ -268,12 +268,12 @@ final class DeviceRecoveryTests: XCTestCase {
         struct Credential: Decodable { let enclave: EnclaveSigningKey }
         let publicPoint = try JSONDecoder().decode(Credential.self, from: JSONEncoder().encode(passkey)).enclave.publicPoint
         let catalog = SymmetricKey(size: .bits256)
-        let source = try OfflineStore(directory: temporaryURL(), directoryKey: catalog)
+        let source = try VaultStore(directory: temporaryURL(), directoryKey: catalog)
         let origin = try await source.createAndUnlock(name: "Real SEP fixture", password: master)
         try await source.save(entry, item: UUID(), parents: [], session: origin)
         let archive = try await source.export(origin, password: backupPassword, authorization: .masterPassword(master))
         await source.lock(origin.box)
-        let target = try OfflineStore(directory: temporaryURL(), directoryKey: catalog)
+        let target = try VaultStore(directory: temporaryURL(), directoryKey: catalog)
         let session = try await restoreBackup(archive, in: target)
         let heads = try await target.heads(session)
         let recovered = try VaultPasskey(entry: XCTUnwrap(heads.first?.value))

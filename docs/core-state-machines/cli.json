@@ -72,7 +72,7 @@
           "label": "范围校验、授权、再次检查修订"
         },
         {
-          "path": "Core/Sources/VaultCore/OfflineStore.swift",
+          "path": "Core/Sources/VaultCore/VaultStore.swift",
           "line": 242,
           "end_line": 247,
           "label": "验设备信封与会话"

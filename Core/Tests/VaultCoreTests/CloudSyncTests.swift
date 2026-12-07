@@ -51,10 +51,10 @@ final class CloudSyncTests: XCTestCase {
         }
     }
 
-    private func device() throws -> OfflineStore {
+    private func device() throws -> VaultStore {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
-        return try OfflineStore(directory: root, directoryKey: SymmetricKey(size: .bits256))
+        return try VaultStore(directory: root, directoryKey: SymmetricKey(size: .bits256))
     }
 
     func testInstallConcurrentEditDeleteAndPasswordFork() async throws {

@@ -107,7 +107,7 @@ final class DeveloperTests: XCTestCase {
         entry.sshComment = "Private comment"
         entry.sshCertificate = cert + " Certificate comment"
         func projection() throws -> [SSHAgentIdentity] {
-            try OfflineStore.sshAgentIdentities([Revision(id: UUID(), item: item, parents: [], value: entry)])
+            try VaultStore.sshAgentIdentities([Revision(id: UUID(), item: item, parents: [], value: entry)])
         }
         let published = try XCTUnwrap(files.publish(projection(), for: box)[item])
         let certificateFile = try XCTUnwrap(published.certificate)
@@ -277,7 +277,7 @@ final class DeveloperTests: XCTestCase {
         let first = try SSHIdentity(SSHIdentity.generate(.ed25519))
         let second = try SSHIdentity(SSHIdentity.generate(.ed25519))
         func prompt(_ identity: SSHIdentity, requestID: String) -> String {
-            OfflineStore.sshSigningReason(peer: "com.apple.ssh", box: "Fixture", title: "SSH",
+            VaultStore.sshSigningReason(peer: "com.apple.ssh", box: "Fixture", title: "SSH",
                                           fingerprint: identity.fingerprint, requestID: requestID)
         }
         let reason = prompt(first, requestID: "request1")
@@ -394,7 +394,7 @@ final class DeveloperTests: XCTestCase {
     func testSystemSSHAddListsOnlySessionKeysAndLockRevokesAccess() async throws {
         let root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let store = try OfflineStore(directory: root.appendingPathComponent("data"), directoryKey: .init(size: .bits256))
+        let store = try VaultStore(directory: root.appendingPathComponent("data"), directoryKey: .init(size: .bits256))
         let session = try await store.createAndUnlock(name: "合成箱", password: "Synthetic fixture synthetic passphrase")
         let key = try SSHIdentity.generate(.ecdsa)
         var entry = Entry(kind: .ssh, title: "fixture", secret: key)

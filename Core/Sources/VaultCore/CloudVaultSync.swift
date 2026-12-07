@@ -8,9 +8,9 @@ public actor CloudVaultSync {
     private var subscriptions = Set<String>()
     private let container: CKContainer
     private let identifier: String
-    private let store: OfflineStore
+    private let store: VaultStore
     private let prefix = "ZeroVault1-"
-    public init(containerID: String, store: OfflineStore) throws {
+    public init(containerID: String, store: VaultStore) throws {
         guard containerID.hasPrefix("iCloud."), !containerID.contains("$") else { throw VaultSyncError.configuration }
         self.identifier = containerID
         self.container = CKContainer(identifier: containerID)
@@ -287,7 +287,7 @@ private actor RevisionExchange: CKSyncEngineDelegate {
     }
 }
 
-extension OfflineStore {
+extension VaultStore {
     func validateSync(_ session: Session, state: SyncState) throws {
         _ = try key(session)
         guard let current = try syncState(session.box), current.enabled, current.generation == state.generation,
