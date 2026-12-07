@@ -314,9 +314,15 @@ final class WorkspaceIntegrationTests: XCTestCase {
         let sockets = try XCTUnwrap(model.sockets, model.error ?? "")
         defer { sockets.stop() }
 
+        XCTAssertNil(model.sshIdentityFiles)
+        model.setSSHIdentityFilesEnabled(true)
+        let files = try XCTUnwrap(model.sshIdentityFiles?[item], model.sshIdentityFilesError ?? "")
+        let publicKey = try SSHIdentity(secret).authorizedKey
+        XCTAssertEqual(try String(contentsOf: files.publicKey, encoding: .utf8), publicKey + "\n")
+
         model.lock()
         XCTAssertTrue(model.sockets === sockets)
-        let publicKey = try SSHIdentity(secret).authorizedKey
+        XCTAssertTrue(FileManager.default.fileExists(atPath: files.publicKey.path))
         let client = Task { try await sockets.testSignature(publicKey: publicKey) }
         let deadline = ContinuousClock.now.advanced(by: .seconds(5))
         while model.sshRequests.isEmpty && ContinuousClock.now < deadline {
@@ -337,6 +343,18 @@ final class WorkspaceIntegrationTests: XCTestCase {
         let active = try XCTUnwrap(model.session)
         let events = try await store.sshAudit(active, item: item)
         XCTAssertEqual(events.map(\.result), [.refused])
+        XCTAssertEqual(model.sshIdentityFiles?[item]?.publicKey, files.publicKey)
+
+        let head = try XCTUnwrap(model.heads.first(where: { $0.item == item }))
+        try await store.save(nil, item: item, parents: [head.id], session: active)
+        model.show(try await store.contents(active), session: active)
+        XCTAssertNil(model.sshIdentityFiles?[item])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: files.publicKey.path))
+
+        let other = try await store.createAndUnlock(name: "Other fixture", password: password)
+        model.select(other.box)
+        XCTAssertNil(model.sshIdentityFiles)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: files.publicKey.deletingLastPathComponent().path))
     }
 
     func testPrivateKeySettingCanBeSavedWithoutEnablingVaultPasswordUnlock() async throws {

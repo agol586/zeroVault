@@ -111,6 +111,10 @@ struct BackupDocument: FileDocument {
     @Published private(set) var sshApprovalError: String?
     private var sshSocketID: UUID?
     private var sshIdentities: [SSHAgentIdentity] = []
+    @Published private(set) var sshIdentityFiles: [UUID: SSHIdentityFilePaths]?
+    @Published private(set) var sshIdentityFilesError: String?
+    @Published private var sshKnownHosts: String?
+    var hasSSHKnownHosts: Bool { sshKnownHosts != nil }
     private var sshWaiters: [UUID: CheckedContinuation<Session, Error>] = [:]
     private var sshTimeouts: [UUID: Task<Void, Never>] = [:]
     private var sshPresentedID: UUID?
@@ -144,7 +148,43 @@ struct BackupDocument: FileDocument {
         sockets = nil
         sshSocketID = nil
         sshIdentities = []
+        sshIdentityFiles = nil
+        sshIdentityFilesError = nil
+        sshKnownHosts = nil
         cancelSSHRequests()
+    }
+
+    func setSSHKnownHosts(_ url: URL?) throws {
+        guard let url else { sshKnownHosts = nil; return }
+        guard sockets != nil else { throw VaultError.locked }
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        sshKnownHosts = try SSHRequestPurpose.readKnownHosts(from: url)
+    }
+
+    func setSSHIdentityFilesEnabled(_ enabled: Bool) {
+        guard let sockets, let session else { return }
+        sshIdentityFilesError = nil
+        if enabled {
+            publishSSHIdentityFiles(for: session.box)
+        } else {
+            do {
+                try sockets.clearSSHIdentityFiles()
+                sshIdentityFiles = nil
+            } catch { sshIdentityFilesError = "无法清除 OpenSSH 选钥文件。" }
+        }
+    }
+
+    private func publishSSHIdentityFiles(for box: Box) {
+        guard let sockets else { return }
+        do {
+            sshIdentityFiles = try sockets.publishSSHIdentityFiles(sshIdentities, for: box)
+            sshIdentityFilesError = nil
+        } catch {
+            try? sockets.clearSSHIdentityFiles()
+            sshIdentityFiles = nil
+            sshIdentityFilesError = "无法更新 OpenSSH 选钥文件。"
+        }
     }
 
     private func sshSession(socketID: UUID, box: Box) -> Session? {
@@ -156,10 +196,15 @@ struct BackupDocument: FileDocument {
         guard sshSocketID == socketID, selected == box, let store else { throw VaultError.locked }
         let id = UUID()
         defer { if sshSigningID == id { sshSigningID = nil } }
-        let inForeground = packet.first == 13 &&
+        let signs = packet.first == 13
+        let inForeground = signs &&
             peer.isForeground(applicationPID: NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0)
+        let applicationName = signs ? peer.processAncestry.lazy.compactMap {
+            NSRunningApplication(processIdentifier: $0)?.localizedName
+        }.first : nil
         return try await store.agentReply(packet, box: box, identities: sshIdentities, peer: peer.identifier,
-                                          revealComments: session?.box == box, id: id) { [weak self] request in
+                                          revealComments: session?.box == box, id: id,
+                                          applicationName: applicationName, knownHosts: sshKnownHosts) { [weak self] request in
             guard let self else { throw VaultError.locked }
             if peer.initiatedByVault, let session = await self.sshSession(socketID: socketID, box: box) {
                 return session
@@ -192,7 +237,7 @@ struct BackupDocument: FileDocument {
               sshWaiters[request.id] != nil else { return }
         sshPresentedID = request.id
         sshApprovalError = nil
-        let window = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 400, height: 245),
+        let window = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 440, height: 344),
                              styleMask: [.titled], backing: .buffered, defer: false)
         window.title = "SSH 签名请求"
         window.contentViewController = NSHostingController(rootView: SSHApprovalView(model: self, request: request))
@@ -310,6 +355,9 @@ struct BackupDocument: FileDocument {
                 if !self.desktopCanPromptSSH { self.lock() }
             }
         }
+        NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)
+            .sink { [weak self] _ in self?.stopSockets() }
+            .store(in: &desktopNotifications)
     }
     #endif
 
@@ -506,7 +554,13 @@ struct BackupDocument: FileDocument {
                     self.message = "「" + box.name + "」已是最新。"
                     return
                 }
-                if self.selected == box { self.lock() } else { self.select(box) }
+                if self.selected == box {
+                    #if os(macOS)
+                    self.sshIdentities = []
+                    if self.sshIdentityFiles != nil { self.publishSSHIdentityFiles(for: box) }
+                    #endif
+                    self.lock()
+                } else { self.select(box) }
                 self.boxes = boxes
                 self.message = preview.conflicts > 0
                     ? "已恢复「" + box.name + "」。解锁后可在条目列表查看冲突。"
@@ -525,6 +579,7 @@ struct BackupDocument: FileDocument {
             let current = heads.filter { ids.contains($0.item) }
             if current != previousHeads.filter({ ids.contains($0.item) }) || sshIdentities.isEmpty {
                 sshIdentities = (try? OfflineStore.sshAgentIdentities(current, boxName: session.box.name)) ?? []
+                if sshIdentityFiles != nil { publishSSHIdentityFiles(for: session.box) }
             }
         }
         #endif
@@ -3530,6 +3585,14 @@ private struct AssetSummary: View {
         codeField("指纹", value: fingerprint, identifier: "ssh.fingerprint")
         #endif
         codeField(publicLabel, value: publicKey, identifier: "ssh.publicKey")
+        #if os(macOS)
+        if singleVersion, entry.kind == .ssh, let files = model.sshIdentityFiles?[revision.item] {
+            codeField("IdentityFile 路径", value: files.publicKey.path, identifier: "ssh.identityFile")
+            if let certificate = files.certificate {
+                codeField("CertificateFile 路径", value: certificate.path, identifier: "ssh.certificateFile")
+            }
+        }
+        #endif
     }
 
     private func accessSSHPrivateKey(copy: Bool) {
@@ -3846,6 +3909,18 @@ private struct SSHApprovalView: View {
             Label("允许本次 SSH 签名？", systemImage: "signature")
                 .font(.headline).accessibilityAddTraits(.isHeader)
             LabeledContent("调用进程", value: request.process)
+            if let application = request.applicationName {
+                LabeledContent("发起应用", value: application).lineLimit(1)
+            }
+            switch request.purpose {
+            case .login(let user, let knownHost):
+                LabeledContent("用途", value: "SSH 登录 · " + user).lineLimit(1)
+                if let knownHost { LabeledContent("known_hosts 主机", value: knownHost).lineLimit(1) }
+            case .signature(let namespace):
+                LabeledContent("用途", value: namespace == "git" ? "Git 签名" : "SSHSIG · " + namespace).lineLimit(1)
+            case nil:
+                EmptyView()
+            }
             LabeledContent("保险箱", value: request.box.name)
             LabeledContent("公钥指纹") { Text(request.fingerprint).font(.system(.caption, design: .monospaced)) }
             LabeledContent("请求", value: request.requestID)
@@ -3870,7 +3945,7 @@ private struct SSHApprovalView: View {
             }
         }
         .padding(20)
-        .frame(width: 420)
+        .frame(width: 440)
         .task {
             passwordFocused = !unlocked
             guard !unlocked, let store = model.store,
@@ -3969,6 +4044,8 @@ private struct DeveloperSettings: View {
     @ObservedObject var model: OfflineWorkspace
     @Environment(\.dismiss) private var dismiss
     @State private var showingAudit = false
+    @State private var choosingKnownHosts = false
+    @State private var knownHostsError: String?
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             VaultHeading(title: "本机 SSH 与 CLI", subtitle: model.selected?.name ?? "", symbol: "terminal", color: VaultPalette.steel)
@@ -3980,6 +4057,24 @@ private struct DeveloperSettings: View {
                 Text(Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/zv").path).monospaced().textSelection(.enabled)
                 Text("ZV_SOCKET").font(.headline)
                 Text(sockets.cliURL.path).monospaced().textSelection(.enabled)
+                Button(model.sshIdentityFiles == nil ? "生成 OpenSSH 选钥文件" : "清除 OpenSSH 选钥文件") {
+                    model.setSSHIdentityFilesEnabled(model.sshIdentityFiles == nil)
+                }.disabled(model.session == nil)
+                if model.sshIdentityFiles != nil {
+                    Text("在 SSH 私钥详情中复制公钥和证书路径。").font(.caption).foregroundStyle(.secondary)
+                }
+                if let error = model.sshIdentityFilesError {
+                    Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.secondary)
+                }
+                HStack {
+                    Button(model.hasSSHKnownHosts ? "更换 known_hosts…" : "载入 known_hosts…") { choosingKnownHosts = true }
+                    if model.hasSSHKnownHosts {
+                        Button("清除") { try? model.setSSHKnownHosts(nil); knownHostsError = nil }
+                    }
+                }
+                if let knownHostsError {
+                    Label(knownHostsError, systemImage: "exclamationmark.circle").foregroundStyle(.secondary)
+                }
                 Button("停止并锁定") { model.stopSockets(); model.lock(); dismiss() }
             } else {
                 Text("仅当前箱可用。签名和变量注入需要已启用的设备生物识别，每次请求单独授权。")
@@ -3991,6 +4086,12 @@ private struct DeveloperSettings: View {
             if let error = model.error { Text(error).foregroundStyle(.red) }
             HStack { Spacer(); Button("完成") { dismiss() }.keyboardShortcut(.cancelAction) }
         }.padding(24).frame(width: 480)
+        .fileImporter(isPresented: $choosingKnownHosts, allowedContentTypes: [.data]) { result in
+            do {
+                try model.setSSHKnownHosts(result.get())
+                knownHostsError = nil
+            } catch { knownHostsError = "无法读取 known_hosts。" }
+        }
         .sheet(isPresented: $showingAudit) {
             if let session = model.session {
                 VStack(alignment: .trailing, spacing: 12) {

@@ -9,14 +9,20 @@ public struct SSHAgentPeer: Sendable {
     let pid: pid_t
 
     public func isForeground(applicationPID: pid_t) -> Bool {
-        guard applicationPID > 1, var info = Self.processInfo(pid),
+        guard applicationPID > 1, let info = Self.processInfo(pid),
               info.e_tpgid != 0, info.e_tpgid == info.pbi_pgid else { return false }
+        return processAncestry.contains(applicationPID)
+    }
+
+    public var processAncestry: [pid_t] {
+        var result: [pid_t] = []
+        var current = pid
         for _ in 0..<32 {
-            if info.pbi_pid == applicationPID { return true }
-            guard info.pbi_ppid > 1, let parent = Self.processInfo(pid_t(info.pbi_ppid)) else { return false }
-            info = parent
+            guard current > 1, let info = Self.processInfo(current) else { break }
+            result.append(current)
+            current = pid_t(info.pbi_ppid)
         }
-        return false
+        return result
     }
 
     private static func processInfo(_ pid: pid_t) -> proc_bsdinfo? {
@@ -40,6 +46,7 @@ public final class DeveloperSockets: @unchecked Sendable {
     private var bound: [URL] = []
     private let cliRequirements: [SecRequirement]
     private let store: OfflineStore
+    private let publicKeyFiles: SSHPublicKeyFiles
     private let sshReply: @Sendable (Data, SSHAgentPeer) async throws -> Data
     private let cliSession: @Sendable () async -> Session?
 
@@ -62,6 +69,7 @@ public final class DeveloperSockets: @unchecked Sendable {
             return requirement
         }
         self.store = store
+        publicKeyFiles = SSHPublicKeyFiles(root: directory)
         self.sshReply = sshReply
         self.cliSession = cliSession
         agentURL = directory.appendingPathComponent("agent.sock")
@@ -72,6 +80,7 @@ public final class DeveloperSockets: @unchecked Sendable {
               (info.st_mode & S_IFMT) == S_IFDIR, (info.st_mode & 0o077) == 0 else { throw VaultError.io }
         do { try listen(on: agentURL, agent: true); try listen(on: cliURL, agent: false) }
         catch { stop(); throw error }
+        try? publicKeyFiles.clear() // Discard any projection left by an interrupted host.
     }
     deinit { stop() }
 
@@ -82,7 +91,21 @@ public final class DeveloperSockets: @unchecked Sendable {
         stopped = true
         listeners.forEach { $0.cancel() }
         for fd in clients { shutdown(fd, SHUT_RDWR) }
+        if bound.contains(agentURL) { try? publicKeyFiles.clear() }
         for url in bound { unlink(url.path) }
+    }
+
+    public func publishSSHIdentityFiles(_ identities: [SSHAgentIdentity], for box: Box) throws -> [UUID: SSHIdentityFilePaths] {
+        guardLock.lock()
+        defer { guardLock.unlock() }
+        guard !stopped else { throw VaultError.locked }
+        return try publicKeyFiles.publish(identities, for: box)
+    }
+
+    public func clearSSHIdentityFiles() throws {
+        guardLock.lock()
+        defer { guardLock.unlock() }
+        if !stopped { try publicKeyFiles.clear() }
     }
 
     public func disconnectClients() {

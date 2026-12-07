@@ -95,6 +95,64 @@ final class DeveloperTests: XCTestCase {
         XCTAssertThrowsError(try other.certificateBlob(cert))
         XCTAssertThrowsError(try SSHPublicIdentity(ed.authorizedKey + "\n" + other.authorizedKey))
         XCTAssertThrowsError(try SSHPublicIdentity("ssh-rsa " + ed.publicBlob.base64EncodedString()))
+
+        #if os(macOS)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let files = SSHPublicKeyFiles(root: directory)
+        let box = Box(id: UUID(), name: "Fixture vault")
+        let item = UUID()
+        var entry = Entry(kind: .ssh, title: "Private title", secret: "ed25519:" + seed.base64EncodedString())
+        entry.sshComment = "Private comment"
+        entry.sshCertificate = cert + " Certificate comment"
+        func projection() throws -> [SSHAgentIdentity] {
+            try OfflineStore.sshAgentIdentities([Revision(id: UUID(), item: item, parents: [], value: entry)])
+        }
+        let published = try XCTUnwrap(files.publish(projection(), for: box)[item])
+        let certificateFile = try XCTUnwrap(published.certificate)
+        XCTAssertEqual(try String(contentsOf: published.publicKey, encoding: .utf8), ed.authorizedKey + "\n")
+        XCTAssertEqual(try String(contentsOf: certificateFile, encoding: .utf8), cert + "\n")
+        entry.sshCertificate = nil
+        let updated = try XCTUnwrap(files.publish(projection(), for: box)[item])
+        XCTAssertEqual(updated.publicKey, published.publicKey)
+        XCTAssertNil(updated.certificate)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: certificateFile.path))
+        XCTAssertTrue(try files.publish(projection() + projection(), for: box).isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: published.publicKey.path))
+        try files.clear()
+        let unrelated = directory.appendingPathComponent("ssh-identities")
+        try FileManager.default.createDirectory(at: unrelated, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let sentinel = unrelated.appendingPathComponent("user-file")
+        try Data([1]).write(to: sentinel)
+        XCTAssertThrowsError(try files.publish(projection(), for: box))
+        XCTAssertThrowsError(try files.clear())
+        XCTAssertEqual(try Data(contentsOf: sentinel), Data([1]))
+        #endif
+    }
+
+    func testSSHApprovalOnlyRecognizesCompleteContextForTheRequestedKey() throws {
+        let key = try SSHIdentity(SSHIdentity.generate(.ed25519)).publicBlob
+        let hostKey = try SSHIdentity(SSHIdentity.generate(.ed25519)).publicBlob
+        let hostLine = "fixture.example ssh-ed25519 " + hostKey.base64EncodedString()
+        let login = SSHWire.field(Data([1])) + Data([50]) + SSHWire.text("fixture") + SSHWire.text("ssh-connection")
+        let fields = Data([1]) + SSHWire.text("ssh-ed25519") + SSHWire.field(key)
+        let ordinary = login + SSHWire.text("publickey") + fields
+        let hostBound = login + SSHWire.text("publickey-hostbound-v00@openssh.com") + fields + SSHWire.field(hostKey)
+        XCTAssertEqual(SSHRequestPurpose.parse(ordinary, signingKey: key), .login(user: "fixture", knownHost: nil))
+        XCTAssertEqual(SSHRequestPurpose.parse(hostBound, signingKey: key) { SSHRequestPurpose.hostName(for: $0, in: hostLine) },
+                       .login(user: "fixture", knownHost: "fixture.example"))
+        XCTAssertNil(SSHRequestPurpose.parse(ordinary, signingKey: hostKey))
+        XCTAssertNil(SSHRequestPurpose.parse(ordinary + Data([0]), signingKey: key))
+        XCTAssertNil(SSHRequestPurpose.hostName(for: hostKey, in: hostLine + "\n" + hostLine.replacingOccurrences(of: "fixture.example", with: "alias.example")))
+        XCTAssertNil(SSHRequestPurpose.hostName(for: key, in: hostLine))
+
+        let preamble = Data("SSHSIG".utf8)
+        let digest = SSHWire.field(Data(repeating: 1, count: 32))
+        let tail = SSHWire.field(Data()) + SSHWire.text("sha256") + digest
+        XCTAssertEqual(SSHRequestPurpose.parse(preamble + SSHWire.text("git") + tail, signingKey: key), .signature(namespace: "git"))
+        XCTAssertNil(SSHRequestPurpose.parse(preamble + SSHWire.text("git\u{202e}") + tail, signingKey: key))
+        XCTAssertNil(SSHRequestPurpose.parse(preamble + SSHWire.text("git") + tail.dropLast(), signingKey: key))
     }
 
     func testMnemonicChecksumAndPasswordAudit() throws {

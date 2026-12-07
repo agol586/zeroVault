@@ -58,6 +58,8 @@ public struct SSHAgentRequest: Identifiable, Sendable {
     public let id: UUID
     public let box: Box
     public let process: String
+    public let applicationName: String?
+    public let purpose: SSHRequestPurpose?
     public let fingerprint: String
     public let requestID: String
 }
@@ -159,7 +161,8 @@ extension OfflineStore {
     }
 
     public func agentReply(_ packet: Data, box: Box, identities: [SSHAgentIdentity], peer: String,
-                           revealComments: Bool, id: UUID = UUID(), authorize: @Sendable (SSHAgentRequest) async throws -> Session) async throws -> Data {
+                           revealComments: Bool, id: UUID = UUID(), applicationName: String? = nil, knownHosts: String? = nil,
+                           authorize: @Sendable (SSHAgentRequest) async throws -> Session) async throws -> Data {
         var reader = SSHReader(data: packet)
         switch try reader.take(1).first {
         case 11:
@@ -173,7 +176,13 @@ extension OfflineStore {
             guard reader.offset == packet.count else { throw AssetError.key }
             let matches = identities.filter { $0.blob == blob }
             guard matches.count == 1, let target = matches.first else { throw AssetError.key }
-            let request = SSHAgentRequest(id: id, box: box, process: peer, fingerprint: target.fingerprint,
+            let purpose = SSHRequestPurpose.parse(message, signingKey: blob) { key in
+                if let knownHosts { return SSHRequestPurpose.hostName(for: key, in: knownHosts) }
+                return SSHRequestPurpose.knownHostName(key)
+            }
+            let request = SSHAgentRequest(id: id, box: box, process: peer,
+                                          applicationName: applicationName.flatMap(sshApprovalLabel),
+                                          purpose: purpose, fingerprint: target.fingerprint,
                                           requestID: String(Data(SHA256.hash(data: packet)).base64EncodedString().prefix(12)))
             func record(_ result: SSHSigningEvent.Result) throws {
                 try recordSSHSigning(SSHSigningEvent(id: request.id, item: target.item, process: peer, time: now(),
