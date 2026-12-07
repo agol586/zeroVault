@@ -365,12 +365,263 @@ private struct VaultActionStyle: ViewModifier {
     }
 }
 
+enum VaultMotion {
+    static func snappy(reduceMotion: Bool) -> Animation? {
+        reduceMotion ? nil : .snappy(duration: 0.18)
+    }
+
+    static func gentle(reduceMotion: Bool) -> Animation? {
+        reduceMotion ? nil : .easeOut(duration: 0.16)
+    }
+}
+
+enum VaultTextContentType {
+    #if os(macOS)
+    static let plainText = NSTextContentType(rawValue: "local.zerovault.plainText")
+    #else
+    static let plainText = UITextContentType(rawValue: "local.zerovault.plainText")
+    #endif
+}
+
+enum VaultFormFieldKind: Equatable {
+    /// Non-credential plain text (vault name, title, tags, domain, serial, comment, etc.).
+    /// Isolated from macOS/iOS Password AutoFill username heuristics.
+    case plainText
+    /// Account username field for login credentials.
+    case username
+    /// Existing master or backup password entry.
+    case password
+    /// New master, backup, or login password creation.
+    case newPassword
+    /// Non-password secret (PIN, PUK, recovery code, API token, TOTP seed, mnemonic, SSH private key).
+    case secret
+
+    var isMaskedByDefault: Bool {
+        switch self {
+        case .plainText, .username: false
+        case .password, .newPassword, .secret: true
+        }
+    }
+}
+
+/// Deep shared form input module for grouped SwiftUI `Form`s across macOS and iOS.
+/// Centralizes macOS leading alignment (preventing right-aligned trailing-space hiding),
+/// Password AutoFill content-type isolation, optional masked-value reveal with auto-hide
+/// when leaving the active scene, and trailing accessory layout.
+struct VaultFormField<Trailing: View>: View {
+    let label: String
+    @Binding var text: String
+    let prompt: String?
+    let kind: VaultFormFieldKind
+    let revealable: Bool
+    let revealLabel: String
+    let monospacedWhenRevealed: Bool
+    let fieldIdentifier: String?
+    private let hasTrailing: Bool
+    @ViewBuilder let trailing: () -> Trailing
+
+    @State private var revealed = false
+    @Environment(\.scenePhase) private var phase
+
+    init(
+        _ label: String,
+        text: Binding<String>,
+        prompt: String? = nil,
+        kind: VaultFormFieldKind = .plainText,
+        revealable: Bool = false,
+        revealLabel: String = "内容",
+        monospacedWhenRevealed: Bool = true,
+        fieldIdentifier: String? = nil,
+        @ViewBuilder trailing: @escaping () -> Trailing
+    ) {
+        self.label = label
+        self._text = text
+        self.prompt = prompt
+        self.kind = kind
+        self.revealable = revealable && kind.isMaskedByDefault
+        self.revealLabel = revealLabel
+        self.monospacedWhenRevealed = monospacedWhenRevealed
+        self.fieldIdentifier = fieldIdentifier
+        self.hasTrailing = Trailing.self != EmptyView.self
+        self.trailing = trailing
+    }
+
+    private var usesLabeledRow: Bool {
+        #if os(macOS)
+        true
+        #else
+        revealable || hasTrailing
+        #endif
+    }
+
+    private var promptText: Text? {
+        usesLabeledRow ? prompt.map(Text.init) : nil
+    }
+
+    @ViewBuilder private var inputControl: some View {
+        if kind.isMaskedByDefault && !revealed {
+            maskedControl
+        } else {
+            plainControl
+        }
+    }
+
+    @ViewBuilder private var maskedControl: some View {
+        let base = SecureField(label, text: $text, prompt: promptText)
+        let styled = applyIdentifier(base)
+        switch kind {
+        case .password:
+            styled.textContentType(.password)
+        case .newPassword:
+            styled.textContentType(.newPassword)
+        case .secret, .plainText, .username:
+            styled.vaultPlainTextInput()
+        }
+    }
+
+    @ViewBuilder private var plainControl: some View {
+        let base = TextField(label, text: $text, prompt: promptText)
+        let identified = applyIdentifier(base)
+        let typed: some View = Group {
+            if kind == .username {
+                identified
+            } else {
+                identified.vaultPlainTextInput()
+            }
+        }
+        if kind.isMaskedByDefault {
+            typed
+                .font(monospacedWhenRevealed ? .body.monospaced() : .body)
+                .privacySensitive()
+        } else {
+            typed
+        }
+    }
+
+    @ViewBuilder private func applyIdentifier<V: View>(_ view: V) -> some View {
+        if let fieldIdentifier {
+            view.accessibilityIdentifier(fieldIdentifier)
+        } else {
+            view
+        }
+    }
+
+    @ViewBuilder private var revealButton: some View {
+        if revealable {
+            VaultIconAction(
+                revealed ? "隐藏" + revealLabel : "显示" + revealLabel,
+                systemImage: revealed ? "eye.slash" : "eye"
+            ) {
+                revealed.toggle()
+            }
+            .disabled(text.isEmpty)
+        }
+    }
+
+    @ViewBuilder private var controlRow: some View {
+        if revealable || hasTrailing {
+            HStack(spacing: 6) {
+                inputControl
+                    .labelsHidden()
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                revealButton
+                trailing()
+            }
+        } else {
+            inputControl
+                .labelsHidden()
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    var body: some View {
+        Group {
+            if usesLabeledRow {
+                LabeledContent(label) {
+                    controlRow
+                }
+            } else {
+                inputControl
+            }
+        }
+        .onChange(of: phase) { _, value in
+            if value != .active { revealed = false }
+        }
+        .onChange(of: text) { _, value in
+            if value.isEmpty { revealed = false }
+        }
+        .onDisappear { revealed = false }
+    }
+}
+
+extension VaultFormField where Trailing == EmptyView {
+    init(
+        _ label: String,
+        text: Binding<String>,
+        prompt: String? = nil,
+        kind: VaultFormFieldKind = .plainText,
+        revealable: Bool = false,
+        revealLabel: String = "内容",
+        monospacedWhenRevealed: Bool = true,
+        fieldIdentifier: String? = nil
+    ) {
+        self.init(
+            label,
+            text: text,
+            prompt: prompt,
+            kind: kind,
+            revealable: revealable,
+            revealLabel: revealLabel,
+            monospacedWhenRevealed: monospacedWhenRevealed,
+            fieldIdentifier: fieldIdentifier,
+            trailing: { EmptyView() }
+        )
+    }
+}
+
+struct VaultFormNameGuard: Equatable {
+    private(set) var lastCommittedName = ""
+    private(set) var lockedByPasswordFocus = false
+
+    mutating func syncProgrammatic(_ value: String) {
+        lastCommittedName = value
+        lockedByPasswordFocus = false
+    }
+
+    mutating func focusChanged(isName: Bool, isPassword: Bool) {
+        if isName {
+            lockedByPasswordFocus = false
+        } else if isPassword {
+            lockedByPasswordFocus = true
+        }
+    }
+
+    mutating func reconcile(oldValue: String, newValue: String, nameFocused: Bool) -> String {
+        if nameFocused {
+            lockedByPasswordFocus = false
+            lastCommittedName = newValue
+            return newValue
+        }
+        if lockedByPasswordFocus {
+            return lastCommittedName
+        }
+        if !oldValue.isEmpty && newValue.isEmpty {
+            return lastCommittedName.isEmpty ? oldValue : lastCommittedName
+        }
+        lastCommittedName = newValue
+        return newValue
+    }
+}
+
 struct VaultIconAction: View {
     let title: String
     let systemImage: String
     var color: Color = .secondary
     let action: () -> Void
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     #if os(macOS)
     @State private var hovering = false
     #endif
@@ -405,10 +656,133 @@ struct VaultIconAction: View {
         .accessibilityLabel(title)
         #if os(macOS)
         .help(title)
-        .onHover { hovering = $0 }
+        .onHover { over in
+            withAnimation(VaultMotion.gentle(reduceMotion: reduceMotion)) { hovering = over }
+        }
         #endif
     }
 }
+
+struct VaultCopyAction: View {
+    let title: String
+    var color: Color = .secondary
+    let action: () -> Void
+    @State private var copiedToken: UUID?
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    init(_ title: String, color: Color = .secondary, action: @escaping () -> Void) {
+        self.title = title
+        self.color = color
+        self.action = action
+    }
+
+    private var copied: Bool { copiedToken != nil }
+
+    var body: some View {
+        let feedbackColor: Color = contrast == .increased ? .primary : VaultPalette.teal
+        VaultIconAction(
+            copied ? "已复制" : title,
+            systemImage: copied ? "checkmark" : "doc.on.doc",
+            color: copied ? feedbackColor : color
+        ) {
+            action()
+            withAnimation(VaultMotion.snappy(reduceMotion: reduceMotion)) {
+                copiedToken = UUID()
+            }
+        }
+        .accessibilityValue(copied ? "已复制" : "")
+        .task(id: copiedToken) {
+            guard copiedToken != nil else { return }
+            try? await Task.sleep(for: .milliseconds(1400))
+            guard !Task.isCancelled else { return }
+            withAnimation(VaultMotion.gentle(reduceMotion: reduceMotion)) {
+                copiedToken = nil
+            }
+        }
+    }
+}
+
+struct VaultFilterChip: View {
+    let title: String
+    var symbol: String? = nil
+    var accessibilityRemoveLabel: String? = nil
+    let onRemove: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    #if os(macOS)
+    @State private var hovering = false
+    #endif
+
+    var body: some View {
+        Button(action: onRemove) {
+            HStack(spacing: 4) {
+                if let symbol {
+                    Image(systemName: symbol)
+                        .font(.caption2.weight(.semibold))
+                        .accessibilityHidden(true)
+                }
+                Text(title).lineLimit(1)
+                Image(systemName: "xmark")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+            }
+            .font(.caption.weight(.medium))
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background {
+                #if os(macOS)
+                Capsule().fill(VaultPalette.steel.opacity(hovering ? 0.22 : 0.13))
+                    .overlay { Capsule().strokeBorder(VaultPalette.steel.opacity(hovering ? 0.35 : 0.22)) }
+                #else
+                Capsule().fill(VaultPalette.steel.opacity(0.14))
+                    .overlay { Capsule().strokeBorder(VaultPalette.steel.opacity(0.24)) }
+                #endif
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(accessibilityRemoveLabel ?? ("清除筛选：" + title))
+        #if os(macOS)
+        .help("点击移除筛选：" + title)
+        .onHover { over in
+            withAnimation(VaultMotion.gentle(reduceMotion: reduceMotion)) { hovering = over }
+        }
+        #endif
+    }
+}
+
+#if os(macOS)
+private struct VaultSidebarRowModifier: ViewModifier {
+    let selected: Bool
+    @State private var hovering = false
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 7)
+        content
+            .padding(.horizontal, 6)
+            .vaultSidebarAction()
+            .background {
+                if selected {
+                    shape.fill(VaultPalette.steel.opacity(contrast == .increased ? 0.24 : 0.16))
+                        .overlay {
+                            if contrast == .increased {
+                                shape.strokeBorder(Color.primary.opacity(0.4))
+                            }
+                        }
+                } else if hovering {
+                    shape.fill(VaultPalette.steel.opacity(0.09))
+                }
+            }
+            .onHover { over in
+                withAnimation(VaultMotion.gentle(reduceMotion: reduceMotion)) { hovering = over }
+            }
+    }
+}
+#endif
 
 struct VaultMark: View {
     let size: CGFloat
@@ -512,6 +886,19 @@ extension View {
     func vaultAction(prominent: Bool = false) -> some View {
         modifier(VaultActionStyle(prominent: prominent))
     }
+
+    /// Marks a plain-text or non-credential field with a custom non-username content type
+    /// so macOS/iOS Password AutoFill does not heuristically pair it as a username field
+    /// for an adjacent SecureField and clear or overwrite its text.
+    func vaultPlainTextInput() -> some View {
+        textContentType(VaultTextContentType.plainText)
+    }
+
+    #if os(macOS)
+    func vaultSidebarRow(selected: Bool) -> some View {
+        modifier(VaultSidebarRowModifier(selected: selected))
+    }
+    #endif
 
     @ViewBuilder func vaultSidebarAction() -> some View {
         #if os(macOS)

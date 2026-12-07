@@ -586,7 +586,7 @@ struct BackupDocument: FileDocument {
         deletedTitles = contents.deletedTitles
         var notices: [String] = []
         if contents.unreadableRevisions > 0 { notices.append("有修订未通过验证。可查看完整条目，原库已保留。") }
-        if contents.credentialRefreshFailed { notices.append("系统填充索引更新失败，可继续使用离线保险箱。") }
+        if contents.credentialRefreshFailed { notices.append("系统填充索引更新失败，可继续使用本机保险箱。") }
         message = notices.isEmpty ? nil : notices.joined(separator: " ")
         if !usesSampleStore, let provider = try? ProviderStore.configured() {
             Task { try? await provider.updateSystemIdentities() }
@@ -751,7 +751,7 @@ private struct UnlockSelection: Equatable {
     let session: Session?
 }
 
-private struct MFAEditorContext {
+struct MFAEditorContext {
     let item: UUID
     let title: String
     let domain: String
@@ -857,6 +857,7 @@ struct VaultWindow: View {
     @State private var lockedColumn = NavigationSplitViewColumn.detail
     @State private var password = ""
     @Environment(\.scenePhase) private var phase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     #if os(macOS)
     @State private var eventMonitor: Any?
     @State private var workspaceTool: SecurityTool?
@@ -960,10 +961,13 @@ struct VaultWindow: View {
             libraryColumn = .content
         } label: {
             HStack(spacing: 7) {
-                Image(systemName: domain.symbol).foregroundStyle(domain.color)
+                Image(systemName: domain.symbol)
+                    .foregroundStyle(selected ? Color.primary : domain.color)
                     .frame(width: 17).accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(domain == .cloud ? "iCloud" : title).lineLimit(2)
+                    Text(domain == .cloud ? "iCloud" : title)
+                        .fontWeight(selected ? .semibold : .regular)
+                        .lineLimit(2)
                     if domain == .cloud {
                         Text("CloudKit E2EE").font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     }
@@ -973,13 +977,189 @@ struct VaultWindow: View {
                 if domain == .enclave { AssetDomainBadge(domain: .enclave, showsSymbol: false).fixedSize() }
                 Text(count.formatted()).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                     .fixedSize()
+                #if !os(macOS)
                 sidebarSelectionMark(selected)
-            }.vaultSidebarAction()
+                #endif
+            }
+            #if os(macOS)
+            .vaultSidebarRow(selected: selected)
+            #else
+            .vaultSidebarAction()
+            #endif
         }
+        #if os(macOS)
+        .buttonStyle(.plain)
+        #else
         .buttonStyle(.borderless)
+        #endif
         .accessibilityLabel(domain == .enclave ? "硬件隔区，SEP Secure Enclave" : title)
         .accessibilityValue("\(count) 个条目")
         .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private var hasActiveFilters: Bool {
+        #if os(macOS)
+        if collection != nil || recentOnly { return true }
+        #endif
+        return !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+            category != nil || tagGroup != .all || domainFilter != nil ||
+            favoritesOnly || conflictsOnly || deletedOnly
+    }
+
+    #if os(macOS)
+    @ViewBuilder private func entryContextMenu(group: (item: UUID, versions: [Revision])) -> some View {
+        let revision = group.versions.first { $0.value != nil }
+        if let revision, let entry = revision.value {
+            let single = group.versions.count == 1
+            switch entry.kind {
+            case .login:
+                if !entry.username.isEmpty {
+                    Button { model.copySecret(entry.username) } label: {
+                        Label("复制用户名", systemImage: "person")
+                    }
+                }
+                if !entry.secret.isEmpty {
+                    Button { model.copySecret(entry.secret) } label: {
+                        Label("复制密码", systemImage: "doc.on.doc")
+                    }
+                }
+                if let token = PasswordAudit.linkedTimeCode(for: revision, in: model.heads) {
+                    Button {
+                        let now = Date()
+                        model.copySecret(token.code(at: now), expiresAt: token.expiration(at: now))
+                    } label: {
+                        Label("复制动态验证码", systemImage: "clock.arrow.circlepath")
+                    }
+                }
+            case .totp:
+                if let token = try? TimeCode(entry.secret) {
+                    Button {
+                        let now = Date()
+                        model.copySecret(token.code(at: now), expiresAt: token.expiration(at: now))
+                    } label: {
+                        Label("复制当前验证码", systemImage: "clock.arrow.circlepath")
+                    }
+                }
+            case .token:
+                if !entry.secret.isEmpty {
+                    Button { model.copySecret(entry.secret) } label: {
+                        Label("复制 API Token", systemImage: "doc.on.doc")
+                    }
+                }
+            case .ssh:
+                if let key = try? SSHIdentity(entry.secret) {
+                    let publicKey = key.authorizedKey(comment: entry.sshComment ?? key.importedComment)
+                    Button { model.copySecret(publicKey) } label: {
+                        Label("复制公钥", systemImage: "doc.on.doc")
+                    }
+                    Button { model.copySecret(key.fingerprint) } label: {
+                        Label("复制指纹", systemImage: "number")
+                    }
+                }
+            case .sshPublic:
+                if let key = try? SSHPublicIdentity(entry.secret) {
+                    Button { model.copySecret(key.authorizedKey) } label: {
+                        Label(key.isCertificate ? "复制证书" : "复制公钥", systemImage: "doc.on.doc")
+                    }
+                    Button { model.copySecret(key.fingerprint) } label: {
+                        Label("复制指纹", systemImage: "number")
+                    }
+                }
+            case .hardware:
+                if let serial = entry.hardware?.serial, !serial.isEmpty {
+                    Button { model.copySecret(serial) } label: {
+                        Label("复制序列号", systemImage: "number")
+                    }
+                }
+            default:
+                EmptyView()
+            }
+            Divider()
+            if single {
+                Button { model.toggleFavorite(revision) } label: {
+                    Label(entry.isFavorite ? "取消收藏" : "收藏",
+                          systemImage: entry.isFavorite ? "star.slash" : "star")
+                }
+                .disabled(model.busy)
+                Button { edit(revision, among: group.versions) } label: {
+                    Label("编辑条目…", systemImage: "pencil")
+                }
+                .disabled(model.busy)
+            }
+            Button {
+                model.itemID = group.item
+                showingVersions = true
+            } label: {
+                Label("版本历史…", systemImage: "clock.arrow.circlepath")
+            }
+            .disabled(model.busy)
+            if single {
+                Divider()
+                Button(role: .destructive) { deletingEntry = revision } label: {
+                    Label("删除条目…", systemImage: "trash")
+                }
+                .disabled(model.busy)
+            }
+        } else {
+            Button {
+                model.itemID = group.item
+                showingVersions = true
+            } label: {
+                Label("查看历史并恢复…", systemImage: "clock.arrow.circlepath")
+            }
+            .disabled(model.busy)
+        }
+    }
+    #endif
+
+    @ViewBuilder private var activeFilterChips: some View {
+        let hasChips = deletedOnly || favoritesOnly || conflictsOnly || domainFilter != nil ||
+            category != nil || tagGroup != .all || {
+                #if os(macOS)
+                return recentOnly
+                #else
+                return false
+                #endif
+            }()
+        if hasChips {
+            VaultBadgeFlow {
+                if deletedOnly {
+                    VaultFilterChip(title: "已删除条目", symbol: "trash") { deletedOnly = false }
+                }
+                if !deletedOnly && favoritesOnly {
+                    VaultFilterChip(title: "仅看收藏", symbol: "star.fill") { favoritesOnly = false }
+                }
+                #if os(macOS)
+                if !deletedOnly && recentOnly {
+                    VaultFilterChip(title: "最近使用", symbol: "clock") { recentOnly = false }
+                }
+                #endif
+                if !deletedOnly && conflictsOnly {
+                    VaultFilterChip(title: "版本冲突", symbol: "arrow.triangle.branch") { conflictsOnly = false }
+                }
+                if !deletedOnly, let domainFilter {
+                    VaultFilterChip(
+                        title: domainFilter == .enclave ? "硬件隔区" : domainFilter.rawValue,
+                        symbol: domainFilter.symbol
+                    ) { self.domainFilter = nil }
+                }
+                if !deletedOnly, let category {
+                    VaultFilterChip(
+                        title: category.label,
+                        symbol: category.typeAppearance.symbol,
+                        accessibilityRemoveLabel: "清除" + category.label + "筛选"
+                    ) { self.category = nil }
+                }
+                if !deletedOnly, tagGroup != .all {
+                    VaultFilterChip(
+                        title: tagGroupTitle,
+                        symbol: tagGroup == .untagged ? "tag.slash" : "tag",
+                        accessibilityRemoveLabel: "清除标签筛选：" + tagGroupTitle
+                    ) { tagGroup = .all }
+                }
+            }
+            .padding(.top, 2)
+        }
     }
 
     private func entryList(box: Box) -> some View {
@@ -1000,7 +1180,7 @@ struct VaultWindow: View {
                                     .font(.body.weight(.semibold)).lineLimit(2)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                 if favorite {
-                                    VaultStatusIcon(title: "已收藏", symbol: "star.fill").foregroundStyle(.primary)
+                                    VaultStatusIcon(title: "已收藏", symbol: "star.fill").foregroundStyle(VaultPalette.brass)
                                 }
                                 if let badgeDomain {
                                     AssetDomainBadge(domain: badgeDomain, compact: true).fixedSize()
@@ -1014,6 +1194,7 @@ struct VaultWindow: View {
                     #endif
                 }.accessibilityIdentifier("entryRow." + (value?.title ?? ""))
                 #if os(macOS)
+                .contextMenu { entryContextMenu(group: group) }
                 .listRowSeparator(.hidden)
                 .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0))
                 #endif
@@ -1028,11 +1209,39 @@ struct VaultWindow: View {
         #endif
         .overlay {
             if groups.isEmpty {
-                ContentUnavailableView {
-                    Label("没有匹配的条目", systemImage: "magnifyingglass")
-                } actions: {
-                    if model.groups.isEmpty && !deletedOnly { Button("查看已删除条目") { resetFilters(); deletedOnly = true } }
-                    else { Button("清除筛选和搜索", action: resetFilters) }
+                if model.groups.isEmpty && !hasActiveFilters {
+                    let hasDeleted = model.allGroups.contains { $0.versions.count == 1 && $0.versions.first?.value == nil }
+                    ContentUnavailableView {
+                        Label("保险箱还是空的", systemImage: "tray")
+                    } description: {
+                        Text("添加登录凭证、SSH 密钥、验证码或安全笔记，所有内容均在本机加密保存。")
+                    } actions: {
+                        Button(action: newEntry) {
+                            Label("新建条目", systemImage: "plus")
+                        }
+                        .vaultAction(prominent: true)
+                        .disabled(model.busy)
+                        if hasDeleted {
+                            Button("查看已删除条目") { resetFilters(); deletedOnly = true }
+                                .vaultAction()
+                        }
+                    }
+                } else {
+                    ContentUnavailableView {
+                        Label(deletedOnly ? "没有已删除条目" : "没有匹配的条目",
+                              systemImage: deletedOnly ? "trash" : "magnifyingglass")
+                    } description: {
+                        if !query.isEmpty {
+                            Text("没有找到包含「\(query)」的条目。")
+                        } else if deletedOnly {
+                            Text("删除的条目会保留在这里，方便随时从版本历史中恢复。")
+                        } else {
+                            Text("当前筛选条件下暂无条目。")
+                        }
+                    } actions: {
+                        Button(deletedOnly ? "返回全部条目" : "清除筛选和搜索", action: resetFilters)
+                            .vaultAction()
+                    }
                 }
             }
         }
@@ -1056,15 +1265,7 @@ struct VaultWindow: View {
                     entryFilterMenu
                     #endif
                 }
-                if !deletedOnly, let category {
-                    Button { self.category = nil } label: { Label(category.label, systemImage: "xmark.circle") }
-                        .buttonStyle(.borderless).accessibilityLabel("清除" + category.label + "筛选")
-                }
-                if !deletedOnly, tagGroup != .all {
-                    Button { tagGroup = .all } label: {
-                        Label(listTitle == tagGroupTitle ? "清除标签筛选" : tagGroupTitle, systemImage: "xmark.circle")
-                    }.buttonStyle(.borderless).accessibilityLabel("清除标签筛选：" + tagGroupTitle)
-                }
+                activeFilterChips
                 let conflictCount = model.allGroups.count { $0.versions.count > 1 }
                 if conflictCount > 0 && !conflictsOnly {
                     Button {
@@ -1072,6 +1273,7 @@ struct VaultWindow: View {
                         conflictsOnly = true
                     } label: {
                         Label("查看冲突（" + String(conflictCount) + "）", systemImage: "arrow.triangle.branch")
+                            .font(.caption.weight(.medium))
                     }.buttonStyle(.borderless)
                 }
             }.padding(.horizontal, 14).padding(.vertical, 10)
@@ -1129,12 +1331,20 @@ struct VaultWindow: View {
     private var librarySearchBar: some View {
         HStack(spacing: 8) {
             HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(entrySearchFocused ? Color.accentColor : .secondary)
+                    .accessibilityHidden(true)
                 TextField("搜索条目 (⌘F)", text: $query)
                     .textFieldStyle(.plain)
                     .accessibilityLabel("搜索标题、账号、域名、地址或标签")
                     .accessibilityIdentifier("library.search")
                     .focused($entrySearchFocused)
+                    .onKeyPress(.escape) {
+                        guard !query.isEmpty || entrySearchFocused else { return .ignored }
+                        query = ""
+                        entrySearchFocused = false
+                        return .handled
+                    }
                 if !query.isEmpty {
                     VaultIconAction("清除搜索", systemImage: "xmark.circle.fill") { query = "" }
                 }
@@ -1142,6 +1352,11 @@ struct VaultWindow: View {
             .padding(.horizontal, 8)
             .frame(height: 30)
             .background(.quaternary.opacity(0.65), in: RoundedRectangle(cornerRadius: 7))
+            .overlay {
+                RoundedRectangle(cornerRadius: 7)
+                    .strokeBorder(entrySearchFocused ? Color.accentColor.opacity(0.85) : .clear, lineWidth: 1.5)
+                    .allowsHitTesting(false)
+            }
             Button(action: newEntry) {
                 Label("新建条目", systemImage: "plus").labelStyle(.iconOnly)
                     .frame(width: 23, height: 23)
@@ -1234,21 +1449,36 @@ struct VaultWindow: View {
         }
     }
     private func tagGroupButton(_ title: String, _ group: TagGroup) -> some View {
-        Button {
+        let selected = tagGroup.identifier == group.identifier && !deletedOnly
+        return Button {
             resetFilters()
             tagGroup = group
             libraryColumn = .content
         } label: {
             HStack(spacing: 7) {
                 Image(systemName: group == .untagged ? "tag.slash" : "tag")
+                    .foregroundStyle(selected ? Color.primary : .secondary)
                     .frame(width: 17).accessibilityHidden(true)
-                Text(title).lineLimit(2)
+                Text(title)
+                    .fontWeight(selected ? .semibold : .regular)
+                    .lineLimit(2)
                 Spacer(minLength: 0)
-                sidebarSelectionMark(tagGroup.identifier == group.identifier && !deletedOnly)
-            }.vaultSidebarAction()
+                #if !os(macOS)
+                sidebarSelectionMark(selected)
+                #endif
+            }
+            #if os(macOS)
+            .vaultSidebarRow(selected: selected)
+            #else
+            .vaultSidebarAction()
+            #endif
         }
+        #if os(macOS)
+        .buttonStyle(.plain)
+        #else
         .buttonStyle(.borderless)
-        .accessibilityAddTraits(tagGroup.identifier == group.identifier && !deletedOnly ? .isSelected : [])
+        #endif
+        .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityIdentifier(group.identifier)
     }
 
@@ -1268,11 +1498,7 @@ struct VaultWindow: View {
                     Text(count.formatted()).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
             }
-            .padding(.horizontal, 5)
-            .vaultSidebarAction()
-            .background {
-                if selected { RoundedRectangle(cornerRadius: 7).fill(VaultPalette.steel.opacity(0.16)) }
-            }
+            .vaultSidebarRow(selected: selected)
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -1637,10 +1863,23 @@ struct VaultWindow: View {
                         #endif
                     }
                 Button(action: unlock) {
-                    Label("解锁保险箱", systemImage: "lock.open").frame(maxWidth: .infinity)
+                    if model.busy {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("正在解锁…")
+                        }.frame(maxWidth: .infinity)
+                    } else {
+                        Label("解锁保险箱", systemImage: "lock.open").frame(maxWidth: .infinity)
+                    }
                 }
                 .vaultAction(prominent: true).disabled(password.isEmpty)
                 if let shortcut, !unlockGate.needsMasterConfirmation { Button("使用 " + shortcut.title) { model.error = nil; unlockGate.usingPassword = false; password = "" } }
+            }
+            if model.busy && page == .shortcut {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("正在验证身份…").font(.callout).foregroundStyle(.secondary)
+                }
             }
             if let error = model.error, model.panel == nil {
                 Label(error, systemImage: "exclamationmark.circle").font(.callout).foregroundStyle(.red)
@@ -1812,21 +2051,30 @@ struct VaultWindow: View {
             LabeledContent("用户名 / 邮箱") {
                 HStack(spacing: 4) {
                     Text(entry.username).monospaced().textSelection(.enabled)
-                    VaultIconAction("复制用户名", systemImage: "doc.on.doc") { model.copySecret(entry.username) }
+                    VaultCopyAction("复制用户名") { model.copySecret(entry.username) }
                 }
             }
         }
         LabeledContent {
             let revealed = revealedLogin == revision.id
             HStack(spacing: 4) {
-                Text(revealed ? entry.secret : "••••••••••••••••").monospaced()
-                    .padding(.horizontal, 7).padding(.vertical, 3)
-                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 5))
-                    .accessibilityLabel(revealed ? entry.secret : "已隐藏")
-                VaultIconAction(revealed ? "隐藏密码" : "显示密码", systemImage: revealed ? "eye.slash" : "eye") {
-                    revealedLogin = revealed ? nil : revision.id
+                Group {
+                    if revealed {
+                        Text(entry.secret).textSelection(.enabled).privacySensitive()
+                    } else {
+                        Text("••••••••••••••••")
+                    }
                 }
-                VaultIconAction("复制密码", systemImage: "doc.on.doc") { model.copySecret(entry.secret) }
+                .monospaced()
+                .padding(.horizontal, 7).padding(.vertical, 3)
+                .background(.quaternary, in: RoundedRectangle(cornerRadius: 5))
+                .accessibilityLabel(revealed ? entry.secret : "已隐藏")
+                VaultIconAction(revealed ? "隐藏密码" : "显示密码", systemImage: revealed ? "eye.slash" : "eye") {
+                    withAnimation(VaultMotion.gentle(reduceMotion: reduceMotion)) {
+                        revealedLogin = revealed ? nil : revision.id
+                    }
+                }
+                VaultCopyAction("复制密码") { model.copySecret(entry.secret) }
             }
         } label: {
             VStack(alignment: .leading, spacing: 3) {
@@ -2052,15 +2300,70 @@ struct VaultWindow: View {
                 .keyboardShortcut("l").disabled(model.session == nil && !model.busy)
             #endif
         }
+        #if os(macOS)
+        .overlay(alignment: .bottom) {
+            Group {
+                if model.busy {
+                    workspaceFeedback {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small).accessibilityLabel("正在处理")
+                            Text("正在处理…").foregroundStyle(.secondary)
+                        }
+                    }
+                } else if model.clipboardSeconds > 0 {
+                    workspaceFeedback {
+                        HStack(spacing: 8) {
+                            Label("已复制，\(model.clipboardSeconds) 秒后清除", systemImage: "checkmark.circle.fill")
+                                .foregroundStyle(VaultPalette.teal)
+                                .monospacedDigit()
+                            Divider().frame(height: 12)
+                            Button("立即清除") { model.clearClipboard() }
+                                .buttonStyle(.borderless)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                } else if let message = model.message ?? model.cloudStatus {
+                    workspaceFeedback {
+                        HStack(spacing: 8) {
+                            Text(message)
+                            if model.message != nil {
+                                Button {
+                                    withAnimation(VaultMotion.gentle(reduceMotion: reduceMotion)) {
+                                        model.message = nil
+                                    }
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.borderless)
+                                .accessibilityLabel("关闭提示")
+                            }
+                        }
+                    }
+                }
+            }
+            .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+            .animation(VaultMotion.snappy(reduceMotion: reduceMotion),
+                       value: model.busy || model.clipboardSeconds > 0 || model.message != nil || model.cloudStatus != nil)
+        }
+        #else
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if model.busy {
                 workspaceFeedback { ProgressView().controlSize(.small).accessibilityLabel("正在处理") }
             } else if model.clipboardSeconds > 0 {
-                workspaceFeedback { Label("已复制，\(model.clipboardSeconds) 秒后清除", systemImage: "doc.on.doc") }
+                workspaceFeedback {
+                    HStack(spacing: 8) {
+                        Label("已复制，\(model.clipboardSeconds) 秒后清除", systemImage: "doc.on.doc")
+                        Button("立即清除") { model.clearClipboard() }.font(.caption.weight(.medium))
+                    }
+                }
             } else if let message = model.message ?? model.cloudStatus {
                 workspaceFeedback { Text(message) }
             }
         }
+        #endif
     }
 
     @ViewBuilder private func workspaceFeedback<Feedback: View>(@ViewBuilder _ feedback: () -> Feedback) -> some View {
@@ -2068,7 +2371,8 @@ struct VaultWindow: View {
         feedback().font(.callout)
             .padding(.horizontal, 14).padding(.vertical, 8)
             .modifier(VaultFloatingSurface(shape: Capsule()))
-            .padding(.horizontal, 16).padding(.bottom, 10)
+            .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
+            .padding(.horizontal, 16).padding(.bottom, 14)
         #else
         feedback().font(.caption).padding(4)
         #endif
@@ -2244,14 +2548,14 @@ struct VaultWindow: View {
         #endif
         case .command:
             VaultCommandPalette(commands: [
-                .init(title: "新建条目", symbol: "plus", keywords: "new 钱包 wallet SSH") { nextToolAction = newEntry },
-                .init(title: "密码与密钥生成器", symbol: "wand.and.stars", keywords: "generate password token") {
+                .init(title: "新建条目", symbol: "plus", keywords: "new 钱包 wallet SSH", shortcut: "⌘N", tint: VaultPalette.accent) { nextToolAction = newEntry },
+                .init(title: "密码与密钥生成器", symbol: "wand.and.stars", keywords: "generate password token", tint: VaultPalette.steel) {
                     nextToolAction = { openTool(.generator) }
                 },
-                .init(title: "安全健康度", symbol: "checkmark.shield", keywords: "audit mfa") {
+                .init(title: "安全健康度", symbol: "checkmark.shield", keywords: "audit mfa", tint: VaultPalette.teal) {
                     nextToolAction = { openTool(.audit) }
                 },
-                .init(title: "立即锁定保险箱", symbol: "lock", keywords: "lock") { model.lock() }
+                .init(title: "立即锁定保险箱", symbol: "lock", keywords: "lock", shortcut: "⌘L", tint: VaultPalette.brass) { model.lock() }
             ], entries: model.heads, verifiedWalletAddresses: model.verifiedWalletAddresses) { item in nextToolAction = { openItem(item) } }.modifier(SheetPrivacy())
         }
     }
@@ -2483,7 +2787,7 @@ struct WalletDraftState {
     }
 }
 
-private struct VaultForm: View {
+struct VaultForm: View {
     private enum SSHKeySource { case generate, importKey }
 
     let panel: VaultPanel
@@ -2537,6 +2841,16 @@ private struct VaultForm: View {
         tagText = tags.joined(separator: "，")
     }
 
+    private enum FormField: Hashable {
+        case name, password, confirm, current, secret, pin, puk, recovery
+
+        var isPasswordLike: Bool {
+            self != .name
+        }
+    }
+
+    @FocusState private var focusedField: FormField?
+    @State private var nameGuard = VaultFormNameGuard()
     @State private var name = ""
     @State private var pass = ""
     @State private var confirm = ""
@@ -2653,19 +2967,16 @@ private struct VaultForm: View {
                 }
             }
         case .importKey:
-            let field = SecureField("私钥", text: $text, prompt: Text("粘贴私钥"))
-                .accessibilityIdentifier("ssh.import.privateKey")
             let importButton = Button("从文件导入私钥…") { importingCertificate = false; choosingSSHFile = true }
                 .buttonStyle(.borderless)
             #if os(macOS)
-            LabeledContent("私钥") {
-                HStack(spacing: 12) {
-                    field.labelsHidden().frame(maxWidth: .infinity)
-                    importButton.fixedSize()
-                }
+            VaultFormField("私钥", text: $text, prompt: "粘贴私钥", kind: .secret, fieldIdentifier: "ssh.import.privateKey") {
+                importButton.fixedSize()
             }
+            .focused($focusedField, equals: .secret)
             #else
-            field
+            VaultFormField("私钥", text: $text, prompt: "粘贴私钥", kind: .secret, fieldIdentifier: "ssh.import.privateKey")
+                .focused($focusedField, equals: .secret)
             importButton
             #endif
         }
@@ -2673,23 +2984,19 @@ private struct VaultForm: View {
 
     @ViewBuilder private var sshCertificateFields: some View {
         let label = "OpenSSH 用户证书（可选）"
-        let field = TextField(label, text: $certificate)
         let importButton = Button("从文件导入配套证书…") { importingCertificate = true; choosingSSHFile = true }
             .disabled(savedSecret.isEmpty)
         #if os(macOS)
         if isNewEntry {
-            LabeledContent(label) {
-                HStack(spacing: 12) {
-                    field.labelsHidden().frame(maxWidth: .infinity)
-                    importButton.buttonStyle(.borderless).fixedSize()
-                }
+            VaultFormField(label, text: $certificate, prompt: "粘贴证书内容") {
+                importButton.buttonStyle(.borderless).fixedSize()
             }
         } else {
-            field
+            VaultFormField(label, text: $certificate, prompt: "粘贴证书内容")
             importButton
         }
         #else
-        field
+        VaultFormField(label, text: $certificate, prompt: "粘贴证书内容")
         importButton
         #endif
     }
@@ -2740,7 +3047,8 @@ private struct VaultForm: View {
             } else if let existingSeed {
                 Label(existingSeed.walletAddresses == nil ? "助记词已保存" : "钱包助记词已保存", systemImage: "lock")
                 if existingSeed.walletAddresses == nil {
-                    SecureField("替换助记词（可选）", text: $text)
+                    VaultFormField("替换助记词（可选）", text: $text, prompt: "输入新的助记词", kind: .secret)
+                        .focused($focusedField, equals: .secret)
                 }
             } else {
                 Picker("方式", selection: $generateWallet) {
@@ -2754,7 +3062,8 @@ private struct VaultForm: View {
                     } else if !deviceEnabled {
                         DisclosureGroup("先为本箱启用生物识别") {
                             biometricAlgorithmPicker
-                            SecureField("当前主密码", text: $current)
+                            VaultFormField("当前主密码", text: $current, prompt: "输入当前主密码", kind: .password)
+                                .focused($focusedField, equals: .current)
                             Button("启用生物识别…") { enableBiometrics(closePanel: false) }
                                 .disabled(current.isEmpty || model.busy)
                         }.accessibilityIdentifier("wallet.recoverySetup")
@@ -2787,7 +3096,8 @@ private struct VaultForm: View {
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 } else {
-                    SecureField("助记词", text: $text)
+                    VaultFormField("助记词", text: $text, prompt: "输入助记词", kind: .secret)
+                        .focused($focusedField, equals: .secret)
                 }
             }
         }
@@ -2805,7 +3115,11 @@ private struct VaultForm: View {
             current = ""
             if enabled { refreshWallet(ready: walletBiometricsReady) } else { walletDraftState.reset() }
         }
-        .onChange(of: phase) { _, value in if value != .active { walletDraftState.isAuthorized = false } }
+        .onChange(of: phase) { _, value in
+            if value != .active {
+                walletDraftState.isAuthorized = false
+            }
+        }
         .task(id: walletDraftState.isAuthorized) {
             guard walletDraftState.isAuthorized else { return }
             do { try await Task.sleep(for: .seconds(20)); walletDraftState.isAuthorized = false } catch {}
@@ -2832,7 +3146,7 @@ private struct VaultForm: View {
 
     private var title: String {
         switch panel {
-        case .create: "新建离线保险箱"
+        case .create: "新建保险箱"
         case .edit(_, let versions): versions.isEmpty ? "新建条目" : "编辑条目"
         case .password: "修改主密码"
         case .biometrics: "启用本箱生物识别"
@@ -2930,16 +3244,21 @@ private struct VaultForm: View {
             Form {
                 switch panel {
                 case .create:
-                    TextField("保险箱名称", text: $name)
-                    Text(duplicateName ? "这个名称已被使用。" : "箱名创建后固定，用于备份和恢复。").font(.caption)
+                    Section("保险箱信息") {
+                        VaultFormField("保险箱名称", text: $name, prompt: "输入保险箱名称", fieldIdentifier: "vault.name")
+                            .focused($focusedField, equals: .name)
+                        Text(duplicateName ? "这个名称已被使用。" : "箱名创建后固定，用于备份和恢复。").font(.caption)
+                    }
                 case .biometrics:
                     if let enrolledAlgorithmID = biometricEnrollment?.algorithmIdentifier {
                         LabeledContent("本箱当前算法", value: DeviceEnvelopeAlgorithm(rawValue: enrolledAlgorithmID)?.displayName ?? enrolledAlgorithmID)
                     }
                     biometricAlgorithmPicker
-                    SecureField("当前主密码", text: $current)
+                    VaultFormField("当前主密码", text: $current, prompt: "输入当前主密码", kind: .password)
+                        .focused($focusedField, equals: .current)
                 case .password:
-                    SecureField("当前主密码", text: $current)
+                    VaultFormField("当前主密码", text: $current, prompt: "输入当前主密码", kind: .password)
+                        .focused($focusedField, equals: .current)
                 case .edit(_, let revisions):
                     Section("条目信息") {
                         Picker("类型", selection: Binding(get: { kind }, set: { choice in
@@ -2963,32 +3282,37 @@ private struct VaultForm: View {
                         }
                         .disabled(!revisions.isEmpty || model.busy)
                         .accessibilityIdentifier("entry.kind")
-                        TextField("标题", text: $name).accessibilityIdentifier("entry.title")
-                        TextField("标签", text: $tagText, prompt: Text("用逗号分隔多个标签"))
-                            .accessibilityIdentifier("entry.tags")
+                        VaultFormField("标题", text: $name, prompt: "输入标题", fieldIdentifier: "entry.title")
+                            .focused($focusedField, equals: .name)
+                        VaultFormField("标签", text: $tagText, prompt: "用逗号分隔多个标签", fieldIdentifier: "entry.tags")
                         existingTagChoices
                     }
                     Section(kind.label) {
                         switch kind {
                         case .note: multilineEntryField("正文")
                         case .login:
-                            TextField("服务域名（可选）", text: $service)
-                            TextField("用户名", text: $username)
+                            VaultFormField("服务域名（可选）", text: $service, prompt: "例如 github.com")
+                            VaultFormField("用户名", text: $username, prompt: "输入用户名或邮箱", kind: .username)
                             LoginPasswordField(password: $text, copy: { model.copySecret($0) })
                             if model.clipboardSeconds > 0 {
                                 Text("剪贴板将在 " + String(model.clipboardSeconds) + " 秒后清除").font(.caption)
                             }
                         case .hardware:
-                            TextField("序列号", text: $hardware.serial)
-                            SecureField("PIN", text: $hardware.pin)
-                            SecureField("PUK", text: $hardware.puk)
-                            SecureField("恢复码", text: $hardware.recovery)
-                            TextField("已绑定服务", text: $hardware.services)
+                            VaultFormField("序列号", text: $hardware.serial, prompt: "输入序列号")
+                            VaultFormField("PIN", text: $hardware.pin, prompt: "输入 PIN", kind: .secret)
+                                .focused($focusedField, equals: .pin)
+                            VaultFormField("PUK", text: $hardware.puk, prompt: "输入 PUK", kind: .secret)
+                                .focused($focusedField, equals: .puk)
+                            VaultFormField("恢复码", text: $hardware.recovery, prompt: "输入恢复码", kind: .secret)
+                                .focused($focusedField, equals: .recovery)
+                            VaultFormField("已绑定服务", text: $hardware.services, prompt: "输入已绑定服务")
                         case .passkey: Text("通行密钥由系统注册。私钥字段受保护。")
                         case .totp:
-                            TextField("服务域名（可选）", text: $service)
-                            TextField("账号", text: $username)
-                            SecureField("Base32 密钥或 otpauth 地址", text: $text)
+                            VaultFormField("服务域名（可选）", text: $service, prompt: "例如 github.com")
+                            VaultFormField("账号", text: $username, prompt: "输入账号")
+                            VaultFormField("Base32 密钥或 otpauth 地址", text: $text, prompt: "输入 Base32 密钥或 otpauth://",
+                                           kind: .secret, revealable: true, revealLabel: "密钥")
+                                .focused($focusedField, equals: .secret)
                             if mfaContext != nil {
                                 Text("在服务的安全设置中启用验证器，再输入服务提供的密钥。")
                                     .font(.caption).foregroundStyle(.secondary)
@@ -2999,9 +3323,16 @@ private struct VaultForm: View {
                             }
                         case .environment: multilineEntryField("每行一个 NAME=value")
                         case .seed: walletEditor
-                        case .token: SecureField("API Token", text: $text)
+                        case .token:
+                            VaultFormField("API Token", text: $text, prompt: "输入 API Token",
+                                           kind: .secret, revealable: true, revealLabel: "Token")
+                                .focused($focusedField, equals: .secret)
                         case .sshPublic:
-                            TextField("OpenSSH 公钥或用户证书", text: $text, axis: .vertical)
+                            TextField("OpenSSH 公钥或用户证书", text: $text, prompt: Text("OpenSSH 公钥或用户证书"), axis: .vertical)
+                                .labelsHidden()
+                                .multilineTextAlignment(.leading)
+                                .lineLimit(2...6)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                             Button("从文件导入…") { importingCertificate = false; choosingSSHFile = true }
                         case .ssh:
                             if let existingKey {
@@ -3012,8 +3343,8 @@ private struct VaultForm: View {
                             } else {
                                 newSSHKeyFields
                             }
-                            TextField("公钥注释（邮箱或名字）", text: sshCommentField)
-                                .accessibilityIdentifier("ssh.comment")
+                            VaultFormField("公钥注释（邮箱或名字）", text: sshCommentField, prompt: "例如 user@example.com",
+                                           fieldIdentifier: "ssh.comment")
                             if existingKey != nil || !generatesHardwareSSH {
                                 sshCertificateFields
                             }
@@ -3030,7 +3361,8 @@ private struct VaultForm: View {
                     Section("验证导出身份") {
                         if deviceEnabled { Toggle("使用当前主密码验证导出", isOn: $useMasterForBackup) }
                         if !deviceEnabled || useMasterForBackup {
-                            SecureField("当前主密码", text: $current)
+                            VaultFormField("当前主密码", text: $current, prompt: "输入当前主密码", kind: .password)
+                                .focused($focusedField, equals: .current)
                         } else {
                             Label("选择保存位置前将请求生物识别", systemImage: "touchid")
                         }
@@ -3047,10 +3379,13 @@ private struct VaultForm: View {
                             case .new: Text("按原名新建保险箱，并设置本机主密码。")
                             case .independent:
                                 Text(restoreAsCopy ? "为备份中的条目和历史设置新的箱名与主密码。" : "本机保险箱与备份的身份或名称不匹配。请为独立副本命名并设置主密码。")
-                                TextField("副本名称", text: $name)
+                                VaultFormField("副本名称", text: $name, prompt: "输入新的副本名称")
+                                    .focused($focusedField, equals: .name)
                                 if usesSourceName { Text(VaultError.copyName.localizedDescription).font(.caption) }
                                 else if duplicateName { Text("这个名称已被使用。").font(.caption) }
-                            case .unlock(let box): SecureField("「" + box.name + "」的主密码", text: $pass)
+                            case .unlock(let box):
+                                VaultFormField("「" + box.name + "」的主密码", text: $pass, prompt: "输入主密码", kind: .password)
+                                    .focused($focusedField, equals: .password)
                             case .merge(let box): LabeledContent("合并目标", value: box.name)
                             }
                             if preview.route != .independent {
@@ -3060,7 +3395,9 @@ private struct VaultForm: View {
                                         return {
                                             self.preview = plan
                                             restoreAsCopy = true
-                                            pass = ""; confirm = ""; name = ""
+                                            pass = ""; confirm = ""
+                                            nameGuard.syncProgrammatic("")
+                                            name = ""
                                         }
                                     }
                                 }
@@ -3091,15 +3428,18 @@ private struct VaultForm: View {
                             }
                         }
                     } else {
-                        SecureField("备份口令", text: $pass)
+                        VaultFormField("备份口令", text: $pass, prompt: "输入备份口令", kind: .password)
+                            .focused($focusedField, equals: .password)
                         Toggle("恢复为独立副本", isOn: $restoreAsCopy)
                         if restoreAsCopy { Text("验证备份口令后，另取箱名恢复。").font(.caption) }
                     }
                 }
                 if needsNewPassword {
                     Section {
-                        SecureField(passwordLabel, text: $pass)
-                        SecureField("再次输入", text: $confirm)
+                        VaultFormField(passwordLabel, text: $pass, prompt: "输入" + passwordLabel, kind: .newPassword)
+                            .focused($focusedField, equals: .password)
+                        VaultFormField("再次输入", text: $confirm, prompt: "再次输入以确认", kind: .newPassword)
+                            .focused($focusedField, equals: .confirm)
                         if !confirm.isEmpty && confirm != pass { Text("两次输入的口令不同。").foregroundStyle(.red) }
                     } header: {
                         Text(passwordLabel)
@@ -3167,6 +3507,14 @@ private struct VaultForm: View {
             } catch { if (error as NSError).code != NSUserCancelledError { model.error = error.localizedDescription } }
         }
         .interactiveDismissDisabled(model.busy || dirtyEditor)
+        .onChange(of: focusedField) { _, field in
+            nameGuard.focusChanged(isName: field == .name, isPassword: field?.isPasswordLike == true)
+        }
+        .onChange(of: name) { oldValue, newValue in
+            guard loaded else { return }
+            let resolved = nameGuard.reconcile(oldValue: oldValue, newValue: newValue, nameFocused: focusedField == .name)
+            if resolved != newValue { name = resolved }
+        }
         .onChange(of: [name, pass, confirm, current, username, text, tagText, sshComment ?? ""]) { _, _ in model.lastActivity = Date() }
         .onAppear {
             guard !loaded else { return }
@@ -3187,6 +3535,7 @@ private struct VaultForm: View {
                 service = mfaContext.domain
                 username = mfaContext.username
             }
+            nameGuard.syncProgrammatic(name)
             loaded = true
         }
         .confirmationDialog("放弃未保存的更改？", isPresented: $discarding) {
@@ -3347,8 +3696,12 @@ private struct VaultForm: View {
 }
 
 private struct CloudSettings: View {
+    private enum CloudField: Hashable { case name, password }
+
     @ObservedObject var model: VaultWorkspace
     @Environment(\.dismiss) private var dismiss
+    @FocusState private var focusedField: CloudField?
+    @State private var nameGuard = VaultFormNameGuard()
     @State private var enabled = false
     @State private var name = ""
     @State private var password = ""
@@ -3388,8 +3741,10 @@ private struct CloudSettings: View {
                         }
                     }
                     Section("从 iCloud 添加保险箱") {
-                        TextField("原保险箱名称", text: $name)
-                        SecureField("主密码", text: $password)
+                        VaultFormField("原保险箱名称", text: $name, prompt: "输入原保险箱名称")
+                            .focused($focusedField, equals: .name)
+                        VaultFormField("主密码", text: $password, prompt: "输入主密码", kind: .password)
+                            .focused($focusedField, equals: .password)
                         Button("验证并下载") {
                             working = true
                             problem = nil
@@ -3421,6 +3776,13 @@ private struct CloudSettings: View {
         #if os(macOS)
         .frame(width: 480, height: model.cloud == nil ? 230 : 490)
         #endif
+        .onChange(of: focusedField) { _, field in
+            nameGuard.focusChanged(isName: field == .name, isPassword: field == .password)
+        }
+        .onChange(of: name) { oldValue, newValue in
+            let resolved = nameGuard.reconcile(oldValue: oldValue, newValue: newValue, nameFocused: focusedField == .name)
+            if resolved != newValue { name = resolved }
+        }
         .onDisappear { transfer?.cancel() }
         .interactiveDismissDisabled(working)
         .task { if let box = model.selected { enabled = (try? await model.store?.syncEnabled(box)) == true } }
@@ -3496,7 +3858,17 @@ private struct AssetSummary: View {
     @State private var privateKeyPreview: String?
     @State private var receivingAddresses: WalletAddresses?
     @State private var invalidAddresses = false
+    private struct CopiedCodeState: Equatable {
+        let identifier: String
+        let token = UUID()
+    }
+
+    @State private var tokenRevealed = false
+    @State private var copiedCodeField: CopiedCodeState?
+    @State private var copiedTOTP: UUID?
     @Environment(\.scenePhase) private var phase
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var revealTitle: String {
         if revealed != nil { return "结束查看" }
@@ -3538,13 +3910,24 @@ private struct AssetSummary: View {
     }
 
     private func codeField(_ label: String, value: String, identifier: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
+        let isCopied = copiedCodeField?.identifier == identifier
+        let copiedColor: Color = contrast == .increased ? .primary : VaultPalette.teal
+        return VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 8) {
                 Text(label == "公钥" ? "OpenSSH Public Key（公钥）" : label).font(.callout.weight(.semibold))
                 Spacer(minLength: 0)
-                Button { model.copySecret(value) } label: {
-                    Label("复制" + label, systemImage: "doc.on.doc").font(.caption)
-                }.buttonStyle(.borderless).foregroundStyle(.tint)
+                Button {
+                    model.copySecret(value)
+                    withAnimation(VaultMotion.snappy(reduceMotion: reduceMotion)) {
+                        copiedCodeField = CopiedCodeState(identifier: identifier)
+                    }
+                } label: {
+                    Label(isCopied ? "已复制" : "复制" + label,
+                          systemImage: isCopied ? "checkmark" : "doc.on.doc")
+                        .font(.caption.weight(.medium))
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(isCopied ? copiedColor : Color.accentColor)
             }
             Text(value).font(.callout.monospaced()).textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
@@ -3558,6 +3941,14 @@ private struct AssetSummary: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, 4)
+        .task(id: copiedCodeField) {
+            guard let state = copiedCodeField, state.identifier == identifier else { return }
+            try? await Task.sleep(for: .milliseconds(1400))
+            guard !Task.isCancelled else { return }
+            withAnimation(VaultMotion.gentle(reduceMotion: reduceMotion)) {
+                if copiedCodeField == state { copiedCodeField = nil }
+            }
+        }
     }
 
     @ViewBuilder private func sshFields(algorithm: String, fingerprint: String, publicLabel: String, publicKey: String) -> some View {
@@ -3575,7 +3966,7 @@ private struct AssetSummary: View {
                     Text(fingerprint).font(.caption.monospaced()).textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("ssh.fingerprint")
-                    VaultIconAction("复制指纹", systemImage: "doc.on.doc") { model.copySecret(fingerprint) }
+                    VaultCopyAction("复制指纹") { model.copySecret(fingerprint) }
                 }
             }
         }
@@ -3708,41 +4099,219 @@ private struct AssetSummary: View {
         }
     }
 
+    private func formattedTOTP(_ code: String) -> String {
+        guard code.count >= 4 else { return code }
+        let split = code.index(code.startIndex, offsetBy: code.count / 2)
+        return String(code[..<split]) + " " + String(code[split...])
+    }
+
+    @ViewBuilder private var hardwareDetail: some View {
+        let serial = entry.hardware?.serial ?? ""
+        let services = entry.hardware?.services ?? ""
+        VStack(alignment: .leading, spacing: 0) {
+            LabeledContent("序列号") {
+                HStack(spacing: 4) {
+                    Text(serial.isEmpty ? "未填写" : serial)
+                        .monospaced()
+                        .foregroundStyle(serial.isEmpty ? .secondary : .primary)
+                        .textSelection(.enabled)
+                    if !serial.isEmpty {
+                        VaultCopyAction("复制序列号") { model.copySecret(serial) }
+                    }
+                }
+            }
+            LabeledContent("已绑定服务") {
+                Text(services.isEmpty ? "未填写" : services)
+                    .foregroundStyle(services.isEmpty ? .secondary : .primary)
+                    .textSelection(.enabled)
+            }
+            HStack {
+                reveal
+                Spacer(minLength: 0)
+                if revealed != nil {
+                    Text("20 秒后自动隐藏").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .padding(.vertical, 10)
+            if let h = revealed?.hardware {
+                Divider()
+                LabeledContent("PIN") {
+                    HStack(spacing: 4) {
+                        Text(h.pin.isEmpty ? "未设置" : h.pin).monospaced().textSelection(.enabled).privacySensitive()
+                        if !h.pin.isEmpty { VaultCopyAction("复制 PIN") { model.copySecret(h.pin) } }
+                    }
+                }
+                LabeledContent("PUK") {
+                    HStack(spacing: 4) {
+                        Text(h.puk.isEmpty ? "未设置" : h.puk).monospaced().textSelection(.enabled).privacySensitive()
+                        if !h.puk.isEmpty { VaultCopyAction("复制 PUK") { model.copySecret(h.puk) } }
+                    }
+                }
+                LabeledContent("恢复码") {
+                    HStack(spacing: 4) {
+                        Text(h.recovery.isEmpty ? "未设置" : h.recovery).monospaced().textSelection(.enabled).privacySensitive()
+                        if !h.recovery.isEmpty { VaultCopyAction("复制恢复码") { model.copySecret(h.recovery) } }
+                    }
+                }
+            }
+        }
+        #if os(macOS)
+        .padding(.horizontal, 12)
+        .vaultInsetPanel()
+        #endif
+    }
+
+    @ViewBuilder private var tokenDetail: some View {
+        VStack(spacing: 0) {
+            LabeledContent("API Token") {
+                HStack(spacing: 4) {
+                    Group {
+                        if tokenRevealed {
+                            Text(entry.secret).textSelection(.enabled).privacySensitive()
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else {
+                            Text("••••••••••••••••")
+                        }
+                    }
+                    .monospaced()
+                    .padding(.horizontal, 7).padding(.vertical, 3)
+                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 5))
+                    .accessibilityLabel(tokenRevealed ? entry.secret : "API Token 已隐藏")
+                    VaultIconAction(tokenRevealed ? "隐藏 API Token" : "显示 API Token",
+                                    systemImage: tokenRevealed ? "eye.slash" : "eye") {
+                        withAnimation(VaultMotion.gentle(reduceMotion: reduceMotion)) {
+                            tokenRevealed.toggle()
+                        }
+                    }
+                    VaultCopyAction("复制 API Token") { model.copySecret(entry.secret) }
+                }
+            }
+        }
+        #if os(macOS)
+        .padding(.horizontal, 12)
+        .vaultInsetPanel()
+        #endif
+        .onChange(of: phase) { _, newPhase in if newPhase != .active { tokenRevealed = false } }
+        .onChange(of: revision.id) { _, _ in tokenRevealed = false }
+        .onDisappear { tokenRevealed = false }
+    }
+
+    @ViewBuilder private func totpDetail(_ token: TimeCode) -> some View {
+        TimelineView(.timeCode) { tick in
+            let (code, remaining) = token.current(at: tick.date)
+            let urgent = remaining <= 5
+            let accentColor: Color = contrast == .increased ? .primary : (urgent ? VaultPalette.token : VaultPalette.verification)
+            let copiedColor: Color = contrast == .increased ? .primary : VaultPalette.teal
+            VStack(alignment: .leading, spacing: 10) {
+                if let service = entry.service, !service.isEmpty {
+                    LabeledContent("关联服务", value: service)
+                }
+                if !entry.username.isEmpty {
+                    LabeledContent("账号", value: entry.username)
+                }
+                HStack(alignment: .center, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Button {
+                            let now = Date()
+                            model.copySecret(token.code(at: now), expiresAt: token.expiration(at: now))
+                            withAnimation(VaultMotion.snappy(reduceMotion: reduceMotion)) {
+                                copiedTOTP = UUID()
+                            }
+                        } label: {
+                            HStack(spacing: 8) {
+                                Text(formattedTOTP(code))
+                                    .font(.title.monospacedDigit().weight(.bold))
+                                    .foregroundStyle(accentColor)
+                                Image(systemName: copiedTOTP != nil ? "checkmark" : "doc.on.doc")
+                                    .font(.callout.weight(.semibold))
+                                    .foregroundStyle(copiedTOTP != nil ? copiedColor : .secondary)
+                                    .accessibilityHidden(true)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("复制当前验证码").accessibilityValue(code)
+                        .help("点击复制当前验证码")
+                        HStack(spacing: 6) {
+                            ZStack {
+                                Circle().stroke(.quaternary, lineWidth: 2)
+                                Circle().trim(from: 0, to: CGFloat(remaining) / CGFloat(max(token.period, 1)))
+                                    .stroke(accentColor, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                                    .rotationEffect(.degrees(-90))
+                            }.frame(width: 14, height: 14).accessibilityHidden(true)
+                            Text(copiedTOTP != nil ? "已复制 · \(remaining) 秒后刷新" : "\(remaining) 秒后刷新")
+                                .font(.caption).monospacedDigit()
+                                .foregroundStyle(urgent ? accentColor : .secondary)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Text("下一周期").font(.caption).foregroundStyle(.secondary)
+                        Text(formattedTOTP(token.code(at: token.expiration(at: tick.date))))
+                            .font(.body.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.vertical, 6)
+                .privacySensitive()
+            }
+            #if os(macOS)
+            .padding(.horizontal, 14).padding(.vertical, 8)
+            .vaultInsetPanel()
+            #endif
+        }
+        .task(id: copiedTOTP) {
+            guard copiedTOTP != nil else { return }
+            try? await Task.sleep(for: .milliseconds(1400))
+            guard !Task.isCancelled else { return }
+            withAnimation(VaultMotion.gentle(reduceMotion: reduceMotion)) { copiedTOTP = nil }
+        }
+    }
+
+    @ViewBuilder private var environmentDetail: some View {
+        let keys = (try? EnvironmentSet.parse(entry.secret).keys.sorted()) ?? []
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("环境变量名（\(keys.count) 个）").font(.callout.weight(.semibold))
+                Spacer(minLength: 0)
+                if !keys.isEmpty {
+                    VaultCopyAction("复制变量名列表") {
+                        model.copySecret(keys.joined(separator: "\n"))
+                    }
+                }
+            }
+            if keys.isEmpty {
+                Text("暂无可解析的变量。").font(.callout).foregroundStyle(.secondary)
+            } else {
+                VaultBadgeFlow {
+                    ForEach(keys, id: \.self) { key in
+                        Text(key)
+                            .font(.caption.monospaced().weight(.medium))
+                            .padding(.horizontal, 8).padding(.vertical, 4)
+                            .background(VaultPalette.environment.opacity(0.14), in: RoundedRectangle(cornerRadius: 6))
+                            .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(VaultPalette.environment.opacity(0.28)) }
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+            Text("变量值默认遮蔽，可通过本机 CLI（zv run）按作用域安全注入进程。").font(.caption).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        #if os(macOS)
+        .padding(14)
+        .vaultInsetPanel()
+        #endif
+    }
+
     var body: some View {
         switch entry.kind {
         case .hardware:
-            LabeledContent("序列号", value: entry.hardware?.serial ?? "")
-            LabeledContent("已绑定服务", value: entry.hardware?.services ?? "")
-            reveal
-            if let h = revealed?.hardware {
-                LabeledContent("PIN", value: h.pin); LabeledContent("PUK", value: h.puk)
-                LabeledContent("恢复码", value: h.recovery)
-            }
+            hardwareDetail
         case .token:
-            LabeledContent("API Token") {
-                VaultIconAction("复制 API Token", systemImage: "doc.on.doc") { model.copySecret(entry.secret) }
-            }
+            tokenDetail
         case .totp:
             if let token = try? TimeCode(entry.secret) {
-                TimelineView(.timeCode) { tick in
-                    let (code, remaining) = token.current(at: tick.date)
-                    HStack(spacing: 8) {
-                        Text(code.count == 6 ? String(code.prefix(3)) + " " + code.suffix(3) : code)
-                            .monospacedDigit().font(.title2)
-                        VaultIconAction("复制验证码", systemImage: "doc.on.doc") {
-                            let now = Date()
-                            model.copySecret(token.code(at: now), expiresAt: token.expiration(at: now))
-                        }
-                    }
-                    HStack {
-                        ZStack {
-                            Circle().stroke(.quaternary, lineWidth: 2)
-                            Circle().trim(from: 0, to: CGFloat(remaining) / CGFloat(token.period))
-                                .stroke(.tint, lineWidth: 2).rotationEffect(.degrees(-90))
-                        }.frame(width: 14, height: 14).accessibilityHidden(true)
-                        Text(String(remaining) + " 秒后刷新").monospacedDigit()
-                    }.font(.caption).foregroundStyle(.secondary)
-                }
+                totpDetail(token)
             }
         case .sshPublic:
             if let key = try? SSHPublicIdentity(entry.secret) {
@@ -3765,8 +4334,17 @@ private struct AssetSummary: View {
                     softwareSSHPrivateKey
                 }
             }
-        case .environment: Text((try? EnvironmentSet.parse(entry.secret).keys.sorted().joined(separator: "、")) ?? "")
-        case .passkey: LabeledContent("服务", value: entry.service ?? ""); LabeledContent("账号", value: entry.username)
+        case .environment:
+            environmentDetail
+        case .passkey:
+            VStack(spacing: 0) {
+                LabeledContent("服务", value: entry.service ?? "")
+                LabeledContent("账号", value: entry.username)
+            }
+            #if os(macOS)
+            .padding(.horizontal, 12)
+            .vaultInsetPanel()
+            #endif
         case .seed:
             if model.usesSampleStore || receivingAddresses != nil {
                 HStack {

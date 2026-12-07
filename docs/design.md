@@ -1,15 +1,15 @@
 # ZeroVault 设计基线
 
-界面采用系统导航、控件和 SF Symbols，支持键盘、VoiceOver 和降低透明度。[Apple macOS 设计指南](https://developer.apple.com/design/human-interface-guidelines/designing-for-macos)
+界面采用系统导航、控件和 SF Symbols，支持键盘、VoiceOver、降低透明度和减弱动态效果。[Apple macOS 设计指南](https://developer.apple.com/design/human-interface-guidelines/designing-for-macos)
 
 ## 工作区
 
 - Mac 三栏分别用于切箱与筛选、搜索与新建、查看详情。切箱会锁定原箱。iPhone 逐页导航，iPad 随窗口宽度调整布局。[NavigationSplitView](https://developer.apple.com/documentation/swiftui/navigationsplitview)
-- 列表优先显示标题、类型和摘要。类型用文字、图标和颜色区分。详情显示完整内容和安全域。SSH 详情还提供公钥、指纹、签名和审计。
-- 搜索、标签和收藏限于当前箱。搜索和命令面板支持硬件序列号及已验证的钱包地址。侧栏按硬件与软件区分 SSH，合列环境变量与 API Token，底部显示连接状态。
-- 欢迎页和「保险箱操作」可新建或恢复。Mac 的外观设置适用于所有箱和页面。列表使用平面底色，工具栏、确认和反馈在支持的 macOS 版本采用 Liquid Glass。降低透明度时使用不透明控件。[Apple Liquid Glass 指南](https://developer.apple.com/documentation/technologyoverviews/adopting-liquid-glass)
+- 列表优先显示标题、类型和摘要，支持右键上下文菜单快捷复制与管理；激活的筛选条件以可移除胶囊显示。类型用文字、图标和颜色区分。详情统一以卡片层级展示完整内容和安全域。SSH 详情还提供公钥、指纹、签名和审计。
+- 搜索、标签和收藏限于当前箱。搜索和命令面板支持硬件序列号及已验证的钱包地址，命令面板区分快捷操作与条目并显示快捷键提示。侧栏按硬件与软件区分 SSH，合列环境变量与 API Token，底部显示连接状态。
+- 欢迎页和「保险箱操作」可新建或恢复。Mac 的外观设置适用于所有箱和页面。列表使用平面底色，工具栏、确认和底部悬浮反馈在支持的 macOS 版本采用 Liquid Glass。降低透明度时使用不透明控件。[Apple Liquid Glass 指南](https://developer.apple.com/documentation/technologyoverviews/adopting-liquid-glass)
 
-Mac 快捷键包括 `⌘N` 新建条目、`⇧⌘N` 新建保险箱、`⌘F` 搜索、`⌘K` 打开命令面板和 `⌘L` 锁定。表单用 `Return` 确认、`Esc` 取消。
+Mac 快捷键包括 `⌘N` 新建条目、`⇧⌘N` 新建保险箱、`⌘F` 搜索（`Esc` 清空并退出聚焦）、`⌘K` 打开命令面板和 `⌘L` 锁定。表单用 `Return` 确认、`Esc` 取消。
 
 ## 表单与敏感操作
 

@@ -71,11 +71,58 @@ struct VersionHistory: View {
     }
 }
 
+struct PasswordStrengthAssessment: Equatable {
+    enum Level: Int, Equatable {
+        case weak = 1, fair = 2, strong = 3
+
+        var label: String {
+            switch self {
+            case .weak: "较弱"
+            case .fair: "一般"
+            case .strong: "强"
+            }
+        }
+
+        var color: Color {
+            switch self {
+            case .weak: VaultPalette.token
+            case .fair: VaultPalette.brass
+            case .strong: VaultPalette.teal
+            }
+        }
+    }
+
+    let level: Level
+    let summary: String
+
+    static func evaluate(_ password: String) -> Self? {
+        guard !password.isEmpty else { return nil }
+        let length = password.count
+        var classes = 0
+        if password.rangeOfCharacter(from: .lowercaseLetters) != nil { classes += 1 }
+        if password.rangeOfCharacter(from: .uppercaseLetters) != nil { classes += 1 }
+        if password.rangeOfCharacter(from: .decimalDigits) != nil { classes += 1 }
+        if password.unicodeScalars.contains(where: { !CharacterSet.alphanumerics.contains($0) }) { classes += 1 }
+
+        if length < 12 {
+            return Self(level: .weak, summary: "\(length) 位 · 建议至少 12 位")
+        }
+        if length >= 16 && classes >= 3 {
+            return Self(level: .strong, summary: "\(length) 位 · 强度良好")
+        }
+        if classes >= 2 {
+            return Self(level: .fair, summary: "\(length) 位 · 可增加长度或字符种类")
+        }
+        return Self(level: .weak, summary: "\(length) 位 · 字符种类单一")
+    }
+}
+
 struct LoginPasswordField: View {
     @Binding var password: String
     let copy: (String) -> Void
     @State private var replacing = false
     @State private var includeSymbols = true
+    @Environment(\.colorSchemeContrast) private var contrast
 
     private func requestPassword(symbols: Bool) {
         includeSymbols = symbols
@@ -84,13 +131,27 @@ struct LoginPasswordField: View {
     }
 
     var body: some View {
-        LabeledContent("密码") {
+        VaultFormField("密码", text: $password, prompt: "输入密码", kind: .newPassword, revealable: true, revealLabel: "密码") {
+            VaultCopyAction("复制当前输入的密码") { copy(password) }
+                .disabled(password.isEmpty)
+        }
+        if let assessment = PasswordStrengthAssessment.evaluate(password) {
+            let tint = contrast == .increased ? Color.primary : assessment.level.color
             HStack(spacing: 8) {
-                SecureField("密码", text: $password)
-                    .labelsHidden()
-                VaultIconAction("复制当前输入的密码", systemImage: "doc.on.doc") { copy(password) }
-                    .disabled(password.isEmpty)
+                HStack(spacing: 3) {
+                    ForEach(1...3, id: \.self) { step in
+                        Capsule()
+                            .fill(step <= assessment.level.rawValue ? tint : Color.secondary.opacity(0.2))
+                            .frame(width: 18, height: 4)
+                    }
+                }
+                .accessibilityHidden(true)
+                Text(assessment.level.label + " · " + assessment.summary)
+                    .font(.caption)
+                    .foregroundStyle(assessment.level == .strong ? .secondary : tint)
             }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("密码强度：" + assessment.level.label + "，" + assessment.summary)
         }
         Menu("生成随机密码") {
             Button("24 位字母、数字和符号") { requestPassword(symbols: true) }
@@ -254,7 +315,7 @@ struct PasswordReview: View {
                 }
                 .safeAreaInset(edge: .top, spacing: 0) {
                     heading.padding(.horizontal, 24).padding(.vertical, 13)
-                        .background(Color(nsColor: .textBackgroundColor))
+                        .background(VaultPalette.detail)
                         .overlay(alignment: .bottom) { Divider() }
                 }
             } else {
@@ -362,16 +423,14 @@ struct VaultSecretGenerator: View {
             HStack(alignment: .top, spacing: 8) {
                 Text(output.isEmpty ? "点击重新生成" : output)
                     .font(embedded ? .title3.monospaced().weight(.medium) : .body.monospaced())
+                    .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
                 VaultIconAction("重新生成", systemImage: "arrow.clockwise") { regenerate() }
-                VaultIconAction("复制生成结果", systemImage: "doc.on.doc") { model.copySecret(output) }
+                VaultCopyAction("复制生成结果") { model.copySecret(output) }
                     .disabled(output.isEmpty)
             }
             if let error { Text(error).foregroundStyle(.red) }
-            if model.clipboardSeconds > 0 {
-                Text("已复制").font(.caption).foregroundStyle(.secondary)
-            }
         }
     }
 
@@ -396,7 +455,7 @@ struct VaultSecretGenerator: View {
                 }
                 .safeAreaInset(edge: .top, spacing: 0) {
                     heading.padding(.horizontal, 24).padding(.vertical, 13)
-                        .background(Color(nsColor: .textBackgroundColor))
+                        .background(VaultPalette.detail)
                         .overlay(alignment: .bottom) { Divider() }
                 }
             } else {
@@ -436,6 +495,10 @@ struct VaultCommandPalette: View {
         let title: String
         let symbol: String
         var keywords = ""
+        var subtitle = ""
+        var shortcut: String? = nil
+        var isEntry = false
+        var tint: Color? = nil
         let call: () -> Void
     }
 
@@ -444,11 +507,21 @@ struct VaultCommandPalette: View {
     let verifiedWalletAddresses: [UUID: WalletAddresses]
     let open: (UUID) -> Void
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var searchFocused: Bool
     @State private var query = ""
     @State private var highlighted = 0
 
     private var results: [Command] { results(for: query) }
+
+    private static func entrySubtitle(_ entry: Entry) -> String {
+        let secondary: String = switch entry.kind {
+        case .ssh: entry.sshComment ?? ""
+        case .hardware: entry.hardware?.serial.isEmpty == false ? "#" + (entry.hardware?.serial ?? "") : (entry.hardware?.services ?? "")
+        default: [entry.username, entry.service ?? ""].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty } ?? ""
+        }
+        return secondary.isEmpty ? entry.typeAppearance.title : entry.typeAppearance.title + " · " + secondary
+    }
 
     func results(for query: String) -> [Command] {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -460,7 +533,15 @@ struct VaultCommandPalette: View {
             guard let entry = row.value,
                   entry.matchesLibrarySearch(needle, verifiedAddresses: verifiedWalletAddresses[row.id]),
                   seen.insert(row.item).inserted else { return nil }
-            return Command(title: entry.title, symbol: entry.typeAppearance.symbol, keywords: row.item.uuidString) { open(row.item) }
+            let appearance = entry.typeAppearance
+            return Command(
+                title: entry.title,
+                symbol: appearance.symbol,
+                keywords: row.item.uuidString,
+                subtitle: Self.entrySubtitle(entry),
+                isEntry: true,
+                tint: appearance.color
+            ) { open(row.item) }
         }
         return actions + matching.prefix(12)
     }
@@ -489,15 +570,70 @@ struct VaultCommandPalette: View {
             }
     }
 
+    @ViewBuilder private func paletteRow(index: Int, command: Command) -> some View {
+        let isHighlighted = highlighted == index
+        Button { run(command) } label: {
+            HStack(spacing: 10) {
+                Image(systemName: command.symbol)
+                    .symbolRenderingMode(.monochrome)
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(isHighlighted ? Color.primary : (command.tint ?? VaultPalette.steel))
+                    .frame(width: 20)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(command.title)
+                        .font(.body.weight(command.isEntry ? .medium : .regular))
+                        .lineLimit(1)
+                    if !command.subtitle.isEmpty {
+                        Text(command.subtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 8)
+                if let shortcut = command.shortcut {
+                    Text(shortcut)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(.quaternary, in: RoundedRectangle(cornerRadius: 4))
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: command.subtitle.isEmpty ? 32 : 40, alignment: .leading)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 3)
+            .background(isHighlighted ? Color.accentColor.opacity(0.14) : .clear,
+                        in: RoundedRectangle(cornerRadius: 7))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        #if os(macOS)
+        .onHover { over in
+            if over && highlighted != index {
+                withAnimation(VaultMotion.gentle(reduceMotion: reduceMotion)) { highlighted = index }
+            }
+        }
+        #endif
+        .accessibilityAddTraits(isHighlighted ? .isSelected : [])
+        .id(index)
+    }
+
     var body: some View {
+        let matches = results
+        let firstEntryIndex = matches.firstIndex { $0.isEntry }
+        let hasActions = matches.first?.isEntry == false
         VStack(alignment: .leading, spacing: 12) {
             #if os(macOS)
             Text("命令面板").font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
             HStack(spacing: 9) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
                 commandSearch.textFieldStyle(.plain)
+                if !query.isEmpty {
+                    VaultIconAction("清除搜索", systemImage: "xmark.circle.fill") { query = "" }
+                }
             }
-            .padding(.horizontal, 12).padding(.vertical, 9)
+            .padding(.horizontal, 12).padding(.vertical, 7)
             .background(.quaternary, in: RoundedRectangle(cornerRadius: 9))
             .overlay {
                 RoundedRectangle(cornerRadius: 9).strokeBorder(searchFocused ? Color.accentColor : .clear, lineWidth: 1.5)
@@ -507,34 +643,46 @@ struct VaultCommandPalette: View {
             VaultHeading(title: "命令面板", subtitle: "", symbol: "command", color: VaultPalette.steel)
             commandSearch.textFieldStyle(.roundedBorder)
             #endif
-            if results.isEmpty {
+            if matches.isEmpty {
                 ContentUnavailableView.search(text: query)
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {
-                        VStack(alignment: .leading, spacing: 4) {
-                            ForEach(Array(results.enumerated()), id: \.offset) { index, command in
-                                Button { run(command) } label: {
-                                    Label(command.title, systemImage: command.symbol)
-                                        .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
-                                        .padding(.horizontal, 8)
-                                        .background(highlighted == index ? Color.accentColor.opacity(0.13) : .clear,
-                                                    in: RoundedRectangle(cornerRadius: 6))
-                                        .contentShape(Rectangle())
+                        VStack(alignment: .leading, spacing: 3) {
+                            ForEach(Array(matches.enumerated()), id: \.offset) { index, command in
+                                if index == 0 && hasActions {
+                                    Text("快捷操作")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 8).padding(.top, 2).padding(.bottom, 1)
                                 }
-                                .buttonStyle(.plain)
-                                .accessibilityAddTraits(highlighted == index ? .isSelected : [])
-                                .id(index)
+                                if index == firstEntryIndex {
+                                    Text("保险箱条目")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 8)
+                                        .padding(.top, index > 0 ? 8 : 2)
+                                        .padding(.bottom, 1)
+                                }
+                                paletteRow(index: index, command: command)
                             }
                         }
                     }
                     .onChange(of: highlighted) { _, index in proxy.scrollTo(index) }
                 }
             }
-            HStack { Spacer(); Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction) }
+            HStack {
+                #if os(macOS)
+                Text("↑↓ 选择 · ⏎ 执行 · Esc 关闭")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                #endif
+                Spacer()
+                Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
         }.padding(20)
         #if os(macOS)
-        .frame(width: 460, height: 390)
+        .frame(width: 480, height: 420)
         #endif
         .onAppear { searchFocused = true }
     }
@@ -595,6 +743,9 @@ extension TimelineSchedule where Self == PeriodicTimelineSchedule {
 struct LoginTimeCodeCard: View {
     let token: TimeCode
     let copy: (String, Date) -> Void
+    @State private var copiedToken: UUID?
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private func formatted(_ code: String) -> String {
         let split = code.index(code.startIndex, offsetBy: code.count / 2)
@@ -608,22 +759,47 @@ struct LoginTimeCodeCard: View {
     var body: some View {
         TimelineView(.timeCode) { tick in
             let current = token.current(at: tick.date)
+            let urgent = current.remaining <= 5
+            let accentColor: Color = contrast == .increased ? .primary : (urgent ? VaultPalette.token : VaultPalette.verification)
+            let copiedColor: Color = contrast == .increased ? .primary : VaultPalette.teal
             let heading = Label("动态验证码 (TOTP)", systemImage: "clock.arrow.circlepath")
                 .font(.headline).foregroundStyle(VaultPalette.verification)
-            let currentCode = VStack(alignment: .leading, spacing: 2) {
+            let currentCode = VStack(alignment: .leading, spacing: 3) {
                 Button {
                     copyCurrent()
+                    withAnimation(VaultMotion.snappy(reduceMotion: reduceMotion)) {
+                        copiedToken = UUID()
+                    }
                 } label: {
-                    Text(formatted(current.code)).font(.title2.monospaced().bold())
-                        #if os(iOS)
-                        .frame(minWidth: 44, minHeight: 44)
-                        #endif
-                        .contentShape(Rectangle())
+                    HStack(spacing: 6) {
+                        Text(formatted(current.code)).font(.title2.monospaced().bold())
+                        Image(systemName: copiedToken != nil ? "checkmark" : "doc.on.doc")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(copiedToken != nil ? copiedColor : .secondary)
+                            .accessibilityHidden(true)
+                    }
+                    #if os(iOS)
+                    .frame(minWidth: 44, minHeight: 44)
+                    #endif
+                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain).foregroundStyle(VaultPalette.verification)
+                .buttonStyle(.plain).foregroundStyle(accentColor)
                 .accessibilityLabel("复制当前验证码").accessibilityValue(current.code)
-                .help("复制当前验证码")
-                Text("剩余 \(current.remaining) 秒").font(.caption).monospacedDigit()
+                .help("点击复制当前验证码")
+                HStack(spacing: 5) {
+                    ZStack {
+                        Circle().stroke(.quaternary, lineWidth: 2)
+                        Circle()
+                            .trim(from: 0, to: CGFloat(current.remaining) / CGFloat(max(token.period, 1)))
+                            .stroke(accentColor, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                            .rotationEffect(.degrees(-90))
+                    }
+                    .frame(width: 13, height: 13)
+                    .accessibilityHidden(true)
+                    Text(copiedToken != nil ? "已复制 · 剩余 \(current.remaining) 秒" : "剩余 \(current.remaining) 秒")
+                        .font(.caption).monospacedDigit()
+                        .foregroundStyle(urgent ? accentColor : .secondary)
+                }
             }
             let nextCode = VStack(alignment: .leading, spacing: 2) {
                 Text("下一周期").font(.caption)
@@ -636,7 +812,16 @@ struct LoginTimeCodeCard: View {
                 VStack(alignment: .leading, spacing: 8) { heading; currentCode; nextCode }
             }
             .padding(12).frame(maxWidth: .infinity, alignment: .leading)
-            .background(VaultPalette.steel.opacity(0.07)).privacySensitive()
+            .background(VaultPalette.steel.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
+            .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(VaultPalette.steel.opacity(0.14)) }
+            .padding(.vertical, 6)
+            .privacySensitive()
+        }
+        .task(id: copiedToken) {
+            guard copiedToken != nil else { return }
+            try? await Task.sleep(for: .milliseconds(1400))
+            guard !Task.isCancelled else { return }
+            withAnimation(VaultMotion.gentle(reduceMotion: reduceMotion)) { copiedToken = nil }
         }
     }
 }
@@ -676,27 +861,52 @@ struct HoldToRevealSecret: View {
     @State private var pressing = false
     @FocusState private var focused: Bool
     @Environment(\.scenePhase) private var phase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
+        let activeReveal = pressing && phase == .active
         VStack(alignment: .leading, spacing: 8) {
-            Label(title, systemImage: "eye")
-                .font(.callout.weight(.medium))
-                .frame(minHeight: 36)
-                .padding(.horizontal, 12)
-                .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
-                .contentShape(Rectangle())
-                .focusable()
-                .focused($focused)
-                .onKeyPress(.space, phases: [.down, .up]) { press in
-                    pressing = press.phase == .down && phase == .active
-                    return .handled
+            HStack(spacing: 10) {
+                Label(activeReveal ? "正在显示明文（松开隐藏）" : title,
+                      systemImage: activeReveal ? "eye.fill" : "eye")
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(activeReveal ? Color.white : Color.primary)
+                    .frame(minHeight: 36)
+                    .padding(.horizontal, 12)
+                    .background(
+                        activeReveal ? AnyShapeStyle(VaultPalette.accent) : AnyShapeStyle(.quaternary),
+                        in: RoundedRectangle(cornerRadius: 8)
+                    )
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 8)
+                            .strokeBorder(focused ? Color.accentColor : .clear, lineWidth: 1.5)
+                    }
+                    .contentShape(Rectangle())
+                    .focusable()
+                    .focused($focused)
+                    .accessibilityHint("按住按钮或聚焦后按住空格键显示，松开即刻隐藏")
+                    .onKeyPress(.space, phases: [.down, .up]) { press in
+                        withAnimation(VaultMotion.gentle(reduceMotion: reduceMotion)) {
+                            pressing = press.phase == .down && phase == .active
+                        }
+                        return .handled
+                    }
+                    .onLongPressGesture(minimumDuration: 60, maximumDistance: 14, perform: {}) { started in
+                        withAnimation(VaultMotion.gentle(reduceMotion: reduceMotion)) {
+                            pressing = started && phase == .active
+                        }
+                    }
+                #if os(macOS)
+                if !activeReveal {
+                    Text("按住按钮或聚焦后按住空格键")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
-                .onLongPressGesture(minimumDuration: 60, maximumDistance: 14, perform: {}) { started in
-                    pressing = started && phase == .active
-                }
+                #endif
+            }
             if let wordCount {
                 MnemonicGrid(count: wordCount, secret: secret, pressing: pressing, phase: phase)
-            } else if pressing && phase == .active {
+            } else if activeReveal {
                 Text(secret).monospaced().privacySensitive()
                     .fixedSize(horizontal: false, vertical: true)
             } else {
@@ -727,7 +937,7 @@ struct WalletAddressRow: View {
             HStack(spacing: 5) {
                 Text(address).font(.callout.monospaced()).fixedSize(horizontal: false, vertical: true)
                 if let copy {
-                    VaultIconAction("复制 " + chain.rawValue + " 收款地址", systemImage: "doc.on.doc", action: copy)
+                    VaultCopyAction("复制 " + chain.rawValue + " 收款地址", action: copy)
                 }
             }
         } label: {

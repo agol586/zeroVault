@@ -158,4 +158,169 @@ final class LibraryTests: XCTestCase {
         XCTAssertEqual(opened, item)
         XCTAssertTrue(palette.results(for: entry.secret).isEmpty)
     }
+
+    func testPaletteMarksEntriesWithSubtitlesAndPreservesShortcuts() {
+        let item = UUID()
+        var entry = Entry(kind: .login, title: "Example Mail", username: "user@example.test", secret: "hidden-fixture")
+        entry.service = "mail.example.test"
+        let action = VaultCommandPalette.Command(title: "新建条目", symbol: "plus", keywords: "new", shortcut: "⌘N") {}
+        let palette = VaultCommandPalette(commands: [action], entries: [revision(entry, item: item)], verifiedWalletAddresses: [:]) { _ in }
+        let results = palette.results(for: "")
+        XCTAssertEqual(results.count, 2)
+        XCTAssertFalse(results[0].isEntry)
+        XCTAssertEqual(results[0].shortcut, "⌘N")
+        XCTAssertTrue(results[1].isEntry)
+        XCTAssertEqual(results[1].subtitle, entry.typeAppearance.title + " · user@example.test")
+        XCTAssertFalse(results[1].subtitle.contains(entry.secret))
+    }
+
+    func testPasswordStrengthAssessmentEvaluatesLengthAndCharacterDiversity() {
+        XCTAssertNil(PasswordStrengthAssessment.evaluate(""))
+        XCTAssertEqual(PasswordStrengthAssessment.evaluate("short1!")?.level, .weak)
+        XCTAssertEqual(PasswordStrengthAssessment.evaluate("aaaaaaaaaaaaaaaa")?.level, .weak)
+        XCTAssertEqual(PasswordStrengthAssessment.evaluate("synthetic1234")?.level, .fair)
+        XCTAssertEqual(PasswordStrengthAssessment.evaluate("Synthetic-Pass-9876!")?.level, .strong)
+    }
+
+    func testMotionRespectsReduceMotionPreference() {
+        XCTAssertNil(VaultMotion.snappy(reduceMotion: true))
+        XCTAssertNil(VaultMotion.gentle(reduceMotion: true))
+        XCTAssertNotNil(VaultMotion.snappy(reduceMotion: false))
+        XCTAssertNotNil(VaultMotion.gentle(reduceMotion: false))
+    }
+
+    func testVaultFormNameGuardProtectsNameDuringPasswordAutoFill() {
+        var guardState = VaultFormNameGuard()
+
+        // Typing into the vault name field commits the user's input.
+        guardState.focusChanged(isName: true, isPassword: false)
+        XCTAssertEqual(guardState.reconcile(oldValue: "", newValue: "Personal Vault", nameFocused: true), "Personal Vault")
+
+        // Moving to the password field locks the name against AutoFill clearing or username injection.
+        guardState.focusChanged(isName: false, isPassword: true)
+        XCTAssertEqual(guardState.reconcile(oldValue: "Personal Vault", newValue: "", nameFocused: false), "Personal Vault")
+        XCTAssertEqual(guardState.reconcile(oldValue: "Personal Vault", newValue: "autofill@example.test", nameFocused: false), "Personal Vault")
+
+        // Even when an AutoFill popover temporarily clears focus (focusedField == nil), protection stays active.
+        guardState.focusChanged(isName: false, isPassword: false)
+        XCTAssertEqual(guardState.reconcile(oldValue: "Personal Vault", newValue: "", nameFocused: false), "Personal Vault")
+        XCTAssertEqual(guardState.reconcile(oldValue: "Personal Vault", newValue: "autofill@example.test", nameFocused: false), "Personal Vault")
+
+        // Returning focus to the name field lets the user edit or clear it normally.
+        guardState.focusChanged(isName: true, isPassword: false)
+        XCTAssertEqual(guardState.reconcile(oldValue: "Personal Vault", newValue: "", nameFocused: true), "")
+
+        // Programmatic updates (e.g. loading an existing entry or resetting copy name) sync cleanly.
+        guardState.syncProgrammatic("Loaded Title")
+        XCTAssertEqual(guardState.lastCommittedName, "Loaded Title")
+        XCTAssertEqual(guardState.reconcile(oldValue: "Loaded Title", newValue: "", nameFocused: false), "Loaded Title")
+    }
+
+    @MainActor
+    func testCreateVaultFormIsolatesNameFieldFromPasswordAutoFill() {
+        let model = VaultWorkspace()
+        let form = VaultForm(
+            panel: .create,
+            model: model,
+            biometricEnrollment: .constant(nil),
+            suggestedTag: nil,
+            mfaContext: nil,
+            onCreate: { _ in }
+        )
+        let host = NSHostingController(rootView: form)
+        let window = NSWindow(contentViewController: host)
+        window.setContentSize(NSSize(width: 490, height: 460))
+        window.layoutIfNeeded()
+        host.view.layoutSubtreeIfNeeded()
+
+        var editableTextFields: [NSTextField] = []
+        var secureFields: [NSSecureTextField] = []
+        func collect(_ view: NSView) {
+            if let secure = view as? NSSecureTextField {
+                secureFields.append(secure)
+            } else if let field = view as? NSTextField, field.isEditable {
+                editableTextFields.append(field)
+            }
+            for child in view.subviews { collect(child) }
+        }
+        collect(host.view)
+
+        XCTAssertEqual(editableTextFields.count, 1)
+        XCTAssertEqual(editableTextFields.first?.contentType, VaultTextContentType.plainText)
+        XCTAssertNotEqual(editableTextFields.first?.contentType, .username)
+        XCTAssertNotEqual(editableTextFields.first?.alignment, .right)
+
+        XCTAssertEqual(secureFields.count, 2)
+        XCTAssertTrue(secureFields.allSatisfy { $0.contentType == .newPassword })
+        XCTAssertTrue(secureFields.allSatisfy { $0.alignment != .right })
+    }
+
+    @MainActor
+    func testEditEntryFormUsesLeadingAlignmentSoTrailingSpacesRemainVisible() {
+        let model = VaultWorkspace()
+        let form = VaultForm(
+            panel: .edit(UUID(), []),
+            model: model,
+            biometricEnrollment: .constant(nil),
+            suggestedTag: nil,
+            mfaContext: nil,
+            onCreate: { _ in }
+        )
+        let host = NSHostingController(rootView: form)
+        let window = NSWindow(contentViewController: host)
+        window.setContentSize(NSSize(width: 680, height: 700))
+        window.layoutIfNeeded()
+        host.view.layoutSubtreeIfNeeded()
+
+        var editableTextFields: [NSTextField] = []
+        func collect(_ view: NSView) {
+            if let field = view as? NSTextField, field.isEditable {
+                editableTextFields.append(field)
+            }
+            for child in view.subviews { collect(child) }
+        }
+        collect(host.view)
+
+        XCTAssertGreaterThanOrEqual(editableTextFields.count, 2)
+        XCTAssertTrue(editableTextFields.allSatisfy { $0.alignment != .right })
+    }
+
+    @MainActor
+    func testVaultFormFieldAppliesAlignmentAndContentTypeByKind() {
+        let form = Form {
+            VaultFormField("普通文本", text: .constant("Title "), prompt: "输入标题", kind: .plainText)
+            VaultFormField("用户名", text: .constant("user"), prompt: "输入用户名", kind: .username)
+            VaultFormField("当前密码", text: .constant("pass"), prompt: "输入密码", kind: .password)
+            VaultFormField("新密码", text: .constant("newpass"), prompt: "输入新密码", kind: .newPassword)
+            VaultFormField("密钥", text: .constant("token"), prompt: "输入密钥", kind: .secret, revealable: true, revealLabel: "密钥")
+        }
+        .formStyle(.grouped)
+
+        let host = NSHostingController(rootView: form)
+        let window = NSWindow(contentViewController: host)
+        window.setContentSize(NSSize(width: 520, height: 340))
+        window.layoutIfNeeded()
+        host.view.layoutSubtreeIfNeeded()
+
+        var plainFields: [NSTextField] = []
+        var secureFields: [NSSecureTextField] = []
+        func collect(_ view: NSView) {
+            if let secure = view as? NSSecureTextField {
+                secureFields.append(secure)
+            } else if let field = view as? NSTextField, field.isEditable {
+                plainFields.append(field)
+            }
+            for child in view.subviews { collect(child) }
+        }
+        collect(host.view)
+
+        XCTAssertEqual(plainFields.count, 2)
+        XCTAssertEqual(plainFields[0].contentType, VaultTextContentType.plainText)
+        XCTAssertNil(plainFields[1].contentType)
+        XCTAssertTrue(plainFields.allSatisfy { $0.alignment != .right })
+
+        XCTAssertEqual(secureFields.count, 3)
+        XCTAssertEqual(secureFields.map(\.contentType), [.password, .newPassword, VaultTextContentType.plainText])
+        XCTAssertTrue(secureFields.allSatisfy { $0.alignment != .right })
+    }
 }
