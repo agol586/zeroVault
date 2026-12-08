@@ -61,15 +61,24 @@ public struct SSHIdentity {
     }
     public var fingerprint: String { "SHA256:" + Data(SHA256.hash(data: publicBlob)).base64EncodedString().replacingOccurrences(of: "=", with: "") }
 
-    static let enclavePrefix = "sep-p256:"
-    public var isDeviceBound: Bool { key.enclaveReference != nil }
-    public var enclaveSigningPolicy: SSHSigningPolicy? { key.enclaveReference?.signingPolicy }
-    var boundDeviceName: String? { key.enclaveReference?.boundDeviceName }
+    static let enclavePrefix = SSHEnclaveKey.storagePrefix
+    public var isDeviceBound: Bool { key.signingPolicy != nil }
+    public var enclaveSigningPolicy: SSHSigningPolicy? { key.signingPolicy }
+    var boundDeviceName: String? { key.boundDeviceName }
     public var isAvailableOnThisDevice: Bool { key.isAvailableOnThisDevice }
 
-    static func generateEnclave(context: LAContext, deviceName: String, policy: SSHSigningPolicy) throws -> String {
-        let reference = try EnclaveSigningKey(context: context, deviceName: deviceName, policy: policy)
-        return enclavePrefix + (try JSONEncoder().encode(reference)).base64EncodedString()
+    static func isDeviceBound(_ secret: String) -> Bool {
+        HardwareSSHAlgorithm.format(forSecret: secret) != nil
+    }
+
+    static func validatePublicFields(wireName: String, reader: inout SSHReader) throws {
+        if let keyAlgorithm = SSHAlgorithm(wireName: wireName) {
+            try keyAlgorithm.format.validatePublicFields(&reader)
+        } else if let hardware = HardwareSSHAlgorithm.format(wireName: wireName) {
+            try hardware.validatePublicFields(&reader)
+        } else {
+            throw AssetError.key
+        }
     }
 
     public static func generate(_ algorithm: SSHAlgorithm) throws -> String {
@@ -103,9 +112,9 @@ public struct SSHIdentity {
         let value = source.trimmingCharacters(in: .whitespacesAndNewlines)
         var comment: String?
         var advertised: Data?
-        if value.hasPrefix(Self.enclavePrefix) {
-            guard let data = Data(base64Encoded: String(value.dropFirst(Self.enclavePrefix.count))) else { throw AssetError.key }
-            key = try SSHEnclaveKey(reference: JSONDecoder().decode(EnclaveSigningKey.self, from: data))
+        if let hardware = HardwareSSHAlgorithm.format(forSecret: value) {
+            guard let data = Data(base64Encoded: String(value.dropFirst(hardware.storagePrefix.count))) else { throw AssetError.key }
+            key = try hardware.decode(data)
         } else if value.hasPrefix(SSHCompositeKey.storagePrefix),
                   let seeds = Data(base64Encoded: String(value.dropFirst(SSHCompositeKey.storagePrefix.count))) {
             key = try SSHCompositeKey(seeds: seeds)
@@ -132,7 +141,7 @@ public struct SSHIdentity {
         } else {
             key = try SSHECDSAKey(key: P256.Signing.PrivateKey(pemRepresentation: value))
         }
-        algorithm = key.algorithm.wireName
+        algorithm = key.wireName
         publicBlob = try key.publicBlob()
         if let advertised, advertised != publicBlob { throw AssetError.key }
         importedComment = comment
@@ -209,8 +218,7 @@ public struct SSHPublicIdentity {
         let base = isCertificate ? String(algorithm.dropLast(suffix.count)) : algorithm
         if isCertificate { _ = try r.field() }
         let start = r.offset
-        guard let keyAlgorithm = SSHAlgorithm(wireName: base) else { throw AssetError.key }
-        try keyAlgorithm.format.validatePublicFields(&r)
+        try SSHIdentity.validatePublicFields(wireName: base, reader: &r)
         keyBlob = SSHWire.text(base) + data[start..<r.offset]
         if isCertificate {
             _ = try r.take(8)

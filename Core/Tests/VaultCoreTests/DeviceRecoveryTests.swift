@@ -42,7 +42,7 @@ private struct RecoveryDevice {
             guard reference.sealed == signingReference, reference.publicPoint == signer.publicKey.x963Representation else {
                 throw VaultError.deviceRequired
             }
-            return try SSHSignature.ecdsa(signer.signature(for: message).rawRepresentation).encoded
+            return try SSHSignature.ecdsa(signer.signature(for: message).rawRepresentation, wireName: SSHECDSAKey.wireName).encoded
         })
     }
 

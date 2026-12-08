@@ -10,7 +10,7 @@ struct SSHCompositeKey: SSHKeyFormat, SSHSigningKey {
     private let seeds: Data
     private let publicBytes: Data
     private let ed: Curve25519.Signing.PrivateKey
-    var algorithm: SSHAlgorithm { .mldsa44Ed25519 }
+    var wireName: String { Self.wireName }
 
     init(seeds: Data) throws {
         guard seeds.count == 64 else { throw AssetError.key }

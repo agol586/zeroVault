@@ -87,9 +87,11 @@ private struct SSHAuditLog: Codable {
 }
 
 extension VaultStore {
-    public func generateHardwareSSHKey(_ session: Session, title: String, policy: SSHSigningPolicy = .biometrics) async throws -> String {
+    public func generateHardwareSSHKey(_ session: Session, title: String,
+                                       algorithm: HardwareSSHAlgorithm = .p256,
+                                       policy: SSHSigningPolicy = .biometrics) async throws -> String {
         try await withSensitiveContext(session, reason: "生成 SEP 密钥「\(title)」") { context in
-            try SSHIdentity.generateEnclave(context: context, deviceName: self.signingDeviceName, policy: policy)
+            try algorithm.format.generate(deviceName: self.signingDeviceName, policy: policy, context: context)
         }
     }
 

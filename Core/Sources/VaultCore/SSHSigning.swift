@@ -26,6 +26,39 @@ public enum SSHAlgorithm: String, CaseIterable {
     }
 }
 
+public enum HardwareSSHAlgorithm: String, CaseIterable, Sendable {
+    case p256 = "P-256"
+    case p384 = "P-384"
+
+    public var isAvailable: Bool { format.isSupported }
+    public var wireName: String { format.wireName }
+
+    var format: any HardwareSSHKeyFormat.Type {
+        switch self {
+        case .p256: SSHEnclaveKey.self
+        case .p384: SSHEnclaveP384Key.self
+        }
+    }
+
+    static func format(forSecret secret: String) -> (any HardwareSSHKeyFormat.Type)? {
+        allCases.map(\.format).first { secret.hasPrefix($0.storagePrefix) }
+    }
+
+    static func format(wireName: String) -> (any HardwareSSHKeyFormat.Type)? {
+        allCases.map(\.format).first { $0.wireName == wireName }
+    }
+}
+
+protocol HardwareSSHKeyFormat: SSHSigningKey {
+    static var storagePrefix: String { get }
+    static var wireName: String { get }
+    static var inventoryPrefix: String { get }
+    static var isSupported: Bool { get }
+    static func generate(deviceName: String, policy: SSHSigningPolicy, context: LAContext) throws -> String
+    static func decode(_ payload: Data) throws -> any SSHSigningKey
+    static func validatePublicFields(_ reader: inout SSHReader) throws
+}
+
 protocol SSHKeyFormat {
     static var wireName: String { get }
     static func generate() throws -> String
@@ -45,15 +78,17 @@ struct SSHSignature {
 
     var encoded: Data { SSHWire.text(algorithm) + SSHWire.field(payload) }
 
-    static func ecdsa(_ raw: Data) -> Self {
-        let payload = SSHWire.field(SSHWire.positive(raw.prefix(32))) + SSHWire.field(SSHWire.positive(raw.suffix(32)))
-        return Self(algorithm: SSHAlgorithm.ecdsa.wireName, payload: payload)
+    static func ecdsa(_ raw: Data, wireName: String) -> Self {
+        let width = raw.count / 2
+        let payload = SSHWire.field(SSHWire.positive(raw.prefix(width))) + SSHWire.field(SSHWire.positive(raw.suffix(width)))
+        return Self(algorithm: wireName, payload: payload)
     }
 }
 
 protocol SSHSigningKey {
-    var algorithm: SSHAlgorithm { get }
-    var enclaveReference: EnclaveSigningKey? { get }
+    var wireName: String { get }
+    var signingPolicy: SSHSigningPolicy? { get }
+    var boundDeviceName: String? { get }
     var isAvailableOnThisDevice: Bool { get }
     var openSSHPrivateFields: Data? { get }
     func publicFields() throws -> Data
@@ -61,12 +96,13 @@ protocol SSHSigningKey {
 }
 
 extension SSHSigningKey {
-    var enclaveReference: EnclaveSigningKey? { nil }
+    var signingPolicy: SSHSigningPolicy? { nil }
+    var boundDeviceName: String? { nil }
     var isAvailableOnThisDevice: Bool { true }
     var openSSHPrivateFields: Data? { nil }
 
     func publicBlob() throws -> Data {
-        SSHWire.text(algorithm.wireName) + (try publicFields())
+        SSHWire.text(wireName) + (try publicFields())
     }
 }
 
@@ -91,7 +127,7 @@ struct SSHEd25519Key: SSHSigningKey, SSHKeyFormat {
     }
 
     let key: Curve25519.Signing.PrivateKey
-    var algorithm: SSHAlgorithm { .ed25519 }
+    var wireName: String { Self.wireName }
     var openSSHPrivateFields: Data? {
         let publicKey = key.publicKey.rawRepresentation
         return SSHWire.field(publicKey) + SSHWire.field(key.rawRepresentation + publicKey)
@@ -101,7 +137,7 @@ struct SSHEd25519Key: SSHSigningKey, SSHKeyFormat {
 
     func sign(_ message: Data, flags: UInt32, context: LAContext?) throws -> SSHSignature {
         guard flags == 0 else { throw AssetError.key }
-        return try SSHSignature(algorithm: algorithm.wireName, payload: key.signature(for: message))
+        return try SSHSignature(algorithm: wireName, payload: key.signature(for: message))
     }
 }
 
@@ -130,20 +166,39 @@ struct SSHECDSAKey: SSHSigningKey, SSHKeyFormat {
     }
 
     let key: P256.Signing.PrivateKey
-    var algorithm: SSHAlgorithm { .ecdsa }
+    var wireName: String { Self.wireName }
 
     func publicFields() -> Data { SSHECDSAKey.publicFields(key.publicKey.x963Representation) }
 
     func sign(_ message: Data, flags: UInt32, context: LAContext?) throws -> SSHSignature {
         guard flags == 0 else { throw AssetError.key }
-        return try .ecdsa(key.signature(for: message).rawRepresentation)
+        return try .ecdsa(key.signature(for: message).rawRepresentation, wireName: wireName)
     }
 }
 
-struct SSHEnclaveKey: SSHSigningKey {
+struct SSHEnclaveKey: HardwareSSHKeyFormat {
+    static let storagePrefix = "sep-p256:"
+    static let wireName = SSHECDSAKey.wireName
+    static let inventoryPrefix = "zerovault-sep-v1:"
+    static var isSupported: Bool { SecureEnclave.isAvailable }
+
+    static func generate(deviceName: String, policy: SSHSigningPolicy, context: LAContext) throws -> String {
+        let reference = try EnclaveSigningKey(context: context, deviceName: deviceName, policy: policy)
+        return storagePrefix + (try JSONEncoder().encode(reference)).base64EncodedString()
+    }
+
+    static func decode(_ payload: Data) throws -> any SSHSigningKey {
+        try Self(reference: JSONDecoder().decode(EnclaveSigningKey.self, from: payload))
+    }
+
+    static func validatePublicFields(_ reader: inout SSHReader) throws {
+        try SSHECDSAKey.validatePublicFields(&reader)
+    }
+
     let reference: EnclaveSigningKey
-    var algorithm: SSHAlgorithm { .ecdsa }
-    var enclaveReference: EnclaveSigningKey? { reference }
+    var wireName: String { Self.wireName }
+    var signingPolicy: SSHSigningPolicy? { reference.signingPolicy }
+    var boundDeviceName: String? { reference.boundDeviceName }
     var isAvailableOnThisDevice: Bool { reference.isAvailableOnThisDevice }
 
     func publicFields() throws -> Data {
@@ -154,7 +209,7 @@ struct SSHEnclaveKey: SSHSigningKey {
     func sign(_ message: Data, flags: UInt32, context: LAContext?) throws -> SSHSignature {
         guard let context else { throw VaultError.authentication }
         guard flags == 0 else { throw AssetError.key }
-        return try .ecdsa(reference.sign(message, context: context).rawRepresentation)
+        return try .ecdsa(reference.sign(message, context: context).rawRepresentation, wireName: wireName)
     }
 }
 
@@ -178,7 +233,7 @@ struct SSHRSAKey: SSHSigningKey, SSHKeyFormat {
     }
 
     private let key: SecKey
-    var algorithm: SSHAlgorithm { .rsa }
+    var wireName: String { Self.wireName }
 
     init(der: Data) throws {
         let attrs: [String: Any] = [kSecAttrKeyType as String: kSecAttrKeyTypeRSA, kSecAttrKeyClass as String: kSecAttrKeyClassPrivate]

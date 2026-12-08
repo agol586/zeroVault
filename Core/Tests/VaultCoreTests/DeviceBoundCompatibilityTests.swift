@@ -138,9 +138,13 @@ final class DeviceBoundCompatibilityTests: XCTestCase {
         hardwarePasskey.secret = try JSONSerialization.data(withJSONObject: passkeyPayload).base64EncodedString()
         XCTAssertTrue(hardwarePasskey.isDeviceBound)
 
+        let p384Reference = SSHEnclaveP384Key(sealed: Data([1, 2, 3]), publicPoint: P384.Signing.PrivateKey().publicKey.x963Representation,
+                                             deviceName: "Test Mac", policy: .biometrics)
+        let p384 = try Entry(kind: .ssh, title: "P-384 SSH", secret: SSHEnclaveP384Key.storagePrefix
+                             + JSONEncoder().encode(p384Reference).base64EncodedString())
         let softwareSSH = try Entry(kind: .ssh, title: "Software SSH", secret: SSHIdentity.generate(.ed25519))
         let softwarePasskey = try VaultPasskey(rp: "fixture.test", userHandle: Data([8])).entry(user: "legacy-user")
-        for entry in [softwareSSH, hardwarePasskey, softwarePasskey] {
+        for entry in [p384, softwareSSH, hardwarePasskey, softwarePasskey] {
             try await store.save(entry, item: UUID(), parents: [], session: session)
         }
         try await store.enableSync(session, account: "fixture")
@@ -155,7 +159,11 @@ final class DeviceBoundCompatibilityTests: XCTestCase {
             XCTAssertEqual(secondOffer.pending[id], encrypted)
         }
         let legacyEntries = oldRows.compactMap(\.value)
-        XCTAssertEqual(legacyEntries.filter { $0.kind == .hardware }.count, 2)
+        XCTAssertEqual(legacyEntries.filter { $0.kind == .hardware }.count, 3)
+        // The previous SEP reader only unwraps v1 records. It keeps this inventory opaque.
+        let legacyP384 = try XCTUnwrap(legacyEntries.first { $0.title == p384.title })
+        XCTAssertEqual(legacyP384.kind, .hardware)
+        XCTAssertTrue(legacyP384.hardware?.recovery.hasPrefix("zerovault-sep-v2:") == true)
         XCTAssertEqual(try legacyEntries.filter { $0.kind == .ssh }.map { try SSHIdentity($0.secret).publicBlob },
                        [try SSHIdentity(softwareSSH.secret).publicBlob])
         let oldPasskeys = try legacyEntries.filter { $0.kind == .passkey }.map { row in
@@ -176,10 +184,12 @@ final class DeviceBoundCompatibilityTests: XCTestCase {
         }
         XCTAssertEqual(restored.first { $0.id == earlySSH.id }?.value?.secret, secret)
         XCTAssertEqual(restored.first { $0.value?.title == hardwarePasskey.title }?.value, hardwarePasskey)
+        XCTAssertEqual(restored.first { $0.value?.title == p384.title }?.value, p384)
 
         for entry in restored.compactMap(\.value).filter(\.isDeviceBound) {
             let status = await entry.signingDeviceStatus()
-            XCTAssertEqual(status, SigningDeviceStatus(boundDeviceName: nil, isAvailableOnThisDevice: false))
+            XCTAssertEqual(status, SigningDeviceStatus(boundDeviceName: entry == p384 ? p384Reference.deviceName : nil,
+                                                        isAvailableOnThisDevice: false))
         }
 
         let oldRow = try XCTUnwrap(oldRows.first { $0.id == earlySSH.id })

@@ -101,7 +101,7 @@ public struct Entry: Codable, Equatable, Sendable {
     public var hasPrivateKey: Bool { kind == .ssh || kind == .passkey }
     public var isDeviceBound: Bool {
         switch kind {
-        case .ssh: secret.hasPrefix(SSHIdentity.enclavePrefix)
+        case .ssh: SSHIdentity.isDeviceBound(secret)
         case .passkey: (try? VaultPasskey(entry: self).isDeviceBound) == true
         default: false
         }
@@ -110,7 +110,7 @@ public struct Entry: Codable, Equatable, Sendable {
     /// Checks the sealed key locally without prompting. The recorded name is only for display.
     public func signingDeviceStatus() async -> SigningDeviceStatus? {
         switch kind {
-        case .ssh where secret.hasPrefix(SSHIdentity.enclavePrefix):
+        case .ssh where SSHIdentity.isDeviceBound(secret):
             let identity = try? SSHIdentity(secret)
             return SigningDeviceStatus(boundDeviceName: identity?.boundDeviceName,
                                        isAvailableOnThisDevice: identity?.isAvailableOnThisDevice == true)
@@ -145,7 +145,14 @@ extension Entry {
     /// The v1 readers already skip hardware inventory in SSH and credential-provider queries.
     /// Keep the opaque SEP representation in a field that those readers preserve in archives and metadata edits.
     private struct DeviceBoundPayload: Codable {
-        private static let prefix = "zerovault-sep-v1:"
+        private static let defaultPrefix = "zerovault-sep-v1:"
+        private static let supportedPrefixes: [String] = {
+            var prefixes = [defaultPrefix]
+            for prefix in HardwareSSHAlgorithm.allCases.map({ $0.format.inventoryPrefix }) where !prefixes.contains(prefix) {
+                prefixes.append(prefix)
+            }
+            return prefixes
+        }()
         let kind: Kind
         let secret: String
         let username: String
@@ -162,6 +169,11 @@ extension Entry {
             sshComment = value.sshComment
         }
 
+        private var storagePrefix: String {
+            guard kind == .ssh else { return Self.defaultPrefix }
+            return HardwareSSHAlgorithm.format(forSecret: secret)?.inventoryPrefix ?? Self.defaultPrefix
+        }
+
         func inventory() throws -> HardwareInventory {
             var inventory = HardwareInventory()
             inventory.serial = "SEP"
@@ -169,15 +181,17 @@ extension Entry {
             // Legacy readers compare this string when reconciling equal revision IDs.
             let encoder = JSONEncoder()
             encoder.outputFormatting = .sortedKeys
-            inventory.recovery = Self.prefix + (try encoder.encode(self)).base64EncodedString()
+            // Older readers leave a v2 inventory opaque and can still open the rest of the vault.
+            inventory.recovery = storagePrefix + (try encoder.encode(self)).base64EncodedString()
             return inventory
         }
 
         static func decodeInventory(_ inventory: HardwareInventory) throws -> Self? {
-            guard inventory.serial == "SEP", inventory.recovery.hasPrefix(prefix) else { return nil }
-            guard let data = Data(base64Encoded: String(inventory.recovery.dropFirst(prefix.count))) else { throw VaultError.invalid }
+            guard inventory.serial == "SEP",
+                  let marker = supportedPrefixes.first(where: { inventory.recovery.hasPrefix($0) }) else { return nil }
+            guard let data = Data(base64Encoded: String(inventory.recovery.dropFirst(marker.count))) else { throw VaultError.invalid }
             let payload = try JSONDecoder().decode(Self.self, from: data)
-            guard payload.kind == .ssh || payload.kind == .passkey else { throw VaultError.invalid }
+            guard payload.kind == .ssh || payload.kind == .passkey, marker == payload.storagePrefix else { throw VaultError.invalid }
             return payload
         }
     }
