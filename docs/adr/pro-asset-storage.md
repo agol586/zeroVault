@@ -20,6 +20,10 @@ V1 的 `sep-mlkem768` 在 `protectedKey` 保存 SEP 的密封私钥表示，在 
 
 SEP SSH 密钥创建时固定访问约束。旧记录以及硬件通行密钥使用 `.biometryCurrentSet`。Mac 上新建的 SSH 密钥可选 `.userPresence`，以便合盖时使用登录密码。代理逐次验证密钥的策略，并使用同一授权上下文签名。
 
+P-384 SSH 密钥与 P-256 采用一致的设备密封模型，不写入系统钥匙串：由 Security.framework 的 Secure Enclave token 生成非持久化密钥，条目保存 `sep-p384:` 引用（含不透明 token 对象引用 `toid`、公开点、设备名与签名策略）。保存与签名前均通过 `toid` 重新打开密钥并校验 token 与公开点；签名采用 `ecdsa-sha2-nistp384`（SHA-384 + 两个 SSH `mpint`）。[RFC 5656](https://www.rfc-editor.org/rfc/rfc5656#section-3.1.2) · [Secretive P-384 实现](https://github.com/maxgoedjen/secretive/blob/v4.1.0/Sources/Packages/Sources/SecureEnclaveSecretKit/BackportP384.swift)
+
+备份与同步用 `zerovault-sep-v2:` 硬件档案承载 P-384 引用（旧版保留为实体密钥档案，新版还原为 SSH 条目）；P-256 继续沿用 `sep-p256:` 与 `zerovault-sep-v1:`。原设备无法再打开密封引用时，档案保留公钥，需重新生成并登记。
+
 软件 SSH 签名要求生物识别与本箱 VEK。代理在返回签名前核对会话和条目修订。锁箱后保留本机监听和可用身份的公钥投影，原连接和授权会回收。前台终端的有效签名请求可唤起新的解锁和逐次授权，后台请求等待用户从菜单栏打开。CLI 秘密交付仍仅接受已解锁会话。切箱或显式停止代理结束监听。软件私钥的查看与复制使用独立授权。[设备信封](../vault-format.md#设备信封)
 
 ### 本机 SSH 签名历史

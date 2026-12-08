@@ -43,7 +43,7 @@ AES-GCM 使用 CryptoKit 的随机 nonce 和 combined 表示。主密码信封�
 
 ### SEP 在恢复和同步后的行为
 
-**箱的解锁信封**保存在本机授权表中，`.zvbackup` 和 CloudKit 都不传这张表。**条目里的 SEP 签名凭据**（硬件 SSH 密钥、设备绑定通行密钥）则随修订保存公钥和设备密封表示。只有生成它的 SEP 才可能重新打开这份表示，还须满足原访问约束。[Apple 对密封表示的说明](https://developer.apple.com/documentation/cryptokit/storing-cryptokit-keys-in-the-keychain)
+**箱的解锁信封**保存在本机授权表中，`.zvbackup` 和 CloudKit 都不传这张表。**条目里的 SEP 签名凭据**（硬件 SSH 密钥、设备绑定通行密钥）则随修订保存公钥及设备密封引用（P-384 SSH 使用 Secure Enclave token 的密封引用，其余使用 CryptoKit 设备密封表示）。只有生成它的 SEP 才可能重新打开这份表示，还须满足原访问约束。[Apple 对密封表示的说明](https://developer.apple.com/documentation/cryptokit/storing-cryptokit-keys-in-the-keychain) · [SSH 授权](adr/pro-asset-storage.md#ssh-授权)
 
 新建 SEP 签名凭据会在加密条目中记录创建时的设备名和用于区分同名设备的短码。列表和详情根据当前设备能否打开密封密钥显示「本机可用」或「本机不可用」，详情可对照绑定设备与当前设备。设备改名后仍显示创建时的名称。缺少来源信息的既有 V1 条目在异机显示「未记录绑定设备名称」。
 

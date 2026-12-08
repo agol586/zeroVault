@@ -2,6 +2,12 @@
 
 **Secretive 把 SSH 身份交给硬件，把签名服务做成独立的 macOS 登录项。ZeroVault 把 SSH 身份纳入加密保险箱，让当前箱、当前修订和本次授权共同决定能否签名。** 两者都能使用原设备的 Secure Enclave。ZeroVault 还支持恢复软件密钥并沿用原公钥。最值得借鉴的是让用户看懂「谁在请求、要做什么」和让 OpenSSH 明确选中身份。[Secretive 安全原则](https://github.com/maxgoedjen/secretive/blob/v4.0.1/SECURITY.md) · [ZeroVault 签名流程](../../Core/Sources/VaultCore/DeveloperService.swift#L161-L225) · [备份与 SEP](../vault-format.md#备份与恢复)
 
+## 2026-12-08 更新：Secure Enclave 的 P-384 签名
+
+**Apple 芯片 Mac 的 Secure Enclave 支持硬件绑定 P-384 签名；Secretive v4.1.0 已将其设为新建密钥默认选项。** CryptoKit 当前未暴露 `SecureEnclave.P384`，Secretive 通过 Security.framework 创建 384 位 `ECSECPrimeRandom` Secure Enclave 密钥，以 `SecKeyCreateSignature` 做 ECDSA/SHA-384 签名，并结合钥匙串与 `toid` 属性找回密钥。[Apple 平台安全](https://support.apple.com/en-euro/guide/security/sec8a37b4cb2/web) · [Secretive v4.1.0](https://github.com/maxgoedjen/secretive/releases/tag/v4.1.0) · [BackportP384](https://github.com/maxgoedjen/secretive/blob/9a1ce85edb0ece502c0c855ef58dec1015c2b3e7/Sources/Packages/Sources/SecureEnclaveSecretKit/BackportP384.swift)
+
+ZeroVault 不依赖系统钥匙串，直接将 P-384 的非持久化 Secure Enclave `toid` 密封引用与公钥存入加密条目，与 P-256 保持一致生命周期。详见 [pro-asset-storage](../adr/pro-asset-storage.md) 与 [SSHEnclaveP384Key](../../Core/Sources/VaultCore/SSHEnclaveP384Key.swift)。
+
 调研日期为 2026-12-07。上游基准为 [Secretive v4.0.1（`5acd1b6`）](https://github.com/maxgoedjen/secretive/releases/tag/v4.0.1)，本地基准为 ZeroVault `c31bc41` 的 SSH 源码。以下结论来自源码与项目文档核对。Secretive 的实际 Touch ID、Apple Watch、锁屏签名及 SSH 登录行为未运行验证。ZeroVault 的真机验收范围见[验证与待办](../implementation-roadmap.md#待验收)。
 
 ## Secretive 怎样工作
