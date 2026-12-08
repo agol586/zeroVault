@@ -19,7 +19,7 @@ extension VaultWindow {
         }
     }
 
-    fileprivate static let biometricLabel: (title: String, symbol: String) = {
+    static let biometricLabel: (title: String, symbol: String) = {
         let context = LAContext()
         _ = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
         switch context.biometryType {

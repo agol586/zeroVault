@@ -117,6 +117,7 @@ struct VaultForm: View {
     @State private var sshKeySource = SSHKeySource.generate
     @State private var sshAlgorithm = SSHAlgorithm.ed25519
     @State private var hardwareSSH = false
+    @State private var hardwareSSHAlgorithm = HardwareSSHAlgorithm.p256
     @State private var signingPolicy = SSHSigningPolicy.biometrics
     @State private var biometricAlgorithm = DeviceEnvelopeAlgorithm.p256
     @State private var generateWallet = true
@@ -174,29 +175,41 @@ struct VaultForm: View {
             }))
 
             if generatesHardwareSSH {
-                Label(L("保存时在 Secure Enclave 生成 P-256 密钥"), systemImage: "cpu")
-                #if os(macOS)
-                Picker(L("每次签名授权"), selection: $signingPolicy) {
-                    Text(L("仅 Touch ID")).tag(SSHSigningPolicy.biometrics)
-                    Text(L("Touch ID 或 Mac 登录密码")).tag(SSHSigningPolicy.deviceOwner)
+                let available = HardwareSSHAlgorithm.allCases.filter(\.isAvailable)
+                let policyAvailable = signingPolicy.isAvailable
+                if available.count > 1 {
+                    Picker(L("生成算法"), selection: $hardwareSSHAlgorithm) {
+                        ForEach(available, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                    .accessibilityIdentifier("ssh.hardware.algorithm")
+                } else {
+                    Label(L("保存时在 Secure Enclave 生成 P-256 密钥"), systemImage: "cpu")
                 }
+                #if os(macOS)
+                Picker(L("签名策略"), selection: $signingPolicy) {
+                    Text(SSHSigningPolicy.biometrics.localizedLabel).tag(SSHSigningPolicy.biometrics)
+                    Text(SSHSigningPolicy.deviceOwner.localizedLabel).tag(SSHSigningPolicy.deviceOwner)
+                }
+                #else
+                LabeledContent(L("签名策略"), value: signingPolicy.localizedLabel)
                 #endif
                 if !SecureEnclave.isAvailable {
                     Text(L("当前设备或运行环境无法使用 Secure Enclave，暂时无法创建硬件密钥。"))
-                } else if !signingPolicy.isAvailable {
+                } else if !policyAvailable {
                     #if os(macOS)
-                    Text(signingPolicy == .biometrics ? L("Touch ID 当前不可用。打开盖子，或选择「Touch ID 或 Mac 登录密码」。") : L("macOS 当前无法验证设备所有者，暂时无法创建密钥。"))
+                    Text(signingPolicy == .biometrics
+                         ? L("Touch ID 当前不可用。打开盖子，或选择「%@」。", SSHSigningPolicy.deviceOwner.localizedLabel)
+                         : L("macOS 当前无法验证设备所有者，暂时无法创建密钥。"))
                     #else
                     Text(L("当前无法使用生物识别，暂时无法创建硬件密钥。"))
                     #endif
-                } else {
-                    #if os(macOS)
-                    Text(L("授权方式随新密钥固定。需要合盖使用时，选择允许 Mac 登录密码。"))
-                        .font(.caption).foregroundStyle(.secondary)
-                    #else
-                    Text(L("每次签名需要本机生物识别。"))
-                    #endif
                 }
+                #if os(macOS)
+                if policyAvailable {
+                    Text(L("签名策略在创建密钥时确定。合盖使用时可选「%@」。", SSHSigningPolicy.deviceOwner.localizedLabel))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                #endif
             } else {
                 LabeledContent(L("生成算法")) {
                     HStack(spacing: 12) {
@@ -572,6 +585,7 @@ struct VaultForm: View {
                     if choice == .ssh {
                         sshKeySource = .generate
                         signingPolicy = .biometrics
+                        hardwareSSHAlgorithm = .p256
                         hardwareSSH = VaultStore.biometricsAvailable
                     }
                     kind = choice
@@ -922,7 +936,8 @@ struct VaultForm: View {
                 }
                 if kind == .ssh, generatesHardwareSSH {
                     model.run { store in
-                        let key = try await store.generateHardwareSSHKey(session, title: title, policy: signingPolicy)
+                        let key = try await store.generateHardwareSSHKey(session, title: title,
+                                                                         algorithm: hardwareSSHAlgorithm, policy: signingPolicy)
                         var entry = Entry(kind: .ssh, title: title, secret: key)
                         entry.tags = tags
                         entry.sshComment = comment

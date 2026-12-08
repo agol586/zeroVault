@@ -123,7 +123,8 @@ struct SSHSignatureBanner: View {
 
     var body: some View {
         let signingHelp: String = switch key.enclaveSigningPolicy {
-        case .biometrics: L("此密钥只接受原设备的 Touch ID。合盖时可使用已配对的 Touch ID 键盘，或新建允许 Mac 登录密码的 SEP 密钥并登记新公钥。")
+        case .biometrics: L("合盖时可使用原设备已配对的 Touch ID 键盘，或新建采用「%@」策略的密钥并登记新公钥。",
+                            SSHSigningPolicy.deviceOwner.localizedLabel)
         case .deviceOwner: L("每次签名由原设备确认，合盖时可使用 Mac 登录密码。")
         case nil: L("通过 OpenSSH 验证这把密钥的本机签名。")
         }
@@ -294,7 +295,8 @@ struct SSHSigningAudit: View {
                                 Text(event.time.formatted(date: .abbreviated, time: .standard)).monospacedDigit()
                             }
                             Text(event.process + " · " + event.keyAlgorithm + (event.usedCertificate ? " · " + L("SSH 证书") : ""))
-                            Text(L("%@ · 请求 %@", policyLabel(event.enclavePolicy), event.requestID))
+                            let policy = event.enclavePolicy.map { "SEP · " + $0.localizedLabel } ?? L("软件密钥 · 生物识别")
+                            Text(L("%@ · 请求 %@", policy, event.requestID))
                             Text(event.fingerprint).font(.caption.monospaced()).textSelection(.enabled)
                         }
                         .font(.caption)
@@ -326,14 +328,6 @@ struct SSHSigningAudit: View {
         case .enrollmentRequired: L("本箱未启用生物识别")
         case .changed: L("授权或条目已变更")
         case .failed: L("签名失败")
-        }
-    }
-
-    private func policyLabel(_ policy: SSHSigningPolicy?) -> String {
-        switch policy {
-        case nil: L("软件密钥 · 生物识别")
-        case .biometrics: L("SEP · 生物识别")
-        case .deviceOwner: L("SEP · 生物识别或 Mac 登录密码")
         }
     }
 
@@ -376,7 +370,7 @@ struct DeveloperSettings: View {
                 }
                 Button(L("停止并锁定")) { model.stopSockets(); model.lock(); dismiss() }
             } else {
-                Text(L("仅当前箱可用。签名和变量注入需要已启用的设备生物识别，每次请求单独授权。"))
+                Text(L("仅当前箱可用。SSH 签名按密钥的签名策略验证，变量注入需要本机生物识别。每次请求单独授权。"))
                 Button(L("启动本机代理")) { model.startSockets() }
             }
             if model.session != nil {

@@ -46,8 +46,6 @@
 "OpenSSH 用户证书（可选）" = "OpenSSH User Certificate (Optional)";
 "SEP" = "SEP";
 "SEP Secure Enclave 硬件密钥" = "SEP Secure Enclave Hardware Key";
-"SEP · 生物识别" = "SEP · Biometrics";
-"SEP · 生物识别或 Mac 登录密码" = "SEP · Biometrics or Mac Login Password";
 "SEP 本机通行密钥" = "SEP Hardware Passkey";
 "SEP 硬件密钥" = "SEP Hardware Key";
 "SHA256 指纹" = "SHA256 Fingerprint";
@@ -63,7 +61,7 @@
 "SSHSIG · %@" = "SSHSIG · %@";
 "Secure Enclave 持有私钥" = "Private key held in Secure Enclave";
 "Secure Enclave 硬件隔离（不可导出）" = "Secure Enclave Hardware-Isolated (Non-Exportable)";
-"Touch ID 当前不可用。打开盖子，或选择「Touch ID 或 Mac 登录密码」。" = "Touch ID is currently unavailable. Open the lid, or choose \"Touch ID or Mac Login Password\".";
+"Touch ID 当前不可用。打开盖子，或选择「%@」。" = "Touch ID is currently unavailable. Open the lid or choose \"%@\".";
 "Touch ID 或 Mac 登录密码" = "Touch ID or Mac Login Password";
 "ZeroVault，%d 个待确认的 SSH 请求" = "ZeroVault, %d pending SSH requests";
 "iCloud CloudKit E2EE" = "iCloud CloudKit E2EE";
@@ -96,7 +94,8 @@
 "主密码" = "Master Password";
 "主密码已更新，请重新解锁。" = "Master password updated. Please unlock again.";
 "仅 Touch ID" = "Touch ID Only";
-"仅当前箱可用。签名和变量注入需要已启用的设备生物识别，每次请求单独授权。" = "Available for the active vault only. Signing and secret injection require device biometrics with per-request approval.";
+"仅生物识别" = "Biometrics Only";
+"仅当前箱可用。SSH 签名按密钥的签名策略验证，变量注入需要本机生物识别。每次请求单独授权。" = "Available for the active vault only. SSH signing uses the key’s signing policy. Secret injection requires device biometrics. Each request is approved separately.";
 "仅看冲突" = "Conflicts Only";
 "仅看收藏" = "Favorites Only";
 "从 iCloud 下载保险箱" = "Download Vault from iCloud";
@@ -208,6 +207,7 @@
 "向 Pwned Passwords 查询哈希前 5 位" = "Check first 5 hash characters via Pwned Passwords";
 "启动本机 SSH 与 CLI 代理" = "Start Local SSH & CLI Agent";
 "启动本机代理" = "Start Local Agent";
+"本机代理的套接字已被占用。" = "The local agent socket is already in use.";
 "启用…" = "Enable…";
 "启用本箱生物识别" = "Enable Biometrics for This Vault";
 "启用本箱生物识别…" = "Enable Biometrics for This Vault…";
@@ -350,7 +350,7 @@
 "按本箱的域名和账号匹配。服务的 MFA 设置以网站为准。" = "Matched by domain and username in this vault. Check the website for actual MFA status.";
 "授权已取消" = "Authorization canceled";
 "授权或条目已变更" = "Authorization or item changed";
-"授权方式随新密钥固定。需要合盖使用时，选择允许 Mac 登录密码。" = "Authorization policy is fixed at key creation. Choose Mac login password fallback if you use clamshell mode.";
+"签名策略在创建密钥时确定。合盖使用时可选「%@」。" = "The signing policy is set when you create the key. For clamshell mode, choose \"%@\".";
 "搜索当前保险箱" = "Search Current Vault";
 "搜索条目 (⌘F)" = "Search items (⌘F)";
 "搜索条目或输入命令" = "Search items or type a command";
@@ -462,17 +462,14 @@
 "正在验证身份" = "Authenticating";
 "正在验证身份…" = "Authenticating…";
 "正文" = "Body";
-"此密钥只接受原设备的 Touch ID。合盖时可使用已配对的 Touch ID 键盘，或新建允许 Mac 登录密码的 SEP 密钥并登记新公钥。" = "This key accepts Touch ID on its original device only. In clamshell mode, use a paired Touch ID keyboard or create a new SEP key with Mac login password fallback.";
+"合盖时可使用原设备已配对的 Touch ID 键盘，或新建采用「%@」策略的密钥并登记新公钥。" = "In clamshell mode, use a Touch ID keyboard paired with the original Mac, or create a key with the \"%@\" policy and register its public key.";
 "此构建未配置 iCloud 容器。离线保险箱与文件备份可正常使用。" = "No iCloud container is configured in this build. Offline vaults and file backups work normally.";
 "此构建的 iCloud 容器配置无效。离线保险箱与文件备份可正常使用。" = "The iCloud container configuration in this build is invalid. Offline vaults and file backups work normally.";
 "此硬件密钥需要在创建它的设备上使用" = "This hardware key must be used on the device where it was created";
 "此通行密钥本机不可用于自动填充" = "This passkey cannot be used for AutoFill on this device";
 "每 14 天" = "Every 14 days";
 "每 30 天" = "Every 30 days";
-"每次签名均需生物识别" = "Biometrics required for every signature";
-"每次签名授权" = "Per-Signature Approval";
 "每次签名由原设备确认，合盖时可使用 Mac 登录密码。" = "Each signature is confirmed on the original device; Mac login password is allowed in clamshell mode.";
-"每次签名需要本机生物识别。" = "Each signature requires local biometrics.";
 "每行一个 NAME=value" = "One NAME=value per line";
 "没有匹配的条目" = "No Matching Items";
 "没有已删除条目" = "No Deleted Items";
@@ -601,6 +598,7 @@
 "软件密钥 · 生物识别" = "Software Key · Biometrics";
 "软件密钥支持 Ed25519、P-256、RSA 3072、ML-DSA-44 + Ed25519；当前不支持 SEP 硬件密钥。" = "Software keys support Ed25519, P-256, RSA 3072, and ML-DSA-44 + Ed25519; SEP hardware keys are not supported on this device.";
 "软件密钥支持 Ed25519、P-256、RSA 3072、ML-DSA-44 + Ed25519；硬件密钥支持 SEP P-256。" = "Software keys support Ed25519, P-256, RSA 3072, and ML-DSA-44 + Ed25519; hardware keys support SEP P-256.";
+"软件密钥支持 Ed25519、P-256、RSA 3072、ML-DSA-44 + Ed25519；硬件密钥支持 SEP P-256 和 P-384。" = "Software keys support Ed25519, P-256, RSA 3072, and ML-DSA-44 + Ed25519. Secure Enclave SSH keys support P-256 and P-384.";
 "软件密钥签名需要先为此保险箱启用生物识别。" = "Software key signing requires biometrics enabled for this vault.";
 "软件通行密钥" = "Software Passkey";
 "载入 known_hosts…" = "Load known_hosts…";

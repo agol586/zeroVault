@@ -147,14 +147,17 @@ struct AssetSummary: View {
         }
     }
 
-    @ViewBuilder private func sshFields(algorithm: String, fingerprint: String, publicLabel: String, publicKey: String) -> some View {
+    @ViewBuilder private func sshFields(algorithm: String, fingerprint: String, publicLabel: String, publicKey: String,
+                                      signingPolicy: SSHSigningPolicy? = nil) -> some View {
         #if os(macOS)
         VStack(spacing: 0) {
-            LabeledContent(L("签名算法"), value: algorithm == "ecdsa-sha2-nistp256" ? algorithm + " (NIST P-256)" : algorithm)
-            if entry.kind == .ssh, entry.isDeviceBound {
+            let algorithmLabel = HardwareSSHAlgorithm.allCases.first { $0.wireName == algorithm }
+                .map { "\(algorithm) (NIST \($0.rawValue))" } ?? algorithm
+            LabeledContent(L("签名算法"), value: algorithmLabel)
+            if let signingPolicy {
                 LabeledContent(L("私钥存储"), value: "Apple Secure Enclave")
                 LabeledContent(L("签名策略")) {
-                    VaultBadge(title: (try? SSHIdentity(entry.secret).enclaveSigningPolicy) == .deviceOwner ? L("Touch ID 或 Mac 登录密码") : L("每次签名均需生物识别"), foreground: .green, tint: .green)
+                    VaultBadge(title: signingPolicy.localizedLabel, foreground: .green, tint: .green)
                 }
             }
             LabeledContent(L("SHA256 指纹")) {
@@ -169,6 +172,9 @@ struct AssetSummary: View {
         .padding(.horizontal, 12).vaultInsetPanel()
         #else
         LabeledContent(L("密钥算法"), value: algorithm)
+        if let signingPolicy {
+            LabeledContent(L("签名策略"), value: signingPolicy.localizedLabel)
+        }
         codeField(L("指纹"), value: fingerprint, identifier: "ssh.fingerprint")
         #endif
         codeField(publicLabel, value: publicKey, identifier: "ssh.publicKey")
@@ -517,7 +523,8 @@ struct AssetSummary: View {
         case .ssh:
             if let key = try? SSHIdentity(entry.secret) {
                 let publicKey = key.authorizedKey(comment: entry.sshComment ?? key.importedComment)
-                sshFields(algorithm: key.algorithm, fingerprint: key.fingerprint, publicLabel: L("公钥"), publicKey: publicKey)
+                sshFields(algorithm: key.algorithm, fingerprint: key.fingerprint, publicLabel: L("公钥"), publicKey: publicKey,
+                          signingPolicy: key.enclaveSigningPolicy)
                 if key.isDeviceBound {
                     #if !os(macOS)
                     Label(L("Secure Enclave 持有私钥"), systemImage: "cpu").foregroundStyle(.secondary)

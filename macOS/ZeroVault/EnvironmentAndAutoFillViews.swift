@@ -218,6 +218,7 @@ struct SystemEnvironmentReport: Equatable {
         cloudConnected: Bool,
         cloudConfigurationInvalid: Bool,
         secureEnclaveAvailable: Bool,
+        hardwareSSHP384Available: Bool = false,
         biometricsAvailable: Bool,
         availableEnvelopeAlgorithms: [DeviceEnvelopeAlgorithm],
         es256PasskeyAvailable: Bool,
@@ -261,9 +262,13 @@ struct SystemEnvironmentReport: Equatable {
 
         let p256Supported = availableEnvelopeAlgorithms.contains(.p256)
         let mlkemSupported = availableEnvelopeAlgorithms.contains(.mlkem768)
-        let sshSummary = secureEnclaveAvailable
-            ? L("软件密钥支持 Ed25519、P-256、RSA 3072、ML-DSA-44 + Ed25519；硬件密钥支持 SEP P-256。")
-            : L("软件密钥支持 Ed25519、P-256、RSA 3072、ML-DSA-44 + Ed25519；当前不支持 SEP 硬件密钥。")
+        let sshSummary = if !secureEnclaveAvailable {
+            L("软件密钥支持 Ed25519、P-256、RSA 3072、ML-DSA-44 + Ed25519；当前不支持 SEP 硬件密钥。")
+        } else if hardwareSSHP384Available {
+            L("软件密钥支持 Ed25519、P-256、RSA 3072、ML-DSA-44 + Ed25519；硬件密钥支持 SEP P-256 和 P-384。")
+        } else {
+            L("软件密钥支持 Ed25519、P-256、RSA 3072、ML-DSA-44 + Ed25519；硬件密钥支持 SEP P-256。")
+        }
         let passkeySummary: String = switch (es256PasskeyAvailable, mldsa65PasskeyAvailable) {
         case (true, true): L("支持 ES256 与后量子 ML-DSA-65（-49）。")
         case (true, false): L("支持 ES256；ML-DSA-65 需要 macOS 26 / iOS 26 及以上。")
@@ -390,6 +395,7 @@ struct SystemEnvironmentSheet: View {
             cloudConnected: model.cloud != nil,
             cloudConfigurationInvalid: model.cloudConfigurationInvalid,
             secureEnclaveAvailable: SecureEnclave.isAvailable,
+            hardwareSSHP384Available: HardwareSSHAlgorithm.p384.isAvailable,
             biometricsAvailable: biometricsAvailable,
             availableEnvelopeAlgorithms: availableAlgorithms,
             es256PasskeyAvailable: PasskeyAlgorithm.preferred(from: [PasskeyAlgorithm.es256.rawValue], hardwareBound: false) != nil,

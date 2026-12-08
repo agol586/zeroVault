@@ -32,12 +32,16 @@ final class LocalizationTests: XCTestCase {
         XCTAssertEqual(L("新建保险箱…"), "新建保险箱…")
         XCTAssertEqual(L("共 %d 个条目", 3), "共 3 个条目")
         XCTAssertEqual(Entry.Kind.login.localizedLabel, "登录凭据")
+        XCTAssertEqual(SSHSigningPolicy.biometrics.localizedLabel, "仅 Touch ID")
+        XCTAssertEqual(SSHSigningPolicy.deviceOwner.localizedLabel, "Touch ID 或 Mac 登录密码")
         XCTAssertEqual(L("为 %@ 使用「%@」中的 %@", "example.com", "工作箱", "alice"), "为 example.com 使用「工作箱」中的 alice")
 
         L10n.setOverride(.en)
         XCTAssertEqual(L("新建保险箱…"), "New Vault…")
         XCTAssertEqual(L("共 %d 个条目", 3), "3 items total")
         XCTAssertEqual(Entry.Kind.login.localizedLabel, "Login")
+        XCTAssertEqual(SSHSigningPolicy.biometrics.localizedLabel, "Touch ID Only")
+        XCTAssertEqual(SSHSigningPolicy.deviceOwner.localizedLabel, "Touch ID or Mac Login Password")
         XCTAssertEqual(L("为 %@ 使用「%@」中的 %@", "example.com", "Work", "alice"), "Use alice from \"Work\" for example.com")
     }
 

@@ -129,6 +129,21 @@ extension Entry.Kind {
     var localizedLabel: String { L(label) }
 }
 
+extension SSHSigningPolicy {
+    var localizedLabel: String {
+        switch self {
+        case .biometrics:
+            #if os(macOS)
+            L("仅 Touch ID")
+            #else
+            L("仅生物识别")
+            #endif
+        case .deviceOwner:
+            L("Touch ID 或 Mac 登录密码")
+        }
+    }
+}
+
 private struct AppLanguageKey: EnvironmentKey {
     static let defaultValue: AppLanguage = .system
 }
