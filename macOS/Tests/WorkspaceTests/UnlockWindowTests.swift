@@ -311,6 +311,29 @@ final class WorkspaceIntegrationTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: sockets.cliURL.path))
     }
 
+    func testSingleInstanceGuardBlocksSecondInstanceAndReleasesOnExit() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let lockURL = root.appendingPathComponent("instance.lock")
+
+        let first = SingleInstanceGuard(lockURL: lockURL)
+        XCTAssertEqual(first.acquire(ownerPID: 42424, fallbackExistingPID: { nil }), .acquired)
+
+        let second = SingleInstanceGuard(lockURL: lockURL)
+        XCTAssertEqual(second.acquire(ownerPID: 53535, fallbackExistingPID: { nil }), .existing(42424))
+
+        first.release()
+        XCTAssertEqual(second.acquire(ownerPID: 53535, fallbackExistingPID: { nil }), .acquired)
+        second.release()
+
+        // When the lock path cannot be opened, fall back to peer discovery rather than failing open blindly.
+        let blockedParent = root.appendingPathComponent("not-a-directory")
+        try Data().write(to: blockedParent)
+        let unwritable = SingleInstanceGuard(lockURL: blockedParent.appendingPathComponent("instance.lock"))
+        XCTAssertEqual(unwritable.acquire(ownerPID: 53535, fallbackExistingPID: { 42424 }), .existing(42424))
+        XCTAssertEqual(unwritable.acquire(ownerPID: 53535, fallbackExistingPID: { nil }), .acquired)
+    }
+
     func testLockedWorkspaceQueuesBackgroundSSHRequestAndAuditsRejection() async throws {
         let (model, store, session) = try await fixture()
         let root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent(UUID().uuidString)

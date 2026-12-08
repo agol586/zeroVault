@@ -5,6 +5,7 @@
 <key>ZeroVaultKeychainGroup</key><string>$(ZV_KEYCHAIN_GROUP)</string>
 <key>UIBackgroundModes</key><array><string>remote-notification</string></array>
 <key>ZeroVaultCloudContainer</key><string>$(ZV_CLOUD_CONTAINER)</string>
+<key>LSMultipleInstancesProhibited</key><true/>
 <key>NSFaceIDUsageDescription</key><string>在此设备上验证身份以解锁你启用了生物识别的保险箱。</string>
 <key>UTExportedTypeDeclarations</key><array><dict>
     <key>UTTypeIdentifier</key><string>local.zerovault.backup</string>

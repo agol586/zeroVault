@@ -34,6 +34,12 @@ public struct SSHAgentPeer: Sendable {
 
 /// The listeners stay up while enabled. Each SSH request receives its own authorization.
 public final class DeveloperSockets: @unchecked Sendable {
+    public enum StartupError: LocalizedError {
+        case addressInUse
+
+        public var errorDescription: String? { "本机代理的套接字已被占用。" }
+    }
+
     public let agentURL: URL
     public let cliURL: URL
     private let queue = DispatchQueue(label: "ZeroVault.UnixListeners")
@@ -162,9 +168,13 @@ public final class DeveloperSockets: @unchecked Sendable {
                     guard probe >= 0 else { throw VaultError.io }
                     let res = connect(probe, pointer, length), reason = errno
                     close(probe)
-                    guard res != 0 && reason == ECONNREFUSED, unlink(url.path) == 0 else { throw VaultError.io }
+                    if res == 0 { throw StartupError.addressInUse }
+                    guard reason == ECONNREFUSED, unlink(url.path) == 0 else { throw VaultError.io }
                 }
-                guard bind(fd, pointer, length) == 0 else { throw VaultError.io }
+                guard bind(fd, pointer, length) == 0 else {
+                    if errno == EADDRINUSE { throw StartupError.addressInUse }
+                    throw VaultError.io
+                }
                 bound.append(url)
             }
         }

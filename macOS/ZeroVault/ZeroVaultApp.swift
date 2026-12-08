@@ -1,3 +1,6 @@
+#if os(macOS)
+import AppKit
+#endif
 import SwiftUI
 import CloudKit
 import VaultCore
@@ -30,12 +33,165 @@ extension Notification.Name {
 }
 
 #if os(macOS)
+/// Ensures only one ZeroVault instance runs per user and brings the existing instance forward on relaunch.
+final class SingleInstanceGuard {
+    enum Acquisition: Equatable {
+        case acquired
+        case existing(pid_t?)
+    }
+
+    static let activateNotification = Notification.Name("ZeroVault.ActivateExistingInstance")
+
+    private var fileDescriptor: Int32 = -1
+    let lockURL: URL
+
+    static var defaultLockURL: URL {
+        let base = (try? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                                 appropriateFor: nil, create: true))
+            ?? FileManager.default.temporaryDirectory
+        return base.appendingPathComponent("ZeroVault", isDirectory: true)
+            .appendingPathComponent("instance.lock")
+    }
+
+    init(lockURL: URL = SingleInstanceGuard.defaultLockURL) {
+        self.lockURL = lockURL
+    }
+
+    deinit { release() }
+
+    func acquire(ownerPID: pid_t = getpid(), fallbackExistingPID: () -> pid_t? = { SingleInstanceGuard.runningPeerPID() }) -> Acquisition {
+        guard fileDescriptor < 0 else { return .acquired }
+        do {
+            try FileManager.default.createDirectory(at: lockURL.deletingLastPathComponent(),
+                                                    withIntermediateDirectories: true)
+        } catch {
+            return fallbackExistingPID().map(Acquisition.existing) ?? .acquired
+        }
+        let fd = open(lockURL.path, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
+        guard fd >= 0 else {
+            return fallbackExistingPID().map(Acquisition.existing) ?? .acquired
+        }
+        if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+            fileDescriptor = fd
+            writePID(ownerPID, to: fd)
+            return .acquired
+        }
+        let lockError = errno
+        if lockError == EWOULDBLOCK || lockError == EAGAIN {
+            let existingPID = readPID(from: fd)
+            close(fd)
+            return .existing(existingPID)
+        }
+        close(fd)
+        return fallbackExistingPID().map(Acquisition.existing) ?? .acquired
+    }
+
+    static func runningPeerPID(bundleIdentifier: String? = Bundle.main.bundleIdentifier,
+                               currentPID: pid_t = getpid()) -> pid_t? {
+        guard let bundleIdentifier else { return nil }
+        return NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier)
+            .first { $0.processIdentifier != currentPID && !$0.isTerminated }?
+            .processIdentifier
+    }
+
+    func release() {
+        guard fileDescriptor >= 0 else { return }
+        flock(fileDescriptor, LOCK_UN)
+        close(fileDescriptor)
+        fileDescriptor = -1
+    }
+
+    private func writePID(_ pid: pid_t, to fd: Int32) {
+        ftruncate(fd, 0)
+        lseek(fd, 0, SEEK_SET)
+        let bytes = Array("\(pid)\n".utf8)
+        _ = bytes.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
+    }
+
+    private func readPID(from fd: Int32) -> pid_t? {
+        for attempt in 0..<5 {
+            lseek(fd, 0, SEEK_SET)
+            var buffer = [UInt8](repeating: 0, count: 32)
+            let count = read(fd, &buffer, buffer.count)
+            if count > 0,
+               let text = String(bytes: buffer[..<count], encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               let pid = pid_t(text), pid > 0 {
+                return pid
+            }
+            if attempt < 4 { usleep(10_000) }
+        }
+        return nil
+    }
+
+    @MainActor
+    static func activateExisting(pid: pid_t?, bundleIdentifier: String? = Bundle.main.bundleIdentifier,
+                                 currentPID: pid_t = getpid()) -> Bool {
+        DistributedNotificationCenter.default().postNotificationName(
+            activateNotification, object: nil, userInfo: nil, deliverImmediately: true
+        )
+        let target: NSRunningApplication? = {
+            if let pid, pid != currentPID, let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated {
+                return app
+            }
+            guard let bundleIdentifier else { return nil }
+            return NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier)
+                .first { $0.processIdentifier != currentPID && !$0.isTerminated }
+        }()
+        guard let target else { return false }
+        target.unhide()
+        return target.activate(options: .activateAllWindows)
+    }
+}
+
 @MainActor final class VaultAppDelegate: NSObject, NSApplicationDelegate {
+    private let singleInstance = SingleInstanceGuard()
+    private var activateObserver: NSObjectProtocol?
+    private var isDuplicateInstance = false
+    var openMainWindow: (() -> Void)?
+
+    func applicationWillFinishLaunching(_ notice: Notification) {
+        if case .existing(let pid) = singleInstance.acquire() {
+            isDuplicateInstance = true
+            NSApp.setActivationPolicy(.prohibited)
+            _ = SingleInstanceGuard.activateExisting(pid: pid)
+            NSApp.terminate(nil)
+            return
+        }
+        activateObserver = DistributedNotificationCenter.default().addObserver(
+            forName: SingleInstanceGuard.activateNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.bringMainWindowForward() }
+        }
+    }
+
     func applicationDidFinishLaunching(_ notice: Notification) {
+        guard !isDuplicateInstance else { return }
         if UserDefaults.standard.bool(forKey: "CloudNotificationsEnabled") { registerCloudNotifications() }
     }
+
+    func applicationWillTerminate(_ notice: Notification) {
+        if let activateObserver {
+            DistributedNotificationCenter.default().removeObserver(activateObserver)
+            self.activateObserver = nil
+        }
+        singleInstance.release()
+    }
+
     func application(_ application: NSApplication, didReceiveRemoteNotification userInfo: [String: Any]) {
         Task { _ = try? await CloudPush.receive(userInfo) }
+    }
+
+    private func bringMainWindowForward() {
+        NSApp.unhide(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        if let window = NSApp.windows.first(where: { $0.identifier?.rawValue == "vault" || $0.canBecomeMain }),
+           window.isVisible || window.isMiniaturized {
+            window.deminiaturize(nil)
+            window.makeKeyAndOrderFront(nil)
+        } else {
+            openMainWindow?()
+        }
     }
 }
 #else
@@ -61,12 +217,14 @@ struct ZeroVaultApp: App {
     #if os(macOS)
     @StateObject private var workspace = VaultWorkspace()
     @AppStorage(AppLanguage.storageKey) private var languageRaw = AppLanguage.system.rawValue
+    @Environment(\.openWindow) private var openWindow
     #endif
 
     var body: some Scene {
         #if os(macOS)
         let activeLanguage = AppLanguage(rawValue: languageRaw) ?? .system
         let _ = L10n.setOverride(activeLanguage)
+        let _ = { appDelegate.openMainWindow = { openWindow(id: "vault") } }()
         Window("ZeroVault", id: "vault") {
             VaultWindow(model: workspace)
                 .frame(minWidth: 720, minHeight: 450)

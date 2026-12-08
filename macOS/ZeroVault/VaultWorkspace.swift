@@ -141,7 +141,7 @@ struct BackupDocument: FileDocument {
             }, cliSession: { [weak self] in await self?.sshSession(socketID: id, box: box) })
             sshSocketID = id
             sshIdentities = identities
-        } catch { self.error = error.localizedDescription }
+        } catch { self.error = L(error.localizedDescription) }
     }
 
     func stopSockets() {
