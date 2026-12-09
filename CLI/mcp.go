@@ -109,12 +109,31 @@ type mcpServer struct {
 	b broker
 }
 
+const maxMCPFrameBytes = 1 << 20
+
+func readLineLimited(r *bufio.Reader, limit int) ([]byte, error) {
+	var line []byte
+	for {
+		chunk, err := r.ReadSlice('\n')
+		if len(line)+len(chunk) > limit {
+			return nil, fmt.Errorf("mcp frame exceeds %d bytes", limit)
+		}
+		line = append(line, chunk...)
+		if err == nil {
+			return line, nil
+		}
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			return line, err
+		}
+	}
+}
+
 func runMCP(in io.Reader, out io.Writer, b broker) error {
 	s := &mcpServer{b: b}
-	reader := bufio.NewReaderSize(in, 1<<20)
+	reader := bufio.NewReaderSize(in, 64<<10)
 	encoder := json.NewEncoder(out)
 	for {
-		line, err := reader.ReadBytes('\n')
+		line, err := readLineLimited(reader, maxMCPFrameBytes)
 		if len(bytes.TrimSpace(line)) > 0 {
 			if resp := s.handle(line); resp != nil {
 				if encErr := encoder.Encode(resp); encErr != nil {

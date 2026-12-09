@@ -453,9 +453,11 @@ public struct SharedVaultOwner: Sendable {
 
     private mutating func change(members: [SharedMember], rotate: Bool) throws -> SharedDirectory {
         var nextKeyring = keyring
-        let nextEpoch = rotate ? current.epoch + 1 : current.epoch
+        let (nextEpoch, epochOverflow) = rotate ? current.epoch.addingReportingOverflow(1) : (current.epoch, false)
+        let (nextSeq, seqOverflow) = current.seq.addingReportingOverflow(1)
+        guard !epochOverflow, !seqOverflow else { throw SharedVaultError.directoryInvalid }
         if rotate { nextKeyring.keys[nextEpoch] = SymmetricKey(size: .bits256) }
-        let next = try Self.publish(admin: admin, seq: current.seq + 1, prev: current.hash, epoch: nextEpoch, members: members,
+        let next = try Self.publish(admin: admin, seq: nextSeq, prev: current.hash, epoch: nextEpoch, members: members,
                                     keyring: nextKeyring, trust: trust)
         current = next
         epochs.add([next])

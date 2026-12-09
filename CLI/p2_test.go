@@ -383,3 +383,12 @@ func TestRedactedTimeoutReturnsWhenGrandchildHoldsPipes(t *testing.T) {
 		t.Fatalf("%v after %v", err, time.Since(start))
 	}
 }
+
+func TestMCPRejectsOversizedFrame(t *testing.T) {
+	var out bytes.Buffer
+	huge := strings.Repeat("a", maxMCPFrameBytes+128)
+	err := runMCP(strings.NewReader(huge), &out, newFake())
+	if err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("expected frame size error, got %v", err)
+	}
+}

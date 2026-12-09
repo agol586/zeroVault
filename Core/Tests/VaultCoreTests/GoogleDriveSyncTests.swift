@@ -592,6 +592,14 @@ final class SharedChannelTests: XCTestCase {
         let third = try await memberChannel.pull(since: second.checkpoint)
         XCTAssertEqual(third.revisions.count, 2, "invalid cursor falls back to a full listing")
         XCTAssertTrue(drive.files.values.filter { $0.parents.contains("appDataFolder") }.isEmpty, "personal space untouched")
+
+        // Hard-deleted file (removed: true without file object) must trigger full listing instead of silent skip.
+        drive.cursorInvalid = false
+        drive.changes.append("deleted-without-file-object")
+        drive.log.removeAll()
+        let fourth = try await memberChannel.pull(since: third.checkpoint)
+        XCTAssertEqual(fourth.revisions.count, 2)
+        XCTAssertTrue(drive.log.contains("GET /drive/v3/changes/startPageToken"), "removed without file falls back to full listing")
     }
 
     func testCloudKitRecordNamesRoundTrip() {

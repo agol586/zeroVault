@@ -35,10 +35,56 @@ public struct HTTPTransport: Sendable {
         self.resolve = resolve; self.send = send
     }
 
-    private final class NoRedirect: NSObject, URLSessionTaskDelegate {
+    private final class BoundedDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private let limit: Int
+        private var continuation: CheckedContinuation<(HTTPURLResponse, Data, Bool), Error>?
+        private var response: HTTPURLResponse?
+        private var data = Data()
+        private var truncated = false
+
+        init(limit: Int, continuation: CheckedContinuation<(HTTPURLResponse, Data, Bool), Error>) {
+            self.limit = max(0, limit)
+            self.continuation = continuation
+        }
+
         func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                         newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
             completionHandler(nil)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+            guard let http = response as? HTTPURLResponse else {
+                completionHandler(.cancel)
+                return
+            }
+            self.response = http
+            completionHandler(.allow)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
+            let remaining = limit - data.count
+            if chunk.count > remaining {
+                if remaining > 0 { data.append(chunk.prefix(remaining)) }
+                truncated = true
+                dataTask.cancel()
+            } else {
+                data.append(chunk)
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            defer { continuation = nil }
+            guard let continuation else { return }
+            if let http = response, truncated, (error as? URLError)?.code == .cancelled {
+                continuation.resume(returning: (http, data, true))
+            } else if let error {
+                continuation.resume(throwing: error)
+            } else if let http = response {
+                continuation.resume(returning: (http, data, truncated))
+            } else {
+                continuation.resume(throwing: URLError(.badServerResponse))
+            }
         }
     }
 
@@ -52,16 +98,14 @@ public struct HTTPTransport: Sendable {
             configuration.timeoutIntervalForRequest = 30
             configuration.timeoutIntervalForResource = 60
             if let protocolClasses { configuration.protocolClasses = protocolClasses }
-            let session = URLSession(configuration: configuration, delegate: NoRedirect(), delegateQueue: nil)
-            defer { session.finishTasksAndInvalidate() }
-            let (bytes, response) = try await session.bytes(for: request)
-            guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
-            var data = Data(), truncated = false
-            for try await byte in bytes {
-                if data.count >= limit { truncated = true; break }
-                data.append(byte)
+            return try await withCheckedThrowingContinuation { continuation in
+                let queue = OperationQueue()
+                queue.maxConcurrentOperationCount = 1
+                let delegate = BoundedDelegate(limit: limit, continuation: continuation)
+                let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: queue)
+                session.dataTask(with: request).resume()
+                session.finishTasksAndInvalidate()
             }
-            return (http, data, truncated)
         })
     }
 }

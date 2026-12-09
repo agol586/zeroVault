@@ -29,6 +29,7 @@
 		F50000000000000000000011 /* VaultWindow+EntryList.swift in Sources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000010 /* VaultWindow+EntryList.swift */; };
 		F50000000000000000000013 /* VaultWindow+Sidebar.swift in Sources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000012 /* VaultWindow+Sidebar.swift */; };
 		F50000000000000000000015 /* VaultWindow+Detail.swift in Sources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000014 /* VaultWindow+Detail.swift */; };
+		F50000000000000000000017 /* SharedPairingViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000016 /* SharedPairingViews.swift */; };
 		F50000000000000000000024 /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000022 /* Localizable.strings */; };
 		F50000000000000000000025 /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000023 /* InfoPlist.strings */; };
 		F50000000000000000000026 /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000022 /* Localizable.strings */; };
@@ -82,6 +83,7 @@
 		F50000000000000000000010 /* VaultWindow+EntryList.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "VaultWindow+EntryList.swift"; sourceTree = "<group>"; };
 		F50000000000000000000012 /* VaultWindow+Sidebar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "VaultWindow+Sidebar.swift"; sourceTree = "<group>"; };
 		F50000000000000000000014 /* VaultWindow+Detail.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "VaultWindow+Detail.swift"; sourceTree = "<group>"; };
+		F50000000000000000000016 /* SharedPairingViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharedPairingViews.swift; sourceTree = "<group>"; };
 		F5000000000000000000001E /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "Resources/zh-Hans.lproj/Localizable.strings"; sourceTree = SOURCE_ROOT; };
 		F5000000000000000000001F /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = "Resources/en.lproj/Localizable.strings"; sourceTree = SOURCE_ROOT; };
 		F50000000000000000000020 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "Resources/zh-Hans.lproj/InfoPlist.strings"; sourceTree = SOURCE_ROOT; };
@@ -149,6 +151,7 @@
 				F50000000000000000000010 /* VaultWindow+EntryList.swift */,
 				F50000000000000000000012 /* VaultWindow+Sidebar.swift */,
 				F50000000000000000000014 /* VaultWindow+Detail.swift */,
+				F50000000000000000000016 /* SharedPairingViews.swift */,
 				3B2FCA3CD94F5B3E9DA10BFD /* ZeroVaultApp.swift */,
 			);
 			path = ZeroVault;
@@ -294,6 +297,7 @@
 				F50000000000000000000011 /* VaultWindow+EntryList.swift in Sources */,
 				F50000000000000000000013 /* VaultWindow+Sidebar.swift in Sources */,
 				F50000000000000000000015 /* VaultWindow+Detail.swift in Sources */,
+				F50000000000000000000017 /* SharedPairingViews.swift in Sources */,
 				1A4C0D37CDB559B4AAE2E0F2 /* ZeroVaultApp.swift in Sources */,
 				F20000000000000000000003 /* BundledCLIIdentity.swift in Sources */,
 			);

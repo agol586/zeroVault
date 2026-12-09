@@ -227,10 +227,14 @@ actor GoogleDriveSyncBackend: SyncBackend {
             guard (200..<300).contains(response.statusCode) else { return nil }
             let body = try json(data)
             for change in body["changes"] as? [[String: Any]] ?? [] {
-                guard let file = change["file"] as? [String: Any] else { continue }
+                let removed = change["removed"] as? Bool == true
+                guard let file = change["file"] as? [String: Any] else {
+                    if removed { return nil }
+                    continue
+                }
                 let item = try remote(file)
                 guard let (_, path) = parse(item, vault: vault) else { continue }
-                if change["removed"] as? Bool == true || file["trashed"] as? Bool == true { throw VaultSyncError.record }
+                if removed || file["trashed"] as? Bool == true { throw VaultSyncError.record }
                 if case .revision = path { found[item.id] = item }
             }
             if let next = body["nextPageToken"] as? String { page = next; continue }
@@ -436,8 +440,13 @@ extension GoogleDriveSyncBackend {
             guard (200..<300).contains(response.statusCode) else { return nil }
             let body = try json(data)
             for change in body["changes"] as? [[String: Any]] ?? [] {
-                guard let file = change["file"] as? [String: Any], (file["parents"] as? [String])?.contains(folder) == true else { continue }
-                if change["removed"] as? Bool == true || file["trashed"] as? Bool == true { throw VaultSyncError.record }
+                let removed = change["removed"] as? Bool == true
+                guard let file = change["file"] as? [String: Any] else {
+                    if removed { return nil }
+                    continue
+                }
+                guard (file["parents"] as? [String])?.contains(folder) == true else { continue }
+                if removed || file["trashed"] as? Bool == true { throw VaultSyncError.record }
                 if let entry = folderEntry(try remote(file)) { found[entry.handle] = entry }
             }
             if let next = body["nextPageToken"] as? String { page = next; continue }
