@@ -87,7 +87,7 @@ extension VaultWindow {
         let sections: [(String, [LibraryCollection])] = [
             (L("身份"), [.kind(.login), .kind(.passkey), .kind(.totp)]),
             (L("开发"), [.enclaveSSH, .softwareSSH, .developerSecrets]),
-            (L("数字资产"), [.kind(.seed), .kind(.hardware)])
+            (L("数字资产"), [.kind(.seed)])
         ]
         return Group {
             sidebarGroup(L("常用")) {
@@ -327,7 +327,7 @@ extension VaultWindow {
                             domainButton(.enclave)
                             domainButton(model.cloudDomainEnabled ? .cloud : .local)
                         }
-                        let extraKinds: [Entry.Kind] = [.note, .sshPublic]
+                        let extraKinds: [Entry.Kind] = [.note, .sshPublic, .hardware]
                         let present = extraKinds.filter { kind in model.heads.contains { $0.value?.kind == kind } }
                         if !present.isEmpty {
                             sidebarGroup(L("其他条目")) {

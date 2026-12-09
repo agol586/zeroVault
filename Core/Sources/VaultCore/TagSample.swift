@@ -59,13 +59,8 @@ extension VaultStore {
         let passkey = try VaultPasskey(rp: "linear.example.test", userHandle: Data("sample".utf8))
         var credential = try passkey.entry(user: "alex@example.test")
         credential.title = "Linear Workspace"
-        var hardware = Entry(kind: .hardware, title: "YubiKey 5C NFC (Primary)", secret: "")
-        var inventory = HardwareInventory()
-        inventory.serial = "DEMO-2481"
-        inventory.services = "FIDO2 / PIV / OATH"
-        hardware.hardware = inventory
         let environment = Entry(kind: .environment, title: "Production Stripe & OpenAI Keys", secret: "APP_MODE=demo\nREGION=example")
-        for entry in [ssh, credential, hardware, environment] {
+        for entry in [ssh, credential, environment] {
             try await store.save(entry, item: UUID(), parents: [], session: session)
         }
 

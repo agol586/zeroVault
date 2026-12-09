@@ -755,3 +755,6 @@
 "从云端下载保险箱" = "Download Vault from Cloud";
 "此保险箱当前绑定 Google Drive。可将加密修订迁移到 iCloud（保留原 Google Drive 副本）。" = "This vault is bound to Google Drive. You can migrate encrypted revisions to iCloud while keeping the original Google Drive copy.";
 "从 Google Drive 迁移到 iCloud" = "Migrate from Google Drive to iCloud";
+"文本与令牌" = "Notes & Tokens";
+"子类型" = "Subtype";
+"SSH 公钥 / 证书" = "SSH Public Key / Cert";

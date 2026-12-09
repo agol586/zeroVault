@@ -578,30 +578,44 @@ struct VaultForm: View {
             .focused($focusedField, equals: .current)
     }
 
+    private func selectKind(_ choice: Entry.Kind) {
+        guard kind != choice else { return }
+        text = ""; certificate = ""; sshComment = nil; hardware = HardwareInventory(); username = ""; service = ""
+        if kind == .seed { walletDraftState.reset(); current = "" }
+        if choice == .ssh {
+            sshKeySource = .generate
+            signingPolicy = .biometrics
+            hardwareSSHAlgorithm = .p256
+            hardwareSSH = VaultStore.biometricsAvailable
+        }
+        kind = choice
+    }
+
     @ViewBuilder private func editEntrySection(revisions: [Revision]) -> some View {
+        let selectedCategory = EntryCategory(kind)
         Section(L("条目信息")) {
-            Picker(L("类型"), selection: Binding(get: { kind }, set: { choice in
-                if kind != choice {
-                    text = ""; certificate = ""; sshComment = nil; hardware = HardwareInventory(); username = ""; service = ""
-                    if kind == .seed { walletDraftState.reset(); current = "" }
-                    if choice == .ssh {
-                        sshKeySource = .generate
-                        signingPolicy = .biometrics
-                        hardwareSSHAlgorithm = .p256
-                        hardwareSSH = VaultStore.biometricsAvailable
-                    }
-                    kind = choice
-                }
+            Picker(L("类型"), selection: Binding(get: { selectedCategory }, set: { category in
+                guard category != selectedCategory else { return }
+                selectKind(category.defaultKind)
             })) {
-                ForEach(Entry.Kind.allCases.filter { $0 != .passkey || revisions.first?.value?.kind == .passkey }, id: \.self) { entryKind in
-                    Label(entryKind == .seed && revisions.isEmpty ? L("离线 BIP-39 钱包") : entryKind.localizedLabel,
-                          systemImage: entryKind.typeAppearance.symbol)
+                ForEach(EntryCategory.availableCases(forEditing: revisions.first?.value?.kind), id: \.self) { category in
+                    Label(category.title(isNew: revisions.isEmpty), systemImage: category.symbol)
                         .labelStyle(.titleAndIcon)
-                        .tag(entryKind)
+                        .tag(category)
                 }
             }
             .disabled(!revisions.isEmpty || model.busy)
             .accessibilityIdentifier("entry.kind")
+            if selectedCategory == .textAsset {
+                Picker(L("子类型"), selection: Binding(get: { kind }, set: selectKind)) {
+                    ForEach(EntryCategory.textAssetSubtypes, id: \.self) { subtype in
+                        Text(subtype.textAssetSubtypeLabel).tag(subtype)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .disabled(!revisions.isEmpty || model.busy)
+                .accessibilityIdentifier("entry.subtype")
+            }
             VaultFormField(L("标题"), text: $name, prompt: L("输入标题"), fieldIdentifier: "entry.title")
                 .focused($focusedField, equals: .name)
             VaultFormField(L("标签"), text: $tagText, prompt: L("用逗号分隔多个标签"), fieldIdentifier: "entry.tags")

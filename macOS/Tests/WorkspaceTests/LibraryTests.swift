@@ -335,4 +335,20 @@ final class LibraryTests: XCTestCase {
             XCTAssertTrue(leadingEdges.allSatisfy { abs($0 - firstEdge) < 1 })
         }
     }
+
+    func testEntryCategoryGroupsTextAssetsAndHidesLegacyHardwareFromCreation() {
+        let creatable = EntryCategory.availableCases(forEditing: nil)
+        XCTAssertEqual(creatable, [.textAsset, .login, .totp, .environment, .ssh, .seed])
+        XCTAssertFalse(creatable.contains(.hardware))
+        XCTAssertFalse(creatable.contains(.passkey))
+
+        XCTAssertEqual(EntryCategory.textAssetSubtypes, [.note, .token, .sshPublic])
+        for subtype in EntryCategory.textAssetSubtypes {
+            XCTAssertEqual(EntryCategory(subtype), .textAsset)
+        }
+        XCTAssertEqual(EntryCategory.textAsset.defaultKind, .note)
+
+        XCTAssertTrue(EntryCategory.availableCases(forEditing: .hardware).contains(.hardware))
+        XCTAssertTrue(EntryCategory.availableCases(forEditing: .passkey).contains(.passkey))
+    }
 }

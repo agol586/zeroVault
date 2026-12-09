@@ -155,6 +155,69 @@ extension Entry.Kind {
         }
         return EntryTypeAppearance(title: localizedLabel, symbol: symbol, color: color)
     }
+
+    var textAssetSubtypeLabel: String {
+        switch self {
+        case .note: L("安全笔记")
+        case .token: L("API Token")
+        case .sshPublic: L("SSH 公钥 / 证书")
+        default: localizedLabel
+        }
+    }
+}
+
+enum EntryCategory: Hashable {
+    case textAsset, login, totp, environment, ssh, seed, passkey, hardware
+
+    static let textAssetSubtypes: [Entry.Kind] = [.note, .token, .sshPublic]
+
+    static func availableCases(forEditing existing: Entry.Kind?) -> [Self] {
+        var cases: [Self] = [.textAsset, .login, .totp, .environment, .ssh, .seed]
+        if existing == .passkey { cases.append(.passkey) }
+        if existing == .hardware { cases.append(.hardware) }
+        return cases
+    }
+
+    init(_ kind: Entry.Kind) {
+        switch kind {
+        case .note, .token, .sshPublic: self = .textAsset
+        case .login: self = .login
+        case .totp: self = .totp
+        case .environment: self = .environment
+        case .ssh: self = .ssh
+        case .seed: self = .seed
+        case .passkey: self = .passkey
+        case .hardware: self = .hardware
+        }
+    }
+
+    var defaultKind: Entry.Kind {
+        switch self {
+        case .textAsset: .note
+        case .login: .login
+        case .totp: .totp
+        case .environment: .environment
+        case .ssh: .ssh
+        case .seed: .seed
+        case .passkey: .passkey
+        case .hardware: .hardware
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .textAsset: "doc.text"
+        default: defaultKind.typeAppearance.symbol
+        }
+    }
+
+    func title(isNew: Bool) -> String {
+        switch self {
+        case .textAsset: L("文本与令牌")
+        case .seed where isNew: L("离线 BIP-39 钱包")
+        default: defaultKind.localizedLabel
+        }
+    }
 }
 
 extension Entry {

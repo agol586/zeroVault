@@ -314,7 +314,10 @@ extension VaultWindow {
                     #endif
                 })) {
                     Text(L("全部类型")).tag(nil as Entry.Kind?)
-                    ForEach(Entry.Kind.allCases, id: \.self) { Text($0.localizedLabel).tag(Optional($0)) }
+                    let filterKinds = Entry.Kind.allCases.filter {
+                        $0 != .hardware || category == .hardware || model.heads.contains { $0.value?.kind == .hardware }
+                    }
+                    ForEach(filterKinds, id: \.self) { Text($0.localizedLabel).tag(Optional($0)) }
                 }.disabled(deletedOnly)
                 Toggle(L("仅看收藏"), isOn: $favoritesOnly).disabled(deletedOnly)
                 Toggle(L("仅看冲突"), isOn: $conflictsOnly).disabled(deletedOnly)
