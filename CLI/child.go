@@ -42,6 +42,17 @@ func runChild(o childOptions) (int, error) {
 	cmd.Dir = o.Dir
 	cmd.Env = append([]string(nil), o.Env...)
 	cmd.Stdin = o.Stdin
+	// 有超时（非交互）时使用独立进程组，可整组终止；交互运行保持前台进程组以便读取终端。
+	group := o.Timeout > 0
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: group}
+	cmd.WaitDelay = 2 * time.Second
+	kill := func(sig syscall.Signal) {
+		if group {
+			_ = syscall.Kill(-cmd.Process.Pid, sig)
+		} else {
+			_ = cmd.Process.Signal(sig)
+		}
+	}
 	var readers, writers []*os.File
 	closeAll := func(files []*os.File) {
 		for _, f := range files {
@@ -79,12 +90,14 @@ func runChild(o childOptions) (int, error) {
 	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	go func() {
 		for sig := range signals {
-			_ = cmd.Process.Signal(sig)
+			if s, ok := sig.(syscall.Signal); ok {
+				kill(s)
+			}
 		}
 	}()
 	var timedOut atomic.Bool
 	if o.Timeout > 0 {
-		timer := time.AfterFunc(o.Timeout, func() { timedOut.Store(true); _ = cmd.Process.Kill() })
+		timer := time.AfterFunc(o.Timeout, func() { timedOut.Store(true); kill(syscall.SIGKILL) })
 		defer timer.Stop()
 	}
 	waitErr := cmd.Wait()

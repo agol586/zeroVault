@@ -212,6 +212,7 @@ public final class DeveloperSockets: @unchecked Sendable {
         unlink(url.path)
         guardLock.lock()
         bound.removeAll { $0 == url }
+        listeners.removeAll { $0 === source }
         guardLock.unlock()
     }
 

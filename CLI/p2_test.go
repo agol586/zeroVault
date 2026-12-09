@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 type fakeBroker struct {
@@ -368,5 +369,17 @@ func TestMCPHTTPRequestForwardsWithoutCredentials(t *testing.T) {
 	bad := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"http_request","arguments":{"service":"github","method":"GET","path":"repos"}}}`
 	if _, isError := toolText(t, rpc(t, b, bad)[0]); !isError || len(b.calls) != 1 {
 		t.Fatal("relative path accepted")
+	}
+}
+
+func TestRedactedTimeoutReturnsWhenGrandchildHoldsPipes(t *testing.T) {
+	var out, errOut bytes.Buffer
+	start := time.Now()
+	_, err := runChild(childOptions{
+		Path: "/bin/sh", Argv: []string{"sh", "-c", "sleep 30 & sleep 30"}, Env: []string{"PATH=/usr/bin:/bin"},
+		Redact: map[string]string{"K": "synthetic-secret"}, Stdout: &out, Stderr: &errOut, Timeout: 300 * time.Millisecond,
+	})
+	if err == nil || time.Since(start) > 10*time.Second {
+		t.Fatalf("%v after %v", err, time.Since(start))
 	}
 }
