@@ -33,10 +33,10 @@ struct VersionHistory: View {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
                         Text(row.title)
-                        if row.isHead { Text(L("当前版本")).font(.caption).foregroundStyle(.secondary) }
+                        if row.isHead { Text(L("当前版本")).font(.footnote).foregroundStyle(.secondary) }
                         if row.isDeleted { Image(systemName: "trash").accessibilityLabel(L("已删除")) }
                     }
-                    Text((row.createdAt?.formatted() ?? L("时间未记录")) + " · " + row.id.uuidString.prefix(8)).font(.caption).foregroundStyle(.secondary)
+                    Text((row.createdAt?.formatted() ?? L("时间未记录")) + " · " + row.id.uuidString.prefix(8)).font(.footnote).foregroundStyle(.secondary)
                     if !row.isDeleted && (!row.isHead || hasConflict) {
                         Button(L("恢复此版本…")) { selected = row; confirming = true }
                     } else if row.isDeleted && row.isHead && hasConflict {
@@ -147,7 +147,7 @@ struct LoginPasswordField: View {
                 }
                 .accessibilityHidden(true)
                 Text(assessment.level.label + " · " + assessment.summary)
-                    .font(.caption)
+                    .font(.footnote)
                     .foregroundStyle(assessment.level == .strong ? .secondary : tint)
             }
             .accessibilityElement(children: .combine)
@@ -223,7 +223,7 @@ struct PasswordReview: View {
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(finding.title).font(.callout.weight(.medium))
-                        Text(finding.reasons).font(.caption).foregroundStyle(.secondary)
+                        Text(finding.reasons).font(.footnote).foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 0)
                     Button(L("前往修复")) { repairPassword(finding.id) }.buttonStyle(.bordered)
@@ -277,7 +277,7 @@ struct PasswordReview: View {
     #if os(macOS)
     private func auditMetric(_ title: String, count: Int, symbol: String, tint: Color) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Label(title, systemImage: symbol).font(.caption.weight(.medium))
+            Label(title, systemImage: symbol).font(.footnote.weight(.medium))
             Text(count.formatted()).font(.title2.monospacedDigit().weight(.semibold))
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -312,7 +312,7 @@ struct PasswordReview: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(12).vaultInsetPanel().buttonStyle(.borderless)
                         Text(L("按本箱的域名和账号匹配。服务的 MFA 设置以网站为准。"))
-                            .font(.caption).foregroundStyle(.secondary)
+                            .font(.footnote).foregroundStyle(.secondary)
                     }
                     VaultDetailSection(title: L("检查密码泄露记录")) { breachLookup }
                 }
@@ -590,7 +590,7 @@ struct VaultCommandPalette: View {
                         .lineLimit(1)
                     if !command.subtitle.isEmpty {
                         Text(command.subtitle)
-                            .font(.caption)
+                            .font(.footnote)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
@@ -598,7 +598,7 @@ struct VaultCommandPalette: View {
                 Spacer(minLength: 8)
                 if let shortcut = command.shortcut {
                     Text(shortcut)
-                        .font(.caption.monospaced())
+                        .font(.footnote.monospaced())
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 6).padding(.vertical, 2)
                         .background(.quaternary, in: RoundedRectangle(cornerRadius: 4))
@@ -656,13 +656,13 @@ struct VaultCommandPalette: View {
                             ForEach(Array(matches.enumerated()), id: \.offset) { index, command in
                                 if index == 0 && hasActions {
                                     Text(L("快捷操作"))
-                                        .font(.caption.weight(.semibold))
+                                        .font(.footnote.weight(.semibold))
                                         .foregroundStyle(.secondary)
                                         .padding(.horizontal, 8).padding(.top, 2).padding(.bottom, 1)
                                 }
                                 if index == firstEntryIndex {
                                     Text(L("保险箱条目"))
-                                        .font(.caption.weight(.semibold))
+                                        .font(.footnote.weight(.semibold))
                                         .foregroundStyle(.secondary)
                                         .padding(.horizontal, 8)
                                         .padding(.top, index > 0 ? 8 : 2)
@@ -678,7 +678,7 @@ struct VaultCommandPalette: View {
             HStack {
                 #if os(macOS)
                 Text(L("↑↓ 选择 · ⏎ 执行 · Esc 关闭"))
-                    .font(.caption)
+                    .font(.footnote)
                     .foregroundStyle(.secondary)
                 #endif
                 Spacer()
@@ -725,7 +725,7 @@ struct AssetDomainBadge: View {
         Group {
             if compact && domain != .enclave {
                 Image(systemName: domain.symbol)
-                    .font(.caption.weight(.medium))
+                    .font(.footnote.weight(.medium))
                     .foregroundStyle(foreground)
                     .help(domain.localizedTitle)
             } else {
@@ -779,7 +779,7 @@ struct LoginTimeCodeCard: View {
                     HStack(spacing: 6) {
                         Text(formatted(current.code)).font(.title2.monospaced().bold())
                         Image(systemName: copiedToken != nil ? "checkmark" : "doc.on.doc")
-                            .font(.caption.weight(.semibold))
+                            .font(.footnote.weight(.semibold))
                             .foregroundStyle(copiedToken != nil ? copiedColor : .secondary)
                             .accessibilityHidden(true)
                     }
@@ -904,7 +904,7 @@ struct HoldToRevealSecret: View {
                 #if os(macOS)
                 if !activeReveal {
                     Text(L("按住按钮或聚焦后按住空格键"))
-                        .font(.caption)
+                        .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
                 #endif

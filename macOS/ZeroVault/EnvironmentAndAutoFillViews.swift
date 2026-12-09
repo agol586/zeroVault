@@ -160,7 +160,7 @@ struct EntryAutoFillBanner: View {
                     .font(.callout.weight(.semibold))
                     .foregroundStyle(status.isMuted ? .secondary : .primary)
                 Text(status.detail)
-                    .font(.caption)
+                    .font(.footnote)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -418,7 +418,7 @@ struct SystemEnvironmentSheet: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(item.title).font(.body.weight(.medium))
                                     Text(item.summary)
-                                        .font(.caption)
+                                        .font(.footnote)
                                         .foregroundStyle(.secondary)
                                         .fixedSize(horizontal: false, vertical: true)
                                 }

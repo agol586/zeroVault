@@ -133,7 +133,7 @@ struct SSHSignatureBanner: View {
                   systemImage: key.isDeviceBound ? "cpu" : "terminal")
                 .font(.callout.weight(.semibold))
             Text(signingHelp)
-                .font(.caption)
+                .font(.footnote)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -221,7 +221,7 @@ struct SSHApprovalView: View {
                 EmptyView()
             }
             LabeledContent(L("保险箱"), value: request.box.name)
-            LabeledContent(L("公钥指纹")) { Text(request.fingerprint).font(.system(.caption, design: .monospaced)) }
+            LabeledContent(L("公钥指纹")) { Text(request.fingerprint).font(.system(.footnote, design: .monospaced)) }
             LabeledContent(L("请求"), value: request.requestID)
             if !unlocked {
                 SecureField(L("保险箱主密码"), text: $password)
@@ -276,7 +276,7 @@ struct SSHSigningAudit: View {
             HStack {
                 Label(L("SSH 签名历史"), systemImage: "checklist").font(.headline)
                 Spacer()
-                Text(L("共 %d 条记录", events.count)).font(.caption).foregroundStyle(.secondary)
+                Text(L("共 %d 条记录", events.count)).font(.footnote).foregroundStyle(.secondary)
             }
             if auditUnavailable {
                 Label(L("暂时无法读取签名历史"), systemImage: "exclamationmark.circle").foregroundStyle(.secondary)
@@ -297,9 +297,9 @@ struct SSHSigningAudit: View {
                             Text(event.process + " · " + event.keyAlgorithm + (event.usedCertificate ? " · " + L("SSH 证书") : ""))
                             let policy = event.enclavePolicy.map { "SEP · " + $0.localizedLabel } ?? L("软件密钥 · 生物识别")
                             Text(L("%@ · 请求 %@", policy, event.requestID))
-                            Text(event.fingerprint).font(.caption.monospaced()).textSelection(.enabled)
+                            Text(event.fingerprint).font(.footnote.monospaced()).textSelection(.enabled)
                         }
-                        .font(.caption)
+                        .font(.footnote)
                         if event.id != events.last?.id { Divider() }
                     }
                 }
@@ -354,7 +354,7 @@ struct DeveloperSettings: View {
                     model.setSSHIdentityFilesEnabled(model.sshIdentityFiles == nil)
                 }.disabled(model.session == nil)
                 if model.sshIdentityFiles != nil {
-                    Text(L("在 SSH 私钥详情中复制公钥和证书路径。")).font(.caption).foregroundStyle(.secondary)
+                    Text(L("在 SSH 私钥详情中复制公钥和证书路径。")).font(.footnote).foregroundStyle(.secondary)
                 }
                 if let error = model.sshIdentityFilesError {
                     Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.secondary)

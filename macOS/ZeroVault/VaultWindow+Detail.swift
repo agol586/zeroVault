@@ -302,9 +302,9 @@ extension VaultWindow {
             VStack(alignment: .leading, spacing: 3) {
                 Text(L("登录密码"))
                 if let warning = model.passwordWarnings[revision.id] {
-                    Label(warning, systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)
+                    Label(warning, systemImage: "exclamationmark.triangle").font(.footnote).foregroundStyle(.orange)
                 } else {
-                    Text(L("%d 位 · 已通过本地密码检查", entry.secret.count)).font(.caption).foregroundStyle(.secondary)
+                    Text(L("%d 位 · 已通过本地密码检查", entry.secret.count)).font(.footnote).foregroundStyle(.secondary)
                 }
             }
         }

@@ -17,7 +17,7 @@ struct SigningDeviceLabel: View {
                 } else {
                     Label(status.caption, systemImage: symbol)
                     if !status.isAvailableOnThisDevice, let localDeviceName {
-                        Text(L("当前设备：%@", localDeviceName)).font(.caption).foregroundStyle(.secondary)
+                        Text(L("当前设备：%@", localDeviceName)).font(.footnote).foregroundStyle(.secondary)
                     }
                 }
             } else if !compact {
@@ -120,7 +120,7 @@ struct AssetSummary: View {
                 } label: {
                     Label(isCopied ? L("已复制") : L("复制%@", label),
                           systemImage: isCopied ? "checkmark" : "doc.on.doc")
-                        .font(.caption.weight(.medium))
+                        .font(.footnote.weight(.medium))
                 }
                 .buttonStyle(.borderless)
                 .foregroundStyle(isCopied ? copiedColor : Color.accentColor)
@@ -162,7 +162,7 @@ struct AssetSummary: View {
             }
             LabeledContent(L("SHA256 指纹")) {
                 HStack(spacing: 4) {
-                    Text(fingerprint).font(.caption.monospaced()).textSelection(.enabled)
+                    Text(fingerprint).font(.footnote.monospaced()).textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("ssh.fingerprint")
                     VaultCopyAction(L("复制指纹")) { model.copySecret(fingerprint) }
@@ -234,7 +234,7 @@ struct AssetSummary: View {
                 #if os(macOS)
                 if !allowsSSHPrivateKeyPassword {
                     Text(L("合盖查看请在「保险箱操作 → 本机解锁设置」中允许用 Mac 登录密码访问软件 SSH 私钥。"))
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
                 #endif
                 if let privateKeyPreview {
@@ -271,7 +271,7 @@ struct AssetSummary: View {
             Label(L("BIP-39 助记词冷存储 · %d 词", count), systemImage: "eye.slash.fill")
                 .font(.headline).foregroundStyle(VaultPalette.steel)
             Text(model.usesSampleStore ? L("示例助记词已遮蔽") : L("通过生物识别后，按住查看，松开隐藏。"))
-                .font(.caption).foregroundStyle(.secondary)
+                .font(.footnote).foregroundStyle(.secondary)
         }
         return VStack(alignment: .leading, spacing: 14) {
             ViewThatFits(in: .horizontal) {
@@ -331,7 +331,7 @@ struct AssetSummary: View {
                 reveal
                 Spacer(minLength: 0)
                 if revealed != nil {
-                    Text(L("20 秒后自动隐藏")).font(.caption).foregroundStyle(.secondary)
+                    Text(L("20 秒后自动隐藏")).font(.footnote).foregroundStyle(.secondary)
                 }
             }
             .padding(.vertical, 10)
@@ -488,7 +488,7 @@ struct AssetSummary: View {
                 VaultBadgeFlow {
                     ForEach(keys, id: \.self) { key in
                         Text(key)
-                            .font(.caption.monospaced().weight(.medium))
+                            .font(.footnote.monospaced().weight(.medium))
                             .padding(.horizontal, 8).padding(.vertical, 4)
                             .background(VaultPalette.environment.opacity(0.14), in: RoundedRectangle(cornerRadius: 6))
                             .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(VaultPalette.environment.opacity(0.28)) }
@@ -496,7 +496,7 @@ struct AssetSummary: View {
                     }
                 }
             }
-            Text(L("变量值默认遮蔽，可通过本机 CLI（zv run）按作用域安全注入进程。")).font(.caption).foregroundStyle(.secondary)
+            Text(L("变量值默认遮蔽，可通过本机 CLI（zv run）按作用域安全注入进程。")).font(.footnote).foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         #if os(macOS)
@@ -555,9 +555,9 @@ struct AssetSummary: View {
                     Spacer()
                     if model.usesSampleStore {
                         Text(L("示例钱包无法收款")).accessibilityIdentifier("wallet.sample")
-                            .font(.caption).foregroundStyle(.secondary)
+                            .font(.footnote).foregroundStyle(.secondary)
                     } else {
-                        Text(L("本机离线派生")).font(.caption).foregroundStyle(.secondary)
+                        Text(L("本机离线派生")).font(.footnote).foregroundStyle(.secondary)
                     }
                 }
                 VStack(spacing: 0) {

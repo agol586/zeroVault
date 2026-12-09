@@ -167,7 +167,7 @@ extension VaultWindow {
             Image(systemName: symbol).foregroundStyle(color).frame(width: 18).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.callout.weight(.medium))
-                Text(status).font(.caption).foregroundStyle(.secondary)
+                Text(status).font(.footnote).foregroundStyle(.secondary)
             }
             .lineLimit(1)
             Spacer(minLength: 0)
@@ -208,7 +208,7 @@ extension VaultWindow {
             VStack(alignment: .leading, spacing: 2) {
                 Divider()
                 if model.session != nil {
-                    Text(L("安全工具与审计")).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    Text(L("安全工具与审计")).font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
                         .padding(.bottom, 2).accessibilityAddTraits(.isHeader)
                     Button { openTool(.generator) } label: {
                         Label(L("密码与密钥生成器"), systemImage: "wand.and.stars").vaultSidebarAction()
@@ -235,7 +235,7 @@ extension VaultWindow {
             VaultGlyph(symbol: active ? "lock.open" : "lock", color: active ? VaultPalette.teal : VaultPalette.steel, size: 30)
             VStack(alignment: .leading, spacing: 2) {
                 Text(box.name).font(.callout.weight(.medium)).lineLimit(1)
-                Text(active ? L("已解锁") : L("已锁定")).font(.caption).foregroundStyle(.secondary)
+                Text(active ? L("已解锁") : L("已锁定")).font(.footnote).foregroundStyle(.secondary)
             }
         }
         .padding(.vertical, 3)
@@ -259,7 +259,7 @@ extension VaultWindow {
     #if os(macOS)
     private func sidebarGroup<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(title).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            Text(title).font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
                 .padding(.horizontal, 6).padding(.bottom, 2)
                 .accessibilityAddTraits(.isHeader)
             content()

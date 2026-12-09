@@ -230,7 +230,7 @@ struct VaultWindow: View {
                         .fontWeight(selected ? .semibold : .regular)
                         .lineLimit(2)
                     if domain == .cloud {
-                        Text("CloudKit E2EE").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        Text("CloudKit E2EE").font(.footnote).foregroundStyle(.secondary).lineLimit(1)
                     }
                 }
                 .layoutPriority(1)

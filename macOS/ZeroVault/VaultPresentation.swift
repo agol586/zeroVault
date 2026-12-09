@@ -749,7 +749,7 @@ struct VaultFilterChip: View {
             HStack(spacing: 4) {
                 if let symbol {
                     Image(systemName: symbol)
-                        .font(.caption2.weight(.semibold))
+                        .font(.caption.weight(.semibold))
                         .accessibilityHidden(true)
                 }
                 Text(title).lineLimit(1)
