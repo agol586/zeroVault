@@ -26,3 +26,9 @@ xcuserdata/
 !.specify/memory/
 .specify/memory/*
 !.specify/memory/constitution.md
+
+# Generated local skill data
+/.agents/skills/
+/.skills-setup/backups/
+/skills-lock.json
+/.codegraph/
