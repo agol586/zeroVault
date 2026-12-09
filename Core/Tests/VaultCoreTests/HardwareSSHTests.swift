@@ -8,7 +8,7 @@ import XCTest
 final class HardwareSSHTests: XCTestCase {
     func testP384PublicKeyRequiresTheMatchingCurveAndRefusesUnauthenticatedSigning() throws {
         let point = P384.Signing.PrivateKey().publicKey.x963Representation
-        let reference = SSHEnclaveP384Key(sealed: Data([1, 2, 3]), publicPoint: point, deviceName: "Test Mac", policy: .biometrics)
+        let reference = EnclaveSigningKey(sealed: Data([1, 2, 3]), publicPoint: point, deviceName: "Test Mac", policy: .biometrics)
         let secret = try encoded(reference)
         let identity = try SSHIdentity(secret)
         XCTAssertEqual(identity.algorithm, "ecdsa-sha2-nistp384")
@@ -24,6 +24,9 @@ final class HardwareSSHTests: XCTestCase {
         XCTAssertThrowsError(try SSHIdentity.enclaveSignature(secret: secret, message: Data([1]), flags: 0, context: context)) { error in
             XCTAssertEqual(error as? VaultError, .deviceRequired)
         }
+        XCTAssertThrowsError(try SecureEnclave.Backport.P384.Signing.PrivateKey(dataRepresentation: Data())) { error in
+            XCTAssertEqual(error as? VaultError, .deviceRequired)
+        }
 
         let wrongCurve = SSHWire.text(identity.algorithm) + SSHWire.text("nistp256") + SSHWire.field(point)
         XCTAssertThrowsError(try SSHPublicIdentity(identity.algorithm + " " + wrongCurve.base64EncodedString()))
@@ -32,9 +35,38 @@ final class HardwareSSHTests: XCTestCase {
         XCTAssertThrowsError(try SSHPublicIdentity(identity.algorithm + " " + wrongPoint.base64EncodedString()))
     }
 
+    func testLegacyP384SchemaRemainsDecodableAlongsideUnifiedEnclaveSchema() throws {
+        let point = P384.Signing.PrivateKey().publicKey.x963Representation
+        let legacyOwner: [String: String] = [
+            "sealed": Data([1, 2, 3]).base64EncodedString(),
+            "publicPoint": point.base64EncodedString(),
+            "deviceName": "Legacy Mac · A1B2",
+            "policy": "deviceOwner"
+        ]
+        let ownerSecret = SSHEnclaveP384Spec.storagePrefix
+            + (try JSONSerialization.data(withJSONObject: legacyOwner)).base64EncodedString()
+        let ownerIdentity = try SSHIdentity(ownerSecret)
+        XCTAssertEqual(ownerIdentity.algorithm, "ecdsa-sha2-nistp384")
+        XCTAssertEqual(ownerIdentity.boundDeviceName, "Legacy Mac · A1B2")
+        XCTAssertEqual(ownerIdentity.enclaveSigningPolicy, .deviceOwner)
+
+        let legacyBiometrics: [String: String] = [
+            "sealed": Data([4, 5, 6]).base64EncodedString(),
+            "publicPoint": point.base64EncodedString(),
+            "deviceName": "Legacy Mac · C3D4",
+            "policy": "biometrics"
+        ]
+        let bioSecret = SSHEnclaveP384Spec.storagePrefix
+            + (try JSONSerialization.data(withJSONObject: legacyBiometrics)).base64EncodedString()
+        let bioIdentity = try SSHIdentity(bioSecret)
+        XCTAssertEqual(bioIdentity.boundDeviceName, "Legacy Mac · C3D4")
+        XCTAssertEqual(bioIdentity.enclaveSigningPolicy, .biometrics)
+        XCTAssertEqual(bioIdentity.publicBlob, ownerIdentity.publicBlob)
+    }
+
     func testP384UserCertificateParsingAndMatching() throws {
         let point = P384.Signing.PrivateKey().publicKey.x963Representation
-        let reference = SSHEnclaveP384Key(sealed: Data([1, 2, 3]), publicPoint: point, deviceName: "Test Mac", policy: .biometrics)
+        let reference = EnclaveSigningKey(sealed: Data([1, 2, 3]), publicPoint: point, deviceName: "Test Mac", policy: .biometrics)
         let identity = try SSHIdentity(encoded(reference))
         let certType = "ecdsa-sha2-nistp384-cert-v01@openssh.com"
 
@@ -75,7 +107,7 @@ final class HardwareSSHTests: XCTestCase {
         let key = try XCTUnwrap(SecKeyCreateRandomKey(options, nil))
         let publicKey = try XCTUnwrap(SecKeyCopyPublicKey(key))
         let publicPoint = try XCTUnwrap(SecKeyCopyExternalRepresentation(publicKey, nil) as Data?)
-        let reference = SSHEnclaveP384Key(sealed: Data([1, 2, 3]), publicPoint: publicPoint, deviceName: "Test Mac", policy: .deviceOwner)
+        let reference = EnclaveSigningKey(sealed: Data([1, 2, 3]), publicPoint: publicPoint, deviceName: "Test Mac", policy: .deviceOwner)
         try await verifyAgentSignature(reference: reference, testKey: key)
     }
 
@@ -85,10 +117,12 @@ final class HardwareSSHTests: XCTestCase {
         XCTAssertTrue(HardwareSSHAlgorithm.p384.isAvailable)
         let access = try XCTUnwrap(SecAccessControlCreateWithFlags(nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
                                                                    .privateKeyUsage, nil))
-        let key = try SSHEnclaveP384Key.createKey(access: access)
-        XCTAssertNil(SecKeyCopyExternalRepresentation(key, nil))
-        let reference = try SSHEnclaveP384Key(sealing: key, deviceName: "Test Mac", policy: .deviceOwner)
-        XCTAssertTrue(reference.isAvailableOnThisDevice)
+        let key = try SecureEnclave.Backport.P384.Signing.PrivateKey(accessControl: access)
+        XCTAssertNil(SecKeyCopyExternalRepresentation(key.secKey, nil))
+        let reference = EnclaveSigningKey(sealed: key.dataRepresentation,
+                                          publicPoint: key.publicKey.x963Representation,
+                                          deviceName: "Test Mac", policy: .deviceOwner)
+        XCTAssertTrue(reference.isAvailableOnThisDevice(using: EnclaveP384Primitive.self))
         try await verifyAgentSignature(reference: reference)
     }
 
@@ -126,11 +160,11 @@ final class HardwareSSHTests: XCTestCase {
         XCTAssertThrowsError(try SSHIdentity.enclaveSignature(secret: secret, message: Data([1]), flags: 0, context: context))
     }
 
-    private func encoded(_ reference: SSHEnclaveP384Key) throws -> String {
-        SSHEnclaveP384Key.storagePrefix + (try JSONEncoder().encode(reference)).base64EncodedString()
+    private func encoded(_ reference: EnclaveSigningKey) throws -> String {
+        SSHEnclaveP384Spec.storagePrefix + (try JSONEncoder().encode(reference)).base64EncodedString()
     }
 
-    private func verifyAgentSignature(reference: SSHEnclaveP384Key, testKey: SecKey? = nil) async throws {
+    private func verifyAgentSignature(reference: EnclaveSigningKey, testKey: SecKey? = nil) async throws {
         let secret = try encoded(reference)
         let identity = try SSHIdentity(secret)
         let root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent(UUID().uuidString)
@@ -143,7 +177,8 @@ final class HardwareSSHTests: XCTestCase {
             operations.signSSH = { stored, message, flags, _ in
                 XCTAssertEqual(stored, secret)
                 XCTAssertEqual(flags, 0)
-                return try SSHEnclaveP384Key.sign(message, with: testKey).encoded
+                let signature = try SecureEnclave.Backport.P384.Signing.PrivateKey.signature(for: message, using: testKey)
+                return SSHEnclaveP384Spec.sshSignature(from: signature).encoded
             }
         }
         let store = try VaultStore(directory: root.appendingPathComponent("vault"), directoryKey: .init(size: .bits256),

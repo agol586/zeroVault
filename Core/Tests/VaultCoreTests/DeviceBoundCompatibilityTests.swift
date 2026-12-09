@@ -138,9 +138,9 @@ final class DeviceBoundCompatibilityTests: XCTestCase {
         hardwarePasskey.secret = try JSONSerialization.data(withJSONObject: passkeyPayload).base64EncodedString()
         XCTAssertTrue(hardwarePasskey.isDeviceBound)
 
-        let p384Reference = SSHEnclaveP384Key(sealed: Data([1, 2, 3]), publicPoint: P384.Signing.PrivateKey().publicKey.x963Representation,
-                                             deviceName: "Test Mac", policy: .biometrics)
-        let p384 = try Entry(kind: .ssh, title: "P-384 SSH", secret: SSHEnclaveP384Key.storagePrefix
+        let p384Reference = EnclaveSigningKey(sealed: Data([1, 2, 3]), publicPoint: P384.Signing.PrivateKey().publicKey.x963Representation,
+                                              deviceName: "Test Mac", policy: .biometrics)
+        let p384 = try Entry(kind: .ssh, title: "P-384 SSH", secret: SSHEnclaveP384Spec.storagePrefix
                              + JSONEncoder().encode(p384Reference).base64EncodedString())
         let softwareSSH = try Entry(kind: .ssh, title: "Software SSH", secret: SSHIdentity.generate(.ed25519))
         let softwarePasskey = try VaultPasskey(rp: "fixture.test", userHandle: Data([8])).entry(user: "legacy-user")
@@ -188,7 +188,7 @@ final class DeviceBoundCompatibilityTests: XCTestCase {
 
         for entry in restored.compactMap(\.value).filter(\.isDeviceBound) {
             let status = await entry.signingDeviceStatus()
-            XCTAssertEqual(status, SigningDeviceStatus(boundDeviceName: entry == p384 ? p384Reference.deviceName : nil,
+            XCTAssertEqual(status, SigningDeviceStatus(boundDeviceName: entry == p384 ? p384Reference.boundDeviceName : nil,
                                                         isAvailableOnThisDevice: false))
         }
 

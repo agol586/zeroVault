@@ -1,7 +1,6 @@
 import CryptoKit
 import Foundation
 import LocalAuthentication
-import Security
 
 struct MLDSA65PasskeySigning: PasskeySigning {
     func isAvailableForRegistration(hardwareBound: Bool) -> Bool {
@@ -12,9 +11,7 @@ struct MLDSA65PasskeySigning: PasskeySigning {
     // Opening the sealed reference also checks device binding for non-interactive availability queries.
     var openEnclave: (EnclaveSigningKey, LAContext) throws -> (Data) throws -> Data = { reference, context in
         guard #available(macOS 26, iOS 26, *) else { throw VaultError.unsupportedAlgorithm }
-        let key = try SecureEnclave.MLDSA65.PrivateKey(dataRepresentation: reference.sealed, authenticationContext: context)
-        guard key.publicKey.rawRepresentation == reference.publicPoint else { throw VaultError.authentication }
-        return { try key.signature(for: $0) }
+        return try reference.open(using: EnclaveMLDSA65Primitive.self, context: context)
     }
 
     func isAvailableOnThisDevice(_ key: PasskeyKey) -> Bool {
@@ -29,13 +26,8 @@ struct MLDSA65PasskeySigning: PasskeySigning {
     func generate(hardware: (context: LAContext, deviceName: String)?) throws -> PasskeyKey {
         guard #available(macOS 26, iOS 26, *) else { throw VaultError.unsupportedAlgorithm }
         guard let hardware else { return try .software(MLDSA65.PrivateKey().seedRepresentation) }
-        guard isAvailableForRegistration(hardwareBound: true) else { throw VaultError.deviceRequired }
-        guard let access = SecAccessControlCreateWithFlags(nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-                                                           [.privateKeyUsage, .biometryCurrentSet], nil)
-        else { throw VaultError.authentication }
-        let key = try SecureEnclave.MLDSA65.PrivateKey(accessControl: access, authenticationContext: hardware.context)
-        return .enclave(EnclaveSigningKey(sealed: key.dataRepresentation, publicPoint: key.publicKey.rawRepresentation,
-                                          deviceName: hardware.deviceName))
+        return try .enclave(EnclaveSigningKey.generate(using: EnclaveMLDSA65Primitive.self,
+                                                       context: hardware.context, deviceName: hardware.deviceName))
     }
 
     func validate(_ key: PasskeyKey) throws {

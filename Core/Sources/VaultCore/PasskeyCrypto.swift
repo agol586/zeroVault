@@ -43,20 +43,23 @@ protocol PasskeySigning {
 }
 
 struct ES256PasskeySigning: PasskeySigning {
-    var signInEnclave: (EnclaveSigningKey, Data, LAContext) throws -> P256.Signing.ECDSASignature = { try $0.sign($1, context: $2) }
+    var signInEnclave: (EnclaveSigningKey, Data, LAContext) throws -> P256.Signing.ECDSASignature = {
+        try $0.sign($1, using: EnclaveP256Primitive.self, context: $2)
+    }
 
     func isAvailableForRegistration(hardwareBound: Bool) -> Bool {
         !hardwareBound || SSHSigningPolicy.biometrics.isAvailable
     }
 
     func isAvailableOnThisDevice(_ key: PasskeyKey) -> Bool {
-        if case .enclave(let reference) = key { return reference.isAvailableOnThisDevice }
+        if case .enclave(let reference) = key { return reference.isAvailableOnThisDevice(using: EnclaveP256Primitive.self) }
         return true
     }
 
     func generate(hardware: (context: LAContext, deviceName: String)?) throws -> PasskeyKey {
         if let hardware {
-            return try .enclave(EnclaveSigningKey(context: hardware.context, deviceName: hardware.deviceName))
+            return try .enclave(EnclaveSigningKey.generate(using: EnclaveP256Primitive.self,
+                                                           context: hardware.context, deviceName: hardware.deviceName))
         }
         return .software(P256.Signing.PrivateKey().rawRepresentation)
     }

@@ -35,8 +35,8 @@ public enum HardwareSSHAlgorithm: String, CaseIterable, Sendable {
 
     var format: any HardwareSSHKeyFormat.Type {
         switch self {
-        case .p256: SSHEnclaveKey.self
-        case .p384: SSHEnclaveP384Key.self
+        case .p256: SSHEnclaveKey<SSHEnclaveP256Spec>.self
+        case .p384: SSHEnclaveKey<SSHEnclaveP384Spec>.self
         }
     }
 
@@ -176,14 +176,67 @@ struct SSHECDSAKey: SSHSigningKey, SSHKeyFormat {
     }
 }
 
-struct SSHEnclaveKey: HardwareSSHKeyFormat {
+protocol SSHEnclaveSpec {
+    associatedtype Primitive: EnclaveSigningPrimitive
+    static var storagePrefix: String { get }
+    static var wireName: String { get }
+    static var inventoryPrefix: String { get }
+    static func publicFields(from publicPoint: Data) throws -> Data
+    static func validatePublicFields(_ reader: inout SSHReader) throws
+    static func sshSignature(from signature: Primitive.Signature) -> SSHSignature
+}
+
+enum SSHEnclaveP256Spec: SSHEnclaveSpec {
+    typealias Primitive = EnclaveP256Primitive
     static let storagePrefix = "sep-p256:"
     static let wireName = SSHECDSAKey.wireName
     static let inventoryPrefix = "zerovault-sep-v1:"
-    static var isSupported: Bool { SecureEnclave.isAvailable }
+
+    static func publicFields(from publicPoint: Data) throws -> Data {
+        let key = try P256.Signing.PublicKey(x963Representation: publicPoint)
+        return SSHECDSAKey.publicFields(key.x963Representation)
+    }
+
+    static func validatePublicFields(_ reader: inout SSHReader) throws {
+        try SSHECDSAKey.validatePublicFields(&reader)
+    }
+
+    static func sshSignature(from signature: P256.Signing.ECDSASignature) -> SSHSignature {
+        .ecdsa(signature.rawRepresentation, wireName: wireName)
+    }
+}
+
+enum SSHEnclaveP384Spec: SSHEnclaveSpec {
+    typealias Primitive = EnclaveP384Primitive
+    static let storagePrefix = "sep-p384:"
+    static let wireName = "ecdsa-sha2-nistp384"
+    static let inventoryPrefix = "zerovault-sep-v2:"
+    private static let curveName = "nistp384"
+
+    static func publicFields(from publicPoint: Data) throws -> Data {
+        let key = try P384.Signing.PublicKey(x963Representation: publicPoint)
+        return SSHWire.text(curveName) + SSHWire.field(key.x963Representation)
+    }
+
+    static func validatePublicFields(_ reader: inout SSHReader) throws {
+        guard try reader.string() == curveName else { throw AssetError.key }
+        _ = try P384.Signing.PublicKey(x963Representation: reader.field())
+    }
+
+    static func sshSignature(from signature: P384.Signing.ECDSASignature) -> SSHSignature {
+        .ecdsa(signature.rawRepresentation, wireName: wireName)
+    }
+}
+
+struct SSHEnclaveKey<Spec: SSHEnclaveSpec>: HardwareSSHKeyFormat {
+    static var storagePrefix: String { Spec.storagePrefix }
+    static var wireName: String { Spec.wireName }
+    static var inventoryPrefix: String { Spec.inventoryPrefix }
+    static var isSupported: Bool { Spec.Primitive.isSupported }
 
     static func generate(deviceName: String, policy: SSHSigningPolicy, context: LAContext) throws -> String {
-        let reference = try EnclaveSigningKey(context: context, deviceName: deviceName, policy: policy)
+        let reference = try EnclaveSigningKey.generate(using: Spec.Primitive.self, context: context,
+                                                       deviceName: deviceName, policy: policy)
         return storagePrefix + (try JSONEncoder().encode(reference)).base64EncodedString()
     }
 
@@ -192,24 +245,23 @@ struct SSHEnclaveKey: HardwareSSHKeyFormat {
     }
 
     static func validatePublicFields(_ reader: inout SSHReader) throws {
-        try SSHECDSAKey.validatePublicFields(&reader)
+        try Spec.validatePublicFields(&reader)
     }
 
     let reference: EnclaveSigningKey
-    var wireName: String { Self.wireName }
+    var wireName: String { Spec.wireName }
     var signingPolicy: SSHSigningPolicy? { reference.signingPolicy }
     var boundDeviceName: String? { reference.boundDeviceName }
-    var isAvailableOnThisDevice: Bool { reference.isAvailableOnThisDevice }
+    var isAvailableOnThisDevice: Bool { reference.isAvailableOnThisDevice(using: Spec.Primitive.self) }
 
     func publicFields() throws -> Data {
-        let key = try P256.Signing.PublicKey(x963Representation: reference.publicPoint)
-        return SSHECDSAKey.publicFields(key.x963Representation)
+        try Spec.publicFields(from: reference.publicPoint)
     }
 
     func sign(_ message: Data, flags: UInt32, context: LAContext?) throws -> SSHSignature {
         guard let context else { throw VaultError.authentication }
         guard flags == 0 else { throw AssetError.key }
-        return try .ecdsa(reference.sign(message, context: context).rawRepresentation, wireName: wireName)
+        return try Spec.sshSignature(from: reference.sign(message, using: Spec.Primitive.self, context: context))
     }
 }
 

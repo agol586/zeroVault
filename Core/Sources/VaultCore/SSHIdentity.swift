@@ -61,7 +61,7 @@ public struct SSHIdentity {
     }
     public var fingerprint: String { "SHA256:" + Data(SHA256.hash(data: publicBlob)).base64EncodedString().replacingOccurrences(of: "=", with: "") }
 
-    static let enclavePrefix = SSHEnclaveKey.storagePrefix
+    static let enclavePrefix = SSHEnclaveP256Spec.storagePrefix
     public var isDeviceBound: Bool { key.signingPolicy != nil }
     public var enclaveSigningPolicy: SSHSigningPolicy? { key.signingPolicy }
     var boundDeviceName: String? { key.boundDeviceName }
