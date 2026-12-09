@@ -723,6 +723,7 @@ struct WorkspaceToast: Identifiable, Equatable {
             if !enable, try await !store.syncEnabled(active.box) { return }
             guard session == active else { return }
             syncState = .syncing(vaultName: active.box.name)
+            dismissedSyncAlert = nil
             try await cloud.synchronize(active, enable: enable, passwordChoice: choice)
             if !UserDefaults.standard.bool(forKey: "CloudNotificationsEnabled") {
                 UserDefaults.standard.set(true, forKey: "CloudNotificationsEnabled")

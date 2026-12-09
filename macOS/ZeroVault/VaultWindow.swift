@@ -421,6 +421,7 @@ struct VaultWindow: View {
             Image(systemName: "xmark").font(.caption.weight(.bold)).foregroundStyle(.secondary)
         }
         .buttonStyle(.borderless)
+        .touchTarget()
         .accessibilityLabel(L("关闭提示"))
     }
 
@@ -444,6 +445,7 @@ struct VaultWindow: View {
                     Button(L("立即清除")) { model.clearClipboard() }
                         .buttonStyle(.borderless)
                         .font(.footnote.weight(.medium))
+                        .touchTarget()
                 }
             }
         } else if let toast = model.toast {
@@ -464,10 +466,10 @@ struct VaultWindow: View {
                     Text(model.syncStatusText ?? "")
                     if alert == .passwordConflict {
                         Button(L("解决冲突")) { showingCloud = true }
-                            .buttonStyle(.borderless).font(.footnote.weight(.medium))
+                            .buttonStyle(.borderless).font(.footnote.weight(.medium)).touchTarget()
                     } else if let session = model.session {
                         Button(L("重试")) { Task { await model.synchronize(session) } }
-                            .buttonStyle(.borderless).font(.footnote.weight(.medium))
+                            .buttonStyle(.borderless).font(.footnote.weight(.medium)).touchTarget()
                             .disabled(model.cloudBusy)
                     }
                     dismissButton { model.dismissedSyncAlert = alert }
@@ -774,5 +776,16 @@ struct VaultWindow: View {
         guard !password.isEmpty else { return }
         model.unlock(password: password)
         password = ""
+    }
+}
+
+private extension View {
+    /// Keeps iOS feedback-bar controls at the 44×44pt minimum touch size.
+    @ViewBuilder func touchTarget() -> some View {
+        #if os(macOS)
+        self
+        #else
+        frame(minWidth: 44, minHeight: 44)
+        #endif
     }
 }
