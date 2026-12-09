@@ -87,6 +87,16 @@ public enum SyncObjectPath: Equatable, Sendable {
     }
 }
 
+public struct CloudVaultDiscovery: Equatable, Sendable {
+    public struct Match: Identifiable, Equatable, Sendable {
+        public let box: Box
+        public let alreadyLocal: Bool
+        public var id: UUID { box.id }
+    }
+    public let totalRemoteCount: Int
+    public let matches: [Match]
+}
+
 struct DiscoveredVault {
     let id: UUID
     let manifest: CloudManifest
@@ -110,6 +120,8 @@ protocol SyncBackend: Sendable {
 
     func probeNamespace() async throws -> SyncNamespace
     func discover(name: String, credential: VaultDiscoveryCredential, open: VaultManifestOpener) async throws -> DiscoveredVault
+    func remoteManifests() async throws -> [(id: UUID, manifests: [CloudManifest])]
+    func fetchVault(id: UUID, manifest: CloudManifest) async throws -> DiscoveredVault
     /// Fetches ciphertext only, for staging while the vault is locked. Nothing is committed.
     func stageBackground(box: Box, state: SyncState, validate: @escaping @Sendable () async throws -> Void) async throws -> SyncDelta
     /// One round: read manifests, apply `resolve`, publish a manifest if required, then exchange revisions.
@@ -127,6 +139,8 @@ protocol SyncBackend: Sendable {
 }
 
 extension SyncBackend {
+    func remoteManifests() async throws -> [(id: UUID, manifests: [CloudManifest])] { throw VaultSyncError.unsupported }
+    func fetchVault(id: UUID, manifest: CloudManifest) async throws -> DiscoveredVault { throw VaultSyncError.unsupported }
     func sharedVaults() async throws -> [SharedVaultRef] { throw VaultSyncError.unsupported }
     func createSharedVault(id: UUID) async throws -> SharedVaultRef { throw VaultSyncError.unsupported }
     func sharedStore(_ ref: SharedVaultRef) async throws -> SharedObjectStore { throw VaultSyncError.unsupported }
@@ -219,6 +233,45 @@ actor SyncCoordinator {
     func sharedChannel(_ ref: SharedVaultRef, epochFloor: UInt32 = 0) async throws -> SharedVaultChannel {
         SharedVaultChannel(store: try await backend.sharedStore(ref), vault: ref.id, limit: backend.capabilities.limit,
                            epochFloor: epochFloor, writable: ref.writable)
+    }
+
+    func discoverVaults(password: String) async throws -> CloudVaultDiscovery {
+        _ = try await namespace()
+        let remote = try await backend.remoteManifests()
+        let local = try await store.list()
+        let localIDs = Set(local.map(\.id))
+        let localNames = Set(local.map { VaultName.key($0.name) })
+        var matches: [CloudVaultDiscovery.Match] = []
+        for (id, heads) in remote {
+            for head in heads {
+                do {
+                    let box = try await store.openCloudBox(id: id, password: password, manifest: head)
+                    let exists = localIDs.contains(box.id) || localNames.contains(VaultName.key(box.name))
+                    matches.append(.init(box: box, alreadyLocal: exists))
+                    break
+                } catch VaultError.authentication { continue }
+            }
+        }
+        matches.sort { $0.box.name.localizedStandardCompare($1.box.name) == .orderedAscending }
+        return CloudVaultDiscovery(totalRemoteCount: remote.count, matches: matches)
+    }
+
+    func download(vaultID: UUID, password: String) async throws -> Box {
+        let identity = try await namespace()
+        let remote = try await backend.remoteManifests()
+        guard let target = remote.first(where: { $0.id == vaultID }) else { throw VaultSyncError.missing }
+        var opened: (Box, CloudManifest)?
+        for head in target.manifests {
+            do {
+                let box = try await store.openCloudBox(id: vaultID, password: password, manifest: head)
+                opened = (box, head)
+                break
+            } catch VaultError.authentication { continue }
+        }
+        guard let (box, manifest) = opened else { throw VaultError.authentication }
+        let found = try await backend.fetchVault(id: vaultID, manifest: manifest)
+        _ = try await namespace(expecting: identity)
+        return try await store.importCloudBox(id: found.id, name: box.name, password: password, manifest: found.manifest, delta: found.delta, account: identity, backend: backend.kind)
     }
 
     func download(name: String, credential: VaultDiscoveryCredential) async throws -> Box {

@@ -322,16 +322,32 @@ actor GoogleDriveSyncBackend: SyncBackend {
         return SyncExchangeResult(delta: delta, manifest: resolution.selected, more: more)
     }
 
-    func discover(name: String, credential: VaultDiscoveryCredential, open: VaultManifestOpener) async throws -> DiscoveredVault {
+    func remoteManifests() async throws -> [(id: UUID, manifests: [CloudManifest])] {
         var byVault: [UUID: [Remote]] = [:]
         for file in try await vaultFiles(nil, kind: "manifest") {
             guard let (vault, _) = parse(file, vault: nil) else { continue }
             byVault[vault, default: []].append(file)
         }
-        var match: (UUID, CloudManifest)?
+        var result: [(id: UUID, manifests: [CloudManifest])] = []
         for (vault, _) in byVault.sorted(by: { $0.key.uuidString < $1.key.uuidString }) {
             let (graph, _) = try await manifests(vault)
-            guard let head = try graph.heads().first else { continue }
+            let heads = try graph.heads()
+            if !heads.isEmpty { result.append((vault, heads)) }
+        }
+        return result
+    }
+
+    func fetchVault(id: UUID, manifest: CloudManifest) async throws -> DiscoveredVault {
+        var buffer = try CloudRevisionBuffer(limit: capabilities.limit)
+        let state = SyncState(account: "", backend: .googleDrive)
+        let pulled = try await pull(vault: id, state: state, checkpoint: nil, into: &buffer, validate: {})
+        return DiscoveredVault(id: id, manifest: manifest, delta: SyncDelta(records: buffer.records, checkpoint: pulled.checkpoint))
+    }
+
+    func discover(name: String, credential: VaultDiscoveryCredential, open: VaultManifestOpener) async throws -> DiscoveredVault {
+        var match: (UUID, CloudManifest)?
+        for (vault, heads) in try await remoteManifests() {
+            guard let head = heads.first else { continue }
             do {
                 try await open(vault, head)
                 guard match == nil else { throw VaultError.duplicate }
@@ -339,10 +355,7 @@ actor GoogleDriveSyncBackend: SyncBackend {
             } catch VaultError.authentication { continue }
         }
         guard let (vault, manifest) = match else { throw VaultSyncError.missing }
-        var buffer = try CloudRevisionBuffer(limit: capabilities.limit)
-        let state = SyncState(account: "", backend: .googleDrive)
-        let pulled = try await pull(vault: vault, state: state, checkpoint: nil, into: &buffer, validate: {})
-        return DiscoveredVault(id: vault, manifest: manifest, delta: SyncDelta(records: buffer.records, checkpoint: pulled.checkpoint))
+        return try await fetchVault(id: vault, manifest: manifest)
     }
 }
 
@@ -522,6 +535,12 @@ public actor GoogleDriveVaultSync {
 
     public func synchronize(_ session: Session, enable: Bool = false, passwordChoice: PasswordChoice = .automatic) async throws {
         try await coordinator.synchronize(session, enable: enable, passwordChoice: passwordChoice)
+    }
+    public func discoverVaults(password: String) async throws -> CloudVaultDiscovery {
+        try await coordinator.discoverVaults(password: password)
+    }
+    public func download(vaultID: UUID, password: String) async throws -> Box {
+        try await coordinator.download(vaultID: vaultID, password: password)
     }
     public func download(name: String, password: String) async throws -> Box {
         try await coordinator.download(name: name, credential: .masterPassword(password))

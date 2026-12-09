@@ -105,6 +105,22 @@ actor CloudKitBackend: SyncBackend {
         let delta = try await round.exchange(database: database, checkpoint: offer.inbox?.checkpoint ?? offer.state.checkpoint)
         return SyncExchangeResult(delta: delta, manifest: resolution.selected)
     }
+    func remoteManifests() async throws -> [(id: UUID, manifests: [CloudManifest])] {
+        let zones = try await database.allRecordZones()
+        var result: [(id: UUID, manifests: [CloudManifest])] = []
+        for zone in zones {
+            guard let id = boxID(zoneName: zone.zoneID.zoneName), let (_, remote) = try await manifest(in: zone.zoneID) else { continue }
+            result.append((id, [remote]))
+        }
+        return result
+    }
+    func fetchVault(id: UUID, manifest: CloudManifest) async throws -> DiscoveredVault {
+        let identity = try await probeNamespace().id
+        let zone = CKRecordZone.ID(zoneName: prefix + id.uuidString)
+        let round = try RevisionExchange(zone: zone, outgoing: [:], limit: capabilities.limit) { [self] in try await check(identity) }
+        let delta = try await round.exchange(database: database, checkpoint: nil)
+        return DiscoveredVault(id: id, manifest: manifest, delta: delta)
+    }
     func discover(name: String, credential: VaultDiscoveryCredential, open: VaultManifestOpener) async throws -> DiscoveredVault {
         let identity = try await probeNamespace().id
         let zones = try await database.allRecordZones()
@@ -152,6 +168,12 @@ public actor CloudVaultSync {
     /// Shared vault zones visible to this account (own zones and zones shared through `CKShare`).
     public func sharedVaults() async throws -> [SharedVaultRef] { try await coordinator.sharedVaults() }
     public func createSharedVault(id: UUID) async throws -> SharedVaultRef { try await coordinator.createSharedVault(id: id) }
+    public func discoverVaults(password: String) async throws -> CloudVaultDiscovery {
+        try await coordinator.discoverVaults(password: password)
+    }
+    public func download(vaultID: UUID, password: String) async throws -> Box {
+        try await coordinator.download(vaultID: vaultID, password: password)
+    }
     public func download(name: String, password: String) async throws -> Box {
         try await coordinator.download(name: name, credential: .masterPassword(password))
     }

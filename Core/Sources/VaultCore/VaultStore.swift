@@ -108,9 +108,10 @@ public actor VaultStore {
         guard header.id == box.id else { throw VaultError.invalid }
         return header
     }
-    func masterDomain(_ box: Box) -> String { "master/1/" + box.id.uuidString + "/" + VaultName.key(box.name) }
+    func masterDomain(_ id: UUID) -> String { "master/2/" + id.uuidString }
+    func masterDomain(_ box: Box) -> String { masterDomain(box.id) }
     func masterKey(_ master: Envelope, for box: Box, password: String) throws -> SymmetricKey {
-        var clear = try master.open(password: password, domain: masterDomain(box))
+        var clear = try master.open(password: password, domain: masterDomain(box.id))
         defer { clear.resetBytes(in: 0..<clear.count) }
         guard clear.count == 32 else { throw VaultError.invalid }
         return SymmetricKey(data: clear)

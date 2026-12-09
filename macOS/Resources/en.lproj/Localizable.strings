@@ -758,3 +758,8 @@
 "文本与令牌" = "Notes & Tokens";
 "子类型" = "Subtype";
 "SSH 公钥 / 证书" = "SSH Public Key / Cert";
+"查找云端保险箱" = "Find Cloud Vaults";
+"本机已有" = "On This Device";
+"下载" = "Download";
+"云端暂无保险箱。" = "No vaults found in the cloud.";
+"云端找到 %d 个保险箱，但当前主密码未能解开。" = "Found %d vault(s) in the cloud, but none matched this master password.";

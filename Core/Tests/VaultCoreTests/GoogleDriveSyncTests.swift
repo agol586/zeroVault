@@ -462,6 +462,42 @@ final class GoogleDriveSyncTests: XCTestCase {
         XCTAssertEqual(try oauth.code(from: URL(string: "com.example.zv:/cb?code=abc&state=s1")!, state: "s1"), "abc")
         XCTAssertThrowsError(try oauth.code(from: URL(string: "com.example.zv:/cb?code=abc&state=evil")!, state: "s1"))
     }
+
+    func testDiscoverVaultsByPasswordListsDecryptedNamesAndDownloadsByID() async throws {
+        let drive = MockDrive()
+        let deviceA = try device(), deviceB = try device()
+        let syncA = SyncCoordinator(backend: backend(drive), store: deviceA)
+        let syncB = SyncCoordinator(backend: backend(drive), store: deviceB)
+
+        let personal = try await deviceA.createAndUnlock(name: "个人箱", password: pw)
+        try await note(deviceA, personal, "个人记录")
+        try await syncA.synchronize(personal, enable: true, passwordChoice: .automatic)
+
+        let work = try await deviceA.createAndUnlock(name: "工作箱", password: pw)
+        try await note(deviceA, work, "工作记录")
+        try await syncA.synchronize(work, enable: true, passwordChoice: .automatic)
+
+        let other = try await deviceA.createAndUnlock(name: "其他箱", password: "different-password-99")
+        try await note(deviceA, other, "其他记录")
+        try await syncA.synchronize(other, enable: true, passwordChoice: .automatic)
+
+        let found = try await syncB.discoverVaults(password: pw)
+        XCTAssertEqual(found.totalRemoteCount, 3)
+        XCTAssertEqual(found.matches.map(\.box.name), ["个人箱", "工作箱"])
+        XCTAssertEqual(found.matches.map(\.alreadyLocal), [false, false])
+
+        let workMatch = try XCTUnwrap(found.matches.first { $0.box.name == "工作箱" })
+        let downloaded = try await syncB.download(vaultID: workMatch.box.id, password: pw)
+        XCTAssertEqual(downloaded.id, work.box.id)
+        XCTAssertEqual(downloaded.name, "工作箱")
+        let unlocked = try await deviceB.unlock(downloaded, password: pw)
+        let titles = try await deviceB.heads(unlocked).compactMap(\.value?.title)
+        XCTAssertEqual(titles, ["工作记录"])
+
+        let after = try await syncB.discoverVaults(password: pw)
+        XCTAssertEqual(after.matches.first { $0.box.name == "工作箱" }?.alreadyLocal, true)
+        XCTAssertEqual(after.matches.first { $0.box.name == "个人箱" }?.alreadyLocal, false)
+    }
 }
 
 private extension SyncState {

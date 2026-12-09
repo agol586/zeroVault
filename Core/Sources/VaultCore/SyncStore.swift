@@ -137,7 +137,7 @@ struct ManifestGraph {
                 referenced.insert(parent)
             }
         }
-        return try nodes.filter { !referenced.contains($0.key) }.sorted { $0.key.lexicographicallyPrecedes($1.key) }.map(\.value)
+        return nodes.filter { !referenced.contains($0.key) }.sorted { $0.key.lexicographicallyPrecedes($1.key) }.map(\.value)
     }
 }
 
@@ -350,15 +350,18 @@ extension VaultStore {
         }
     }
 
-    func openCloudBox(id: UUID, name: String, password: String, manifest: CloudManifest) throws -> Box {
+    func openCloudBox(id: UUID, name: String? = nil, password: String, manifest: CloudManifest) throws -> Box {
         try Task.checkCancellation()
-        let key = try cloudKey(id: id, name: name, password: password, manifest: manifest)
-        return try manifest.verify(id: id, key: key)
+        let key = try cloudKey(id: id, password: password, manifest: manifest)
+        let box = try manifest.verify(id: id, key: key)
+        if let name, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            guard VaultName.key(box.name) == VaultName.key(try VaultName.display(name)) else { throw VaultError.authentication }
+        }
+        return box
     }
-    private func cloudKey(id: UUID, name: String, password: String, manifest: CloudManifest) throws -> SymmetricKey {
+    private func cloudKey(id: UUID, password: String, manifest: CloudManifest) throws -> SymmetricKey {
         guard manifest.isSupported else { throw VaultError.version }
-        let domain = masterDomain(Box(id: id, name: try VaultName.display(name)))
-        var bytes = try manifest.master.open(password: password, domain: domain)
+        var bytes = try manifest.master.open(password: password, domain: masterDomain(id))
         defer { bytes.resetBytes(in: 0..<bytes.count) }
         guard bytes.count == 32 else { throw VaultError.invalid }
         return SymmetricKey(data: bytes)
@@ -366,7 +369,7 @@ extension VaultStore {
     func importCloudBox(id: UUID, name: String, password: String, manifest: CloudManifest, delta: SyncDelta, account: String, backend: SyncBackendKind = .cloudKit) throws -> Box {
         try Task.checkCancellation()
         _ = try CloudRevisionBuffer(records: delta.records)
-        let key = try cloudKey(id: id, name: name, password: password, manifest: manifest)
+        let key = try cloudKey(id: id, password: password, manifest: manifest)
         let box = try manifest.verify(id: id, key: key)
         guard VaultName.key(box.name) == VaultName.key(name) else { throw VaultError.authentication }
         guard try !list().contains(where: { $0.id == id || VaultName.key($0.name) == VaultName.key(name) }) else { throw VaultError.duplicate }

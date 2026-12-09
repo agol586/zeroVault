@@ -4,18 +4,14 @@ import UniformTypeIdentifiers
 import VaultCore
 
 struct CloudSettings: View {
-    private enum CloudField: Hashable { case name, password }
-
     @ObservedObject var model: VaultWorkspace
     @Environment(\.dismiss) private var dismiss
-    @FocusState private var focusedField: CloudField?
-    @State private var nameGuard = VaultFormNameGuard()
     @State private var backend: SyncBackendKind = .cloudKit
     @State private var clientID = ""
     @State private var showGuide = false
     @State private var enabled = false
-    @State private var name = ""
     @State private var password = ""
+    @State private var discovered: CloudVaultDiscovery?
     @State private var problem: String?
     @State private var working = false
     @State private var choosePassword = false
@@ -36,6 +32,7 @@ struct CloudSettings: View {
             .labelsHidden()
             .onChange(of: backend) { _, next in
                 model.selectedSyncBackend = next
+                discovered = nil
                 problem = nil
             }
 
@@ -57,13 +54,7 @@ struct CloudSettings: View {
         #if os(macOS)
         .frame(width: 520, height: 560)
         #endif
-        .onChange(of: focusedField) { _, field in
-            nameGuard.focusChanged(isName: field == .name, isPassword: field == .password)
-        }
-        .onChange(of: name) { oldValue, newValue in
-            let resolved = nameGuard.reconcile(oldValue: oldValue, newValue: newValue, nameFocused: focusedField == .name)
-            if resolved != newValue { name = resolved }
-        }
+        .onChange(of: password) { _, _ in discovered = nil }
         .onDisappear { transfer?.cancel() }
         .interactiveDismissDisabled(working)
         .task {
@@ -98,9 +89,11 @@ struct CloudSettings: View {
                         }
                     }
                 }
-                downloadSection(title: L("从 iCloud 添加保险箱")) {
-                    try await service.download(name: name, password: password)
-                }
+                downloadSection(
+                    title: L("从 iCloud 添加保险箱"),
+                    discover: { try await service.discoverVaults(password: password) },
+                    download: { id in try await service.download(vaultID: id, password: password) }
+                )
             }.formStyle(.grouped).disabled(working || model.cloudBusy)
         } else {
             Text(model.cloudConfigurationInvalid ? L("此构建的 iCloud 容器配置无效。离线保险箱与文件备份可正常使用。")
@@ -135,6 +128,8 @@ struct CloudSettings: View {
                         Spacer()
                         Button(L("退出 Google 账号"), role: .destructive) {
                             problem = nil
+                            discovered = nil
+                            password = ""
                             Task {
                                 do { try await model.signOutGoogleDrive() }
                                 catch { problem = error.localizedDescription }
@@ -190,9 +185,11 @@ struct CloudSettings: View {
             }
 
             if let drive = model.googleDrive, model.googleDriveSignedIn {
-                downloadSection(title: L("从 Google Drive 添加保险箱")) {
-                    try await drive.download(name: name, password: password)
-                }
+                downloadSection(
+                    title: L("从 Google Drive 添加保险箱"),
+                    discover: { try await drive.discoverVaults(password: password) },
+                    download: { id in try await drive.download(vaultID: id, password: password) }
+                )
             }
         }.formStyle(.grouped).disabled(working || model.cloudBusy)
     }
@@ -235,28 +232,68 @@ struct CloudSettings: View {
         }
     }
 
-    private func downloadSection(title: String, download: @escaping () async throws -> Box) -> some View {
+    private func downloadSection(
+        title: String,
+        discover: @escaping () async throws -> CloudVaultDiscovery,
+        download: @escaping (UUID) async throws -> Box
+    ) -> some View {
         Section(title) {
-            VaultFormField(L("原保险箱名称"), text: $name, prompt: L("输入原保险箱名称"))
-                .focused($focusedField, equals: .name)
             VaultFormField(L("主密码"), text: $password, prompt: L("输入主密码"), kind: .password)
-                .focused($focusedField, equals: .password)
-            Button(L("验证并下载")) {
-                guard let store = model.store else { return }
+            Button(L("查找云端保险箱")) {
                 working = true
                 problem = nil
-                let epoch = model.epoch
+                discovered = nil
                 transfer = Task {
-                    defer { working = false; password = "" }
+                    defer { working = false }
                     do {
-                        let box = try await download()
-                        let boxes = try await store.list()
-                        guard model.epoch == epoch else { return }
-                        model.select(box); model.boxes = boxes
-                        dismiss()
+                        discovered = try await discover()
                     } catch { problem = error.localizedDescription }
                 }
-            }.disabled(password.isEmpty || name.isEmpty)
+            }.disabled(password.isEmpty)
+
+            if let result = discovered {
+                if result.matches.isEmpty {
+                    Text(result.totalRemoteCount == 0
+                         ? L("云端暂无保险箱。")
+                         : L("云端找到 %d 个保险箱，但当前主密码未能解开。", result.totalRemoteCount))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(result.matches) { match in
+                        HStack {
+                            Label(match.box.name, systemImage: "lock.shield")
+                                .font(.callout.weight(.medium))
+                            Spacer()
+                            if match.alreadyLocal {
+                                Text(L("本机已有"))
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                Button(L("下载")) {
+                                    guard let store = model.store else { return }
+                                    working = true
+                                    problem = nil
+                                    let epoch = model.epoch
+                                    transfer = Task {
+                                        defer { working = false }
+                                        do {
+                                            let box = try await download(match.box.id)
+                                            let boxes = try await store.list()
+                                            guard model.epoch == epoch else { return }
+                                            password = ""
+                                            discovered = nil
+                                            model.select(box); model.boxes = boxes
+                                            dismiss()
+                                        } catch { problem = error.localizedDescription }
+                                    }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
