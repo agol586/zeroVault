@@ -248,4 +248,64 @@ final class SharedVaultTests: XCTestCase {
         XCTAssertEqual(history.heads().map(\.id), [restored.id])
         XCTAssertThrowsError(try SharedHistory.rollback(to: tombstone, heads: history.heads()))
     }
+
+    func testQRPairingEncodesVerifiesAndRejectsTamperingForInviteAndDevice() throws {
+        let admin = SharedAdminKey(vaultID: vaultID)
+        let text = try SharedPairing.encode(admin.invite)
+        XCTAssertNotNil(SharedPairing.qrPNG(text))
+        let code = SharedPairing.checkCode(admin.invite)
+        XCTAssertEqual(try SharedPairing.acceptInvite(text, code: code.uppercased()), admin.invite)
+        XCTAssertThrowsError(try SharedPairing.acceptInvite(text, code: "0000 0000 0000 0000 0000")) { XCTAssertEqual($0 as? SharedVaultError, .codeMismatch) }
+        var bytes = Array(text.utf8)
+        bytes[12] = bytes[12] == UInt8(ascii: "A") ? UInt8(ascii: "B") : UInt8(ascii: "A")
+        XCTAssertThrowsError(try SharedPairing.acceptInvite(String(decoding: bytes, as: UTF8.self), code: code)) { XCTAssertEqual($0 as? SharedVaultError, .pairing) }
+        // A device QR is not an invite.
+        let device = SharedDeviceIdentity().publicKeys
+        let deviceText = try SharedPairing.encode(device)
+        XCTAssertThrowsError(try SharedPairing.acceptInvite(deviceText, code: code)) { XCTAssertEqual($0 as? SharedVaultError, .pairing) }
+
+        // Scan flow: Viewer pins Owner, Owner adds the scanned device, and the new device can read.
+        var (owner, first) = try SharedVaultOwner.create(admin: admin, device: SharedDeviceIdentity())
+        let identity = SharedDeviceIdentity()
+        let scanned = try SharedPairing.acceptDevice(try SharedPairing.encode(identity.publicKeys), code: SharedPairing.checkCode(identity.publicKeys))
+        XCTAssertThrowsError(try SharedPairing.acceptDevice(deviceText, code: SharedPairing.checkCode(identity.publicKeys))) { XCTAssertEqual($0 as? SharedVaultError, .codeMismatch) }
+        let added = try owner.add(scanned)
+        let pinned = try SharedPairing.acceptInvite(text, code: code)
+        var member = SharedVaultMember(invite: pinned, device: identity)
+        try member.accept([first, added])
+        XCTAssertEqual(member.role, .viewer)
+    }
+
+    func testSharedCredentialsReachAutoFillAndClearOnLockOrRemoval() async throws {
+        let admin = SharedAdminKey(vaultID: vaultID)
+        var (owner, first) = try SharedVaultOwner.create(admin: admin, device: SharedDeviceIdentity())
+        let identity = SharedDeviceIdentity()
+        let added = try owner.add(identity.publicKeys)
+        var member = SharedVaultMember(invite: admin.invite, device: identity)
+        try member.accept([first, added])
+
+        var login = Entry(kind: .login, title: "Synthetic site", username: "alice", secret: "synthetic-secret")
+        login.service = "Example.com"
+        let heads = [Revision(id: UUID(), item: UUID(), parents: [], value: login), note("Not a credential")]
+        let autofill = SharedAutoFill()
+        try await autofill.load(vault: vaultID, name: "Team", heads: heads, member: member)
+        let listed = await autofill.identities()
+        XCTAssertEqual(listed.map(\.domain), ["example.com"])
+        let value = try await autofill.value(try XCTUnwrap(listed.first))
+        XCTAssertEqual(value.secret, "synthetic-secret")
+
+        // Locking clears it.
+        await autofill.clear()
+        let afterLock = await autofill.identities()
+        XCTAssertTrue(afterLock.isEmpty)
+
+        // Removal: the removed device's next load fails and leaves nothing behind.
+        try await autofill.load(vault: vaultID, name: "Team", heads: heads, member: member)
+        let publication = try owner.remove([identity.deviceID], liveRevisions: [])
+        do { try member.accept([first, added, publication.directory]); XCTFail("removed") } catch {}
+        do { try await autofill.load(vault: vaultID, name: "Team", heads: heads, member: member); XCTFail("removed") }
+        catch { XCTAssertEqual(error as? SharedVaultError, .notMember) }
+        let afterRemoval = await autofill.identities()
+        XCTAssertTrue(afterRemoval.isEmpty)
+    }
 }

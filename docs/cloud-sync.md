@@ -65,4 +65,10 @@ ZV_APP_IDENTIFIER = com.example.ZeroVault
 - 非 Owner 签名的墓碑（删除）修订在验签时直接拒绝，即使存储层允许写入也无法逻辑删除条目。
 - Editor 与 Owner 并发编辑按修订图保留双分支，不静默覆盖；`SharedHistory.rollback` 以新修订把任意历史版本内容恢复到所有当前头之上，历史保持不可变。
 
-限制：成员设备私钥的 Keychain 持久化与界面接入尚未实现；仅支持单个 Owner 设备角色之外的 Viewer/Editor 添加。
+### 扫码加人与 AutoFill
+
+- `SharedPairing` 编码/解析带校验和的二维码载荷：Owner 邀请（指纹钉扎）与设备公钥。二维码只是传输；双方还须核对 `checkCode`（20 位十六进制分组），不一致或被篡改一律拒绝。成员新增设备同样由新设备出示二维码，Owner 核对后 `add`。
+- `SharedAutoFill` 仅在内存持有已解锁共享箱的登录/TOTP/通行密钥身份（硬件 Key 除外），复用 `ProviderIdentity`；锁箱或被移出（`load` 失败）即清空，再调用 `ProviderStore.updateSystemIdentities(shared:)` 重新发布系统候选。
+- macOS 提供 `SharedPairingCodeView` / `SharedPairingEntryView`（中英文本地化）。
+
+限制：成员设备私钥的 Keychain 持久化、相机扫码与导航接入、共享箱凭据在 AutoFill 扩展内的取值授权尚未实现；仅支持单个 Owner 设备角色之外的 Viewer/Editor 添加。

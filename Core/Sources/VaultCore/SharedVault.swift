@@ -8,7 +8,7 @@ public enum SharedRole: String, Codable, Sendable { case owner, editor, viewer }
 
 public enum SharedVaultError: LocalizedError, Equatable {
     case untrustedOwner, badSignature, directoryRollback, directoryFork, directoryChain, directoryInvalid
-    case notMember, notOwner, roleDenied, roleUnavailable, keyUnavailable, hardwareKey, staleEpoch, lastOwner
+    case pairing, codeMismatch, notMember, notOwner, roleDenied, roleUnavailable, keyUnavailable, hardwareKey, staleEpoch, lastOwner
 
     public var errorDescription: String? {
         switch self {
@@ -18,6 +18,8 @@ public enum SharedVaultError: LocalizedError, Equatable {
         case .directoryFork: return "同一目录版本出现不同内容，已拒绝。"
         case .directoryChain: return "成员目录哈希链不连续，已拒绝。"
         case .directoryInvalid: return "成员目录内容无效。"
+        case .pairing: return "二维码内容无效或已被篡改。"
+        case .codeMismatch: return "核对码不一致，已拒绝。请当面重新核对。"
         case .notMember: return "此设备不在共享箱成员目录中。"
         case .notOwner: return "只有 Owner 可以执行此操作。"
         case .roleDenied: return "该成员角色无权写入此修订，已拒绝。"

@@ -251,10 +251,11 @@ public final class ProviderStore: Sendable {
             try db.remove(box.id.uuidString)
         }
     }
-    public func updateSystemIdentities() async throws {
+    /// `shared` carries unlocked shared-vault identities; the system store is replaced wholesale, so both sets go in together.
+    public func updateSystemIdentities(shared: [ProviderIdentity] = []) async throws {
         let system = ASCredentialIdentityStore.shared
         guard await system.state().isEnabled else { return }
-        let identities: [any ASCredentialIdentity] = try self.identities().compactMap { item in
+        let identities: [any ASCredentialIdentity] = try (self.identities() + shared).compactMap { item in
             let service = ASCredentialServiceIdentifier(identifier: item.domain, type: .domain)
             switch item.kind {
             case .login: return ASPasswordCredentialIdentity(serviceIdentifier: service, user: item.user, recordIdentifier: item.id)
