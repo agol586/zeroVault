@@ -1,10 +1,9 @@
 # Codex 开发环境
 
-用 Agent Skill Setup 安装项目技能。仓库里有 `skills-lock.json`、项目配置和 Spec Kit 章程。技能、工具模板和 CodeGraph 索引在本机生成。
+用 Agent Skill Setup 安装项目技能。仓库里有项目配置和[项目章程](../constitution.md)。技能、工具模板和 CodeGraph 索引在本机生成。
 
 | 组件 | 项目路径与验证 |
 | --- | --- |
-| GitHub Spec Kit | `.specify/` 和 `.agents/skills/speckit-*/`。用 `specify version` 和 `specify integration list` 查看版本和 Codex 集成。 |
 | Matt Pocock’s skills | `.agents/skills/`、`skills-lock.json` 与本目录中的任务、分诊和领域配置。 |
 | CodeGraph | `.codex/config.toml`、`codegraph.json` 和本地 `.codegraph/`。运行 `codegraph init` 或 `codegraph sync`、`codegraph status`。索引范围排除随工具交付的脚本。 |
 | Archify | `.agents/skills/archify/`。运行 `node .agents/skills/archify/bin/archify.mjs doctor`。架构图源及生成页面与相关说明一起放在 `docs/`。 |

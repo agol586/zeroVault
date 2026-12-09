@@ -1,6 +1,6 @@
 # 任务记录
 
-当前采用本地 Markdown。Spec Kit 的项目规格维护在 `specs/<feature>/spec.md`，本地任务链接到对应规格。
+当前采用本地 Markdown。项目规格维护在 `specs/<feature>/spec.md`，本地任务链接到对应规格。
 
 - 每项工作使用 `.scratch/<feature>/`，任务逐条写入 `issues/<NN>-<slug>.md`，从 `01` 编号。
 - 在任务文件顶部的 `Status:` 行记录[分诊状态](triage-labels.md)，在 `## Comments` 下追加讨论记录。

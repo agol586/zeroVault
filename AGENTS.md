@@ -1,6 +1,6 @@
 # ZeroVault 开发约定
 
-- 先阅读 [项目入口](README.md)、[项目章程](.specify/memory/constitution.md)和相关[架构约定](docs/architecture.md)。这些文档描述项目目标。已有行为以代码和验证结果为依据。
+- 先阅读 [项目入口](README.md)、[项目章程](docs/constitution.md)和相关[架构约定](docs/architecture.md)。这些文档描述项目目标。已有行为以代码和验证结果为依据。
 - Swift 负责保险库授权与 Apple 平台集成。Go 工具经范围受限的接口调用本机授权服务。将秘密及密钥生命周期控制集中到保险库核心。
 - 涉及密文格式、同步提交、备份和认证的变更要覆盖兼容性与失败恢复，示例和测试只使用合成数据。
 - 界面设计使用[项目设计基线](docs/design.md)。Codex 工具的安装和验证见[开发环境](docs/agents/setup.md)。

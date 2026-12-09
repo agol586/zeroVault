@@ -1,13 +1,3 @@
-<!--
-Sync Impact Report
-Version: initial → 1.0.0
-Principles: client-side encryption, device-bound authorization, offline recovery,
-least-privilege modules, verifiable security changes.
-Sections added: architecture constraints and development workflow.
-Template changes: none. Spec Kit reads this constitution at runtime.
-Deferred placeholders: none.
--->
-
 # ZeroVault 项目章程
 
 ## 核心原则

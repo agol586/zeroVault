@@ -16,4 +16,4 @@ ZeroVault 是一个还在开发中的本地加密保险箱，可以存密码、S
 
 - 用法和配置。[SSH、CLI 与系统填充](docs/developer-assets.md) · [iCloud 同步](docs/cloud-sync.md) · [界面与快捷键](docs/design.md)
 - 实现和测试。[架构](docs/architecture.md) · [术语](GLOSSARY.md) · [验证与待办](docs/implementation-roadmap.md)
-- 开发约定。[项目章程](.specify/memory/constitution.md) · [Codex 开发环境](docs/agents/setup.md)
+- 开发约定。[项目章程](docs/constitution.md) · [Codex 开发环境](docs/agents/setup.md)
