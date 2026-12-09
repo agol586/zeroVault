@@ -148,10 +148,14 @@ extension VaultWindow {
                 sidebar
             } content: {
                 entryList(box: active.box)
+                    #if os(macOS)
+                    .contentMargins(.bottom, feedbackScrollMargin, for: .scrollContent)
+                    #endif
                     .navigationSplitViewColumnWidth(min: 235, ideal: 300, max: 440)
             } detail: {
                 entryDetail
                     #if os(macOS)
+                    .contentMargins(.bottom, feedbackScrollMargin, for: .scrollContent)
                     .navigationSplitViewColumnWidth(min: 270, ideal: 590)
                     #endif
             }.navigationSplitViewStyle(.balanced)
@@ -298,9 +302,9 @@ extension VaultWindow {
             VStack(alignment: .leading, spacing: 3) {
                 Text(L("登录密码"))
                 if let warning = model.passwordWarnings[revision.id] {
-                    Label(warning, systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)
+                    Label(warning, systemImage: "exclamationmark.triangle").font(.footnote).foregroundStyle(.orange)
                 } else {
-                    Text(L("%d 位 · 已通过本地密码检查", entry.secret.count)).font(.caption).foregroundStyle(.secondary)
+                    Text(L("%d 位 · 已通过本地密码检查", entry.secret.count)).font(.footnote).foregroundStyle(.secondary)
                 }
             }
         }

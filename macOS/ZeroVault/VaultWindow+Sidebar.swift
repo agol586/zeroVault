@@ -35,7 +35,7 @@ extension VaultWindow {
         } label: {
             HStack(spacing: 7) {
                 Image(systemName: group == .untagged ? "tag.slash" : "tag")
-                    .foregroundStyle(selected ? Color.primary : .secondary)
+                    .foregroundStyle(VaultPalette.teal)
                     .frame(width: 17).accessibilityHidden(true)
                 Text(title)
                     .fontWeight(selected ? .semibold : .regular)
@@ -104,7 +104,7 @@ extension VaultWindow {
                     favoritesOnly = true
                     libraryColumn = .content
                 }
-                sidebarFilter(L("最近"), symbol: "clock", color: .secondary,
+                sidebarFilter(L("最近"), symbol: "clock", color: VaultPalette.steel,
                               count: groups.count { recentItems.contains($0.item) },
                               selected: workspaceTool == nil && recentOnly && !deletedOnly) {
                     resetFilters()
@@ -144,12 +144,30 @@ extension VaultWindow {
         .padding(.horizontal, 12).padding(.vertical, 8)
     }
 
+    private var syncSymbol: String {
+        switch model.syncState {
+        case .passwordConflict, .error: "exclamationmark.icloud.fill"
+        case .synced: "checkmark.icloud.fill"
+        default: "icloud"
+        }
+    }
+
+    private var syncColor: Color {
+        switch model.syncState {
+        case .passwordConflict, .error: VaultPalette.danger
+        case .syncing: VaultPalette.info
+        case .synced: VaultPalette.success
+        case .paused: VaultPalette.warning
+        case .idle: VaultPalette.steel
+        }
+    }
+
     private func connectionLabel(_ title: String, status: String, symbol: String, color: Color) -> some View {
         HStack(spacing: 8) {
             Image(systemName: symbol).foregroundStyle(color).frame(width: 18).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.callout.weight(.medium))
-                Text(status).font(.caption).foregroundStyle(.secondary)
+                Text(status).font(.footnote).foregroundStyle(.secondary)
             }
             .lineLimit(1)
             Spacer(minLength: 0)
@@ -190,7 +208,7 @@ extension VaultWindow {
             VStack(alignment: .leading, spacing: 2) {
                 Divider()
                 if model.session != nil {
-                    Text(L("安全工具与审计")).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    Text(L("安全工具与审计")).font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
                         .padding(.bottom, 2).accessibilityAddTraits(.isHeader)
                     Button { openTool(.generator) } label: {
                         Label(L("密码与密钥生成器"), systemImage: "wand.and.stars").vaultSidebarAction()
@@ -214,10 +232,10 @@ extension VaultWindow {
     private func sidebarBoxLabel(_ box: Box) -> some View {
         let active = model.session?.box == box
         return HStack(spacing: 8) {
-            VaultGlyph(symbol: active ? "lock.open" : "lock", color: active ? VaultPalette.steel : .secondary, size: 30)
+            VaultGlyph(symbol: active ? "lock.open" : "lock", color: active ? VaultPalette.teal : VaultPalette.steel, size: 30)
             VStack(alignment: .leading, spacing: 2) {
                 Text(box.name).font(.callout.weight(.medium)).lineLimit(1)
-                Text(active ? L("已解锁") : L("已锁定")).font(.caption).foregroundStyle(.secondary)
+                Text(active ? L("已解锁") : L("已锁定")).font(.footnote).foregroundStyle(.secondary)
             }
         }
         .padding(.vertical, 3)
@@ -241,7 +259,7 @@ extension VaultWindow {
     #if os(macOS)
     private func sidebarGroup<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(title).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            Text(title).font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
                 .padding(.horizontal, 6).padding(.bottom, 2)
                 .accessibilityAddTraits(.isHeader)
             content()
@@ -356,10 +374,13 @@ extension VaultWindow {
                 }
             }
             HStack(spacing: 4) {
-                Button { showingCloud = true } label: {
+                Button {
+                    model.dismissedSyncAlert = nil
+                    showingCloud = true
+                } label: {
                     connectionLabel("iCloud CloudKit",
                                     status: model.cloudConnectionStatus,
-                                    symbol: "icloud", color: VaultPalette.steel)
+                                    symbol: syncSymbol, color: syncColor)
                 }
                 if let session = model.session, model.cloudDomainEnabled {
                     if model.cloudBusy {

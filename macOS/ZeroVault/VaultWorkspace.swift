@@ -37,6 +37,40 @@ struct BackupDocument: FileDocument {
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper { FileWrapper(regularFileWithContents: data) }
 }
 
+/// Persistent, backend-agnostic sync state. Never auto-dismisses.
+enum VaultSyncState: Equatable {
+    case idle
+    case syncing(vaultName: String)
+    case synced(vaultName: String)
+    case paused
+    case passwordConflict
+    case error(message: String)
+
+    /// States that need user attention and may surface in the floating bar.
+    var needsAttention: Bool {
+        switch self {
+        case .passwordConflict, .error: true
+        default: false
+        }
+    }
+}
+
+/// Transient operation feedback.
+struct WorkspaceToast: Identifiable, Equatable {
+    enum Severity { case info, success, warning, error }
+    let id: UUID
+    let severity: Severity
+    let text: String
+    let autoDismissAfter: Duration?
+
+    init(severity: Severity = .info, text: String, autoDismissAfter: Duration? = nil) {
+        id = UUID()
+        self.severity = severity
+        self.text = text
+        self.autoDismissAfter = autoDismissAfter
+    }
+}
+
 @MainActor final class VaultWorkspace: ObservableObject {
     @Published var boxes: [Box] = []
     @Published var selected: Box?
@@ -46,7 +80,8 @@ struct BackupDocument: FileDocument {
             walletIndexTask?.cancel()
             verifiedWalletAddresses = [:]
             cloudSyncEnabled = nil
-            cloudStatus = nil
+            syncState = .idle
+            dismissedSyncAlert = nil
         }
     }
     @Published var heads: [Revision] = [] {
@@ -91,14 +126,31 @@ struct BackupDocument: FileDocument {
     @Published var busy = false
     @Published var cloudBusy = false
     private var pendingEditSync: Session?
-    @Published var cloudStatus: String?
+    @Published var syncState: VaultSyncState = .idle {
+        didSet {
+            guard syncState != oldValue, syncState.needsAttention, let text = syncStatusText else { return }
+            AccessibilityNotification.Announcement(text).post()
+        }
+    }
+    @Published var dismissedSyncAlert: VaultSyncState?
     @Published private(set) var cloudSyncEnabled: Bool?
     var cloudDomainEnabled: Bool { cloudSyncEnabled == true }
+
+    var syncStatusText: String? {
+        switch syncState {
+        case .idle: nil
+        case .syncing(let name): L("正在同步「%@」", name)
+        case .synced(let name): L("已同步「%@」", name)
+        case .paused: L("本箱已暂停同步")
+        case .passwordConflict: VaultSyncError.passwords.localizedDescription
+        case .error(let message): message
+        }
+    }
 
     var cloudConnectionStatus: String {
         guard cloud != nil else { return cloudConfigurationInvalid ? L("容器配置无效") : L("尚未配置") }
         guard session != nil else { return L("保险箱已锁定") }
-        if let cloudStatus { return cloudStatus }
+        if let syncStatusText { return syncStatusText }
         guard let cloudSyncEnabled else { return L("同步设置待确认") }
         return cloudSyncEnabled ? L("E2EE 已启用") : L("本箱未启用同步")
     }
@@ -322,7 +374,8 @@ struct BackupDocument: FileDocument {
     @Published var ready = false
     @Published var document: BackupDocument?
     @Published var exporting = false
-    @Published var message: String?
+    @Published private(set) var toast: WorkspaceToast?
+    private var toastTask: Task<Void, Never>?
     @Published var epoch = UUID()
     var store: VaultStore?
     var lastActivity = Date()
@@ -398,6 +451,27 @@ struct BackupDocument: FileDocument {
                 return
             }
         }
+    }
+    func notify(_ text: String, severity: WorkspaceToast.Severity = .info, autoDismissAfter: Duration? = nil) {
+        let toast = WorkspaceToast(severity: severity, text: text, autoDismissAfter: autoDismissAfter)
+        toastTask?.cancel()
+        toastTask = nil
+        self.toast = toast
+        if severity == .warning || severity == .error {
+            AccessibilityNotification.Announcement(text).post()
+        }
+        guard let delay = autoDismissAfter else { return }
+        toastTask = Task { [weak self] in
+            do { try await Task.sleep(for: delay) } catch { return }
+            self?.dismissToast(toast.id)
+        }
+    }
+    /// Clears the current toast, or only the toast with `id` so a stale timer cannot remove a newer one.
+    func dismissToast(_ id: UUID? = nil) {
+        guard id == nil || toast?.id == id else { return }
+        toastTask?.cancel()
+        toastTask = nil
+        toast = nil
     }
     func clearClipboard() {
         clipboardTask?.cancel()
@@ -534,7 +608,7 @@ struct BackupDocument: FileDocument {
         exporting = false
         busy = false
         error = nil
-        message = nil
+        dismissToast()
     }
     func select(_ box: Box) {
         guard selected != box else { return }
@@ -552,7 +626,7 @@ struct BackupDocument: FileDocument {
                 if case .merge = preview.route, !preview.hasChanges {
                     self.select(box)
                     self.panel = nil
-                    self.message = L("「%@」已是最新。", box.name)
+                    self.notify(L("「%@」已是最新。", box.name), severity: .success, autoDismissAfter: .seconds(5))
                     return
                 }
                 if self.selected == box {
@@ -563,9 +637,11 @@ struct BackupDocument: FileDocument {
                     self.lock()
                 } else { self.select(box) }
                 self.boxes = boxes
-                self.message = preview.conflicts > 0
+                self.notify(preview.conflicts > 0
                     ? L("已恢复「%@」。解锁后可在条目列表查看冲突。", box.name)
-                    : L("已恢复「%@」，解锁后可查看条目。", box.name)
+                    : L("已恢复「%@」，解锁后可查看条目。", box.name),
+                            severity: preview.conflicts > 0 ? .warning : .success,
+                            autoDismissAfter: preview.conflicts > 0 ? nil : .seconds(5))
             }
         }
     }
@@ -588,7 +664,7 @@ struct BackupDocument: FileDocument {
         var notices: [String] = []
         if contents.unreadableRevisions > 0 { notices.append(L("有修订未通过验证。可查看完整条目，原库已保留。")) }
         if contents.credentialRefreshFailed { notices.append(L("系统填充索引更新失败，可继续使用本机保险箱。")) }
-        message = notices.isEmpty ? nil : notices.joined(separator: " ")
+        if notices.isEmpty { dismissToast() } else { notify(notices.joined(separator: " "), severity: .warning) }
         if !usesSampleStore, let provider = try? ProviderStore.configured() {
             Task { try? await provider.updateSystemIdentities() }
         }
@@ -646,7 +722,8 @@ struct BackupDocument: FileDocument {
         do {
             if !enable, try await !store.syncEnabled(active.box) { return }
             guard session == active else { return }
-            cloudStatus = L("正在同步「%@」", active.box.name)
+            syncState = .syncing(vaultName: active.box.name)
+            dismissedSyncAlert = nil
             try await cloud.synchronize(active, enable: enable, passwordChoice: choice)
             if !UserDefaults.standard.bool(forKey: "CloudNotificationsEnabled") {
                 UserDefaults.standard.set(true, forKey: "CloudNotificationsEnabled")
@@ -655,9 +732,12 @@ struct BackupDocument: FileDocument {
             let contents = try await store.contents(active)
             guard session == active else { return }
             show(contents, session: active)
-            cloudStatus = L("已同步「%@」", active.box.name)
+            syncState = .synced(vaultName: active.box.name)
         } catch {
-            if session == active { cloudStatus = error.localizedDescription }
+            if session == active {
+                if case VaultSyncError.passwords = error { syncState = .passwordConflict }
+                else { syncState = .error(message: error.localizedDescription) }
+            }
         }
         await refreshCloudDomain(active)
     }

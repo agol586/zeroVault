@@ -230,7 +230,7 @@ struct VaultWindow: View {
                         .fontWeight(selected ? .semibold : .regular)
                         .lineLimit(2)
                     if domain == .cloud {
-                        Text("CloudKit E2EE").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        Text("CloudKit E2EE").font(.footnote).foregroundStyle(.secondary).lineLimit(1)
                     }
                 }
                 .layoutPriority(1)
@@ -297,7 +297,7 @@ struct VaultWindow: View {
             let updated = try await core.setCredentials(session, enabled: enabled, algorithm: algorithm, password: password)
             return {
                 credentialEnvelopeID = enabled ? algorithm?.rawValue : nil
-                if !updated { model.message = L("本箱设置已保存，系统填充建议将在下次解锁时重试更新。") }
+                if !updated { model.notify(L("本箱设置已保存，系统填充建议将在下次解锁时重试更新。"), severity: .warning) }
             }
         }
     }
@@ -384,68 +384,98 @@ struct VaultWindow: View {
         }
         #if os(macOS)
         .overlay(alignment: .bottom) {
-            Group {
-                if model.busy {
-                    workspaceFeedback {
-                        HStack(spacing: 8) {
-                            ProgressView().controlSize(.small).accessibilityLabel(L("正在处理"))
-                            Text(L("正在处理…")).foregroundStyle(.secondary)
-                        }
-                    }
-                } else if model.clipboardSeconds > 0 {
-                    workspaceFeedback {
-                        HStack(spacing: 8) {
-                            Label(L("已复制，%d 秒后清除", model.clipboardSeconds), systemImage: "checkmark.circle.fill")
-                                .foregroundStyle(VaultPalette.teal)
-                                .monospacedDigit()
-                            Divider().frame(height: 12)
-                            Button(L("立即清除")) { model.clearClipboard() }
-                                .buttonStyle(.borderless)
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                } else if let message = model.message ?? model.cloudStatus {
-                    workspaceFeedback {
-                        HStack(spacing: 8) {
-                            Text(message)
-                            if model.message != nil {
-                                Button {
-                                    withAnimation(VaultMotion.gentle(reduceMotion: reduceMotion)) {
-                                        model.message = nil
-                                    }
-                                } label: {
-                                    Image(systemName: "xmark")
-                                        .font(.caption2.weight(.bold))
-                                        .foregroundStyle(.secondary)
-                                }
-                                .buttonStyle(.borderless)
-                                .accessibilityLabel(L("关闭提示"))
-                            }
-                        }
-                    }
-                }
-            }
-            .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
-            .animation(VaultMotion.snappy(reduceMotion: reduceMotion),
-                       value: model.busy || model.clipboardSeconds > 0 || model.message != nil || model.cloudStatus != nil)
+            feedbackBar
+                .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                .animation(VaultMotion.snappy(reduceMotion: reduceMotion), value: feedbackVisible)
         }
         #else
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if model.busy {
-                workspaceFeedback { ProgressView().controlSize(.small).accessibilityLabel(L("正在处理")) }
-            } else if model.clipboardSeconds > 0 {
-                workspaceFeedback {
-                    HStack(spacing: 8) {
-                        Label(L("已复制，%d 秒后清除", model.clipboardSeconds), systemImage: "doc.on.doc")
-                        Button(L("立即清除")) { model.clearClipboard() }.font(.caption.weight(.medium))
-                    }
+        .safeAreaInset(edge: .bottom, spacing: 0) { feedbackBar }
+        #endif
+    }
+
+    /// Sync failures that need action; dismissing the bar does not clear the persistent state.
+    var visibleSyncAlert: VaultSyncState? {
+        model.syncState.needsAttention && model.dismissedSyncAlert != model.syncState ? model.syncState : nil
+    }
+
+    var feedbackVisible: Bool {
+        model.busy || model.clipboardSeconds > 0 || model.toast != nil || visibleSyncAlert != nil
+    }
+
+    /// Bottom inset so the floating bar never permanently covers the last row.
+    var feedbackScrollMargin: CGFloat { feedbackVisible ? 64 : 0 }
+
+    private func severityStyle(_ severity: WorkspaceToast.Severity) -> (symbol: String, color: Color) {
+        switch severity {
+        case .info: ("info.circle.fill", VaultPalette.info)
+        case .success: ("checkmark.circle.fill", VaultPalette.success)
+        case .warning: ("exclamationmark.triangle.fill", VaultPalette.warning)
+        case .error: ("exclamationmark.octagon.fill", VaultPalette.danger)
+        }
+    }
+
+    private func dismissButton(_ action: @escaping () -> Void) -> some View {
+        Button {
+            withAnimation(VaultMotion.gentle(reduceMotion: reduceMotion), action)
+        } label: {
+            Image(systemName: "xmark").font(.caption.weight(.bold)).foregroundStyle(.secondary)
+        }
+        .buttonStyle(.borderless)
+        .touchTarget()
+        .accessibilityLabel(L("关闭提示"))
+    }
+
+    @ViewBuilder var feedbackBar: some View {
+        if model.busy {
+            workspaceFeedback {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small).accessibilityLabel(L("正在处理"))
+                    Text(L("正在处理…")).foregroundStyle(.secondary)
                 }
-            } else if let message = model.message ?? model.cloudStatus {
-                workspaceFeedback { Text(message) }
+            }
+        } else if model.clipboardSeconds > 0 {
+            workspaceFeedback {
+                HStack(spacing: 8) {
+                    Label(L("已复制，%d 秒后清除", model.clipboardSeconds), systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(VaultPalette.success)
+                        .monospacedDigit()
+                        // A static label keeps VoiceOver from announcing every countdown tick.
+                        .accessibilityLabel(L("已复制到剪贴板"))
+                    Divider().frame(height: 12)
+                    Button(L("立即清除")) { model.clearClipboard() }
+                        .buttonStyle(.borderless)
+                        .font(.footnote.weight(.medium))
+                        .touchTarget()
+                }
+            }
+        } else if let toast = model.toast {
+            let style = severityStyle(toast.severity)
+            workspaceFeedback {
+                HStack(spacing: 8) {
+                    Image(systemName: style.symbol).foregroundStyle(style.color).accessibilityHidden(true)
+                    Text(toast.text)
+                    dismissButton { model.dismissToast(toast.id) }
+                }
+            }
+            .id(toast.id)
+        } else if let alert = visibleSyncAlert {
+            workspaceFeedback {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.octagon.fill").foregroundStyle(VaultPalette.danger)
+                        .accessibilityHidden(true)
+                    Text(model.syncStatusText ?? "")
+                    if alert == .passwordConflict {
+                        Button(L("解决冲突")) { showingCloud = true }
+                            .buttonStyle(.borderless).font(.footnote.weight(.medium)).touchTarget()
+                    } else if let session = model.session {
+                        Button(L("重试")) { Task { await model.synchronize(session) } }
+                            .buttonStyle(.borderless).font(.footnote.weight(.medium)).touchTarget()
+                            .disabled(model.cloudBusy)
+                    }
+                    dismissButton { model.dismissedSyncAlert = alert }
+                }
             }
         }
-        #endif
     }
 
     @ViewBuilder private func workspaceFeedback<Feedback: View>(@ViewBuilder _ feedback: () -> Feedback) -> some View {
@@ -456,7 +486,7 @@ struct VaultWindow: View {
             .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
             .padding(.horizontal, 16).padding(.bottom, 14)
         #else
-        feedback().font(.caption).padding(4)
+        feedback().font(.footnote).padding(8)
         #endif
     }
 
@@ -729,7 +759,7 @@ struct VaultWindow: View {
                       defaultFilename: model.document?.filename) { result in
             model.document = nil
             switch result {
-            case .success(let url): model.message = L("已保存 %@ · %@", url.lastPathComponent, Date().formatted(date: .abbreviated, time: .shortened))
+            case .success(let url): model.notify(L("已保存 %@ · %@", url.lastPathComponent, Date().formatted(date: .abbreviated, time: .shortened)), severity: .success, autoDismissAfter: .seconds(5))
             case .failure(let e): if (e as NSError).code != NSUserCancelledError { model.error = e.localizedDescription }
             }
         }
@@ -746,5 +776,16 @@ struct VaultWindow: View {
         guard !password.isEmpty else { return }
         model.unlock(password: password)
         password = ""
+    }
+}
+
+private extension View {
+    /// Keeps iOS feedback-bar controls at the 44×44pt minimum touch size.
+    @ViewBuilder func touchTarget() -> some View {
+        #if os(macOS)
+        self
+        #else
+        frame(minWidth: 44, minHeight: 44)
+        #endif
     }
 }

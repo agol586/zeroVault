@@ -278,7 +278,7 @@ extension VaultWindow {
                         conflictsOnly = true
                     } label: {
                         Label(L("查看冲突（%d）", conflictCount), systemImage: "arrow.triangle.branch")
-                            .font(.caption.weight(.medium))
+                            .font(.footnote.weight(.medium))
                     }.buttonStyle(.borderless)
                 }
             }.padding(.horizontal, 14).padding(.vertical, 10)
@@ -426,7 +426,7 @@ extension VaultWindow {
                     Text("· " + summary).lineLimit(1)
                 }
             }
-        }.font(.caption).foregroundStyle(.secondary)
+        }.font(.footnote).foregroundStyle(.secondary)
     }
 
 }

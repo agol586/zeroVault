@@ -58,7 +58,7 @@ struct VaultForm: View {
         if !availableTags.isEmpty {
             let selectedKeys = Set(editedTags.map(VaultName.key))
             VStack(alignment: .leading, spacing: 6) {
-                Text(L("已有标签")).font(.caption).foregroundStyle(.secondary)
+                Text(L("已有标签")).font(.footnote).foregroundStyle(.secondary)
                     .accessibilityAddTraits(.isHeader)
                 VaultBadgeFlow {
                     ForEach(availableTags, id: \.self) { tag in
@@ -207,7 +207,7 @@ struct VaultForm: View {
                 #if os(macOS)
                 if policyAvailable {
                     Text(L("签名策略在创建密钥时确定。合盖使用时可选「%@」。", SSHSigningPolicy.deviceOwner.localizedLabel))
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
                 #endif
             } else {
@@ -356,8 +356,10 @@ struct VaultForm: View {
                             }
                             WalletAddressRows(addresses: walletDraft.addresses)
                         }
-                        Text(L("验证生物识别并保存后可复制主网收款地址。BIP-39 附加口令为空。"))
-                            .font(.caption).foregroundStyle(.secondary)
+                        HStack(spacing: 2) {
+                            Text(L("保存后可复制主网收款地址")).font(.footnote).foregroundStyle(.secondary)
+                            VaultInfoTip(L("验证生物识别并保存后可复制主网收款地址。BIP-39 附加口令为空。"))
+                        }
                     }
                 } else {
                     VaultFormField(L("助记词"), text: $text, prompt: L("输入助记词"), kind: .secret)
@@ -558,7 +560,7 @@ struct VaultForm: View {
         Section(L("保险箱信息")) {
             VaultFormField(L("保险箱名称"), text: $name, prompt: L("输入保险箱名称"), fieldIdentifier: "vault.name")
                 .focused($focusedField, equals: .name)
-            Text(duplicateName ? L("这个名称已被使用。") : L("箱名创建后固定，用于备份和恢复。")).font(.caption)
+            Text(duplicateName ? L("这个名称已被使用。") : L("箱名创建后固定，用于备份和恢复。")).font(.footnote)
         }
     }
 
@@ -619,7 +621,7 @@ struct VaultForm: View {
             VaultFormField(L("用户名"), text: $username, prompt: L("输入用户名或邮箱"), kind: .username)
             LoginPasswordField(password: $text, copy: { model.copySecret($0) })
             if model.clipboardSeconds > 0 {
-                Text(L("剪贴板将在 %d 秒后清除", model.clipboardSeconds)).font(.caption)
+                Text(L("剪贴板将在 %d 秒后清除", model.clipboardSeconds)).font(.footnote)
             }
         case .hardware:
             VaultFormField(L("序列号"), text: $hardware.serial, prompt: L("输入序列号"))
@@ -639,7 +641,7 @@ struct VaultForm: View {
                 .focused($focusedField, equals: .secret)
             if mfaContext != nil {
                 Text(L("在服务的安全设置中启用验证器，再输入服务提供的密钥。"))
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.footnote).foregroundStyle(.secondary)
                 if let domain = mfaContext?.domain, !domain.isEmpty,
                    let site = URL(string: "https://" + domain) {
                     Link(L("打开 %@", domain), destination: site)
@@ -695,7 +697,7 @@ struct VaultForm: View {
         if let preview {
             Section(L("备份来源")) {
                 LabeledContent(L("箱名"), value: preview.name)
-                DisclosureGroup(L("保险箱 ID")) { Text(preview.sourceID.uuidString).font(.caption.monospaced()).textSelection(.enabled) }
+                DisclosureGroup(L("保险箱 ID")) { Text(preview.sourceID.uuidString).font(.footnote.monospaced()).textSelection(.enabled) }
                 if let date = preview.exportedAt { LabeledContent(L("备份时间"), value: date.formatted()) }
             }
             Section(L("本机目标")) {
@@ -705,8 +707,8 @@ struct VaultForm: View {
                     Text(restoreAsCopy ? L("为备份中的条目和历史设置新的箱名与主密码。") : L("本机保险箱与备份的身份或名称不匹配。请为独立副本命名并设置主密码。"))
                     VaultFormField(L("副本名称"), text: $name, prompt: L("输入新的副本名称"))
                         .focused($focusedField, equals: .name)
-                    if usesSourceName { Text(VaultError.copyName.localizedDescription).font(.caption) }
-                    else if duplicateName { Text(L("这个名称已被使用。")).font(.caption) }
+                    if usesSourceName { Text(VaultError.copyName.localizedDescription).font(.footnote) }
+                    else if duplicateName { Text(L("这个名称已被使用。")).font(.footnote) }
                 case .unlock(let box):
                     VaultFormField(L("「%@」的主密码", box.name), text: $pass, prompt: L("输入主密码"), kind: .password)
                         .focused($focusedField, equals: .password)
@@ -755,7 +757,7 @@ struct VaultForm: View {
             VaultFormField(L("备份口令"), text: $pass, prompt: L("输入备份口令"), kind: .password)
                 .focused($focusedField, equals: .password)
             Toggle(L("恢复为独立副本"), isOn: $restoreAsCopy)
-            if restoreAsCopy { Text(L("验证备份口令后，另取箱名恢复。")).font(.caption) }
+            if restoreAsCopy { Text(L("验证备份口令后，另取箱名恢复。")).font(.footnote) }
         }
     }
 
@@ -896,7 +898,7 @@ struct VaultForm: View {
                     model.session = session
                     model.heads = []; model.deletedTitles = [:]
                     model.itemID = nil
-                    model.message = nil
+                    model.dismissToast()
                     model.boxes = boxes
                     model.panel = nil
                 }
@@ -980,7 +982,7 @@ struct VaultForm: View {
             let old = current
             model.run { store in
                 try await store.changePassword(session, current: old, new: password)
-                return { model.lock(); model.message = L("主密码已更新，请重新解锁。") }
+                return { model.lock(); model.notify(L("主密码已更新，请重新解锁。"), severity: .success, autoDismissAfter: .seconds(6)) }
             }
         case .backup:
             guard let session = model.session else { return }

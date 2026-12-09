@@ -54,6 +54,18 @@ final class UnlockPageTests: XCTestCase {
 
 @MainActor
 final class WorkspaceIntegrationTests: XCTestCase {
+    func testStaleToastTimerDoesNotClearNewerToast() async throws {
+        let model = VaultWorkspace()
+        model.notify("old", severity: .success, autoDismissAfter: .milliseconds(50))
+        model.notify("new", severity: .warning)
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(model.toast?.text, "new")
+        model.syncState = .error(message: "sync failed")
+        model.dismissToast()
+        XCTAssertNil(model.toast)
+        XCTAssertEqual(model.syncState, .error(message: "sync failed"))
+    }
+
     private let password = "Synthetic workspace regression phrase"
 
     private func fixture(deviceUnlock: DeviceUnlockOperations = .init()) async throws -> (VaultWorkspace, VaultStore, Session) {
@@ -249,11 +261,11 @@ final class WorkspaceIntegrationTests: XCTestCase {
         model.toggleFavorite(first)
         try await waitForOperation(model)
         XCTAssertEqual(model.heads.first?.value?.isFavorite, true)
-        model.cloudStatus = "Prior session"
+        model.syncState = .error(message: "Prior session")
         model.lock()
         XCTAssertTrue(model.availableTags.isEmpty)
         XCTAssertTrue(model.passwordWarnings.isEmpty)
-        XCTAssertNil(model.cloudStatus)
+        XCTAssertEqual(model.syncState, .idle)
         XCTAssertFalse(model.cloudDomainEnabled)
         model.unlock(password: password)
         try await waitForOperation(model)
