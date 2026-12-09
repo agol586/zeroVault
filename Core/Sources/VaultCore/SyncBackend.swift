@@ -94,6 +94,8 @@ struct DiscoveredVault {
 struct SyncExchangeResult {
     let delta: SyncDelta
     let manifest: CloudManifest
+    /// The batch limit stopped the upload; run another pass.
+    var more = false
 }
 
 /// Confirms a discovered manifest belongs to the requested vault; throws `VaultError.authentication` for a mismatch.
@@ -166,18 +168,34 @@ actor SyncCoordinator {
 
     func synchronize(_ session: Session, enable: Bool, passwordChoice: PasswordChoice) async throws {
         let identity = try await namespace()
-        if enable { try await store.enableSync(session, account: identity) }
-        let offer = try await store.offer(session, account: identity)
+        if enable { try await store.enableSync(session, account: identity, backend: backend.kind) }
         let store = store
         let immutable = backend.capabilities.immutableManifests
-        let result = try await backend.exchange(offer: offer, batchLimit: backend.capabilities.limit, validate: {
-            try await store.validateSync(session, state: offer.state)
-        }, resolve: { heads in
-            try await store.resolve(heads, offer: offer, session: session, choice: passwordChoice, immutable: immutable)
-        })
-        _ = try await namespace(expecting: identity)
-        try await store.commit(result.delta, manifest: result.manifest, offer: offer, session: session)
-        try await backend.didCommit(box: session.box, state: offer.state)
+        var more = true
+        while more {
+            let offer = try await store.offer(session, account: identity, backend: backend.kind)
+            let result = try await backend.exchange(offer: offer, batchLimit: backend.capabilities.limit, validate: {
+                try await store.validateSync(session, state: offer.state)
+            }, resolve: { heads in
+                try await store.resolve(heads, offer: offer, session: session, choice: passwordChoice, immutable: immutable)
+            })
+            _ = try await namespace(expecting: identity)
+            try await store.commit(result.delta, manifest: result.manifest, offer: offer, session: session)
+            try await backend.didCommit(box: session.box, state: offer.state)
+            more = result.more
+        }
+    }
+
+    /// Moves a vault from this coordinator's backend to `target`. Safe to call again after an interruption.
+    func migrate(_ session: Session, to target: SyncCoordinator) async throws {
+        let targetKind = target.backend.kind
+        if try await store.syncState(session.box)?.backend ?? .cloudKit != targetKind {
+            // A conflicting master password aborts here, before anything is rebound.
+            try await synchronize(session, enable: false, passwordChoice: .automatic)
+            let destination = try await target.namespace()
+            try await store.switchBackend(session, to: targetKind, account: destination)
+        }
+        try await target.synchronize(session, enable: false, passwordChoice: .automatic)
     }
 
     func download(name: String, credential: VaultDiscoveryCredential) async throws -> Box {
@@ -189,6 +207,6 @@ actor SyncCoordinator {
         }
         _ = try await namespace(expecting: identity)
         guard case .masterPassword(let password) = credential else { throw VaultSyncError.unsupported }
-        return try await store.importCloudBox(id: found.id, name: name, password: password, manifest: found.manifest, delta: found.delta, account: identity)
+        return try await store.importCloudBox(id: found.id, name: name, password: password, manifest: found.manifest, delta: found.delta, account: identity, backend: backend.kind)
     }
 }

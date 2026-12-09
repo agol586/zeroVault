@@ -29,3 +29,10 @@ ZV_APP_IDENTIFIER = com.example.ZeroVault
 每条最多 16 MiB，每轮最多 64 MiB 和 16,384 条。后台暂存和前台拉取共用上限，重复记录只算一次。超过上限时，当前箱的数据和游标照旧。
 
 开发 schema 用 `ZVManifest.payload`（Bytes），修订用 `ZVRevision.payload`（Bytes）或 `ZVRevision.asset`（Asset）。[推送与跨设备验收](implementation-roadmap.md#待验收)
+
+## Google Drive 后端与迁移
+
+- `GoogleDriveSyncBackend` 把个人箱对象存放在 `appDataFolder`（仅 `drive.appdata` 权限，OAuth 2.0 + PKCE）。Token 只存 Keychain（`WhenUnlockedThisDeviceOnly`），不进入 SQLite、日志、备份或同步密文。
+- 命名空间绑定 `permissionId` 与根目录 ID，不绑定 Token；切换 Google 账号会以账号不符拦截。
+- 增量拉取使用 `changes.list` 游标（存于 `SyncState.checkpoint`）；游标失效时先取新游标再全量列举。已存在的同名修订会回读，由提交事务认证并比对，不重复上传。
+- 单箱单活跃后端。`SyncCoordinator.migrate` 在解锁且无主密码冲突时重绑后端并分批上传，可中断续传；旧后端远端数据保留，`rollbackBackend` 可回退。

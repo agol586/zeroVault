@@ -1,0 +1,426 @@
+import XCTest
+import CryptoKit
+@testable import VaultCore
+
+private let pw = "Synthetic fixture pw passphrase"
+
+/// In-memory Drive v3 subset: appDataFolder files, changes feed, multipart/resumable upload and OAuth token endpoint.
+private final class MockDrive: DriveTransport, @unchecked Sendable {
+    struct File { var name: String; var props: [String: String]; var data: Data; var trashed = false }
+    private let lock = NSLock()
+    var files: [String: File] = [:]
+    var log: [String] = []
+    var changes: [String] = []
+    var permission = "synthetic-sub"
+    var folder = "synthetic-root"
+    var accessToken = "access-1"
+    var refreshCount = 0
+    var refreshFails = false
+    var cursorInvalid = false
+    var failUploadsAfter: Int?
+    var uploads = 0
+    var pendingResumable: (Data, URL)?
+    var nextID = 0
+
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        lock.lock(); defer { lock.unlock() }
+        let url = request.url!
+        log.append((request.httpMethod ?? "GET") + " " + url.path)
+        func reply(_ status: Int, _ body: Any? = nil, raw: Data? = nil, headers: [String: String] = [:]) -> (Data, HTTPURLResponse) {
+            let data = raw ?? (body.flatMap { try? JSONSerialization.data(withJSONObject: $0) } ?? Data())
+            return (data, HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: headers)!)
+        }
+        let query = Dictionary(uniqueKeysWithValues: (URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+        if url.host == "oauth2.googleapis.com" {
+            let form = String(decoding: request.httpBody ?? Data(), as: UTF8.self)
+            if refreshFails { return reply(400, ["error": "invalid_grant"]) }
+            refreshCount += 1
+            accessToken = "access-\(refreshCount + 1)"
+            _ = form
+            return reply(200, ["access_token": accessToken, "expires_in": 3600])
+        }
+        guard request.value(forHTTPHeaderField: "Authorization") == "Bearer " + accessToken else { return reply(401) }
+        let path = url.path
+        switch (request.httpMethod ?? "GET", path) {
+        case ("GET", "/drive/v3/about"): return reply(200, ["user": ["permissionId": permission]])
+        case ("GET", "/drive/v3/files/appDataFolder"): return reply(200, ["id": folder])
+        case ("GET", "/drive/v3/changes/startPageToken"): return reply(200, ["startPageToken": String(changes.count)])
+        case ("GET", "/drive/v3/changes"):
+            if cursorInvalid { return reply(410) }
+            guard let from = Int(query["pageToken"] ?? ""), from <= changes.count else { return reply(404) }
+            let list = changes[from...].compactMap { id -> [String: Any]? in
+                guard let file = files[id] else { return ["fileId": id, "removed": true] }
+                return ["fileId": id, "removed": false, "file": ["id": id, "name": file.name, "size": String(file.data.count), "trashed": file.trashed]]
+            }
+            return reply(200, ["changes": list, "newStartPageToken": String(changes.count)])
+        case ("GET", "/drive/v3/files"):
+            let q = query["q"] ?? ""
+            var matches = files.filter { !$0.value.trashed }
+            if let r = q.range(of: "key='kind' and value='"), let end = q[r.upperBound...].firstIndex(of: "'") {
+                let kind = String(q[r.upperBound..<end])
+                matches = matches.filter { $0.value.props["kind"] == kind }
+            }
+            if let r = q.range(of: "key='zv' and value='"), let end = q[r.upperBound...].firstIndex(of: "'") {
+                let vault = String(q[r.upperBound..<end])
+                matches = matches.filter { $0.value.props["zv"] == vault }
+            }
+            if q.hasPrefix("name = '"), let end = q.dropFirst(8).firstIndex(of: "'") {
+                let name = String(q[q.index(q.startIndex, offsetBy: 8)..<end])
+                matches = matches.filter { $0.value.name == name }
+            }
+            let list = matches.sorted { $0.key < $1.key }.map { ["id": $0.key, "name": $0.value.name, "size": String($0.value.data.count)] }
+            return reply(200, ["files": list])
+        case ("POST", "/upload/drive/v3/files"):
+            uploads += 1
+            if let limit = failUploadsAfter, uploads > limit { return reply(503) }
+            if query["uploadType"] == "resumable" {
+                let meta = String(decoding: request.httpBody ?? Data(), as: UTF8.self)
+                pendingResumable = (Data(meta.utf8), URL(string: "https://www.googleapis.com/upload/session/\(uploads)")!)
+                return reply(200, [:], headers: ["Location": "https://www.googleapis.com/upload/session/\(uploads)"])
+            }
+            let body = request.httpBody ?? Data()
+            let separator = Data("\r\n\r\n".utf8)
+            let first = body.range(of: separator)!
+            let second = body.range(of: separator, in: first.upperBound..<body.endIndex)!
+            let jsonEnd = body.range(of: Data("\r\n--zv".utf8), in: first.upperBound..<body.endIndex)!
+            let meta = try! JSONSerialization.jsonObject(with: body[first.upperBound..<jsonEnd.lowerBound]) as! [String: Any]
+            let closing = body.range(of: Data("\r\n--zv".utf8), options: .backwards)!
+            return reply(200, ["id": add(meta, body[second.upperBound..<closing.lowerBound]) ])
+        case ("PUT", "/upload/session/\(uploads)"):
+            guard let (meta, _) = pendingResumable else { return reply(400) }
+            let object = try! JSONSerialization.jsonObject(with: meta) as! [String: Any]
+            return reply(200, ["id": add(object, request.httpBody ?? Data())])
+        default:
+            if request.httpMethod == "GET", path.hasPrefix("/drive/v3/files/"), query["alt"] == "media" {
+                guard let file = files[String(path.dropFirst("/drive/v3/files/".count))] else { return reply(404) }
+                return reply(200, raw: file.data)
+            }
+            return reply(404)
+        }
+    }
+
+    private func add(_ meta: [String: Any], _ data: Data) -> String {
+        nextID += 1
+        let id = "file-\(nextID)"
+        files[id] = File(name: meta["name"] as! String, props: meta["appProperties"] as! [String: String], data: Data(data))
+        changes.append(id)
+        return id
+    }
+
+    func names(kind: String) -> [String] { files.values.filter { $0.props["kind"] == kind }.map(\.name).sorted() }
+}
+
+private final class MemoryTokens: GoogleDriveTokenStore, @unchecked Sendable {
+    var token: GoogleDriveToken? = GoogleDriveToken(accessToken: "access-1", refreshToken: "refresh-1", expiresAt: .distantFuture)
+    func load() throws -> GoogleDriveToken? { token }
+    func save(_ token: GoogleDriveToken) throws { self.token = token }
+    func clear() throws { token = nil }
+}
+
+/// Legacy-style backend standing in for CloudKit during migration tests.
+private final class OldBackend: SyncBackend, @unchecked Sendable {
+    let kind = SyncBackendKind.cloudKit
+    let capabilities = SyncBackendCapabilities(pushNotifications: true, incrementalCursor: true,
+                                               immutableManifests: false, externalObjects: false, limit: .standard)
+    var manifest: CloudManifest?
+    var revisions: [UUID: Data] = [:]
+    func probeNamespace() async throws -> SyncNamespace { SyncNamespace(kind: .cloudKit, id: "old-account") }
+    func discover(name: String, credential: VaultDiscoveryCredential, open: VaultManifestOpener) async throws -> DiscoveredVault { throw VaultSyncError.unsupported }
+    func stageBackground(box: Box, state: SyncState, validate: @escaping @Sendable () async throws -> Void) async throws -> SyncDelta { SyncDelta() }
+    func exchange(offer: SyncOffer, batchLimit: SyncBatchLimit, validate: @escaping @Sendable () async throws -> Void,
+                  resolve: @Sendable ([CloudManifest]) async throws -> ManifestResolution) async throws -> SyncExchangeResult {
+        let resolution = try await resolve(manifest.map { [$0] } ?? [])
+        if resolution.action == .upload { manifest = resolution.selected }
+        revisions.merge(offer.pending) { old, _ in old }
+        return SyncExchangeResult(delta: SyncDelta(records: revisions, acknowledged: Set(offer.pending.keys), checkpoint: Data([1])), manifest: resolution.selected)
+    }
+}
+
+final class GoogleDriveSyncTests: XCTestCase {
+    private func device() throws -> VaultStore {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        return try VaultStore(directory: root, directoryKey: SymmetricKey(size: .bits256))
+    }
+    private func backend(_ drive: MockDrive, tokens: MemoryTokens = MemoryTokens()) -> GoogleDriveSyncBackend {
+        GoogleDriveSyncBackend(oauth: GoogleDriveOAuth(clientID: "synthetic-client", redirectURI: "com.example.zv:/cb", transport: drive),
+                               tokens: tokens, transport: drive)
+    }
+    private func note(_ store: VaultStore, _ session: Session, _ title: String) async throws {
+        try await store.save(Entry(kind: .note, title: title, secret: "synthetic"), item: UUID(), parents: [], session: session)
+    }
+
+    func testTwoDevicesConvergeThroughDriveIncrementally() async throws {
+        let drive = MockDrive()
+        let a = try device(), b = try device()
+        let sa = try await a.createAndUnlock(name: "合成云盘", password: pw)
+        try await note(a, sa, "第一条")
+        let syncA = SyncCoordinator(backend: backend(drive), store: a)
+        try await syncA.synchronize(sa, enable: true, passwordChoice: .automatic)
+        XCTAssertEqual(drive.names(kind: "manifest").count, 1)
+        XCTAssertEqual(drive.names(kind: "rev").count, 1)
+        XCTAssertTrue(drive.names(kind: "rev")[0].hasPrefix("zv2/" + sa.box.id.uuidString + "/e/0/r/"))
+
+        let syncB = SyncCoordinator(backend: backend(drive), store: b)
+        let box = try await syncB.download(name: "合成云盘", credential: .masterPassword(pw))
+        let sb = try await b.unlock(box, password: pw)
+        let n2039 = try await b.heads(sb).count
+        XCTAssertEqual(n2039, 1)
+
+        try await note(a, sa, "第二条")
+        try await syncA.synchronize(sa, enable: false, passwordChoice: .automatic)
+        drive.log.removeAll()
+        try await syncB.synchronize(sb, enable: false, passwordChoice: .automatic)
+        let n5668 = try await b.heads(sb).count
+        XCTAssertEqual(n5668, 2)
+        XCTAssertTrue(drive.log.contains("GET /drive/v3/changes"), "incremental pull used the stored cursor")
+        XCTAssertFalse(drive.log.contains("GET /drive/v3/changes/startPageToken"), "no full listing needed")
+        let checkpoint = try await b.syncState(sb.box)?.checkpoint
+        XCTAssertNotNil(checkpoint)
+    }
+
+    func testInvalidCursorFallsBackToFullListing() async throws {
+        let drive = MockDrive()
+        let a = try device(), b = try device()
+        let sa = try await a.createAndUnlock(name: "合成游标", password: pw)
+        try await note(a, sa, "一")
+        let syncA = SyncCoordinator(backend: backend(drive), store: a)
+        try await syncA.synchronize(sa, enable: true, passwordChoice: .automatic)
+        let syncB = SyncCoordinator(backend: backend(drive), store: b)
+        let sb = try await b.unlock(try await syncB.download(name: "合成游标", credential: .masterPassword(pw)), password: pw)
+        try await note(a, sa, "二")
+        try await syncA.synchronize(sa, enable: false, passwordChoice: .automatic)
+
+        drive.cursorInvalid = true
+        drive.log.removeAll()
+        try await syncB.synchronize(sb, enable: false, passwordChoice: .automatic)
+        let n5668 = try await b.heads(sb).count
+        XCTAssertEqual(n5668, 2)
+        let tokenIndex = try XCTUnwrap(drive.log.firstIndex(of: "GET /drive/v3/changes/startPageToken"))
+        XCTAssertTrue(drive.log[(tokenIndex + 1)...].contains("GET /drive/v3/files"), "fresh cursor is taken before the full listing")
+    }
+
+    func testCorruptCheckpointIsTreatedAsInvalid() async throws {
+        let drive = MockDrive()
+        let a = try device()
+        let sa = try await a.createAndUnlock(name: "合成坏游标", password: pw)
+        try await note(a, sa, "一")
+        let sync = SyncCoordinator(backend: backend(drive), store: a)
+        try await sync.synchronize(sa, enable: true, passwordChoice: .automatic)
+        let state = try await a.syncState(sa.box)
+        XCTAssertEqual(state?.backend, .googleDrive)
+        XCTAssertNotNil(state?.checkpoint)
+        let delta = try await backend(drive).stageBackground(box: sa.box, state: XCTUnwrap(state).withCheckpoint(Data([0xff])), validate: {})
+        XCTAssertNotNil(delta.checkpoint)
+    }
+
+    func testSameNameRevisionIsReadBackNotRewrittenAndTamperIsRejected() async throws {
+        let drive = MockDrive()
+        let a = try device()
+        let sa = try await a.createAndUnlock(name: "合成回读", password: pw)
+        try await note(a, sa, "一")
+        let sync = SyncCoordinator(backend: backend(drive), store: a)
+        try await sync.synchronize(sa, enable: true, passwordChoice: .automatic)
+        let state = try await a.syncState(sa.box)
+        XCTAssertEqual(state?.confirmed.count, 1)
+
+        // A crash after upload but before commit: reset local confirmation, remote name already exists.
+        try await a.switchBackendStateForTesting(sa)
+        drive.uploads = 0
+        try await sync.synchronize(sa, enable: false, passwordChoice: .automatic)
+        XCTAssertEqual(drive.names(kind: "rev").count, 1)
+        XCTAssertEqual(drive.uploads, 0, "existing same-name revision was verified, not uploaded")
+        let confirmed = try await a.syncState(sa.box)?.confirmed.count
+        XCTAssertEqual(confirmed, 1)
+
+        try await a.switchBackendStateForTesting(sa)
+        let key = try XCTUnwrap(drive.files.first { $0.value.props["kind"] == "rev" }).key
+        drive.files[key]!.data[drive.files[key]!.data.count / 2] ^= 0x01
+        do {
+            try await sync.synchronize(sa, enable: false, passwordChoice: .automatic)
+            XCTFail("Tampered remote revision was accepted")
+        } catch {}
+        let after = try await a.syncState(sa.box)
+        XCTAssertTrue(after?.confirmed.isEmpty == true, "rejected round commits nothing")
+    }
+
+    func testAccountSwitchIsBlockedAndTokenRefreshContinues() async throws {
+        let drive = MockDrive()
+        let a = try device()
+        let sa = try await a.createAndUnlock(name: "合成账号", password: pw)
+        try await note(a, sa, "一")
+        let tokens = MemoryTokens()
+        let sync = SyncCoordinator(backend: backend(drive, tokens: tokens), store: a)
+        try await sync.synchronize(sa, enable: true, passwordChoice: .automatic)
+        let bound = try await a.syncState(sa.box)?.account
+
+        // Access token expires on the server: refresh once, keep the refresh token, same namespace.
+        drive.accessToken = "rotated"
+        try await note(a, sa, "二")
+        try await sync.synchronize(sa, enable: false, passwordChoice: .automatic)
+        XCTAssertEqual(drive.refreshCount, 1)
+        XCTAssertEqual(tokens.token?.refreshToken, "refresh-1")
+        let same = try await a.syncState(sa.box)?.account
+        XCTAssertEqual(same, bound)
+        XCTAssertEqual(drive.names(kind: "rev").count, 2)
+
+        drive.permission = "another-google-account"
+        do {
+            try await sync.synchronize(sa, enable: false, passwordChoice: .automatic)
+            XCTFail("Different Google account accepted")
+        } catch VaultSyncError.account {}
+        drive.permission = "synthetic-sub"
+        drive.folder = "other-root"
+        do {
+            try await sync.synchronize(sa, enable: false, passwordChoice: .automatic)
+            XCTFail("Different root accepted")
+        } catch VaultSyncError.account {}
+    }
+
+    func testRevokedRefreshTokenRequiresSignInAndNeverPersistsTokensInVault() async throws {
+        let drive = MockDrive()
+        let a = try device()
+        let sa = try await a.createAndUnlock(name: "合成授权", password: pw)
+        let tokens = MemoryTokens()
+        let sync = SyncCoordinator(backend: backend(drive, tokens: tokens), store: a)
+        try await sync.synchronize(sa, enable: true, passwordChoice: .automatic)
+        drive.accessToken = "rotated"
+        drive.refreshFails = true
+        do {
+            try await sync.synchronize(sa, enable: false, passwordChoice: .automatic)
+            XCTFail("Revoked grant accepted")
+        } catch VaultSyncError.authRequired {}
+        XCTAssertEqual(SyncErrorKind(error: VaultSyncError.authRequired), .auth)
+        let state = try JSONEncoder().encode(try await a.syncState(sa.box))
+        for secret in ["access-1", "refresh-1", "rotated"] { XCTAssertNil(state.range(of: Data(secret.utf8))) }
+    }
+
+    func testBatchLimitsUploadParentsFirstAndContinue() async throws {
+        let drive = MockDrive()
+        let a = try device()
+        let sa = try await a.createAndUnlock(name: "合成分批", password: pw)
+        let item = UUID()
+        try await a.save(Entry(kind: .note, title: "一", secret: "s"), item: item, parents: [], session: sa)
+        let first = try await a.heads(sa)
+        try await a.save(Entry(kind: .note, title: "二", secret: "s"), item: item, parents: Set(first.map(\.id)), session: sa)
+        try await note(a, sa, "三")
+        let small = SyncBatchLimit(recordBytes: 16 * 1024 * 1024, batchBytes: 64 * 1024 * 1024, count: 1)
+        let drv = backend(drive)
+        let identity = try await drv.probeNamespace().id
+        try await a.enableSync(sa, account: identity, backend: .googleDrive)
+
+        var rounds = 0
+        var more = true
+        while more {
+            let offer = try await a.offer(sa, account: identity, backend: .googleDrive)
+            let result = try await drv.exchange(offer: offer, batchLimit: small, validate: {}) { heads in
+                try await a.resolve(heads, offer: offer, session: sa, choice: .automatic, immutable: true)
+            }
+            XCTAssertEqual(result.delta.acknowledged.count, 1)
+            if rounds == 0 { XCTAssertTrue(result.delta.acknowledged.isSubset(of: Set(offer.order.prefix(1)))) }
+            try await a.commit(result.delta, manifest: result.manifest, offer: offer, session: sa)
+            more = result.more
+            rounds += 1
+        }
+        XCTAssertEqual(rounds, 3)
+        XCTAssertEqual(drive.names(kind: "rev").count, 3)
+
+        let oversized = SyncBatchLimit(recordBytes: 8, batchBytes: 64, count: 4)
+        try await a.switchBackendStateForTesting(sa)
+        let offer = try await a.offer(sa, account: identity, backend: .googleDrive)
+        do {
+            _ = try await backend(MockDrive()).exchange(offer: offer, batchLimit: oversized, validate: {}) { _ in
+                ManifestResolution(action: .keep, selected: offer.manifest, publish: nil)
+            }
+            XCTFail("Oversized record accepted")
+        } catch is VaultSyncError {}
+    }
+
+    func testMigrationFromICloudResumesAfterInterruptionAndKeepsOldData() async throws {
+        let drive = MockDrive()
+        let store = try device()
+        let session = try await store.createAndUnlock(name: "合成迁移", password: pw)
+        for title in ["一", "二", "三"] { try await note(store, session, title) }
+        let old = OldBackend()
+        let oldSync = SyncCoordinator(backend: old, store: store)
+        try await oldSync.synchronize(session, enable: true, passwordChoice: .automatic)
+        XCTAssertEqual(old.revisions.count, 3)
+        let oldState = try await store.syncState(session.box)
+
+        let target = SyncCoordinator(backend: backend(drive), store: store)
+        drive.failUploadsAfter = 2 // manifest + first revision, then the network drops
+        do {
+            try await oldSync.migrate(session, to: target)
+            XCTFail("Interrupted migration reported success")
+        } catch VaultSyncError.interrupted {}
+        var state = try await store.syncState(session.box)
+        XCTAssertEqual(state?.backend, .googleDrive)
+        XCTAssertEqual(state?.previous?.account, oldState?.account)
+        XCTAssertNotEqual(state?.account, oldState?.account)
+        XCTAssertTrue(state?.confirmed.isEmpty == true, "nothing is confirmed until a verified round commits")
+
+        drive.failUploadsAfter = nil
+        try await oldSync.migrate(session, to: target)
+        state = try await store.syncState(session.box)
+        XCTAssertEqual(state?.confirmed.count, 3)
+        XCTAssertEqual(drive.names(kind: "rev").count, 3, "resumed run did not duplicate revisions")
+        XCTAssertEqual(old.revisions.count, 3, "old backend data kept for rollback")
+
+        try await store.rollbackBackend(session)
+        state = try await store.syncState(session.box)
+        XCTAssertNil(state?.backend)
+        XCTAssertEqual(state?.account, oldState?.account)
+        try await oldSync.synchronize(session, enable: false, passwordChoice: .automatic)
+    }
+
+    func testMigrationAbortsOnPasswordConflictBeforeRebinding() async throws {
+        let drive = MockDrive()
+        let store = try device()
+        let session = try await store.createAndUnlock(name: "合成迁移冲突", password: pw)
+        let old = OldBackend()
+        let oldSync = SyncCoordinator(backend: old, store: store)
+        try await oldSync.synchronize(session, enable: true, passwordChoice: .automatic)
+        // Simulate another device having changed the remote password.
+        let other = try device()
+        let s2 = try await other.createAndUnlock(name: "合成迁移冲突", password: "Synthetic fixture other passphrase")
+        try await other.enableSync(s2, account: "old-account")
+        old.manifest = try await other.offer(s2, account: "old-account").manifest
+        try await store.changePassword(session, current: pw, new: "Synthetic fixture next passphrase")
+        do {
+            try await oldSync.migrate(session, to: SyncCoordinator(backend: backend(drive), store: store))
+            XCTFail("Conflicting vault migrated")
+        } catch {}
+        let state = try await store.syncState(session.box)
+        XCTAssertNil(state?.backend, "still bound to the original backend")
+        XCTAssertTrue(drive.files.isEmpty)
+    }
+
+    func testOAuthUsesPKCEWithAppDataScopeOnly() throws {
+        let (verifier, challenge) = try GoogleDriveOAuth.pkce()
+        XCTAssertEqual(challenge, GoogleDriveOAuth.base64URL(Data(SHA256.hash(data: Data(verifier.utf8)))))
+        let oauth = GoogleDriveOAuth(clientID: "synthetic-client", redirectURI: "com.example.zv:/cb", transport: MockDrive())
+        let url = try oauth.authorizationURL(challenge: challenge, state: "s1")
+        let items = Dictionary(uniqueKeysWithValues: URLComponents(url: url, resolvingAgainstBaseURL: false)!.queryItems!.map { ($0.name, $0.value ?? "") })
+        XCTAssertEqual(items["scope"], "https://www.googleapis.com/auth/drive.appdata")
+        XCTAssertEqual(items["code_challenge_method"], "S256")
+        XCTAssertNil(verifier.range(of: "="))
+        XCTAssertEqual(try oauth.code(from: URL(string: "com.example.zv:/cb?code=abc&state=s1")!, state: "s1"), "abc")
+        XCTAssertThrowsError(try oauth.code(from: URL(string: "com.example.zv:/cb?code=abc&state=evil")!, state: "s1"))
+    }
+}
+
+private extension SyncState {
+    func withCheckpoint(_ data: Data?) -> SyncState { var copy = self; copy.checkpoint = data; return copy }
+}
+
+private extension VaultStore {
+    /// Forgets local confirmation as after a crash between upload and commit.
+    func switchBackendStateForTesting(_ session: Session) throws {
+        guard var state = try syncState(session.box) else { return }
+        state.confirmed = []
+        state.checkpoint = nil
+        state.masterDigest = nil
+        let db = try Database(url(session.box.name))
+        try db.transaction { try db.setCloudState(JSONEncoder().encode(state)) }
+    }
+}

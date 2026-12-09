@@ -2,14 +2,14 @@ import Foundation
 import CryptoKit
 
 public enum VaultSyncError: LocalizedError {
-    case configuration, account, signedOut, restricted, accountUnavailable, disabled, missing, passwords, interrupted, record, sizeLimit, unsupported
+    case configuration, account, signedOut, restricted, accountUnavailable, disabled, missing, passwords, interrupted, record, sizeLimit, unsupported, authRequired, storageFull, migration
     public var kind: SyncErrorKind {
         switch self {
-        case .account, .signedOut, .restricted: .auth
+        case .account, .signedOut, .restricted, .authRequired: .auth
         case .accountUnavailable, .interrupted: .retryable
         case .passwords: .conflict
-        case .sizeLimit: .quota
-        case .configuration, .disabled, .missing, .record, .unsupported: .permanent
+        case .sizeLimit, .storageFull: .quota
+        case .configuration, .disabled, .missing, .record, .unsupported, .migration: .permanent
         }
     }
     public var errorDescription: String? {
@@ -26,14 +26,26 @@ public enum VaultSyncError: LocalizedError {
         case .record: "云端记录无效或已被外部删除。已保留本机数据。"
         case .sizeLimit: "云端记录或本轮同步的数据超出大小上限。已保留本机数据和同步进度。"
         case .unsupported: "当前同步后端暂不支持此操作。"
+        case .authRequired: "Google 账号授权已失效，请重新登录后再同步。"
+        case .storageFull: "云端存储空间不足。已保留本机数据和同步进度。"
+        case .migration: "此保险箱无法迁移同步后端。请先解决冲突并保持解锁。"
         }
     }
 }
 
 public enum PasswordChoice { case automatic, local, cloud }
 
+/// Remote account space the vault was bound to before a backend migration; its remote data is never deleted.
+struct PreviousSyncBinding: Codable, Equatable {
+    let backend: SyncBackendKind
+    let account: String
+}
+
 struct SyncState: Codable, Equatable {
     let account: String
+    /// `nil` marks states written before backends existed; they are CloudKit.
+    var backend: SyncBackendKind?
+    var previous: PreviousSyncBinding?
     var enabled = true
     var checkpoint: Data?
     var confirmed = Set<UUID>()
@@ -137,6 +149,8 @@ struct SyncOffer {
     let state: SyncState
     let manifest: CloudManifest
     let pending: [UUID: Data]
+    /// `pending` keys with parents before children.
+    var order: [UUID] = []
     var inbox: SyncDelta?
 }
 
@@ -178,39 +192,77 @@ extension VaultStore {
             try db.setCloudState(JSONEncoder().encode(state))
         }
     }
-    func enableSync(_ session: Session, account: String) throws {
+    func enableSync(_ session: Session, account: String, backend: SyncBackendKind = .cloudKit) throws {
         _ = try key(session)
         let db = try Database(url(session.box.name))
         try db.transaction {
             let old = try db.cloudState().map { try JSONDecoder().decode(SyncState.self, from: $0) }
-            guard old?.account == nil || old?.account == account else { throw VaultSyncError.account }
-            var state = old ?? SyncState(account: account)
+            guard old == nil || (old?.account == account && (old?.backend ?? .cloudKit) == backend) else { throw VaultSyncError.account }
+            var state = old ?? SyncState(account: account, backend: backend == .cloudKit ? nil : backend)
             if !state.enabled { state.generation = UUID() }
             state.enabled = true
             try db.setCloudState(JSONEncoder().encode(state))
         }
     }
 
-    func offer(_ session: Session, account: String) throws -> SyncOffer {
+    /// Atomically rebinds the vault to another backend. Progress restarts from nothing confirmed, so the
+    /// next passes upload in bounded batches and resume from whatever already landed.
+    func switchBackend(_ session: Session, to backend: SyncBackendKind, account: String) throws {
+        _ = try key(session)
+        let db = try Database(url(session.box.name))
+        try db.transaction {
+            guard let data = try db.cloudState() else { throw VaultSyncError.migration }
+            let old = try JSONDecoder().decode(SyncState.self, from: data)
+            guard old.enabled, (old.backend ?? .cloudKit) != backend else { throw VaultSyncError.migration }
+            try db.remove("cloud-inbox")
+            var state = SyncState(account: account, backend: backend == .cloudKit ? nil : backend)
+            state.previous = PreviousSyncBinding(backend: old.backend ?? .cloudKit, account: old.account)
+            try db.setCloudState(JSONEncoder().encode(state))
+        }
+    }
+    /// Returns to the previous binding; its remote data was kept untouched by the migration.
+    func rollbackBackend(_ session: Session) throws {
+        _ = try key(session)
+        let db = try Database(url(session.box.name))
+        try db.transaction {
+            guard let data = try db.cloudState(), let previous = try JSONDecoder().decode(SyncState.self, from: data).previous else { throw VaultSyncError.migration }
+            try db.remove("cloud-inbox")
+            try db.setCloudState(JSONEncoder().encode(SyncState(account: previous.account, backend: previous.backend == .cloudKit ? nil : previous.backend)))
+        }
+    }
+    func offer(_ session: Session, account: String, backend: SyncBackendKind = .cloudKit) throws -> SyncOffer {
         let vek = try key(session)
         let box = session.box
         guard let state = try syncState(box), state.enabled else { throw VaultSyncError.disabled }
-        guard state.account == account else { throw VaultSyncError.account }
+        guard state.account == account, (state.backend ?? .cloudKit) == backend else { throw VaultSyncError.account }
         let db = try Database(url(box.name))
         let header = try readHeader(db, box: box)
         var pending: [UUID: Data] = [:]
+        var parents: [UUID: Set<UUID>] = [:]
         try db.revisions { name, data in
             guard let id = UUID(uuidString: name) else { throw VaultError.invalid }
             if !state.confirmed.contains(id) {
                 // Normalize SEP rows produced by early builds before their first upload.
-                pending[id] = try cloudCompatibleRevision(name, data, box: box, key: vek)
+                let compatible = try cloudCompatibleRevision(name, data, box: box, key: vek)
+                pending[id] = compatible
+                parents[id] = try decodeRevision(name, compatible, box: box, key: vek).parents
             }
+        }
+        var order: [UUID] = []
+        var placed = Set<UUID>()
+        var remaining = pending.keys.sorted { $0.uuidString < $1.uuidString }
+        while !remaining.isEmpty {
+            let ready = remaining.filter { parents[$0, default: []].allSatisfy { placed.contains($0) || pending[$0] == nil } }
+            guard !ready.isEmpty else { throw VaultError.invalid }
+            order += ready
+            placed.formUnion(ready)
+            remaining.removeAll { placed.contains($0) }
         }
         var inbox: SyncDelta?
         if let data = try db.optional("cloud-inbox") {
             inbox = try? JSONDecoder().decode(SyncDelta.self, from: Cipher.open(data, key: directoryKey, domain: inboxDomain(box, state)))
         }
-        return try SyncOffer(box: box, state: state, manifest: CloudManifest(box: box, master: header.master, key: vek), pending: pending, inbox: inbox)
+        return try SyncOffer(box: box, state: state, manifest: CloudManifest(box: box, master: header.master, key: vek), pending: pending, order: order, inbox: inbox)
     }
     func decide(_ remote: CloudManifest?, offer: SyncOffer, session: Session, choice: PasswordChoice) throws -> MasterAction {
         try resolve(remote.map { [$0] } ?? [], offer: offer, session: session, choice: choice, immutable: false).action
@@ -305,7 +357,7 @@ extension VaultStore {
         guard bytes.count == 32 else { throw VaultError.invalid }
         return SymmetricKey(data: bytes)
     }
-    func importCloudBox(id: UUID, name: String, password: String, manifest: CloudManifest, delta: SyncDelta, account: String) throws -> Box {
+    func importCloudBox(id: UUID, name: String, password: String, manifest: CloudManifest, delta: SyncDelta, account: String, backend: SyncBackendKind = .cloudKit) throws -> Box {
         try Task.checkCancellation()
         _ = try CloudRevisionBuffer(records: delta.records)
         let key = try cloudKey(id: id, name: name, password: password, manifest: manifest)
@@ -317,7 +369,7 @@ extension VaultStore {
             try graph.insert(decodeRevision(id.uuidString, encrypted, box: box, key: key))
         }
         try graph.validate()
-        var state = SyncState(account: account)
+        var state = SyncState(account: account, backend: backend == .cloudKit ? nil : backend)
         state.masterDigest = try CloudManifest.digest(manifest.master)
         state.confirmed = Set(delta.records.keys)
         state.checkpoint = delta.checkpoint

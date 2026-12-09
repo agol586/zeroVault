@@ -139,6 +139,9 @@ public actor CloudVaultSync {
     public func synchronize(_ session: Session, enable: Bool = false, passwordChoice: PasswordChoice = .automatic) async throws {
         try await coordinator.synchronize(session, enable: enable, passwordChoice: passwordChoice)
     }
+    func migrate(_ session: Session, to target: SyncCoordinator) async throws {
+        try await coordinator.migrate(session, to: target)
+    }
     public func download(name: String, password: String) async throws -> Box {
         try await coordinator.download(name: name, credential: .masterPassword(password))
     }

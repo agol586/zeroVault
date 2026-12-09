@@ -43,6 +43,15 @@ struct CloudRevisionBuffer {
         records[id] = bytes
     }
 
+    mutating func insert(_ id: UUID, read: (Int) async throws -> Data) async throws {
+        let existing = records[id]
+        guard existing != nil || records.count < countLimit else { throw VaultSyncError.sizeLimit }
+        let capacity = existing?.count ?? min(remaining, recordLimit)
+        guard capacity > 0 else { throw VaultSyncError.sizeLimit }
+        let bytes = try await read(capacity)
+        try insert(id) { _ in bytes }
+    }
+
     static func readAsset(_ url: URL, limit: Int) throws -> Data {
         guard url.isFileURL, limit > 0, limit <= recordLimit else { throw VaultSyncError.sizeLimit }
         let fd = url.withUnsafeFileSystemRepresentation { path in
