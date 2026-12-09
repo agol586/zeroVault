@@ -694,6 +694,36 @@ struct VaultIconAction: View {
     }
 }
 
+/// Secondary explanation behind an info button: tooltip + popover on macOS, 44pt touch target on iOS.
+struct VaultInfoTip: View {
+    let text: String
+    @State private var shown = false
+
+    init(_ text: String) { self.text = text }
+
+    var body: some View {
+        Button { shown = true } label: {
+            Label(L("说明"), systemImage: "info.circle")
+                .labelStyle(.iconOnly)
+                .foregroundStyle(VaultPalette.steel)
+                #if !os(macOS)
+                .frame(minWidth: 44, minHeight: 44)
+                #endif
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .accessibilityLabel(L("说明"))
+        .accessibilityHint(text)
+        #if os(macOS)
+        .help(text)
+        #endif
+        .popover(isPresented: $shown) {
+            Text(text).font(.callout).padding(14).frame(maxWidth: 280, alignment: .leading)
+                .presentationCompactAdaptation(.popover)
+        }
+    }
+}
+
 struct VaultCopyAction: View {
     let title: String
     var color: Color = .secondary

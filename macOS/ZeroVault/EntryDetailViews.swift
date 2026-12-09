@@ -496,7 +496,10 @@ struct AssetSummary: View {
                     }
                 }
             }
-            Text(L("变量值默认遮蔽，可通过本机 CLI（zv run）按作用域安全注入进程。")).font(.footnote).foregroundStyle(.secondary)
+            HStack(spacing: 2) {
+                Text(L("变量值默认遮蔽")).font(.footnote).foregroundStyle(.secondary)
+                VaultInfoTip(L("变量值默认遮蔽，可通过本机 CLI（zv run）按作用域安全注入进程。"))
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         #if os(macOS)

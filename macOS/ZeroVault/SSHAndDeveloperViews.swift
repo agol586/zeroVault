@@ -354,7 +354,10 @@ struct DeveloperSettings: View {
                     model.setSSHIdentityFilesEnabled(model.sshIdentityFiles == nil)
                 }.disabled(model.session == nil)
                 if model.sshIdentityFiles != nil {
-                    Text(L("在 SSH 私钥详情中复制公钥和证书路径。")).font(.footnote).foregroundStyle(.secondary)
+                    HStack(spacing: 2) {
+                        Text(L("选钥文件已生成")).font(.footnote).foregroundStyle(.secondary)
+                        VaultInfoTip(L("在 SSH 私钥详情中复制公钥和证书路径。"))
+                    }
                 }
                 if let error = model.sshIdentityFilesError {
                     Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.secondary)

@@ -356,8 +356,10 @@ struct VaultForm: View {
                             }
                             WalletAddressRows(addresses: walletDraft.addresses)
                         }
-                        Text(L("验证生物识别并保存后可复制主网收款地址。BIP-39 附加口令为空。"))
-                            .font(.footnote).foregroundStyle(.secondary)
+                        HStack(spacing: 2) {
+                            Text(L("保存后可复制主网收款地址")).font(.footnote).foregroundStyle(.secondary)
+                            VaultInfoTip(L("验证生物识别并保存后可复制主网收款地址。BIP-39 附加口令为空。"))
+                        }
                     }
                 } else {
                     VaultFormField(L("助记词"), text: $text, prompt: L("输入助记词"), kind: .secret)

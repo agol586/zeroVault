@@ -689,3 +689,7 @@
 "解决冲突" = "Resolve Conflict";
 "重试" = "Retry";
 "已复制到剪贴板" = "Copied to Clipboard";
+"说明" = "Info";
+"变量值默认遮蔽" = "Environment values are masked by default";
+"选钥文件已生成" = "Identity files generated";
+"保存后可复制主网收款地址" = "Mainnet receive address available after saving";
