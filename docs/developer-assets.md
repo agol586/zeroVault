@@ -40,6 +40,51 @@ zv run --vault 工作 --set 开发 -- /bin/sh -c 'test "$APP_MODE" = fixture'
 
 宿主在编译时记录随应用交付的 `zv` 签名摘要，给出变量前再核验对端。CLI 会验证宿主和嵌套代码的签名，并核对运行中的进程和签名团队。CLI 也会复核命令文件的身份、大小、权限和修改时间，发现变化就退出。
 
+### 项目声明、文件变量与 SSH 密钥
+
+仓库根目录的 `.zv.toml` 只声明名称，不含任何密钥值。`zv run` 和 `zv mcp` 会从当前目录向上查找（止于 `$HOME`）。未知键或形似密钥的键会被拒绝。
+
+```toml
+vault = "团队箱"
+set = "dev"
+vars = ["API_TOKEN", "DB_PASSWORD"]
+services = ["github"]
+ssh_key = "deploy"
+
+[map]
+API_TOKEN = "TOKEN"
+```
+
+命令行选项优先于 `.zv.toml`，后者优先于 `ZV_VAULT`、`ZV_SET`。
+
+| 命令或选项 | 作用 |
+|---|---|
+| `zv vars --names-only` | 只返回可用变量名、服务名、SSH 密钥名和说明。无需批准，不返回值。 |
+| `--file-var ENV=KEY` | 经内存匿名管道把 `KEY` 的值以 `/dev/fd/N` 交给子进程，并把路径写入 `ENV`。不写磁盘，管道只能读一次，进程退出即销毁。值同样参与 `--redact`。 |
+| `--ssh-key NAME` | 只给叶子命令注入范围受限的 `SSH_AUTH_SOCK`，仅暴露该名称的密钥。只放行 Apple 签名的 `ssh`，签名仍走硬件密钥与锁箱唤起，私钥不出库。`.zv.toml` 声明了 `ssh_key` 时只能选其中之一。 |
+
+### MCP 服务
+
+`zv mcp` 是通过 stdio 与 Agent 通信的 MCP 服务，复用与 `zv run` 相同的本机通道、锁箱唤起、三档授权和加密审计，来源标记为 `MCP`。它没有也不会提供返回密钥明文的工具。
+
+| 工具 | 作用 |
+|---|---|
+| `list_capabilities(cwd?, vault?, set?)` | 只返回可用变量名、服务名、SSH 密钥名和说明。 |
+| `run_with_secrets(argv, cwd, vars?, ssh_key?, map?, file_vars?, clean_env?)` | `argv` 必须是数组，不经过 shell。始终脱敏输出，`clean_env` 默认为 true。输出约 1 MiB 截断，10 分钟超时。 |
+
+确认窗口显示来源 `MCP`、完整 `argv` 和 `cwd`。「本次会话」绑定长驻的 `zv mcp` 进程：Agent 退出、连接断开或锁箱，授权立即失效，最长 8 小时、最多 50 次。「始终允许」规则按来源区分，`zv` 的规则不适用于 MCP。
+
+客户端配置都使用同一条命令，需要时用 `env` 指定 `ZV_VAULT`、`ZV_SET`：
+
+```json
+{ "mcpServers": { "zerovault": { "command": "zv", "args": ["mcp"] } } }
+```
+
+- Claude Desktop：写入 `claude_desktop_config.json` 的 `mcpServers`。Claude Code：`claude mcp add zerovault -- zv mcp`。
+- Cursor：写入 `.cursor/mcp.json`，格式同上。
+- VS Code / Copilot：写入 `.vscode/mcp.json`，顶层键为 `servers`，并加 `"type": "stdio"`。
+- Codex：`~/.codex/config.toml` 中 `[mcp_servers.zerovault]`，`command = "zv"`，`args = ["mcp"]`。
+
 ## 密码与其他资产
 
 - **密码审计**会标出短于 12 字符、重复使用，或整串由重复片段或连续序列组成的密码。离线泄露检查按 SHA-1 的前五位找本地文件，单文件最多 4 MiB。选联网检查时，应用只把哈希前缀发给查询服务，在本机匹配后缀。[Pwned Passwords API](https://haveibeenpwned.com/API/v3#PwnedPasswords)

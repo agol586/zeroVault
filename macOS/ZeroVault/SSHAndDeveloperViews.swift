@@ -278,6 +278,11 @@ struct CLIPromptView: View {
         VStack(alignment: .leading, spacing: 12) {
             Label(L("允许 zv 注入环境变量？"), systemImage: "terminal").font(.headline)
             details(vault: request.box.name, set: request.set, argv0: request.argv.first ?? "", cwd: request.cwd)
+            LabeledContent(L("来源"), value: request.source == "mcp" ? "MCP" : "zv")
+            if request.argv.count > 1 {
+                LabeledContent(L("完整参数")) { Text(request.argv.joined(separator: " ")).font(.caption.monospaced()).lineLimit(4).truncationMode(.middle) }
+            }
+            if let sshKey = request.sshKey { LabeledContent(L("SSH 密钥"), value: sshKey) }
             LabeledContent(L("变量")) { Text(request.variables.joined(separator: ", ")).font(.caption.monospaced()) }
             if request.highRisk {
                 Label(L("此条目带有生产或高风险标签，不能设为始终允许。"), systemImage: "exclamationmark.triangle")
@@ -321,6 +326,7 @@ struct CLIAuthorizationSection: View {
                 HStack(alignment: .top) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(rule.title + " · " + rule.variables.joined(separator: ", ")).lineLimit(1)
+                        if rule.source == "mcp" { Text("MCP").font(.caption) }
                         Text(rule.cwd).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle)
                         if rule.interpreter {
                             Label(L("解释器命令"), systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)

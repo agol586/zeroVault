@@ -241,4 +241,95 @@ final class CLIAuthorizationTests: XCTestCase {
         let v7 = try await f.store.cliAudit(f.session)
         XCTAssertEqual(v7.count, VaultStore.cliAuditLimit)
     }
+
+    private func mcp(_ lease: UUID?, vars: [String]? = ["API_TOKEN"], ssh: String? = nil) -> RunRequest {
+        RunRequest(vault: "合成箱", set: "dev", argv: ["/usr/bin/env"], cwd: "/private/tmp/project", vars: vars,
+                   source: "mcp", lease: lease?.uuidString, sshKey: ssh)
+    }
+
+    func testMCPSessionGrantLivesAndDiesWithLease() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let script = Script([.session], current: f.session)
+        let lease = UUID()
+        await f.store.beginCLILease(lease)
+        _ = try await f.store.releaseEnvironment(mcp(lease), host: script.host)
+        _ = try await f.store.releaseEnvironment(mcp(lease), host: script.host)
+        XCTAssertEqual(script.approvals.count, 1)
+        XCTAssertEqual(script.approvals[0].source, "mcp")
+        // A CLI request must not ride on the MCP grant.
+        script.push(.once)
+        _ = try await f.store.releaseEnvironment(request(), host: script.host)
+        XCTAssertEqual(script.approvals.count, 2)
+        // The agent exiting deactivates the grant.
+        await f.store.endCLILease(lease)
+        script.push(.once)
+        _ = try await f.store.releaseEnvironment(mcp(lease), host: script.host)
+        XCTAssertEqual(script.approvals.count, 3)
+        let events = try await f.store.cliAudit(f.session)
+        XCTAssertEqual(events.first?.tier, .once, "No live lease: Session degrades to Once")
+        XCTAssertEqual(events.first?.source, "mcp")
+    }
+
+    func testMCPAlwaysRuleDoesNotApplyToCLI() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let script = Script([.always, .once], current: f.session)
+        _ = try await f.store.releaseEnvironment(mcp(nil), host: script.host)
+        _ = try await f.store.releaseEnvironment(mcp(nil), host: script.host)
+        XCTAssertEqual(script.approvals.count, 1)
+        _ = try await f.store.releaseEnvironment(request(), host: script.host)
+        XCTAssertEqual(script.approvals.count, 2)
+    }
+
+    func testDescribeReturnsNamesOnly() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let script = Script([], current: f.session)
+        var ssh = Entry(kind: .ssh, title: "deploy", secret: try SSHIdentity.generate(.ed25519))
+        ssh.sshComment = "synthetic-note"
+        try await f.store.save(ssh, item: UUID(), parents: [], session: f.session)
+        let caps = try await f.store.describeCapabilities(vault: "合成箱", set: nil, host: script.host)
+        XCTAssertEqual(caps.sets, [.init(name: "dev", variables: ["API_TOKEN", "DB_PASSWORD"])])
+        XCTAssertEqual(caps.sshKeys.map(\.name), ["deploy"])
+        XCTAssertTrue(script.approvals.isEmpty)
+        let json = String(decoding: try JSONEncoder().encode(caps), as: UTF8.self)
+        XCTAssertFalse(json.contains("synthetic-token") || json.contains("synthetic-note"))
+        let none = try await f.store.describeCapabilities(vault: "合成箱", set: "absent", host: script.host)
+        XCTAssertTrue(none.sets.isEmpty)
+    }
+
+    func testSSHScopeResolvesOnlyTheNamedKey() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let script = Script([], current: f.session)
+        for name in ["deploy", "other"] {
+            try await f.store.save(Entry(kind: .ssh, title: name, secret: try SSHIdentity.generate(.ed25519)),
+                                   item: UUID(), parents: [], session: f.session)
+        }
+        let blobs = try await f.store.prepareSSHScope(RunRequest(vault: "合成箱", sshKey: "deploy"), host: script.host)
+        XCTAssertEqual(blobs.count, 1)
+        do { _ = try await f.store.prepareSSHScope(RunRequest(vault: "合成箱", sshKey: "missing"), host: script.host); XCTFail() }
+        catch AssetError.environment {}
+        let events = try await f.store.cliAudit(f.session)
+        XCTAssertEqual(events.map(\.source), ["zv_ssh", "zv_ssh"].reversed())
+        XCTAssertEqual(events.map(\.result), [.failed, .released])
+    }
+
+    #if os(macOS)
+    func testAgentScopeFiltersIdentitiesAndSignatures() throws {
+        let a = Data("blob-a".utf8), b = Data("blob-b".utf8)
+        let allowed: Set<Data> = [a]
+        var listing = Data([12, 0, 0, 0, 2])
+        for blob in [a, b] { listing.append(SSHWire.field(blob)); listing.append(SSHWire.field(Data("c".utf8))) }
+        var reader = SSHReader(data: SSHAgentScope.filter(listing, allowed: allowed))
+        XCTAssertEqual(try reader.take(1).first, 12)
+        XCTAssertEqual(try reader.word(), 1)
+        XCTAssertEqual(try reader.field(), a)
+        func sign(_ blob: Data) -> Data { Data([13]) + SSHWire.field(blob) + SSHWire.field(Data()) + Data([0, 0, 0, 0]) }
+        XCTAssertTrue(SSHAgentScope.permits(sign(a), allowed: allowed))
+        XCTAssertFalse(SSHAgentScope.permits(sign(b), allowed: allowed))
+        XCTAssertFalse(SSHAgentScope.permits(Data([17]), allowed: allowed), "Key management must stay closed")
+    }
+    #endif
 }

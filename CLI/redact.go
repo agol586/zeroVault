@@ -21,6 +21,7 @@ type redactor struct {
 	patterns []redactPattern
 	hold     int
 	buf      []byte
+	count    int
 }
 
 func newRedactor(out io.Writer, values map[string]string) *redactor {
@@ -84,6 +85,7 @@ func (r *redactor) scan(limit int) error {
 		for _, pattern := range r.patterns {
 			if bytes.HasPrefix(r.buf[i:], pattern.match) {
 				out = append(out, pattern.replacement...)
+				r.count++
 				i += len(pattern.match)
 				matched = true
 				break

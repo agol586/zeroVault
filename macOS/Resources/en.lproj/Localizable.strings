@@ -711,3 +711,6 @@
 "zv 请求历史" = "zv Request History";
 "已放行" = "Released";
 "请求失败" = "Request failed";
+"来源" = "Source";
+"完整参数" = "Full arguments";
+"SSH 密钥" = "SSH key";
