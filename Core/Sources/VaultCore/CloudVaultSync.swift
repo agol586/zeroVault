@@ -3,18 +3,20 @@ import CryptoKit
 import Darwin
 import Foundation
 
-/// One explicitly scoped pass. Each successful pass commits its cursor together with the imported revisions.
-public actor CloudVaultSync {
+/// CloudKit implementation of `SyncBackend`: one private-database zone per vault and a single mutable manifest record.
+actor CloudKitBackend: SyncBackend {
+    nonisolated let kind = SyncBackendKind.cloudKit
+    nonisolated let capabilities = SyncBackendCapabilities(pushNotifications: true, incrementalCursor: true,
+                                                           immutableManifests: false, externalObjects: false, limit: .standard)
     private var subscriptions = Set<String>()
     private let container: CKContainer
     private let identifier: String
-    private let store: VaultStore
-    private let prefix = "ZeroVault1-"
-    public init(containerID: String, store: VaultStore) throws {
+    static let prefix = "ZeroVault1-"
+    private var prefix: String { Self.prefix }
+    init(containerID: String) throws {
         guard containerID.hasPrefix("iCloud."), !containerID.contains("$") else { throw VaultSyncError.configuration }
         self.identifier = containerID
         self.container = CKContainer(identifier: containerID)
-        self.store = store
     }
     private var database: CKDatabase { container.privateCloudDatabase }
     static func requireAvailableAccount(_ status: CKAccountStatus) throws {
@@ -26,21 +28,25 @@ public actor CloudVaultSync {
         @unknown default: throw VaultSyncError.accountUnavailable
         }
     }
-    private func account() async throws -> String {
+    func probeNamespace() async throws -> SyncNamespace {
         try Task.checkCancellation()
         try Self.requireAvailableAccount(await container.accountStatus())
         let record = try await container.userRecordID()
-        return SHA256.hash(data: Data((identifier + "/" + record.recordName).utf8)).map { String(format: "%02x", $0) }.joined()
+        let id = SHA256.hash(data: Data((identifier + "/" + record.recordName).utf8)).map { String(format: "%02x", $0) }.joined()
+        return SyncNamespace(kind: .cloudKit, id: id)
     }
     private func check(_ expected: String) async throws {
-        guard try await account() == expected else { throw VaultSyncError.account }
+        guard try await probeNamespace().id == expected else { throw VaultSyncError.account }
+    }
+    nonisolated func boxID(zoneName: String) -> UUID? {
+        zoneName.hasPrefix(Self.prefix) ? UUID(uuidString: String(zoneName.dropFirst(Self.prefix.count))) : nil
     }
     private func manifest(in zone: CKRecordZone.ID) async throws -> (CKRecord, CloudManifest)? {
         let id = CKRecord.ID(recordName: "manifest", zoneID: zone)
         do {
             let record = try await database.record(for: id)
             guard record.recordType == "ZVManifest", let bytes = record["payload"] as? Data else { throw VaultSyncError.record }
-            guard bytes.count <= 16 * 1024 else { throw VaultSyncError.sizeLimit }
+            guard bytes.count <= CloudManifest.maxBytes else { throw VaultSyncError.sizeLimit }
             return try (record, JSONDecoder().decode(CloudManifest.self, from: bytes))
         } catch let error as CKError where error.code == .unknownItem || error.code == .zoneNotFound { return nil }
     }
@@ -58,125 +64,83 @@ public actor CloudVaultSync {
         }
         subscriptions.insert(key)
     }
-    /// While locked, stage only ciphertext. The committed cursor advances after authentication on unlock.
-    public func receivePush(zoneName: String) async throws -> Bool {
-        guard zoneName.hasPrefix(prefix), let id = UUID(uuidString: String(zoneName.dropFirst(prefix.count))),
-              let box = try await store.list().first(where: { $0.id == id }),
-              let state = try await store.syncState(box), state.enabled else { return false }
-        try await check(state.account)
-        let zone = CKRecordZone.ID(zoneName: zoneName)
-        let round = try RevisionExchange(zone: zone, outgoing: [:]) { [self] in
-            try await check(state.account)
-            guard try await store.syncState(box) == state else { throw VaultSyncError.disabled }
-        }
-        let delta = try await round.exchange(database: database, checkpoint: state.checkpoint)
-        try await check(state.account)
-        try await store.stageIncoming(delta, box: box, state: state)
-        return !delta.records.isEmpty
+    func didCommit(box: Box, state: SyncState) async throws {
+        try await subscribe(zone: CKRecordZone.ID(zoneName: prefix + box.id.uuidString), account: state.account)
     }
-    public func synchronize(_ session: Session, enable: Bool = false, passwordChoice: PasswordChoice = .automatic) async throws {
-        let identity = try await account()
-        if enable { try await store.enableSync(session, account: identity) }
-        let offer = try await store.offer(session, account: identity)
-        let zone = CKRecordZone(zoneName: prefix + session.box.id.uuidString)
+    /// While locked, stage only ciphertext. The committed cursor advances after authentication on unlock.
+    func stageBackground(box: Box, state: SyncState, validate: @escaping @Sendable () async throws -> Void) async throws -> SyncDelta {
+        try await check(state.account)
+        let zone = CKRecordZone.ID(zoneName: prefix + box.id.uuidString)
+        let round = try RevisionExchange(zone: zone, outgoing: [:], limit: capabilities.limit) { [self] in
+            try await check(state.account)
+            try await validate()
+        }
+        return try await round.exchange(database: database, checkpoint: state.checkpoint)
+    }
+    func exchange(offer: SyncOffer, batchLimit: SyncBatchLimit,
+                  validate: @escaping @Sendable () async throws -> Void,
+                  resolve: @Sendable ([CloudManifest]) async throws -> ManifestResolution) async throws -> SyncExchangeResult {
+        let identity = offer.state.account
+        let zone = CKRecordZone(zoneName: prefix + offer.box.id.uuidString)
         let remote = try await manifest(in: zone.zoneID)
-        let action = try await store.decide(remote?.1, offer: offer, session: session, choice: passwordChoice)
-        let selected: CloudManifest
-        if action == .upload {
+        let resolution = try await resolve(remote.map { [$0.1] } ?? [])
+        if resolution.action == .upload {
             try await check(identity)
-            try await store.validateSync(session, state: offer.state)
+            try await validate()
             if remote == nil { _ = try await database.save(zone) }
             let record = remote?.0 ?? CKRecord(recordType: "ZVManifest", recordID: .init(recordName: "manifest", zoneID: zone.zoneID))
-            record["payload"] = try JSONEncoder().encode(offer.manifest)
+            record["payload"] = try JSONEncoder().encode(resolution.selected)
             try await check(identity)
             let result = try await database.modifyRecords(saving: [record], deleting: [], savePolicy: .ifServerRecordUnchanged)
             guard let saved = result.saveResults[record.recordID] else { throw VaultSyncError.interrupted }
             _ = try saved.get()
-            selected = offer.manifest
-        } else {
-            guard let remote else { throw VaultSyncError.record }
-            selected = remote.1
         }
-        let round = try RevisionExchange(zone: zone.zoneID, outgoing: offer.pending, initialRecords: offer.inbox?.records ?? [:]) { [self] in
+        let round = try RevisionExchange(zone: zone.zoneID, outgoing: offer.pending, initialRecords: offer.inbox?.records ?? [:], limit: batchLimit) { [self] in
             try await check(identity)
-            try await store.validateSync(session, state: offer.state)
+            try await validate()
         }
         let delta = try await round.exchange(database: database, checkpoint: offer.inbox?.checkpoint ?? offer.state.checkpoint)
-        try await check(identity)
-        try await store.commit(delta, manifest: selected, offer: offer, session: session)
-        try await subscribe(zone: zone.zoneID, account: identity)
+        return SyncExchangeResult(delta: delta, manifest: resolution.selected)
     }
-    public func download(name: String, password: String) async throws -> Box {
-        let identity = try await account()
+    func discover(name: String, credential: VaultDiscoveryCredential, open: VaultManifestOpener) async throws -> DiscoveredVault {
+        let identity = try await probeNamespace().id
         let zones = try await database.allRecordZones()
         var match: (UUID, CKRecordZone.ID, CloudManifest)?
-        for zone in zones where zone.zoneID.zoneName.hasPrefix(prefix) {
-            guard let id = UUID(uuidString: String(zone.zoneID.zoneName.dropFirst(prefix.count))),
-                  let (_, remote) = try await manifest(in: zone.zoneID) else { continue }
+        for zone in zones {
+            guard let id = boxID(zoneName: zone.zoneID.zoneName), let (_, remote) = try await manifest(in: zone.zoneID) else { continue }
             do {
-                _ = try await store.openCloudBox(id: id, name: name, password: password, manifest: remote)
+                try await open(id, remote)
                 guard match == nil else { throw VaultError.duplicate }
                 match = (id, zone.zoneID, remote)
             } catch VaultError.authentication { continue }
         }
         guard let (id, zone, remote) = match else { throw VaultSyncError.missing }
-        let round = try RevisionExchange(zone: zone, outgoing: [:]) { [self] in try await check(identity) }
+        let round = try RevisionExchange(zone: zone, outgoing: [:], limit: capabilities.limit) { [self] in try await check(identity) }
         let delta = try await round.exchange(database: database, checkpoint: nil)
-        try await check(identity)
-        return try await store.importCloudBox(id: id, name: name, password: password, manifest: remote, delta: delta, account: identity)
+        return DiscoveredVault(id: id, manifest: remote, delta: delta)
     }
 }
 
-/// Bounds retained data and passes the remaining capacity to asset readers before they allocate.
-struct CloudRevisionBuffer {
-    static let recordLimit = 16 * 1024 * 1024
-    static let batchLimit = 64 * 1024 * 1024
-    static let countLimit = 16_384
-
-    private let recordLimit: Int
-    private var remaining: Int
-    private(set) var records: [UUID: Data] = [:]
-
-    init(records: [UUID: Data] = [:], recordLimit: Int = Self.recordLimit, batchLimit: Int = Self.batchLimit) throws {
-        self.recordLimit = recordLimit
-        remaining = batchLimit
-        guard records.count <= Self.countLimit else { throw VaultSyncError.sizeLimit }
-        for (id, bytes) in records {
-            try insert(id) { _ in bytes }
-        }
+/// Public CloudKit entry point used by the app; orchestration lives in `SyncCoordinator`.
+public actor CloudVaultSync {
+    private let backend: CloudKitBackend
+    private let coordinator: SyncCoordinator
+    private let store: VaultStore
+    public init(containerID: String, store: VaultStore) throws {
+        backend = try CloudKitBackend(containerID: containerID)
+        coordinator = SyncCoordinator(backend: backend, store: store)
+        self.store = store
     }
-
-    mutating func insert(_ id: UUID, read: (Int) throws -> Data) throws {
-        let existing = records[id]
-        guard existing != nil || records.count < Self.countLimit else { throw VaultSyncError.sizeLimit }
-        let capacity = existing?.count ?? min(remaining, recordLimit)
-        guard capacity > 0 else { throw VaultSyncError.sizeLimit }
-        let bytes = try read(capacity)
-        guard !bytes.isEmpty else { throw VaultSyncError.record }
-        guard bytes.count <= capacity else { throw VaultSyncError.sizeLimit }
-        if let existing {
-            guard existing == bytes else { throw VaultSyncError.record }
-            return
-        }
-        remaining -= bytes.count
-        records[id] = bytes
+    static func requireAvailableAccount(_ status: CKAccountStatus) throws { try CloudKitBackend.requireAvailableAccount(status) }
+    public func receivePush(zoneName: String) async throws -> Bool {
+        guard let id = backend.boxID(zoneName: zoneName), let box = try await store.list().first(where: { $0.id == id }) else { return false }
+        return try await coordinator.receivePush(box: box)
     }
-
-    static func readAsset(_ url: URL, limit: Int) throws -> Data {
-        guard url.isFileURL, limit > 0, limit <= recordLimit else { throw VaultSyncError.sizeLimit }
-        let fd = url.withUnsafeFileSystemRepresentation { path in
-            guard let path else { return Int32(-1) }
-            return Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        }
-        guard fd >= 0 else { throw VaultSyncError.record }
-        let input = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        defer { try? input.close() }
-        var info = stat()
-        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { throw VaultSyncError.record }
-        guard info.st_size <= limit else { throw VaultSyncError.sizeLimit }
-        let bytes = try input.read(upToCount: limit + 1) ?? Data()
-        guard bytes.count <= limit else { throw VaultSyncError.sizeLimit }
-        return bytes
+    public func synchronize(_ session: Session, enable: Bool = false, passwordChoice: PasswordChoice = .automatic) async throws {
+        try await coordinator.synchronize(session, enable: enable, passwordChoice: passwordChoice)
+    }
+    public func download(name: String, password: String) async throws -> Box {
+        try await coordinator.download(name: name, credential: .masterPassword(password))
     }
 }
 
@@ -189,12 +153,12 @@ private actor RevisionExchange: CKSyncEngineDelegate {
     private var failure: Error?
     private var assets: [URL] = []
 
-    init(zone: CKRecordZone.ID, outgoing: [UUID: Data], initialRecords: [UUID: Data] = [:],
+    init(zone: CKRecordZone.ID, outgoing: [UUID: Data], initialRecords: [UUID: Data] = [:], limit: SyncBatchLimit,
          validate: @escaping @Sendable () async throws -> Void) throws {
         self.zone = zone
         self.outgoing = outgoing
         self.validate = validate
-        received = try CloudRevisionBuffer(records: initialRecords)
+        received = try CloudRevisionBuffer(records: initialRecords, limit: limit)
     }
     func exchange(database: CKDatabase, checkpoint: Data?) async throws -> SyncDelta {
         defer { for file in assets { try? FileManager.default.removeItem(at: file) } }

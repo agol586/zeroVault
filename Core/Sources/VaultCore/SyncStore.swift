@@ -2,11 +2,20 @@ import Foundation
 import CryptoKit
 
 public enum VaultSyncError: LocalizedError {
-    case configuration, account, signedOut, restricted, accountUnavailable, disabled, missing, passwords, interrupted, record, sizeLimit
+    case configuration, account, signedOut, restricted, accountUnavailable, disabled, missing, passwords, interrupted, record, sizeLimit, unsupported
+    public var kind: SyncErrorKind {
+        switch self {
+        case .account, .signedOut, .restricted: .auth
+        case .accountUnavailable, .interrupted: .retryable
+        case .passwords: .conflict
+        case .sizeLimit: .quota
+        case .configuration, .disabled, .missing, .record, .unsupported: .permanent
+        }
+    }
     public var errorDescription: String? {
         switch self {
         case .configuration: "此构建尚未配置 iCloud 容器。"
-        case .account: "iCloud 账号与本箱绑定的账号不一致。请切回原账号。"
+        case .account: "同步账号与本箱绑定的账号不一致。请切回原账号。"
         case .signedOut: "请在系统设置中登录 iCloud，再重试同步。"
         case .restricted: "此设备的 iCloud 访问受到限制，请检查系统设置。"
         case .accountUnavailable: "暂时无法确认 iCloud 账号状态，请稍后重试。"
@@ -16,6 +25,7 @@ public enum VaultSyncError: LocalizedError {
         case .interrupted: "同步中断，已保留本机记录。可重新同步。"
         case .record: "云端记录无效或已被外部删除。已保留本机数据。"
         case .sizeLimit: "云端记录或本轮同步的数据超出大小上限。已保留本机数据和同步进度。"
+        case .unsupported: "当前同步后端暂不支持此操作。"
         }
     }
 }
@@ -31,37 +41,99 @@ struct SyncState: Codable, Equatable {
     var generation = UUID()
 }
 
+/// Version 1 is the single mutable record. Version 2 adds authenticated parent hashes so manifests can be immutable objects.
 struct CloudManifest: Codable {
     struct Identity: Codable {
         let box: Box
         let digest: Data
     }
+    static let maxBytes = 16 * 1024
+    static let maxParents = 16
     let version: Int
     let master: Envelope
     let identity: Data
+    let parents: [Data]?
 
     static func digest(_ master: Envelope) throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         return try Data(SHA256.hash(data: encoder.encode(master)))
     }
-    init(box: Box, master: Envelope, key: SymmetricKey) throws {
-        version = 1
-        self.master = master
-        let metadata = try Identity(box: box, digest: Self.digest(master))
-        identity = try Cipher.seal(JSONEncoder().encode(metadata), key: key, domain: "cloud-manifest/1/" + box.id.uuidString)
+    private static func domain(version: Int, id: UUID, parents: [Data]?) -> String {
+        guard version == 2 else { return "cloud-manifest/1/" + id.uuidString }
+        return "cloud-manifest/2/" + id.uuidString + "/" + (parents ?? []).map(\.hexString).joined(separator: ",")
     }
+    /// Pass `parents` (possibly empty) to create an immutable version 2 manifest; omit it for the version 1 record.
+    init(box: Box, master: Envelope, key: SymmetricKey, parents: [Data]? = nil) throws {
+        let parents = parents.map { Array(Set($0)).sorted { $0.lexicographicallyPrecedes($1) } }
+        guard parents.map({ $0.count <= Self.maxParents && $0.allSatisfy { $0.count == 32 } }) ?? true else { throw VaultError.invalid }
+        version = parents == nil ? 1 : 2
+        self.master = master
+        self.parents = parents
+        let metadata = try Identity(box: box, digest: Self.digest(master))
+        identity = try Cipher.seal(JSONEncoder().encode(metadata), key: key, domain: Self.domain(version: version, id: box.id, parents: parents))
+    }
+    var isSupported: Bool { version == 1 || version == 2 }
     func verify(id: UUID, key: SymmetricKey) throws -> Box {
-        guard version == 1 else { throw VaultError.version }
-        let data = try Cipher.open(identity, key: key, domain: "cloud-manifest/1/" + id.uuidString)
+        guard isSupported else { throw VaultError.version }
+        guard version == 2 || parents == nil else { throw VaultError.invalid }
+        if version == 2 {
+            guard let parents, parents.count <= Self.maxParents, parents.allSatisfy({ $0.count == 32 }),
+                  parents == Array(Set(parents)).sorted(by: { $0.lexicographicallyPrecedes($1) }) else { throw VaultError.invalid }
+        }
+        let data = try Cipher.open(identity, key: key, domain: Self.domain(version: version, id: id, parents: parents))
         let proof = try JSONDecoder().decode(Identity.self, from: data)
         guard proof.box.id == id, proof.digest == (try Self.digest(master)),
               try VaultName.display(proof.box.name) == proof.box.name else { throw VaultError.invalid }
         return proof.box
     }
+    func encoded() throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        return try encoder.encode(self)
+    }
+    /// Content address used as the `manifests/<hash>.json` object name.
+    func hash() throws -> Data { try Data(SHA256.hash(data: encoded())) }
+    /// Reads an object whose name must equal its content hash; version 1 records are addressed the same way.
+    static func decode(_ bytes: Data, hash expected: Data) throws -> CloudManifest {
+        guard bytes.count <= maxBytes else { throw VaultSyncError.sizeLimit }
+        let manifest = try JSONDecoder().decode(CloudManifest.self, from: bytes)
+        guard manifest.isSupported, try manifest.hash() == expected else { throw VaultSyncError.record }
+        return manifest
+    }
+}
+
+/// Directed graph of immutable manifests. A single head converges; several heads are concurrent master-password changes.
+struct ManifestGraph {
+    private(set) var nodes: [Data: CloudManifest] = [:]
+
+    mutating func insert(_ manifest: CloudManifest) throws {
+        guard manifest.isSupported else { throw VaultError.version }
+        nodes[try manifest.hash()] = manifest
+    }
+    /// Heads ordered by hash. Every referenced parent must be present before the graph is usable.
+    func heads() throws -> [CloudManifest] {
+        var referenced = Set<Data>()
+        for node in nodes.values {
+            for parent in node.parents ?? [] {
+                guard nodes[parent] != nil else { throw VaultSyncError.record }
+                referenced.insert(parent)
+            }
+        }
+        return try nodes.filter { !referenced.contains($0.key) }.sorted { $0.key.lexicographicallyPrecedes($1.key) }.map(\.value)
+    }
+}
+
+struct ManifestResolution {
+    let action: MasterAction
+    /// The manifest whose master envelope the vault commits.
+    let selected: CloudManifest
+    /// New immutable manifest to publish (it merges every head); nil when nothing needs writing.
+    let publish: CloudManifest?
 }
 
 struct SyncOffer {
+    let box: Box
     let state: SyncState
     let manifest: CloudManifest
     let pending: [UUID: Data]
@@ -138,24 +210,51 @@ extension VaultStore {
         if let data = try db.optional("cloud-inbox") {
             inbox = try? JSONDecoder().decode(SyncDelta.self, from: Cipher.open(data, key: directoryKey, domain: inboxDomain(box, state)))
         }
-        return try SyncOffer(state: state, manifest: CloudManifest(box: box, master: header.master, key: vek), pending: pending, inbox: inbox)
+        return try SyncOffer(box: box, state: state, manifest: CloudManifest(box: box, master: header.master, key: vek), pending: pending, inbox: inbox)
     }
     func decide(_ remote: CloudManifest?, offer: SyncOffer, session: Session, choice: PasswordChoice) throws -> MasterAction {
+        try resolve(remote.map { [$0] } ?? [], offer: offer, session: session, choice: choice, immutable: false).action
+    }
+    func resolve(_ heads: [CloudManifest], offer: SyncOffer, session: Session, choice: PasswordChoice, immutable: Bool) throws -> ManifestResolution {
         let vek = try key(session)
-        guard let remote else {
+        guard !heads.isEmpty else {
             guard offer.state.masterDigest == nil else { throw VaultSyncError.record }
-            return .upload
+            return ManifestResolution(action: .upload, selected: offer.manifest,
+                                      publish: immutable ? try CloudManifest(box: session.box, master: offer.manifest.master, key: vek, parents: []) : nil)
         }
-        guard try remote.verify(id: session.box.id, key: vek) == session.box else { throw VaultError.invalid }
-        let localDigest = try CloudManifest.digest(offer.manifest.master)
-        let remoteDigest = try CloudManifest.digest(remote.master)
-        if localDigest == remoteDigest { return .keep }
-        if remoteDigest == offer.state.masterDigest { return .upload }
-        if localDigest == offer.state.masterDigest { return .download }
+        var digests: [(digest: Data, manifest: CloudManifest)] = []
+        for head in heads {
+            guard try head.verify(id: session.box.id, key: vek) == session.box else { throw VaultError.invalid }
+            digests.append((try CloudManifest.digest(head.master), head))
+        }
+        let parents = try heads.map { try $0.hash() }
+        func merged(_ master: Envelope) throws -> CloudManifest {
+            try CloudManifest(box: session.box, master: master, key: vek, parents: parents)
+        }
+        let local = try CloudManifest.digest(offer.manifest.master)
+        let state = offer.state.masterDigest
+        let distinct = Set(digests.map(\.digest))
+        func download(_ digest: Data) throws -> ManifestResolution {
+            let chosen = digests.last { $0.digest == digest }!.manifest
+            return ManifestResolution(action: .download, selected: chosen, publish: immutable && heads.count > 1 ? try merged(chosen.master) : nil)
+        }
+        func upload() throws -> ManifestResolution {
+            if immutable { let next = try merged(offer.manifest.master); return ManifestResolution(action: .upload, selected: next, publish: next) }
+            return ManifestResolution(action: .upload, selected: offer.manifest, publish: nil)
+        }
+        if distinct == [local] {
+            return ManifestResolution(action: .keep, selected: digests[0].manifest,
+                                      publish: immutable && heads.count > 1 ? try merged(offer.manifest.master) : nil)
+        }
+        if let state, distinct == [state] { return try upload() }
+        let changed = state.map { distinct.subtracting([$0]) } ?? distinct
+        if local == state, changed.count == 1, let only = changed.first { return try download(only) }
         switch choice {
         case .automatic: throw VaultSyncError.passwords
-        case .local: return .upload
-        case .cloud: return .download
+        case .local: return try upload()
+        case .cloud:
+            guard let other = digests.last(where: { $0.digest != local }) else { throw VaultSyncError.passwords }
+            return try download(other.digest)
         }
     }
     func commit(_ delta: SyncDelta, manifest: CloudManifest, offer: SyncOffer, session: Session) throws {
@@ -199,7 +298,7 @@ extension VaultStore {
         return try manifest.verify(id: id, key: key)
     }
     private func cloudKey(id: UUID, name: String, password: String, manifest: CloudManifest) throws -> SymmetricKey {
-        guard manifest.version == 1 else { throw VaultError.version }
+        guard manifest.isSupported else { throw VaultError.version }
         let domain = masterDomain(Box(id: id, name: try VaultName.display(name)))
         var bytes = try manifest.master.open(password: password, domain: domain)
         defer { bytes.resetBytes(in: 0..<bytes.count) }
