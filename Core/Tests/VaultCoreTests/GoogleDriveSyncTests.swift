@@ -203,6 +203,37 @@ final class GoogleDriveSyncTests: XCTestCase {
         XCTAssertNotNil(checkpoint)
     }
 
+    func testDefaultRedirectURIDerivation() {
+        XCTAssertEqual(
+            GoogleDriveVaultSync.defaultRedirectURI(for: " 12345-abc_XYZ.apps.googleusercontent.com "),
+            "com.googleusercontent.apps.12345-abc_XYZ:/oauth2redirect"
+        )
+        XCTAssertNil(GoogleDriveVaultSync.defaultRedirectURI(for: "not-a-google-client-id"))
+        XCTAssertNil(GoogleDriveVaultSync.defaultRedirectURI(for: ".apps.googleusercontent.com"))
+        XCTAssertNil(GoogleDriveVaultSync.defaultRedirectURI(for: "bad/id.apps.googleusercontent.com"))
+    }
+
+    func testSyncBackendReportsCloudKitWhenPersistedBackendIsNilAndGoogleDriveAfterBind() async throws {
+        let store = try device()
+        let session = try await store.createAndUnlock(name: "兼容箱", password: pw)
+        let before = try await store.syncBackend(session.box)
+        XCTAssertNil(before)
+
+        try await store.enableSync(session, account: "icloud-acct", backend: .cloudKit)
+        let rawCloudState = try await store.syncState(session.box)
+        XCTAssertNil(rawCloudState?.backend, "CloudKit persists backend as nil for backward compatibility")
+        let cloudBackend = try await store.syncBackend(session.box)
+        XCTAssertEqual(cloudBackend, .cloudKit)
+
+        let drive = MockDrive()
+        let store2 = try device()
+        let session2 = try await store2.createAndUnlock(name: "云盘箱", password: pw)
+        let coordinator = SyncCoordinator(backend: backend(drive), store: store2)
+        try await coordinator.synchronize(session2, enable: true, passwordChoice: .automatic)
+        let driveBackend = try await store2.syncBackend(session2.box)
+        XCTAssertEqual(driveBackend, .googleDrive)
+    }
+
     func testInvalidCursorFallsBackToFullListing() async throws {
         let drive = MockDrive()
         let a = try device(), b = try device()

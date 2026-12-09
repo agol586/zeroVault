@@ -226,11 +226,11 @@ struct VaultWindow: View {
                     .foregroundStyle(selected ? Color.primary : domain.color)
                     .frame(width: 17).accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(domain == .cloud ? "iCloud" : title)
+                    Text(domain == .cloud ? model.syncDisplayName : title)
                         .fontWeight(selected ? .semibold : .regular)
                         .lineLimit(2)
                     if domain == .cloud {
-                        Text("CloudKit E2EE").font(.footnote).foregroundStyle(.secondary).lineLimit(1)
+                        Text(model.activeSyncBackend.shortE2EETitle).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
                     }
                 }
                 .layoutPriority(1)
@@ -328,7 +328,7 @@ struct VaultWindow: View {
             languageMenu
             Button(L("系统环境检测…")) { showingEnvironmentCheck = true }
             Button(L("安全健康度…")) { openTool(.audit) }.disabled(model.session == nil)
-            Button(L("iCloud 同步…")) { showingCloud = true }
+            Button(L("云同步…")) { showingCloud = true }
             if let session = model.session, VaultStore.biometricsAvailable {
                 if biometricEnrollment != nil {
                     Button(L("重新设置本箱生物识别…")) { model.panel = .biometrics }
@@ -495,6 +495,7 @@ struct VaultWindow: View {
         let _ = L10n.setOverride(currentLanguage)
         presentedWorkspace
             .environment(\.locale, currentLanguage.locale)
+            .environment(\.activeSyncBackend, model.activeSyncBackend)
             .environment(\.appLanguage, currentLanguage)
             .onChange(of: languageRaw) { _, _ in
                 L10n.setOverride(activeLanguage)
@@ -550,9 +551,10 @@ struct VaultWindow: View {
             guard !Task.isCancelled else { return }
             credentialEnvelopeID = enrolled
             await model.refreshCloudDomain(active)
-            guard model.cloud != nil else { return }
             while !Task.isCancelled {
-                if !model.busy && model.panel == nil && !showingCloud { await model.synchronize(active) }
+                if model.activeSyncServiceReady, !model.busy && model.panel == nil && !showingCloud {
+                    await model.synchronize(active)
+                }
                 do { try await Task.sleep(for: .seconds(60)) } catch { return }
             }
         }

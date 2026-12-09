@@ -198,7 +198,9 @@ extension VaultWindow {
                 Section(L("标签")) { sidebarTags }
             }
             Section(L("连接")) {
-                Button { showingCloud = true } label: { Label(L("iCloud 同步"), systemImage: "icloud") }
+                Button { showingCloud = true } label: {
+                    Label(model.syncDisplayName, systemImage: model.activeSyncBackend.symbol)
+                }
             }.buttonStyle(.borderless).disabled(model.busy)
         }
         .listStyle(.sidebar)
@@ -378,7 +380,7 @@ extension VaultWindow {
                     model.dismissedSyncAlert = nil
                     showingCloud = true
                 } label: {
-                    connectionLabel("iCloud CloudKit",
+                    connectionLabel(model.syncDisplayName,
                                     status: model.cloudConnectionStatus,
                                     symbol: syncSymbol, color: syncColor)
                 }

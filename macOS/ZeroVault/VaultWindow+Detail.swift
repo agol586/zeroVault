@@ -11,11 +11,9 @@ extension VaultWindow {
             Button { opening = true } label: {
                 Label(L("从备份恢复"), systemImage: "arrow.counterclockwise").frame(maxWidth: .infinity)
             }.vaultAction()
-            if model.cloud != nil {
-                Button { showingCloud = true } label: {
-                    Label(L("从 iCloud 下载保险箱"), systemImage: "icloud.and.arrow.down").frame(maxWidth: .infinity)
-                }.vaultAction()
-            }
+            Button { showingCloud = true } label: {
+                Label(L("从云端下载保险箱"), systemImage: "icloud.and.arrow.down").frame(maxWidth: .infinity)
+            }.vaultAction()
         }
     }
 

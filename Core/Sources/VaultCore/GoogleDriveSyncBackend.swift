@@ -484,12 +484,42 @@ private struct DriveFolderStore: SharedObjectStore {
 public actor GoogleDriveVaultSync {
     private let backend: GoogleDriveSyncBackend
     private let coordinator: SyncCoordinator
+    private let tokens: KeychainGoogleDriveTokenStore
+
     public init(clientID: String, redirectURI: String, store: VaultStore) {
         let transport = URLSessionDriveTransport()
+        let tokens = KeychainGoogleDriveTokenStore()
+        self.tokens = tokens
         backend = GoogleDriveSyncBackend(oauth: GoogleDriveOAuth(clientID: clientID, redirectURI: redirectURI, transport: transport),
-                                         tokens: KeychainGoogleDriveTokenStore(), transport: transport)
+                                         tokens: tokens, transport: transport)
         coordinator = SyncCoordinator(backend: backend, store: store)
     }
+
+    /// Reversed-client-ID redirect URI expected by Google OAuth for iOS/macOS installed-app clients.
+    public static func defaultRedirectURI(for clientID: String) -> String? {
+        let trimmed = clientID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let suffix = ".apps.googleusercontent.com"
+        guard trimmed.hasSuffix(suffix), trimmed.count > suffix.count else { return nil }
+        let prefix = String(trimmed.dropLast(suffix.count))
+        guard !prefix.isEmpty, prefix.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }) else {
+            return nil
+        }
+        return "com.googleusercontent.apps.\(prefix):/oauth2redirect"
+    }
+
+    public func isSignedIn() -> Bool { (try? tokens.load()) != nil }
+
+    public func signOut() throws { try tokens.clear() }
+
+    #if os(macOS) || canImport(UIKit)
+    @MainActor
+    public static func signIn(clientID: String, redirectURI: String) async throws {
+        let oauth = GoogleDriveOAuth(clientID: clientID, redirectURI: redirectURI, transport: URLSessionDriveTransport())
+        let token = try await GoogleDriveSignIn().authorize(oauth, scopes: [.appData])
+        try KeychainGoogleDriveTokenStore().save(token)
+    }
+    #endif
+
     public func synchronize(_ session: Session, enable: Bool = false, passwordChoice: PasswordChoice = .automatic) async throws {
         try await coordinator.synchronize(session, enable: enable, passwordChoice: passwordChoice)
     }
@@ -502,5 +532,8 @@ public actor GoogleDriveVaultSync {
     /// Moves a vault bound to iCloud onto Google Drive; call again after an interruption to resume.
     public func migrate(_ session: Session, from cloudKit: CloudVaultSync) async throws {
         try await cloudKit.migrate(session, to: coordinator)
+    }
+    func migrate(_ session: Session, to target: SyncCoordinator) async throws {
+        try await coordinator.migrate(session, to: target)
     }
 }

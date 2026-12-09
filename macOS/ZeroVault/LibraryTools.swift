@@ -299,8 +299,9 @@ struct PasswordReview: View {
                     HStack(alignment: .top, spacing: 10) {
                         auditMetric(L("待处理问题"), count: findings.count + missingMFA.count, symbol: "exclamationmark.shield", tint: .teal)
                         auditMetric(L("SEP 硬件密钥"), count: sepCount, symbol: "cpu", tint: .orange)
-                        auditMetric(softwareDomain == .cloud ? "CloudKit E2EE" : softwareDomain.localizedTitle, count: entries.count - sepCount,
-                                    symbol: softwareDomain.symbol, tint: .blue)
+                        auditMetric(softwareDomain == .cloud ? model.activeSyncBackend.shortE2EETitle : softwareDomain.localizedTitle,
+                                    count: entries.count - sepCount,
+                                    symbol: softwareDomain == .cloud ? model.activeSyncBackend.symbol : softwareDomain.symbol, tint: .blue)
                     }
                     VaultDetailSection(title: L("密码风险 · %d", findings.count)) {
                         VStack(alignment: .leading, spacing: 0) { passwordRows(findings) }
@@ -716,6 +717,10 @@ struct AssetDomainBadge: View {
     var compact = false
     var expanded = false
     @Environment(\.backgroundProminence) private var backgroundProminence
+    @Environment(\.activeSyncBackend) private var activeSyncBackend
+
+    private var resolvedTitle: String { domain == .cloud ? activeSyncBackend.e2eeTitle : domain.localizedTitle }
+    private var resolvedSymbol: String { domain == .cloud ? activeSyncBackend.symbol : domain.symbol }
 
     private var foreground: Color {
         backgroundProminence == .increased ? .primary : domain.color
@@ -724,17 +729,18 @@ struct AssetDomainBadge: View {
     var body: some View {
         Group {
             if compact && domain != .enclave {
-                Image(systemName: domain.symbol)
+                Image(systemName: resolvedSymbol)
                     .font(.footnote.weight(.medium))
                     .foregroundStyle(foreground)
-                    .help(domain.localizedTitle)
+                    .help(resolvedTitle)
             } else {
-                VaultBadge(title: expanded && domain == .enclave ? L("Secure Enclave 硬件隔离（不可导出）") : domain.localizedTitle, symbol: showsSymbol && !compact ? domain.symbol : nil,
+                VaultBadge(title: expanded && domain == .enclave ? L("Secure Enclave 硬件隔离（不可导出）") : resolvedTitle,
+                           symbol: showsSymbol && !compact ? resolvedSymbol : nil,
                            foreground: foreground, tint: domain.color)
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(domain == .enclave ? L("SEP Secure Enclave 硬件密钥") : domain.localizedTitle)
+        .accessibilityLabel(domain == .enclave ? L("SEP Secure Enclave 硬件密钥") : resolvedTitle)
     }
 }
 

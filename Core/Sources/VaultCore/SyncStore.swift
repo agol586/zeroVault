@@ -14,7 +14,7 @@ public enum VaultSyncError: LocalizedError {
     }
     public var errorDescription: String? {
         switch self {
-        case .configuration: "此构建尚未配置 iCloud 容器。"
+        case .configuration: "同步服务尚未正确配置。"
         case .account: "同步账号与本箱绑定的账号不一致。请切回原账号。"
         case .signedOut: "请在系统设置中登录 iCloud，再重试同步。"
         case .restricted: "此设备的 iCloud 访问受到限制，请检查系统设置。"
@@ -185,6 +185,7 @@ extension VaultStore {
         try Database(url(box.name)).cloudState().map { try JSONDecoder().decode(SyncState.self, from: $0) }
     }
     public func syncEnabled(_ box: Box) throws -> Bool { try syncState(box)?.enabled == true }
+    public func syncBackend(_ box: Box) throws -> SyncBackendKind? { try syncState(box).map { $0.backend ?? .cloudKit } }
 
     public func pauseSync(_ box: Box) throws {
         let db = try Database(url(box.name))

@@ -145,6 +145,10 @@ public actor CloudVaultSync {
     func migrate(_ session: Session, to target: SyncCoordinator) async throws {
         try await coordinator.migrate(session, to: target)
     }
+    /// Moves a vault bound to Google Drive onto iCloud; call again after an interruption to resume.
+    public func migrate(_ session: Session, from drive: GoogleDriveVaultSync) async throws {
+        try await drive.migrate(session, to: coordinator)
+    }
     /// Shared vault zones visible to this account (own zones and zones shared through `CKShare`).
     public func sharedVaults() async throws -> [SharedVaultRef] { try await coordinator.sharedVaults() }
     public func createSharedVault(id: UUID) async throws -> SharedVaultRef { try await coordinator.createSharedVault(id: id) }

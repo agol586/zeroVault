@@ -4,6 +4,9 @@ import Security
 #if os(macOS)
 import AppKit
 import AuthenticationServices
+#elseif canImport(UIKit)
+import UIKit
+import AuthenticationServices
 #endif
 
 /// Seam for HTTP so Drive traffic can be replayed with synthetic responses.
@@ -166,7 +169,7 @@ struct GoogleDriveOAuth: Sendable {
     }
 }
 
-#if os(macOS)
+#if os(macOS) || canImport(UIKit)
 /// Interactive sign-in through `ASWebAuthenticationSession`.
 @MainActor
 final class GoogleDriveSignIn: NSObject, ASWebAuthenticationPresentationContextProviding {
@@ -188,7 +191,12 @@ final class GoogleDriveSignIn: NSObject, ASWebAuthenticationPresentationContextP
         return try await oauth.exchange(code: oauth.code(from: callback, state: state), verifier: verifier)
     }
     func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
-        NSApplication.shared.keyWindow ?? ASPresentationAnchor()
+        #if os(macOS)
+        return NSApplication.shared.keyWindow ?? ASPresentationAnchor()
+        #else
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        return scene?.windows.first(where: \.isKeyWindow) ?? scene?.windows.first ?? ASPresentationAnchor()
+        #endif
     }
 }
 #endif
