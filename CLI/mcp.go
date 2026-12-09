@@ -88,6 +88,20 @@ func mcpTools() []map[string]any {
 				"clean_env": map[string]any{"type": "boolean", "description": "默认 true：仅保留基础环境与授权变量"},
 			}, "argv", "cwd"),
 		},
+		{
+			"name": "http_request",
+			"description": "经 ZeroVault 向已配置的服务发起一次 HTTPS 请求，认证头由 ZeroVault 注入，你拿不到凭证。" +
+				"仅限 list_capabilities 中该服务的 allow 列表；响应已脱敏并有大小限制。",
+			"inputSchema": objectSchema(map[string]any{
+				"service": map[string]any{"type": "string", "description": "list_capabilities 返回的服务名"},
+				"method":  map[string]any{"type": "string", "enum": []string{"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"}},
+				"path":    map[string]any{"type": "string", "description": "以 / 开头的路径，不含查询串"},
+				"query":   stringMap,
+				"headers": stringMap,
+				"body":    map[string]any{"type": "string"},
+				"cwd":     map[string]any{"type": "string", "description": "项目目录（绝对路径），用于读取 .zv.toml"},
+			}, "service", "method", "path"),
+		},
 	}
 }
 
@@ -164,6 +178,8 @@ func (s *mcpServer) handle(line []byte) *rpcResponse {
 			return reply(s.listCapabilities(params.Arguments))
 		case "run_with_secrets":
 			return reply(s.runWithSecrets(params.Arguments))
+		case "http_request":
+			return reply(s.httpRequest(params.Arguments))
 		}
 		return fail(-32602, "未知工具")
 	}
@@ -302,6 +318,49 @@ func (s *mcpServer) runWithSecrets(arguments json.RawMessage) toolResult {
 		"truncated": stdout.truncated || stderr.truncated, "redacted_count": count,
 	})
 	return textResult(string(data), exit != 0)
+}
+
+func (s *mcpServer) httpRequest(arguments json.RawMessage) toolResult {
+	var args struct {
+		Service string            `json:"service"`
+		Method  string            `json:"method"`
+		Path    string            `json:"path"`
+		Query   map[string]string `json:"query"`
+		Headers map[string]string `json:"headers"`
+		Body    string            `json:"body"`
+		Cwd     string            `json:"cwd"`
+	}
+	if err := strictDecode(arguments, &args); err != nil {
+		return textResult("参数无效："+err.Error(), true)
+	}
+	if args.Service == "" || args.Method == "" || !strings.HasPrefix(args.Path, "/") {
+		return textResult("service、method 与以 / 开头的 path 为必填项", true)
+	}
+	cwd, err := absoluteDir(args.Cwd)
+	if err != nil {
+		return textResult(err.Error(), true)
+	}
+	cfg, err := findProjectConfig(cwd)
+	if err != nil {
+		return textResult(err.Error(), true)
+	}
+	if cfg == nil {
+		cfg = &projectConfig{}
+	}
+	if len(cfg.Services) > 0 && !containsString(cfg.Services, args.Service) {
+		return textResult("service 不在 .zv.toml 声明的 services 中", true)
+	}
+	vault := resolveText(false, "", cfg.Vault, os.Getenv("ZV_VAULT"))
+	if vault == "" {
+		return textResult("请指定保险箱", true)
+	}
+	reply, err := s.b.http(request{Version: 1, Vault: vault, Set: "", Argv: []string{}, Cwd: "/", Source: "mcp", Lease: s.b.lease(),
+		HTTP: &httpCall{Service: args.Service, Method: args.Method, Path: args.Path, Query: args.Query, Headers: args.Headers, Body: args.Body}})
+	if err != nil {
+		return textResult(err.Error(), true)
+	}
+	data, _ := json.Marshal(reply)
+	return textResult(string(data), reply.Status >= 400)
 }
 
 func checkedVars(list []string) ([]string, error) {

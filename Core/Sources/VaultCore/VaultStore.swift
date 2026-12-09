@@ -65,6 +65,7 @@ public actor VaultStore {
     private var authentication: [UUID: LAContext] = [:]
     var cliGrants: [Session: [CLISessionGrant]] = [:]
     var cliLeases = Set<UUID>()
+    var httpCalls: [UUID: [Date]] = [:]
     private var pending: (id: UUID, archive: Archive, history: History, asCopy: Bool)?
     private var restoreAuthorization: Session?
     public static let archiveLimit = 64 * 1024 * 1024

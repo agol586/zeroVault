@@ -18,16 +18,41 @@ import (
 )
 
 type request struct {
-	Version int      `json:"version"`
-	Op      string   `json:"op,omitempty"`
-	Source  string   `json:"source,omitempty"`
-	Lease   string   `json:"lease,omitempty"`
-	SSHKey  string   `json:"ssh_key,omitempty"`
-	Vault   string   `json:"vault"`
-	Set     string   `json:"set"`
-	Argv    []string `json:"argv"`
-	Cwd     string   `json:"cwd"`
-	Vars    []string `json:"vars,omitempty"`
+	Version int       `json:"version"`
+	Op      string    `json:"op,omitempty"`
+	Source  string    `json:"source,omitempty"`
+	Lease   string    `json:"lease,omitempty"`
+	SSHKey  string    `json:"ssh_key,omitempty"`
+	Vault   string    `json:"vault"`
+	Set     string    `json:"set"`
+	Argv    []string  `json:"argv"`
+	Cwd     string    `json:"cwd"`
+	Vars    []string  `json:"vars,omitempty"`
+	HTTP    *httpCall `json:"http,omitempty"`
+}
+
+// httpCall 是 http_request 的调用描述；认证头由服务端注入，这里没有任何凭证。
+type httpCall struct {
+	Service string            `json:"service"`
+	Method  string            `json:"method"`
+	Path    string            `json:"path"`
+	Query   map[string]string `json:"query,omitempty"`
+	Headers map[string]string `json:"headers,omitempty"`
+	Body    string            `json:"body,omitempty"`
+}
+
+type httpReply struct {
+	Status    int               `json:"status"`
+	Headers   map[string]string `json:"headers"`
+	Body      string            `json:"body"`
+	Truncated bool              `json:"truncated"`
+	Redacted  int               `json:"redacted"`
+}
+
+type serviceView struct {
+	Name  string   `json:"name"`
+	Base  string   `json:"base"`
+	Allow []string `json:"allow"`
 }
 
 // capabilities 只含名称与说明，不含任何密钥值。
@@ -40,12 +65,15 @@ type capabilities struct {
 		Name        string `json:"name"`
 		Description string `json:"description"`
 	} `json:"ssh_keys"`
+	Services []serviceView `json:"services"`
 }
 
 // broker 是与 ZeroVault 本机授权服务的唯一接口；密钥解密、授权与审计都在服务端。
 type broker interface {
 	describe(request) (*capabilities, error)
 	values(request) (map[string]string, error)
+	// http 让服务端注入凭证并转发一次受限的 HTTPS 请求，只返回已脱敏的响应。
+	http(request) (*httpReply, error)
 	// scope 请求一个只暴露指定 SSH 密钥的代理套接字；release 在子进程结束后撤销它。
 	scope(request) (socket string, release func(), err error)
 	// lease 返回与本进程生命周期绑定的租约标识；无法建立时为空。
@@ -143,6 +171,19 @@ func (b *socketBroker) describe(req request) (*capabilities, error) {
 		return nil, errors.New("请求未获授权")
 	}
 	return &caps, nil
+}
+
+func (b *socketBroker) http(req request) (*httpReply, error) {
+	req.Op = "http"
+	data, err := b.roundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	var reply httpReply
+	if json.Unmarshal(data, &reply) != nil || reply.Status == 0 {
+		return nil, errors.New("请求未获授权")
+	}
+	return &reply, nil
 }
 
 func (b *socketBroker) values(req request) (map[string]string, error) {

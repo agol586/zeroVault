@@ -288,6 +288,10 @@ public final class DeveloperSockets: @unchecked Sendable {
                                     }
                                     self.removeScopedSocket(url, source)
                                     return
+                                case "http":
+                                    let reply = try await self.store.performHTTP(request, host: self.cli)
+                                    _ = try self.verifyPeer(fd, agent: false)
+                                    response = try JSONEncoder().encode(reply)
                                 case "run":
                                     let values = try await self.store.releaseEnvironment(request, host: self.cli)
                                     _ = try self.verifyPeer(fd, agent: false)

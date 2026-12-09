@@ -278,7 +278,8 @@ struct CLIPromptView: View {
         VStack(alignment: .leading, spacing: 12) {
             Label(L("允许 zv 注入环境变量？"), systemImage: "terminal").font(.headline)
             details(vault: request.box.name, set: request.set, argv0: request.argv.first ?? "", cwd: request.cwd)
-            LabeledContent(L("来源"), value: request.source == "mcp" ? "MCP" : "zv")
+            LabeledContent(L("来源"), value: request.source.hasPrefix("mcp") ? "MCP" : "zv")
+            if let http = request.http { LabeledContent(L("HTTP 请求")) { Text(http).font(.caption.monospaced()).lineLimit(3).truncationMode(.middle) } }
             if request.argv.count > 1 {
                 LabeledContent(L("完整参数")) { Text(request.argv.joined(separator: " ")).font(.caption.monospaced()).lineLimit(4).truncationMode(.middle) }
             }
@@ -326,7 +327,7 @@ struct CLIAuthorizationSection: View {
                 HStack(alignment: .top) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(rule.title + " · " + rule.variables.joined(separator: ", ")).lineLimit(1)
-                        if rule.source == "mcp" { Text("MCP").font(.caption) }
+                        if rule.source?.hasPrefix("mcp") == true { Text("MCP").font(.caption) }
                         Text(rule.cwd).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle)
                         if rule.interpreter {
                             Label(L("解释器命令"), systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)

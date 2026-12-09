@@ -316,6 +316,115 @@ final class CLIAuthorizationTests: XCTestCase {
         XCTAssertEqual(events.map(\.result), [.failed, .released])
     }
 
+    // MARK: HTTP proxy
+
+    private final class Wire: @unchecked Sendable {
+        private let lock = NSLock()
+        private(set) var requests: [URLRequest] = []
+        var status = 200, location: String?, body = "ok", addresses = ["140.82.112.3"]
+        var transport: HTTPTransport {
+            HTTPTransport(resolve: { [self] _ in lock.withLock { addresses } },
+                          send: { [self] request, _ in
+                lock.withLock { requests.append(request) }
+                var headers = ["Content-Type": "text/plain", "Set-Cookie": "s=1"]
+                if let location { headers["Location"] = location }
+                let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: headers)!
+                return (response, Data(lock.withLock { body }.utf8), false)
+            })
+        }
+    }
+
+    private func service(_ f: Fixture, tags: [String] = []) async throws {
+        var entry = Entry(kind: .environment, title: "gh", secret: """
+            TOKEN=synthetic-http-token
+            ZV_HTTP_BASE=https://api.example.com
+            ZV_HTTP_AUTH=Authorization: Bearer {TOKEN}
+            ZV_HTTP_ALLOW=GET /repos/*, POST /issues
+            ZV_HTTP_RATE=2
+
+            """)
+        entry.tags = tags
+        try await f.store.save(entry, item: UUID(), parents: [], session: f.session)
+    }
+
+    private func call(_ method: String = "GET", _ path: String = "/repos/a", headers: [String:String]? = nil) -> RunRequest {
+        RunRequest(vault: "合成箱", set: "", argv: [], cwd: "/", op: "http", source: "mcp",
+                   http: HTTPCall(service: "gh", method: method, path: path, query: ["q": "synthetic-query"], headers: headers))
+    }
+
+    func testHTTPInjectsCredentialRedactsAndAuditsWithoutSecrets() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        try await service(f)
+        let wire = Wire()
+        wire.body = "echo synthetic-http-token"
+        let script = Script([.once], current: f.session)
+        let reply = try await f.store.performHTTP(call(), host: script.host, transport: wire.transport)
+        XCTAssertEqual(wire.requests[0].value(forHTTPHeaderField: "Authorization"), "Bearer synthetic-http-token")
+        XCTAssertEqual(wire.requests[0].url?.host, "api.example.com")
+        XCTAssertEqual(reply.body, "echo [REDACTED:TOKEN]")
+        XCTAssertNil(reply.headers["Set-Cookie"])
+        XCTAssertEqual(script.approvals[0].source, "mcp_http")
+        let json = String(decoding: try JSONEncoder().encode(try await f.store.cliAudit(f.session)), as: UTF8.self)
+        XCTAssertFalse(json.contains("synthetic-http-token") || json.contains("synthetic-query") || json.contains("Bearer"))
+    }
+
+    func testHTTPRejectsUnsafeRequests() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        try await service(f)
+        let wire = Wire()
+        let script = Script([.once, .once, .once, .once, .once, .once], current: f.session)
+        for bad in [call("DELETE", "/repos/a"), call("GET", "/admin"), call("GET", "/repos/../admin"),
+                    call("GET", "/repos/a", headers: ["Host": "evil.test"]),
+                    call("GET", "/repos/a", headers: ["authorization": "Bearer x"])] {
+            do { _ = try await f.store.performHTTP(bad, host: script.host, transport: wire.transport); XCTFail() } catch {}
+        }
+        wire.addresses = ["10.0.0.5"]
+        do { _ = try await f.store.performHTTP(call(), host: script.host, transport: wire.transport); XCTFail() } catch {}
+        XCTAssertTrue(wire.requests.isEmpty)
+        wire.addresses = ["140.82.112.3"]
+        wire.status = 302; wire.location = "https://evil.test/x"
+        do { _ = try await f.store.performHTTP(call(), host: script.host, transport: wire.transport); XCTFail() } catch {}
+        let events = try await f.store.cliAudit(f.session)
+        XCTAssertEqual(events.first?.result, .denied)
+    }
+
+    func testHTTPRateLimit() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        try await service(f)
+        let wire = Wire()
+        let script = Script([.always], current: f.session)
+        for _ in 0..<2 { _ = try await f.store.performHTTP(call(), host: script.host, transport: wire.transport) }
+        do { _ = try await f.store.performHTTP(call(), host: script.host, transport: wire.transport); XCTFail() }
+        catch CLIError.rateLimited {}
+        XCTAssertEqual(script.approvals.count, 1, "Always rule covers the repeat calls")
+    }
+
+    func testHTTPOnlyEntryRefusesPlaintextDelivery() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        try await service(f, tags: [Entry.httpOnlyTag])
+        let script = Script([.once], current: f.session)
+        let plain = RunRequest(vault: "合成箱", set: "gh", argv: ["/usr/bin/env"], cwd: "/private/tmp/project", vars: ["TOKEN"])
+        do { _ = try await f.store.releaseEnvironment(plain, host: script.host); XCTFail() } catch CLIError.httpOnly {}
+        XCTAssertTrue(script.approvals.isEmpty)
+        let caps = try await f.store.describeCapabilities(vault: "合成箱", set: nil, host: script.host)
+        XCTAssertFalse(caps.sets.contains { $0.name == "gh" })
+        XCTAssertEqual(caps.services.map(\.name), ["gh"])
+    }
+
+    func testPlaintextReleaseNeverIncludesHTTPConfig() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        try await service(f)
+        let script = Script([.once], current: f.session)
+        let plain = RunRequest(vault: "合成箱", set: "gh", argv: ["/usr/bin/env"], cwd: "/private/tmp/project", vars: nil)
+        let values = try await f.store.releaseEnvironment(plain, host: script.host)
+        XCTAssertEqual(values.keys.sorted(), ["TOKEN"])
+    }
+
     #if os(macOS)
     func testAgentScopeFiltersIdentitiesAndSignatures() throws {
         let a = Data("blob-a".utf8), b = Data("blob-b".utf8)

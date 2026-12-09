@@ -17,6 +17,7 @@ type fakeBroker struct {
 	caps      *capabilities
 	requests  []request
 	released  int
+	calls     []*httpCall
 	leaseName string
 }
 
@@ -34,6 +35,12 @@ func (f *fakeBroker) values(r request) (map[string]string, error) {
 		}
 	}
 	return out, nil
+}
+
+func (f *fakeBroker) http(r request) (*httpReply, error) {
+	f.requests = append(f.requests, r)
+	f.calls = append(f.calls, r.HTTP)
+	return &httpReply{Status: 200, Headers: map[string]string{}, Body: "ok [REDACTED:TOKEN]"}, nil
 }
 
 func (f *fakeBroker) scope(r request) (string, func(), error) {
@@ -56,6 +63,7 @@ func newFake() *fakeBroker {
 		Name        string `json:"name"`
 		Description string `json:"description"`
 	}{"other", "ed25519 SHA256:other"})
+	caps.Services = []serviceView{{"github", "https://api.github.com", []string{"GET /repos/*"}}, {"stripe", "https://api.stripe.com", []string{"GET /v1/*"}}}
 	return &fakeBroker{values_: map[string]string{"API_TOKEN": "synthetic-token-a", "DB_PASSWORD": "synthetic-token-b"},
 		caps: caps, leaseName: "11111111-2222-4333-8444-555555555555"}
 }
@@ -131,7 +139,7 @@ func TestVarsNamesOnlyFiltersByDeclarationAndNeverHoldsValues(t *testing.T) {
 	}
 	var view capabilityView
 	if err := json.Unmarshal(out.Bytes(), &view); err != nil || view.Vault != "合成箱" ||
-		!reflect.DeepEqual(view.Services, []string{"github"}) || len(view.SSHKeys) != 1 || view.SSHKeys[0].Name != "deploy" {
+		len(view.Services) != 1 || view.Services[0].Name != "github" || len(view.SSHKeys) != 1 || view.SSHKeys[0].Name != "deploy" {
 		t.Fatalf("%+v %v", view, err)
 	}
 	if b.requests[0].Op != "" || len(b.requests) != 1 {
@@ -248,7 +256,7 @@ func TestMCPHandshakeAndToolsExposeNoSecretGetter(t *testing.T) {
 	for _, tool := range replies[1]["result"].(map[string]any)["tools"].([]any) {
 		names = append(names, tool.(map[string]any)["name"].(string))
 	}
-	if !reflect.DeepEqual(names, []string{"list_capabilities", "run_with_secrets"}) {
+	if !reflect.DeepEqual(names, []string{"list_capabilities", "run_with_secrets", "http_request"}) {
 		t.Fatalf("%v", names)
 	}
 	if replies[2]["error"] == nil {
@@ -334,5 +342,31 @@ func TestMCPSSHKeyMustBeDeclared(t *testing.T) {
 	}
 	if b.released != 1 || b.requests[len(b.requests)-1].SSHKey != "deploy" {
 		t.Fatalf("%d %+v", b.released, b.requests)
+	}
+}
+
+func TestMCPHTTPRequestForwardsWithoutCredentials(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("ZV_VAULT", "合成箱")
+	b := newFake()
+	call := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"http_request","arguments":{"service":"github","method":"GET","path":"/repos/a","query":{"q":"x"},"cwd":"` + root + `"}}}`
+	text, isError := toolText(t, rpc(t, b, call)[0])
+	if isError || !strings.Contains(text, "[REDACTED:TOKEN]") {
+		t.Fatalf("%v %s", isError, text)
+	}
+	r := b.requests[0]
+	if r.Op != "" || r.Source != "mcp" || r.Lease != b.leaseName || r.HTTP.Service != "github" || r.HTTP.Path != "/repos/a" || r.Vault != "合成箱" {
+		t.Fatalf("%+v", r)
+	}
+	// .zv.toml 声明了 services 时，未声明的服务不得转发。
+	if err := os.WriteFile(filepath.Join(root, ".zv.toml"), []byte("services = [\"stripe\"]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, isError := toolText(t, rpc(t, b, call)[0]); !isError || len(b.calls) != 1 {
+		t.Fatal("undeclared service forwarded")
+	}
+	bad := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"http_request","arguments":{"service":"github","method":"GET","path":"repos"}}}`
+	if _, isError := toolText(t, rpc(t, b, bad)[0]); !isError || len(b.calls) != 1 {
+		t.Fatal("relative path accepted")
 	}
 }

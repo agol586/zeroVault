@@ -406,10 +406,10 @@ func runVars(args []string, output io.Writer, b broker) error {
 }
 
 type capabilityView struct {
-	Vault     string       `json:"vault"`
-	Variables []namedItems `json:"sets"`
-	Services  []string     `json:"services"`
-	SSHKeys   []sshKeyView `json:"ssh_keys"`
+	Vault     string        `json:"vault"`
+	Variables []namedItems  `json:"sets"`
+	Services  []serviceView `json:"services"`
+	SSHKeys   []sshKeyView  `json:"ssh_keys"`
 }
 
 type namedItems struct {
@@ -444,7 +444,7 @@ func describeFor(b broker, cwd, vault, set string) (*capabilityView, error) {
 	if err != nil {
 		return nil, err
 	}
-	view := &capabilityView{Vault: vault, Variables: []namedItems{}, Services: append([]string{}, cfg.Services...), SSHKeys: []sshKeyView{}}
+	view := &capabilityView{Vault: vault, Variables: []namedItems{}, Services: []serviceView{}, SSHKeys: []sshKeyView{}}
 	for _, s := range caps.Sets {
 		item := namedItems{Name: s.Name, Variables: []string{}}
 		for _, v := range s.Variables {
@@ -453,6 +453,11 @@ func describeFor(b broker, cwd, vault, set string) (*capabilityView, error) {
 			}
 		}
 		view.Variables = append(view.Variables, item)
+	}
+	for _, s := range caps.Services {
+		if len(cfg.Services) == 0 || containsString(cfg.Services, s.Name) {
+			view.Services = append(view.Services, s)
+		}
 	}
 	for _, k := range caps.SSHKeys {
 		if len(cfg.SSHKeys) == 0 || containsString(cfg.SSHKeys, k.Name) {

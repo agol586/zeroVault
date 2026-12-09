@@ -17,13 +17,15 @@ public struct RunRequest: Codable, Sendable {
     /// Identifies the long-lived `zv mcp` connection that Session grants are bound to.
     public let lease: String?
     public let sshKey: String?
+    /// Present for `op == "http"`.
+    public let http: HTTPCall?
 
-    enum CodingKeys: String, CodingKey { case version, vault, set, argv, cwd, vars, op, source, lease, sshKey = "ssh_key" }
+    enum CodingKeys: String, CodingKey { case version, vault, set, argv, cwd, vars, op, source, lease, sshKey = "ssh_key", http }
 
     public init(version: Int = 1, vault: String, set: String = "", argv: [String] = [], cwd: String = "/", vars: [String]? = nil,
-                op: String? = nil, source: String? = nil, lease: String? = nil, sshKey: String? = nil) {
+                op: String? = nil, source: String? = nil, lease: String? = nil, sshKey: String? = nil, http: HTTPCall? = nil) {
         self.version = version; self.vault = vault; self.set = set; self.argv = argv; self.cwd = cwd; self.vars = vars
-        self.op = op; self.source = source; self.lease = lease; self.sshKey = sshKey
+        self.op = op; self.source = source; self.lease = lease; self.sshKey = sshKey; self.http = http
     }
 }
 public struct SSHSigningEvent: Codable, Equatable, Identifiable, Sendable {

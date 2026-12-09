@@ -6,12 +6,14 @@ public enum CLIApprovalDecision: String, Codable, Sendable { case deny, once, se
 public enum CLIGrantTier: String, Codable, Sendable { case once, session, always }
 
 public enum CLIError: LocalizedError {
-    case refused, timedOut
+    case refused, timedOut, httpOnly, rateLimited
 
     public var errorDescription: String? {
         switch self {
         case .refused: "已拒绝 zv 的环境变量请求。"
         case .timedOut: "zv 的环境变量请求已超时。"
+        case .httpOnly: "该条目仅限 API 代理，不能交付明文变量。"
+        case .rateLimited: "请求过于频繁，请稍后再试。"
         }
     }
 }
@@ -37,6 +39,8 @@ public struct CLIApprovalRequest: Identifiable, Sendable {
     /// `zv` or `mcp`.
     public let source: String
     public let sshKey: String?
+    /// `METHOD https://host/path` for an `http_request`, without the query. Nil for environment releases.
+    public let http: String?
     /// The box was unlocked on behalf of this request, so standing rules were not consulted.
     public let afterUnlock: Bool
     public var allowsAlways: Bool { !highRisk }
@@ -78,7 +82,7 @@ public struct CLIAuditEvent: Codable, Equatable, Identifiable, Sendable {
 
         init(error: Error) {
             switch error {
-            case CLIError.refused: self = .denied
+            case CLIError.refused, CLIError.httpOnly, CLIError.rateLimited: self = .denied
             case CLIError.timedOut: self = .timedOut
             case is CancellationError, VaultError.locked: self = .cancelled
             case let error as LAError:
@@ -121,9 +125,12 @@ struct CLISessionGrant {
 public struct CLICapabilities: Codable, Equatable, Sendable {
     public struct SetNames: Codable, Equatable, Sendable { public let name: String; public let variables: [String] }
     public struct SSHKeyName: Codable, Equatable, Sendable { public let name: String; public let description: String }
+    /// An `http_request` upstream: its origin and the `METHOD /path` rules it allows. Never the credential.
+    public struct ServiceName: Codable, Equatable, Sendable { public let name: String; public let base: String; public let allow: [String] }
     public let sets: [SetNames]
     public let sshKeys: [SSHKeyName]
-    enum CodingKeys: String, CodingKey { case sets, sshKeys = "ssh_keys" }
+    public let services: [ServiceName]
+    enum CodingKeys: String, CodingKey { case sets, sshKeys = "ssh_keys", services }
 }
 
 private struct CLILog<Element: Codable>: Codable {
@@ -135,6 +142,9 @@ extension Entry {
     public static let highRiskTags = ["production", "high-risk"]
     /// Entries tagged for production or high risk can never receive a standing grant.
     public var isHighRisk: Bool { Self.highRiskTags.contains { hasTag($0) } }
+    /// Entries tagged `http-only` are reachable only through `http_request`, never as plaintext variables.
+    public static let httpOnlyTag = "http-only"
+    public var isHTTPOnly: Bool { hasTag(Self.httpOnlyTag) }
 }
 
 extension VaultStore {
@@ -242,8 +252,9 @@ extension VaultStore {
         var variables: [String]
         var tier: CLIGrantTier?
         let argv0: String
-        let cwd: String
+        var cwd: String
         var source = "zv"
+        var afterUnlock = false
     }
 
     private static func displayable(_ text: String, limit: Int = 1024) -> String {
@@ -264,7 +275,7 @@ extension VaultStore {
         let now = now()
         return cliGrants[session]?.firstIndex {
             $0.item == item && $0.variables == names && $0.cwd == cwd && $0.source == source && $0.sshKey == sshKey
-                && $0.lease == (source == "mcp" ? lease : nil) && $0.expires > now
+                && $0.lease == (source == "zv" ? nil : lease) && $0.expires > now
                 && (source == "zv" || $0.uses < Self.cliLeaseUses)
         }
     }
@@ -281,6 +292,7 @@ extension VaultStore {
         var session = await host.session()
         if let current = session, (try? key(current)) == nil { session = nil }
         if session == nil {
+            attempt.afterUnlock = true
             session = try await host.unlock(CLIUnlockRequest(vault: vault, set: "", argv0: argv0, cwd: cwd))
         }
         guard let session, VaultName.key(vault) == VaultName.key(session.box.name) else { throw AssetError.environment }
@@ -294,15 +306,24 @@ extension VaultStore {
         var attempt = Attempt(box: nil, item: nil, variables: [], tier: nil, argv0: "zv vars", cwd: "")
         let session = try await attemptSession(vault, argv0: "zv vars", cwd: "", host: host, attempt: &attempt)
         let heads = try heads(session)
-        let sets = try usable(.environment, session).compactMap { revision -> CLICapabilities.SetNames? in
-            guard let entry = revision.value, set == nil || set == "" || entry.title == set else { return nil }
-            return .init(name: entry.title, variables: try EnvironmentSet.parse(entry.secret).keys.sorted())
+        let environments = try usable(.environment, session).compactMap { revision -> (Entry, [String:String])? in
+            guard let entry = revision.value else { return nil }
+            return (entry, try EnvironmentSet.parse(entry.secret))
+        }
+        let sets = environments.compactMap { entry, fields -> CLICapabilities.SetNames? in
+            let names = fields.keys.filter { !$0.hasPrefix(HTTPService.prefix) }.sorted()
+            guard !entry.isHTTPOnly, !names.isEmpty, set == nil || set == "" || entry.title == set else { return nil }
+            return .init(name: entry.title, variables: names)
+        }.sorted { $0.name < $1.name }
+        let services = environments.compactMap { entry, fields -> CLICapabilities.ServiceName? in
+            guard let service = try? HTTPService.parse(fields) else { return nil }
+            return .init(name: entry.title, base: service.origin, allow: service.allow.map(\.text))
         }.sorted { $0.name < $1.name }
         let keys = try Self.sshAgentIdentities(heads, includeComments: false).compactMap { identity -> CLICapabilities.SSHKeyName? in
             guard !identity.certificate, let entry = heads.first(where: { $0.item == identity.item })?.value else { return nil }
             return .init(name: entry.title, description: identity.algorithm + " " + identity.fingerprint)
         }.sorted { $0.name < $1.name }
-        return CLICapabilities(sets: sets, sshKeys: keys)
+        return CLICapabilities(sets: sets, sshKeys: keys, services: services)
     }
 
     /// Resolves the one SSH key a scoped agent socket may expose, after unlocking on demand. The audit record is fail-closed.
@@ -337,11 +358,7 @@ extension VaultStore {
                               cwd: Self.displayable(request.cwd), source: request.source == "mcp" ? "mcp" : "zv")
         do { return try await release(request, host: host, attempt: &attempt) }
         catch {
-            // A refusal releases nothing, so a failed denial record cannot weaken the boundary.
-            if attempt.box == nil {
-                attempt.box = (try? list())?.first { VaultName.key($0.name) == VaultName.key(request.vault) }
-            }
-            if let box = attempt.box { try? recordCLI(event(attempt, box: box, .init(error: error)), box: box) }
+            recordRefusal(error, vault: request.vault, attempt: &attempt)
             throw error
         }
     }
@@ -372,7 +389,8 @@ extension VaultStore {
         let entries = try usable(.environment, session).filter { $0.value?.title == request.set }
         guard entries.count == 1, let selected = entries.first, let entry = selected.value else { throw VaultError.invalid }
         attempt.item = selected.item
-        let fields = try EnvironmentSet.parse(entry.secret)
+        guard !entry.isHTTPOnly else { throw CLIError.httpOnly }
+        let fields = try EnvironmentSet.parse(entry.secret).filter { !$0.key.hasPrefix(HTTPService.prefix) }
         let names = request.vars.map { Array(Set($0)).sorted() } ?? fields.keys.sorted()
         guard !names.isEmpty, names.allSatisfy({ fields[$0] != nil }) else { throw AssetError.environment }
         attempt.variables = names
@@ -381,8 +399,39 @@ extension VaultStore {
 
         let source = attempt.source, sshKey = request.sshKey
         let lease = request.lease.flatMap(UUID.init(uuidString:))
-        let leaseActive = lease.map(cliLeases.contains) ?? false
         let cwd = request.cwd, item = selected.item, executableIsInterpreter = Self.isInterpreter(executable)
+        let args = String(decoding: try JSONEncoder().encode(request.argv), as: UTF8.self)
+        let prompt = "允许 zv 运行 " + args + "？\n目录：" + cwd + "\n保险箱：" + session.box.name + "\n来源：" + (source == "mcp" ? "MCP" : "zv") + (sshKey.map { "\nSSH 密钥：" + $0 } ?? "") + "\n变量集：" + entry.title + "\n变量：" + names.joined(separator: ", ")
+        let scope = CLIScope(item: item, names: names, cwd: cwd, source: source, sshKey: sshKey, lease: lease)
+        let approval = CLIApprovalRequest(id: UUID(), box: session.box, set: entry.title, item: item, variables: names,
+                                          argv: request.argv, cwd: cwd, highRisk: entry.isHighRisk,
+                                          interpreter: executableIsInterpreter, source: source, sshKey: sshKey, http: nil,
+                                          afterUnlock: afterUnlock)
+        let (tier, ruleID) = try await authorize(session, selected: selected, scope: scope, approval: approval, prompt: prompt,
+                                                 argv0: attempt.argv0, host: host)
+        attempt.tier = tier
+        try confirm(session, selected: selected, scope: scope, tier: tier, ruleID: ruleID)
+        try recordCLI(event(attempt, box: session.box, .released), box: session.box)
+        return values
+    }
+
+    /// Everything a standing rule or Session grant is bound to.
+    private struct CLIScope {
+        let item: UUID
+        let names: [String]
+        let cwd: String
+        let source: String
+        let sshKey: String?
+        let lease: UUID?
+    }
+
+    /// Standing rule, live Session grant, or an approval from the host followed by the system prompt.
+    private func authorize(_ session: Session, selected: Revision, scope: CLIScope, approval: CLIApprovalRequest, prompt: String,
+                           argv0: String, host: CLIHost) async throws -> (CLIGrantTier, UUID?) {
+        guard let entry = selected.value else { throw VaultError.invalid }
+        let item = scope.item, names = scope.names, cwd = scope.cwd, source = scope.source, sshKey = scope.sshKey, lease = scope.lease
+        let leaseActive = lease.map(cliLeases.contains) ?? false
+        let afterUnlock = approval.afterUnlock
         var tier: CLIGrantTier
         var ruleID: UUID?
         let now = now()
@@ -390,47 +439,42 @@ extension VaultStore {
         if !afterUnlock, !entry.isHighRisk,
            let rule = try readCLIRules(Database(url(session.box.name)), box: session.box).items
                .first(where: { $0.item == item && $0.variables == names && $0.cwd == cwd && ($0.source ?? "zv") == source && $0.sshKey == sshKey }) {
-            tier = .always
-            ruleID = rule.id
-        } else if !afterUnlock, source == "zv" || leaseActive,
-                  grantIndex(session, item, names, cwd, source, sshKey, lease) != nil {
-            tier = .session
-        } else {
-            let approval = CLIApprovalRequest(id: UUID(), box: session.box, set: entry.title, item: item, variables: names,
-                                              argv: request.argv, cwd: cwd, highRisk: entry.isHighRisk,
-                                              interpreter: executableIsInterpreter, source: source, sshKey: sshKey,
-                                              afterUnlock: afterUnlock)
-            let decision = try await host.approve(approval)
-            switch decision {
-            case .deny: throw CLIError.refused
-            case .once: tier = .once
-            // An MCP Session grant needs a live lease; otherwise it degrades to a single use.
-            case .session: tier = source == "mcp" && !leaseActive ? .once : .session
-            case .always:
-                guard approval.allowsAlways else { throw CLIError.refused }
-                tier = .always
-            }
-            let args = String(decoding: try JSONEncoder().encode(request.argv), as: UTF8.self)
-            let prompt = "允许 zv 运行 " + args + "？\n目录：" + cwd + "\n保险箱：" + session.box.name + "\n来源：" + (source == "mcp" ? "MCP" : "zv") + (sshKey.map { "\nSSH 密钥：" + $0 } ?? "") + "\n变量集：" + entry.title + "\n变量：" + names.joined(separator: ", ")
-            guard prompt.utf8.count <= 2048 else { throw AssetError.environment }
-            try await approveSensitiveUse(session, reason: prompt)
-            if tier == .always {
-                // Persist only after the system prompt succeeds; the final check below confirms the rule survived.
-                let rule = CLIRule(id: UUID(), item: item, title: entry.title, variables: names, cwd: cwd,
-                                   argv0: attempt.argv0, interpreter: executableIsInterpreter, created: self.now(),
-                                   source: source, sshKey: sshKey)
-                try saveCLIRule(rule, box: session.box)
-                ruleID = rule.id
-            } else if tier == .session {
-                let ttl = source == "mcp" ? Self.cliLeaseTTL : Self.cliSessionTTL
-                cliGrants[session, default: []].append(CLISessionGrant(
-                    item: item, variables: names, cwd: cwd, expires: self.now().addingTimeInterval(ttl),
-                    source: source, sshKey: sshKey, lease: source == "mcp" ? lease : nil))
-            }
+            return (.always, rule.id)
         }
-        attempt.tier = tier
+        if !afterUnlock, source == "zv" || leaseActive,
+           grantIndex(session, item, names, cwd, source, sshKey, lease) != nil {
+            return (.session, nil)
+        }
+        let decision = try await host.approve(approval)
+        switch decision {
+        case .deny: throw CLIError.refused
+        case .once: tier = .once
+        // An MCP Session grant needs a live lease; otherwise it degrades to a single use.
+        case .session: tier = source != "zv" && !leaseActive ? .once : .session
+        case .always:
+            guard approval.allowsAlways else { throw CLIError.refused }
+            tier = .always
+        }
+        guard prompt.utf8.count <= 2048 else { throw AssetError.environment }
+        try await approveSensitiveUse(session, reason: prompt)
+        if tier == .always {
+            // Persist only after the system prompt succeeds; `confirm` checks the rule survived.
+            let rule = CLIRule(id: UUID(), item: item, title: entry.title, variables: names, cwd: cwd,
+                               argv0: argv0, interpreter: approval.interpreter, created: self.now(),
+                               source: source, sshKey: sshKey)
+            try saveCLIRule(rule, box: session.box)
+            ruleID = rule.id
+        } else if tier == .session {
+            let ttl = source != "zv" ? Self.cliLeaseTTL : Self.cliSessionTTL
+            cliGrants[session, default: []].append(CLISessionGrant(
+                item: item, variables: names, cwd: cwd, expires: self.now().addingTimeInterval(ttl),
+                source: source, sshKey: sshKey, lease: source != "zv" ? lease : nil))
+        }
+        return (tier, ruleID)
+    }
 
-        // Nothing below suspends: the checks, the audit write and the release are one atomic step.
+    /// Nothing here suspends: the checks, any grant use and the caller's audit write are one atomic step.
+    private func confirm(_ session: Session, selected: Revision, scope: CLIScope, tier: CLIGrantTier, ruleID: UUID?) throws {
         _ = try key(session)
         guard try usable(.environment, session).contains(selected) else { throw VaultError.changed }
         if let ruleID,
@@ -438,12 +482,118 @@ extension VaultStore {
             throw CLIError.refused
         }
         if tier == .session {
-            guard let index = grantIndex(session, item, names, cwd, source, sshKey, lease),
-                  source == "zv" || leaseActive else { throw CLIError.refused }
+            let leaseActive = scope.lease.map(cliLeases.contains) ?? false
+            guard let index = grantIndex(session, scope.item, scope.names, scope.cwd, scope.source, scope.sshKey, scope.lease),
+                  scope.source == "zv" || leaseActive else { throw CLIError.refused }
             cliGrants[session]![index].uses += 1
-            if source == "mcp", cliGrants[session]![index].uses >= Self.cliLeaseUses { cliGrants[session]!.remove(at: index) }
+            if scope.source != "zv", cliGrants[session]![index].uses >= Self.cliLeaseUses { cliGrants[session]!.remove(at: index) }
         }
+    }
+
+    private func recordRefusal(_ error: Error, vault: String, attempt: inout Attempt) {
+        // A refusal releases nothing, so a failed denial record cannot weaken the boundary.
+        if attempt.box == nil {
+            attempt.box = (try? list())?.first { VaultName.key($0.name) == VaultName.key(vault) }
+        }
+        if let box = attempt.box { try? recordCLI(event(attempt, box: box, .init(error: error)), box: box) }
+    }
+
+    // MARK: HTTP proxy
+
+    static let httpResponseLimit = 1_048_576
+
+    /// Performs one upstream HTTPS call with the credential injected here. The credential never leaves this actor.
+    public func performHTTP(_ request: RunRequest, host: CLIHost, transport: HTTPTransport = .live()) async throws -> HTTPReply {
+        var attempt = Attempt(box: nil, item: nil, variables: [], tier: nil,
+                              argv0: Self.displayable((request.http?.method ?? "") + " " + (request.http?.path ?? ""), limit: 256),
+                              cwd: "", source: "mcp_http")
+        do { return try await http(request, host: host, transport: transport, attempt: &attempt) }
+        catch {
+            recordRefusal(error, vault: request.vault, attempt: &attempt)
+            throw error
+        }
+    }
+
+    private func http(_ request: RunRequest, host: CLIHost, transport: HTTPTransport, attempt: inout Attempt) async throws -> HTTPReply {
+        guard request.version == 1, request.source == "mcp", request.op == "http", let call = request.http,
+              HTTPGuard.validate(call) else { throw AssetError.environment }
+        let session = try await attemptSession(request.vault, argv0: attempt.argv0, cwd: "", host: host, attempt: &attempt)
+        let entries = try usable(.environment, session).filter { $0.value?.title == call.service }
+        guard entries.count == 1, let selected = entries.first, let entry = selected.value else { throw VaultError.invalid }
+        attempt.item = selected.item
+        let fields = try EnvironmentSet.parse(entry.secret)
+        guard let service = try HTTPService.parse(fields) else { throw AssetError.environment }
+        attempt.cwd = service.origin
+        guard (call.headers ?? [:]).keys.allSatisfy({ $0.lowercased() != service.authName.lowercased() }) else { throw AssetError.environment }
+        guard let rule = service.allow.first(where: { $0.permits(call.method, call.path) }) else { throw CLIError.refused }
+        attempt.variables = [rule.text]
+        guard httpAllowance(selected.item, limit: service.rate) else { throw CLIError.rateLimited }
+        // The name is resolved once here. A resolver answer that differs at connect time is a residual risk.
+        let addresses = await transport.resolve(service.host)
+        guard !addresses.isEmpty, !addresses.contains(where: HTTPGuard.isPrivate) else { throw CLIError.refused }
+
+        let lease = request.lease.flatMap(UUID.init(uuidString:))
+        let scope = CLIScope(item: selected.item, names: [rule.text], cwd: service.origin, source: "mcp_http", sshKey: nil, lease: lease)
+        let line = call.method + " " + service.origin + service.basePath + call.path
+        let prompt = "允许 MCP 调用「" + entry.title + "」？\n请求：" + line + "\n规则：" + rule.text + "\n保险箱：" + session.box.name
+        let approval = CLIApprovalRequest(id: UUID(), box: session.box, set: entry.title, item: selected.item, variables: [rule.text],
+                                          argv: [], cwd: service.origin, highRisk: entry.isHighRisk, interpreter: false,
+                                          source: "mcp_http", sshKey: nil, http: Self.displayable(line, limit: 512),
+                                          afterUnlock: attempt.afterUnlock)
+        let (tier, ruleID) = try await authorize(session, selected: selected, scope: scope, approval: approval, prompt: prompt,
+                                                 argv0: attempt.argv0, host: host)
+        attempt.tier = tier
+        try confirm(session, selected: selected, scope: scope, tier: tier, ruleID: ruleID)
+        guard httpAllowance(selected.item, limit: service.rate, consume: true) else { throw CLIError.rateLimited }
         try recordCLI(event(attempt, box: session.box, .released), box: session.box)
-        return values
+
+        var upstream = URLRequest(url: try service.url(for: call), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+        upstream.httpMethod = call.method
+        upstream.httpShouldHandleCookies = false
+        upstream.setValue("zv-mcp", forHTTPHeaderField: "User-Agent")
+        for (name, value) in call.headers ?? [:] { upstream.setValue(value, forHTTPHeaderField: name) }
+        let credential = try service.header(fields)
+        upstream.setValue(credential, forHTTPHeaderField: service.authName)
+        upstream.httpBody = call.body.map { Data($0.utf8) }
+
+        let secrets = fields.filter { !$0.key.hasPrefix(HTTPService.prefix) && (service.references.contains($0.key) || $0.value.count >= 8) }
+            .map { (name: $0.key, value: $0.value) } + [(name: "AUTH", value: credential)]
+        let redactor = HTTPRedactor(secrets: secrets)
+        let (response, data, more) = try await transport.send(upstream, Self.httpResponseLimit + redactor.reach)
+
+        if (300..<400).contains(response.statusCode), let location = response.value(forHTTPHeaderField: "Location") {
+            let target = URL(string: location, relativeTo: upstream.url)?.absoluteURL
+            guard let target, target.scheme == "https", target.host?.lowercased() == service.host,
+                  target.port == nil || target.port == 443 else {
+                var denied = attempt
+                denied.tier = nil
+                try? recordCLI(event(denied, box: session.box, .denied), box: session.box)
+                throw CLIError.refused
+            }
+        }
+        var count = 0
+        var headers: [String:String] = [:]
+        for (name, value) in response.allHeaderFields {
+            guard let name = name as? String, let value = value as? String, !HTTPGuard.reserved.contains(name.lowercased()) else { continue }
+            let (text, hits) = redactor.apply(value)
+            headers[name] = text
+            count += hits
+        }
+        let (text, hits) = redactor.apply(String(decoding: data, as: UTF8.self))
+        count += hits
+        let bytes = Array(text.utf8)
+        let truncated = more || bytes.count > Self.httpResponseLimit
+        let body = bytes.count > Self.httpResponseLimit ? String(decoding: bytes.prefix(Self.httpResponseLimit), as: UTF8.self) : text
+        return HTTPReply(status: response.statusCode, headers: headers, body: body, truncated: truncated, redacted: count)
+    }
+
+    /// A sliding one-minute window per service entry.
+    private func httpAllowance(_ item: UUID, limit: Int, consume: Bool = false) -> Bool {
+        let now = now()
+        var calls = (httpCalls[item] ?? []).filter { now.timeIntervalSince($0) < 60 }
+        defer { httpCalls[item] = calls }
+        guard calls.count < limit else { return false }
+        if consume { calls.append(now) }
+        return true
     }
 }

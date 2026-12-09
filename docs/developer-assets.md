@@ -71,8 +71,30 @@ API_TOKEN = "TOKEN"
 |---|---|
 | `list_capabilities(cwd?, vault?, set?)` | 只返回可用变量名、服务名、SSH 密钥名和说明。 |
 | `run_with_secrets(argv, cwd, vars?, ssh_key?, map?, file_vars?, clean_env?)` | `argv` 必须是数组，不经过 shell。始终脱敏输出，`clean_env` 默认为 true。输出约 1 MiB 截断，10 分钟超时。 |
+| `http_request(service, method, path, query?, headers?, body?, cwd?)` | 由 ZeroVault 注入认证头并向固定的上游 HTTPS 地址发请求，凭证不离开保险库核心。响应已脱敏，最多 1 MiB。 |
 
 确认窗口显示来源 `MCP`、完整 `argv` 和 `cwd`。「本次会话」绑定长驻的 `zv mcp` 进程：Agent 退出、连接断开或锁箱，授权立即失效，最长 8 小时、最多 50 次。「始终允许」规则按来源区分，`zv` 的规则不适用于 MCP。
+
+#### HTTP 代理服务
+
+服务就是一个环境变量集，集的标题是服务名，用保留变量声明上游和规则：
+
+```
+GITHUB_TOKEN=<令牌>
+ZV_HTTP_BASE=https://api.github.com
+ZV_HTTP_AUTH=Authorization: Bearer {GITHUB_TOKEN}
+ZV_HTTP_ALLOW=GET /repos/*, POST /repos/acme/app/issues
+ZV_HTTP_RATE=30
+```
+
+- `ZV_HTTP_BASE` 只能是 443 端口的 `https://主机[/前缀]`，不含用户信息、查询和片段。`ZV_HTTP_AUTH` 是 `头名: 模板`，模板用 `{变量名}` 引用同一集中的变量。`ZV_HTTP_ALLOW` 是 `方法 路径` 列表，路径末尾可用 `*` 做前缀匹配。`ZV_HTTP_RATE` 是每分钟请求数，1–600，默认 30。
+- 请求必须命中允许列表。调用方不能设置 `Host`、认证头、`Cookie` 等保留头；路径含 `..`、`?`、`#` 或 `\` 时拒绝。
+- 主机名解析到内网、回环、链路本地等地址时拒绝；重定向不自动跟随，指向其他主机或非 HTTPS 时拒绝并审计。响应中的 `Set-Cookie`、认证头会丢弃，凭证的明文、Base64 与 URL 编码形态替换为 `[REDACTED:名称]`。
+- 授权按服务 + 命中的规则 + 上游来源绑定，三档授权与锁箱唤起同 `run_with_secrets`；审计只记录方法、路径、规则和结果，不记录认证头、查询串或请求体。
+- 给条目加标签 `http-only`，它就只能经 `http_request` 使用：`zv run` 与 `run_with_secrets` 会拒绝交付明文，`list_capabilities` 也不再列出它的变量名。`ZV_HTTP_*` 配置变量从不随明文交付。
+- 通信全程走已有的本机套接字，不监听任何本地端口。macOS 宿主 App 已启用沙盒的「传出网络连接」（`com.apple.security.network.client`，工程设置 `ENABLE_OUTGOING_NETWORK_CONNECTIONS`），测试会检查该设置。
+
+已知限制：主机名在放行前解析一次，系统连接时会再解析，无法完全排除 DNS 重绑定；响应按 UTF-8 文本处理；审计在发出请求前写入，网络失败不会再写一条。
 
 客户端配置都使用同一条命令，需要时用 `env` 指定 `ZV_VAULT`、`ZV_SET`：
 
