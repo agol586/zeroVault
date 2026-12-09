@@ -686,3 +686,6 @@
 "验证并查看…" = "Authenticate & Reveal…";
 "验证并查看私钥…" = "Authenticate & View Private Key…";
 "验证生物识别并保存后可复制主网收款地址。BIP-39 附加口令为空。" = "After biometric verification and saving, you can copy mainnet receive addresses. BIP-39 passphrase is empty.";
+"解决冲突" = "Resolve Conflict";
+"重试" = "Retry";
+"已复制到剪贴板" = "Copied to Clipboard";

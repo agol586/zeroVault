@@ -37,13 +37,13 @@ struct CloudSettings: View {
                                             await model.refreshCloudDomain(session)
                                             guard model.session == session else { return }
                                             enabled = false
-                                            model.cloudStatus = L("本箱已暂停同步")
+                                            model.syncState = .paused
                                         }
                                         catch { problem = error.localizedDescription }
                                     }
                                 }
                             }
-                            if model.cloudStatus == VaultSyncError.passwords.localizedDescription {
+                            if model.syncState == .passwordConflict {
                                 Button(L("选择要保留的主密码…")) { choosePassword = true }
                             }
                         }
@@ -70,7 +70,7 @@ struct CloudSettings: View {
                         }.disabled(password.isEmpty || name.isEmpty)
                     }
                 }.formStyle(.grouped).disabled(working || model.cloudBusy)
-                if let status = problem ?? model.cloudStatus { Text(status).font(.callout) }
+                if let status = problem ?? model.syncStatusText { Text(status).font(.callout) }
             } else {
                 Text(model.cloudConfigurationInvalid ? L("此构建的 iCloud 容器配置无效。离线保险箱与文件备份可正常使用。")
                      : L("此构建未配置 iCloud 容器。离线保险箱与文件备份可正常使用。"))
@@ -175,7 +175,7 @@ struct SSHSignatureAction: View {
             let publicKey = key.authorizedKey(comment: nil)
             model.run { _ in
                 try await sockets.testSignature(publicKey: publicKey, userInitiated: true)
-                return { model.message = L("「%@」已通过 OpenSSH 签名验证。", title) }
+                return { model.notify(L("「%@」已通过 OpenSSH 签名验证。", title), severity: .success, autoDismissAfter: .seconds(5)) }
             }
         } label: {
             if setupRequired {

@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "VaultCore",
-    platforms: [.macOS(.v14), .iOS(.v17)],
+    platforms: [.macOS("15.0"), .iOS("18.0")],
     products: [.library(name: "VaultCore", targets: ["VaultCore"])],
     targets: [
         .target(name: "CArgon2", exclude: ["LICENSE"], cSettings: [.define("ARGON2_NO_THREADS")]),

@@ -5,7 +5,7 @@ import PackageDescription
 let package = Package(
     name: "ZeroVaultWorkspace",
     defaultLocalization: "zh-Hans",
-    platforms: [.macOS(.v14)],
+    platforms: [.macOS("15.0")],
     dependencies: [.package(path: "../Core")],
     targets: [
         .executableTarget(name: "ZeroVaultWorkspace", dependencies: [.product(name: "VaultCore", package: "Core")],

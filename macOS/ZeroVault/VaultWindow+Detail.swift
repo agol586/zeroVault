@@ -148,10 +148,14 @@ extension VaultWindow {
                 sidebar
             } content: {
                 entryList(box: active.box)
+                    #if os(macOS)
+                    .contentMargins(.bottom, feedbackScrollMargin, for: .scrollContent)
+                    #endif
                     .navigationSplitViewColumnWidth(min: 235, ideal: 300, max: 440)
             } detail: {
                 entryDetail
                     #if os(macOS)
+                    .contentMargins(.bottom, feedbackScrollMargin, for: .scrollContent)
                     .navigationSplitViewColumnWidth(min: 270, ideal: 590)
                     #endif
             }.navigationSplitViewStyle(.balanced)

@@ -896,7 +896,7 @@ struct VaultForm: View {
                     model.session = session
                     model.heads = []; model.deletedTitles = [:]
                     model.itemID = nil
-                    model.message = nil
+                    model.dismissToast()
                     model.boxes = boxes
                     model.panel = nil
                 }
@@ -980,7 +980,7 @@ struct VaultForm: View {
             let old = current
             model.run { store in
                 try await store.changePassword(session, current: old, new: password)
-                return { model.lock(); model.message = L("主密码已更新，请重新解锁。") }
+                return { model.lock(); model.notify(L("主密码已更新，请重新解锁。"), severity: .success, autoDismissAfter: .seconds(6)) }
             }
         case .backup:
             guard let session = model.session else { return }

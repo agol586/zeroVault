@@ -4,7 +4,7 @@ ZeroVault 是一个还在开发中的本地加密保险箱，可以存密码、S
 
 ## 开始使用
 
-支持 macOS 14、iOS 17 和 iPadOS 17 及以上版本。构建 Mac 版前要装 Go。首次打开 Xcode 工程或直接运行 SwiftPM 前，在仓库根目录执行 `./scripts/prepare-libcrux.sh`，获取已锁定的 ML-DSA-44 构建依赖。全量回归脚本会自动执行这一步。
+支持 macOS 15、iOS 18 和 iPadOS 18 及以上版本。构建 Mac 版前要装 Go。首次打开 Xcode 工程或直接运行 SwiftPM 前，在仓库根目录执行 `./scripts/prepare-libcrux.sh`，获取已锁定的 ML-DSA-44 构建依赖。全量回归脚本会自动执行这一步。
 
 1. 在 Xcode 打开工程，选 `ZeroVault` scheme 和目标设备，按 `⌘R`。[ZeroVault.xcodeproj](macOS/ZeroVault.xcodeproj)
 2. 创建保险箱并设置主密码。解锁后点「新建条目」，先保存一条登录凭据或笔记。

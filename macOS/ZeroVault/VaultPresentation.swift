@@ -2,17 +2,22 @@ import SwiftUI
 import VaultCore
 
 enum VaultPalette {
-    static let accent = Color(cgColor: sRGBColor(0x41515e))
-    static let steel = adaptive(light: 0x4b5b69, dark: 0xb0bfcc)
-    static let teal = adaptive(light: 0x425f58, dark: 0x9dbab0)
-    static let brass = adaptive(light: 0x765a36, dark: 0xc7ae86)
-    static let login = adaptive(light: 0x245d99, dark: 0x9ecbff)
-    static let passkey = adaptive(light: 0x24654e, dark: 0x9de3c0)
-    static let verification = adaptive(light: 0x6246a0, dark: 0xcfbcff)
-    static let ssh = adaptive(light: 0x21646c, dark: 0x96dde3)
-    static let wallet = adaptive(light: 0x874369, dark: 0xf0b0d1)
-    static let token = adaptive(light: 0x913e31, dark: 0xffbaa9)
-    static let environment = adaptive(light: 0x52632e, dark: 0xc7de9a)
+    // Light/dark pairs keep at least 4.5:1 against the sidebar, library, detail and card backgrounds (WCAG AA).
+    static let accent = adaptive(light: 0x0b57a4, dark: 0x7ab8ff)
+    static let steel = adaptive(light: 0x2c5f8a, dark: 0x8cc4f0)
+    static let teal = adaptive(light: 0x0b6b5a, dark: 0x4fd1b5)
+    static let brass = adaptive(light: 0x8a5a00, dark: 0xf0b840)
+    static let login = adaptive(light: 0x0b5fc7, dark: 0x7db7ff)
+    static let passkey = adaptive(light: 0x127a4f, dark: 0x4fdc9c)
+    static let verification = adaptive(light: 0x6a35c8, dark: 0xc4a8ff)
+    static let ssh = adaptive(light: 0x0a6f80, dark: 0x4fd0e6)
+    static let wallet = adaptive(light: 0xb02a74, dark: 0xff8fc4)
+    static let token = adaptive(light: 0xb8321f, dark: 0xff8f78)
+    static let environment = adaptive(light: 0x456b08, dark: 0xa8dc4f)
+    static let info = login
+    static let success = adaptive(light: 0x1a7a37, dark: 0x4cd97a)
+    static let warning = adaptive(light: 0x9a5200, dark: 0xffb340)
+    static let danger = adaptive(light: 0xc4281c, dark: 0xff9088)
 
     #if os(macOS)
     static let sidebar = adaptive(light: 0xeef1f4, dark: 0x262b30)
@@ -54,8 +59,8 @@ struct VaultBadge: View {
         .padding(.horizontal, 7).padding(.vertical, 3)
         .background {
             if let tint {
-                Capsule().fill(tint.opacity(0.13))
-                    .overlay { Capsule().strokeBorder(tint.opacity(0.24)) }
+                Capsule().fill(tint.opacity(0.16))
+                    .overlay { Capsule().strokeBorder(tint.opacity(0.4)) }
             }
             else { Capsule().fill(.quaternary) }
         }
@@ -207,8 +212,8 @@ struct VaultGlyph: View {
             .font(.system(size: size * 0.48, weight: .semibold))
             .foregroundStyle(foreground)
             .frame(width: size, height: size)
-            .background(foreground.opacity(0.12), in: tile)
-            .overlay { tile.strokeBorder(foreground.opacity(0.16)).allowsHitTesting(false) }
+            .background(foreground.opacity(0.16), in: tile)
+            .overlay { tile.strokeBorder(foreground.opacity(0.3)).allowsHitTesting(false) }
             .accessibilityHidden(true)
     }
 }
