@@ -693,3 +693,8 @@
 "变量值默认遮蔽" = "Environment values are masked by default";
 "选钥文件已生成" = "Identity files generated";
 "保存后可复制主网收款地址" = "Mainnet receive address available after saving";
+"核对码" = "Check code";
+"请与对方当面或通过可信通话核对此码，一致后再继续。" = "Compare this code with the other person in person or on a trusted call, and continue only if it matches.";
+"二维码内容" = "QR content";
+"对方朗读的核对码" = "Check code read by the other person";
+"核验并继续" = "Verify and Continue";
