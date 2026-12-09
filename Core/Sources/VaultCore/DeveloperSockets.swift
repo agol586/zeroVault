@@ -54,7 +54,7 @@ public final class DeveloperSockets: @unchecked Sendable {
     private let store: VaultStore
     private let publicKeyFiles: SSHPublicKeyFiles
     private let sshReply: @Sendable (Data, SSHAgentPeer) async throws -> Data
-    private let cliSession: @Sendable () async -> Session?
+    private let cli: CLIHost
 
     public convenience init(directory: URL, trustedCLIHashes: Set<String> = [], store: VaultStore, session: Session) throws {
         try self.init(directory: directory, trustedCLIHashes: trustedCLIHashes, store: store,
@@ -62,9 +62,17 @@ public final class DeveloperSockets: @unchecked Sendable {
                       cliSession: { session })
     }
 
+    /// Without a host user interface a locked box is refused and an unlocked one needs only the system prompt.
+    public convenience init(directory: URL, trustedCLIHashes: Set<String> = [], store: VaultStore,
+                            sshReply: @escaping @Sendable (Data, SSHAgentPeer) async throws -> Data,
+                            cliSession: @escaping @Sendable () async -> Session?) throws {
+        try self.init(directory: directory, trustedCLIHashes: trustedCLIHashes, store: store, sshReply: sshReply,
+                      cli: CLIHost(session: cliSession, unlock: { _ in throw VaultError.locked }, approve: { _ in .once }))
+    }
+
     public init(directory: URL, trustedCLIHashes: Set<String> = [], store: VaultStore,
                 sshReply: @escaping @Sendable (Data, SSHAgentPeer) async throws -> Data,
-                cliSession: @escaping @Sendable () async -> Session?) throws {
+                cli: CLIHost) throws {
         cliRequirements = try trustedCLIHashes.map { hash in
             guard hash.utf8.count == 40, hash.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
                 throw VaultError.authentication
@@ -77,7 +85,7 @@ public final class DeveloperSockets: @unchecked Sendable {
         self.store = store
         publicKeyFiles = SSHPublicKeyFiles(root: directory)
         self.sshReply = sshReply
-        self.cliSession = cliSession
+        self.cli = cli
         agentURL = directory.appendingPathComponent("agent.sock")
         cliURL = directory.appendingPathComponent("cli.sock")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -147,7 +155,8 @@ public final class DeveloperSockets: @unchecked Sendable {
         }.value
     }
 
-    private func listen(on url: URL, agent: Bool) throws {
+    @discardableResult
+    private func listen(on url: URL, agent: Bool, allowed: Set<Data>? = nil) throws -> DispatchSourceRead {
         var addr = sockaddr_un()
         let path = Array(url.path.utf8CString)
         guard path.count <= MemoryLayout.size(ofValue: addr.sun_path) else { throw VaultError.io }
@@ -182,12 +191,32 @@ public final class DeveloperSockets: @unchecked Sendable {
               fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else { throw VaultError.io }
         let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
         source.setCancelHandler { close(fd) }
-        source.setEventHandler { [weak self] in self?.acceptConnection(fd, agent: agent) }
+        source.setEventHandler { [weak self] in self?.acceptConnection(fd, agent: agent, allowed: allowed) }
         listeners.append(source)
         listening = true
         source.resume()
+        return source
     }
-    private func acceptConnection(_ listener: Int32, agent: Bool) {
+
+    /// A per-request agent socket that exposes only the named key's blobs. It is removed with the CLI connection.
+    private func scopedSocket(allowed: Set<Data>) throws -> (URL, DispatchSourceRead) {
+        let url = cliURL.deletingLastPathComponent().appendingPathComponent("s-" + UUID().uuidString.prefix(8).lowercased() + ".sock")
+        guardLock.lock()
+        defer { guardLock.unlock() }
+        guard !stopped else { throw VaultError.locked }
+        return (url, try listen(on: url, agent: true, allowed: allowed))
+    }
+
+    private func removeScopedSocket(_ url: URL, _ source: DispatchSourceRead) {
+        source.cancel()
+        unlink(url.path)
+        guardLock.lock()
+        bound.removeAll { $0 == url }
+        listeners.removeAll { $0 === source }
+        guardLock.unlock()
+    }
+
+    private func acceptConnection(_ listener: Int32, agent: Bool, allowed: Set<Data>? = nil) {
         let fd = accept(listener, nil, nil)
         guard fd >= 0 else { return }
         guard slots.wait(timeout: .now()) == .success else { close(fd); return }
@@ -224,15 +253,52 @@ public final class DeveloperSockets: @unchecked Sendable {
                     let task = Task { [self] in
                         defer { done.signal() }
                         let response: Data
+                        func finish(_ data: Data) async {
+                            guard !Task.isCancelled else { return }
+                            try? self.sendBytes(SSHWire.field(data), fd: fd)
+                        }
                         do {
                             let peer = try self.verifyPeer(fd, agent: agent)
-                            if agent { response = try await self.sshReply(packet, peer) }
-                            else {
-                                guard let session = await self.cliSession() else { throw VaultError.locked }
+                            if agent {
+                                guard let allowed else { response = try await self.sshReply(packet, peer); return await finish(response) }
+                                guard SSHAgentScope.permits(packet, allowed: allowed) else { response = Data([5]); return await finish(response) }
+                                var reply = try await self.sshReply(packet, peer)
+                                if packet.first == 11 { reply = SSHAgentScope.filter(reply, allowed: allowed) }
+                                response = reply
+                            } else {
                                 let request = try JSONDecoder().decode(RunRequest.self, from: packet)
-                                let values = try await self.store.releaseEnvironment(request, session: session)
-                                _ = try self.verifyPeer(fd, agent: false)
-                                response = try JSONEncoder().encode(["values": values])
+                                switch request.op ?? "run" {
+                                case "describe":
+                                    response = try JSONEncoder().encode(try await self.store.describeCapabilities(
+                                        vault: request.vault, set: request.set, host: self.cli))
+                                case "lease":
+                                    guard let id = request.lease.flatMap(UUID.init(uuidString:)) else { throw AssetError.environment }
+                                    await self.store.beginCLILease(id)
+                                    try? self.sendBytes(SSHWire.field(Data("{\"ok\":true}".utf8)), fd: fd)
+                                    while !Task.isCancelled, !self.isStopped, !self.peerDisconnected(fd) {
+                                        try? await Task.sleep(nanoseconds: 200_000_000)
+                                    }
+                                    await self.store.endCLILease(id)
+                                    return
+                                case "ssh":
+                                    let blobs = try await self.store.prepareSSHScope(request, host: self.cli)
+                                    let (url, source) = try self.scopedSocket(allowed: blobs)
+                                    try? self.sendBytes(SSHWire.field(JSONEncoder().encode(["socket": url.path])), fd: fd)
+                                    while !Task.isCancelled, !self.isStopped, !self.peerDisconnected(fd) {
+                                        try? await Task.sleep(nanoseconds: 200_000_000)
+                                    }
+                                    self.removeScopedSocket(url, source)
+                                    return
+                                case "http":
+                                    let reply = try await self.store.performHTTP(request, host: self.cli)
+                                    _ = try self.verifyPeer(fd, agent: false)
+                                    response = try JSONEncoder().encode(reply)
+                                case "run":
+                                    let values = try await self.store.releaseEnvironment(request, host: self.cli)
+                                    _ = try self.verifyPeer(fd, agent: false)
+                                    response = try JSONEncoder().encode(["values": values])
+                                default: throw AssetError.environment
+                                }
                             }
                         } catch { response = agent ? Data([5]) : Data("{}".utf8) }
                         guard !Task.isCancelled else { return }
@@ -249,6 +315,12 @@ public final class DeveloperSockets: @unchecked Sendable {
             } catch { return }
         }
     }
+    private var isStopped: Bool {
+        guardLock.lock()
+        defer { guardLock.unlock() }
+        return stopped
+    }
+
     private func verifyPeer(_ fd: Int32, agent: Bool) throws -> SSHAgentPeer {
         var uid: uid_t = 0, gid: gid_t = 0, token = audit_token_t()
         var length = socklen_t(MemoryLayout.size(ofValue: token))
@@ -320,6 +392,36 @@ public final class DeveloperSockets: @unchecked Sendable {
                 offset += n
             }
         }
+    }
+}
+#endif
+
+#if os(macOS)
+/// Wire-level filter for a scoped agent socket: identity listings and signatures reach only the allowed key blobs.
+enum SSHAgentScope {
+    static func permits(_ packet: Data, allowed: Set<Data>) -> Bool {
+        switch packet.first {
+        case 11: return true
+        case 13:
+            var reader = SSHReader(data: packet, offset: 1)
+            guard let blob = try? reader.field() else { return false }
+            return allowed.contains(blob)
+        default: return false
+        }
+    }
+
+    static func filter(_ response: Data, allowed: Set<Data>) -> Data {
+        var reader = SSHReader(data: response)
+        guard (try? reader.take(1).first) == 12, let count = try? reader.word() else { return Data([5]) }
+        var kept: [(Data, Data)] = []
+        for _ in 0..<count {
+            guard let blob = try? reader.field(), let comment = try? reader.field() else { return Data([5]) }
+            if allowed.contains(blob) { kept.append((blob, comment)) }
+        }
+        var out = Data([12])
+        out.append(contentsOf: withUnsafeBytes(of: UInt32(kept.count).bigEndian) { Array($0) })
+        for (blob, comment) in kept { out.append(SSHWire.field(blob)); out.append(SSHWire.field(comment)) }
+        return out
     }
 }
 #endif

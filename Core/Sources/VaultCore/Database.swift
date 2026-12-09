@@ -138,6 +138,35 @@ final class Database {
         }
         guard status == SQLITE_OK, sqlite3_step(stmt) == SQLITE_DONE else { throw VaultError.io }
     }
+    /// Single-row sealed blobs for local CLI state. `table` is always a compile-time constant.
+    func localBlob(_ table: String) throws -> Data? {
+        let exists = try statement("SELECT 1 FROM sqlite_master WHERE type='table' AND name='" + table + "'")
+        defer { sqlite3_finalize(exists) }
+        switch sqlite3_step(exists) {
+        case SQLITE_DONE: return nil
+        case SQLITE_ROW: break
+        default: throw VaultError.io
+        }
+        let stmt = try statement("SELECT data FROM " + table + " WHERE singleton=1")
+        defer { sqlite3_finalize(stmt) }
+        switch sqlite3_step(stmt) {
+        case SQLITE_DONE: return nil
+        case SQLITE_ROW:
+            let count = Int(sqlite3_column_bytes(stmt, 0))
+            guard count > 0, let bytes = sqlite3_column_blob(stmt, 0) else { throw VaultError.authentication }
+            return Data(bytes: bytes, count: count)
+        default: throw VaultError.io
+        }
+    }
+    func setLocalBlob(_ table: String, _ data: Data) throws {
+        try execute("CREATE TABLE IF NOT EXISTS " + table + " (singleton INTEGER PRIMARY KEY CHECK(singleton=1), data BLOB NOT NULL)")
+        let stmt = try statement("INSERT OR REPLACE INTO " + table + " VALUES (1,?)")
+        defer { sqlite3_finalize(stmt) }
+        let status = data.withUnsafeBytes {
+            sqlite3_bind_blob(stmt, 1, $0.baseAddress, Int32($0.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+        }
+        guard status == SQLITE_OK, sqlite3_step(stmt) == SQLITE_DONE else { throw VaultError.io }
+    }
     func revisions(_ consume: (String, Data) throws -> Void) throws {
         let stmt = try statement("SELECT id,data FROM objects WHERE id NOT IN ('header','name','cloud-inbox')")
         defer { sqlite3_finalize(stmt) }

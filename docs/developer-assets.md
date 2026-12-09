@@ -19,9 +19,93 @@
 zv run --vault 工作 --set 开发 -- /bin/sh -c 'test "$APP_MODE" = fixture'
 ```
 
-批准前可以核对命令、参数、工作目录、箱名、变量集和变量名。获批的进程和它启动的子进程都能读到这些变量。锁箱会断开现有连接并撤销待确认的授权。锁定期间 CLI 请求会失败。切箱会停止代理，已启动进程的环境仍由该进程持有。
+批准前可以核对命令、参数、工作目录、箱名、变量集和变量名。获批的进程和它启动的子进程都能读到这些变量。切箱会停止代理，已启动进程的环境仍由该进程持有。
+
+`zv run` 的选项：
+
+| 选项 | 作用 |
+|---|---|
+| `--vars A,B` | 只注入变量集中的这些变量，不存在的变量名会被拒绝。省略时注入整组。 |
+| `--map SRC=DST` | 把已授权的变量 `SRC` 以 `DST` 名称交给进程，可重复。 |
+| `--clean-env` | 只保留 `PATH`、`HOME`、`USER`、`SHELL`、`TERM`、`LANG` 等基础环境和已授权变量。 |
+| `--redact` | 由 `zv` 作为父进程运行命令，把标准输出和标准错误中的注入值及其 Base64、URL 编码形式替换为 `[REDACTED:变量名]`。退出码和信号会转发。 |
+
+锁箱时请求会唤起 ZeroVault 前台解锁，随后总会弹出确认。确认有三档：
+
+- **允许一次**：只放行这一次请求。
+- **本次会话**：10 分钟内，同一目录和同一变量子集免再确认。锁箱即失效。
+- **始终允许**：只在箱已解锁时生效，严格绑定目录、条目和变量子集，设置页可查看并撤销。命令是解释器或启动器（如 `sh`、`python`、`node`、`env`）时会给出风险提示。条目带 `production` 或 `high-risk` 标签时，禁用「始终允许」，已有规则也不再生效。
+
+每次放行或拒绝都会写入本箱加密、有界（最近 200 条）的审计，记录时间、来源、结果、授权档位、箱和条目、变量名、`argv[0]` 与目录，不记录变量值和完整参数。审计写入失败时不放行。批准返回后，放行前会再核对箱仍已解锁、条目修订未变且规则未撤销。
 
 宿主在编译时记录随应用交付的 `zv` 签名摘要，给出变量前再核验对端。CLI 会验证宿主和嵌套代码的签名，并核对运行中的进程和签名团队。CLI 也会复核命令文件的身份、大小、权限和修改时间，发现变化就退出。
+
+### 项目声明、文件变量与 SSH 密钥
+
+仓库根目录的 `.zv.toml` 只声明名称，不含任何密钥值。`zv run` 和 `zv mcp` 会从当前目录向上查找（止于 `$HOME`）。未知键或形似密钥的键会被拒绝。
+
+```toml
+vault = "团队箱"
+set = "dev"
+vars = ["API_TOKEN", "DB_PASSWORD"]
+services = ["github"]
+ssh_key = "deploy"
+
+[map]
+API_TOKEN = "TOKEN"
+```
+
+命令行选项优先于 `.zv.toml`，后者优先于 `ZV_VAULT`、`ZV_SET`。
+
+| 命令或选项 | 作用 |
+|---|---|
+| `zv vars --names-only` | 只返回可用变量名、服务名、SSH 密钥名和说明。无需批准，不返回值。 |
+| `--file-var ENV=KEY` | 经内存匿名管道把 `KEY` 的值以 `/dev/fd/N` 交给子进程，并把路径写入 `ENV`。不写磁盘，管道只能读一次，进程退出即销毁。值同样参与 `--redact`。 |
+| `--ssh-key NAME` | 只给叶子命令注入范围受限的 `SSH_AUTH_SOCK`，仅暴露该名称的密钥。只放行 Apple 签名的 `ssh`，签名仍走硬件密钥与锁箱唤起，私钥不出库。`.zv.toml` 声明了 `ssh_key` 时只能选其中之一。 |
+
+### MCP 服务
+
+`zv mcp` 是通过 stdio 与 Agent 通信的 MCP 服务，复用与 `zv run` 相同的本机通道、锁箱唤起、三档授权和加密审计，来源标记为 `MCP`。它没有也不会提供返回密钥明文的工具。
+
+| 工具 | 作用 |
+|---|---|
+| `list_capabilities(cwd?, vault?, set?)` | 只返回可用变量名、服务名、SSH 密钥名和说明。 |
+| `run_with_secrets(argv, cwd, vars?, ssh_key?, map?, file_vars?, clean_env?)` | `argv` 必须是数组，不经过 shell。始终脱敏输出，`clean_env` 默认为 true。输出约 1 MiB 截断，10 分钟超时。 |
+| `http_request(service, method, path, query?, headers?, body?, cwd?)` | 由 ZeroVault 注入认证头并向固定的上游 HTTPS 地址发请求，凭证不离开保险库核心。响应已脱敏，最多 1 MiB。 |
+
+确认窗口显示来源 `MCP`、完整 `argv` 和 `cwd`。「本次会话」绑定长驻的 `zv mcp` 进程：Agent 退出、连接断开或锁箱，授权立即失效，最长 8 小时、最多 50 次。「始终允许」规则按来源区分，`zv` 的规则不适用于 MCP。
+
+#### HTTP 代理服务
+
+服务就是一个环境变量集，集的标题是服务名，用保留变量声明上游和规则：
+
+```
+GITHUB_TOKEN=<令牌>
+ZV_HTTP_BASE=https://api.github.com
+ZV_HTTP_AUTH=Authorization: Bearer {GITHUB_TOKEN}
+ZV_HTTP_ALLOW=GET /repos/*, POST /repos/acme/app/issues
+ZV_HTTP_RATE=30
+```
+
+- `ZV_HTTP_BASE` 只能是 443 端口的 `https://主机[/前缀]`，不含用户信息、查询和片段。`ZV_HTTP_AUTH` 是 `头名: 模板`，模板用 `{变量名}` 引用同一集中的变量。`ZV_HTTP_ALLOW` 是 `方法 路径` 列表，路径末尾可用 `*` 做前缀匹配。`ZV_HTTP_RATE` 是每分钟请求数，1–600，默认 30。
+- 请求必须命中允许列表。调用方不能设置 `Host`、认证头、`Cookie` 等保留头；路径含 `..`、`?`、`#` 或 `\` 时拒绝。
+- 主机名解析到内网、回环、链路本地等地址时拒绝；重定向不自动跟随，指向其他主机或非 HTTPS 时拒绝并审计。响应中的 `Set-Cookie`、认证头会丢弃，凭证的明文、Base64 与 URL 编码形态替换为 `[REDACTED:名称]`。
+- 授权按服务 + 命中的规则 + 上游来源绑定，三档授权与锁箱唤起同 `run_with_secrets`；审计只记录方法、路径、规则和结果，不记录认证头、查询串或请求体。
+- 给条目加标签 `http-only`，它就只能经 `http_request` 使用：`zv run` 与 `run_with_secrets` 会拒绝交付明文，`list_capabilities` 也不再列出它的变量名。`ZV_HTTP_*` 配置变量从不随明文交付。
+- 通信全程走已有的本机套接字，不监听任何本地端口。macOS 宿主 App 已启用沙盒的「传出网络连接」（`com.apple.security.network.client`，工程设置 `ENABLE_OUTGOING_NETWORK_CONNECTIONS`），测试会检查该设置。
+
+已知限制：主机名在放行前解析一次，系统连接时会再解析，无法完全排除 DNS 重绑定；响应按 UTF-8 文本处理；审计在发出请求前写入，网络失败不会再写一条。
+
+客户端配置都使用同一条命令，需要时用 `env` 指定 `ZV_VAULT`、`ZV_SET`：
+
+```json
+{ "mcpServers": { "zerovault": { "command": "zv", "args": ["mcp"] } } }
+```
+
+- Claude Desktop：写入 `claude_desktop_config.json` 的 `mcpServers`。Claude Code：`claude mcp add zerovault -- zv mcp`。
+- Cursor：写入 `.cursor/mcp.json`，格式同上。
+- VS Code / Copilot：写入 `.vscode/mcp.json`，顶层键为 `servers`，并加 `"type": "stdio"`。
+- Codex：`~/.codex/config.toml` 中 `[mcp_servers.zerovault]`，`command = "zv"`，`args = ["mcp"]`。
 
 ## 密码与其他资产
 

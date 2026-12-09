@@ -4,10 +4,13 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
 	"io"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -85,5 +88,73 @@ func TestVerifyExecutableRejectsChangedFile(t *testing.T) {
 	}
 	if err = verifyExecutable(path, approved); err == nil {
 		t.Fatal("accepted a changed executable")
+	}
+}
+
+func TestRedactorHandlesEncodingsAndSplitChunks(t *testing.T) {
+	secret := "synthetic secret/value+1"
+	values := map[string]string{"API_TOKEN": secret}
+	forms := []string{secret, base64.StdEncoding.EncodeToString([]byte(secret)), url.QueryEscape(secret)}
+	for _, form := range forms {
+		input := "before " + form + " after"
+		for split := 0; split <= len(input); split++ {
+			var out bytes.Buffer
+			r := newRedactor(&out, values)
+			r.Write([]byte(input[:split]))
+			r.Write([]byte(input[split:]))
+			if err := r.Flush(); err != nil {
+				t.Fatal(err)
+			}
+			if got := out.String(); got != "before [REDACTED:API_TOKEN] after" {
+				t.Fatalf("split %d of %q: %q", split, form, got)
+			}
+		}
+	}
+}
+
+func TestParseVarsAndMap(t *testing.T) {
+	vars, err := parseVars("A,B,A")
+	if err != nil || !reflect.DeepEqual(vars, []string{"A", "B"}) {
+		t.Fatalf("%v %v", vars, err)
+	}
+	if _, err = parseVars("A,1bad"); err == nil {
+		t.Fatal("accepted invalid name")
+	}
+	var m mappings
+	if m.Set("A=X") != nil || m.Set("bad") == nil {
+		t.Fatal("map parsing")
+	}
+	out, err := applyMap(map[string]string{"A": "1", "B": "2"}, m)
+	if err != nil || !reflect.DeepEqual(out, map[string]string{"X": "1", "B": "2"}) {
+		t.Fatalf("%v %v", out, err)
+	}
+	var clash mappings
+	clash.Set("A=B")
+	if _, err = applyMap(map[string]string{"A": "1", "B": "2"}, clash); err == nil {
+		t.Fatal("overwrote an authorized variable")
+	}
+}
+
+func TestBuildEnvCleanKeepsOnlyBaseAndAuthorized(t *testing.T) {
+	current := []string{"PATH=/bin", "HOME=/h", "AWS_SECRET=leak", "API_TOKEN=old"}
+	got := buildEnv(current, map[string]string{"API_TOKEN": "new"}, true)
+	if !reflect.DeepEqual(got, []string{"PATH=/bin", "HOME=/h", "API_TOKEN=new"}) {
+		t.Fatalf("%v", got)
+	}
+	if got = buildEnv(current, map[string]string{"API_TOKEN": "new"}, false); len(got) != 4 {
+		t.Fatalf("%v", got)
+	}
+}
+
+func TestRunRedactedStreamsAndForwardsExitCode(t *testing.T) {
+	r, w, _ := os.Pipe()
+	old := os.Stdout
+	os.Stdout = w
+	err := runRedacted("/bin/sh", []string{"sh", "-c", "echo $API_TOKEN; exit 3"}, []string{"API_TOKEN=synthetic-token"}, map[string]string{"API_TOKEN": "synthetic-token"})
+	os.Stdout = old
+	w.Close()
+	data, _ := io.ReadAll(r)
+	if string(data) != "[REDACTED:API_TOKEN]\n" || err != exitError(3) {
+		t.Fatalf("%q %v", data, err)
 	}
 }

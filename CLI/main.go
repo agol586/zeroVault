@@ -3,153 +3,483 @@
 package main
 
 import (
-	"bufio"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strings"
 	"syscall"
-	"time"
 )
 
 var hostBundleIdentifier = "com.agol586.zerovault"
 
-const usage = "用法：zv run --vault 箱名 --set 变量集 -- 命令 [参数]"
+const usage = "用法：zv run --vault 箱名 --set 变量集 [--vars A,B] [--map SRC=DST] [--file-var ENV=KEY] [--ssh-key 名称] [--clean-env] [--redact] -- 命令 [参数]\n      zv vars --names-only [--vault 箱名] [--set 变量集]\n      zv mcp"
 
-type request struct {
-	Version int      `json:"version"`
-	Vault   string   `json:"vault"`
-	Set     string   `json:"set"`
-	Argv    []string `json:"argv"`
-	Cwd     string   `json:"cwd"`
+var varName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// 子进程默认保留的基础环境；--clean-env 之外的变量均被丢弃。
+var baseEnv = []string{"PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TZ"}
+
+type exitError int
+
+func (e exitError) Error() string { return fmt.Sprintf("子进程退出码 %d", int(e)) }
+
+type mappings struct {
+	pairs [][2]string
+}
+
+func (m *mappings) String() string { return "" }
+
+func (m *mappings) Set(value string) error {
+	for _, item := range strings.Split(value, ",") {
+		src, dst, ok := strings.Cut(item, "=")
+		if !ok || !varName.MatchString(src) || !varName.MatchString(dst) {
+			return fmt.Errorf("无效的 --map：%q，应为 SRC=DST", item)
+		}
+		m.pairs = append(m.pairs, [2]string{src, dst})
+	}
+	return nil
+}
+
+func parseVars(value string) ([]string, error) {
+	if value == "" {
+		return nil, nil
+	}
+	seen := map[string]bool{}
+	var names []string
+	for _, name := range strings.Split(value, ",") {
+		if !varName.MatchString(name) {
+			return nil, fmt.Errorf("无效的变量名：%q", name)
+		}
+		if !seen[name] {
+			seen[name] = true
+			names = append(names, name)
+		}
+	}
+	return names, nil
+}
+
+// applyMap 重命名已授权的变量，不会覆盖其他已授权变量。
+func applyMap(values map[string]string, m mappings) (map[string]string, error) {
+	out := make(map[string]string, len(values))
+	for k, v := range values {
+		out[k] = v
+	}
+	for _, pair := range m.pairs {
+		v, ok := out[pair[0]]
+		if !ok {
+			return nil, fmt.Errorf("--map 的来源变量 %s 未被授权注入", pair[0])
+		}
+		if pair[0] == pair[1] {
+			continue
+		}
+		if _, exists := out[pair[1]]; exists {
+			return nil, fmt.Errorf("--map 的目标变量 %s 已存在", pair[1])
+		}
+		delete(out, pair[0])
+		out[pair[1]] = v
+	}
+	return out, nil
+}
+
+func buildEnv(current []string, values map[string]string, clean bool) []string {
+	keep := map[string]bool{}
+	for _, name := range baseEnv {
+		keep[name] = true
+	}
+	env := make([]string, 0, len(current)+len(values))
+	for _, pair := range current {
+		key, _, _ := strings.Cut(pair, "=")
+		if _, found := values[key]; found || (clean && !keep[key]) {
+			continue
+		}
+		env = append(env, pair)
+	}
+	keys := make([]string, 0, len(values))
+	for k := range values {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		env = append(env, k+"="+values[k])
+	}
+	return env
 }
 
 func printUsage(output io.Writer) error {
-	_, err := fmt.Fprintln(output, usage+"\n也可以用 ZV_VAULT 和 ZV_SET 指定箱名和变量集。")
+	_, err := fmt.Fprintln(output, usage+"\n也可以用 ZV_VAULT 和 ZV_SET 或仓库内的 .zv.toml 指定箱名和变量集。")
 	return err
+}
+
+type fileVars struct {
+	pairs [][2]string // ENV_NAME, KEY_NAME
+}
+
+func (f *fileVars) String() string { return "" }
+
+func (f *fileVars) Set(value string) error {
+	env, key, ok := strings.Cut(value, "=")
+	if !ok || !varName.MatchString(env) || !varName.MatchString(key) {
+		return fmt.Errorf("无效的 --file-var：%q，应为 ENV_NAME=KEY_NAME", value)
+	}
+	for _, pair := range f.pairs {
+		if pair[0] == env {
+			return fmt.Errorf("--file-var 的环境变量 %s 重复", env)
+		}
+	}
+	f.pairs = append(f.pairs, [2]string{env, key})
+	return nil
+}
+
+// runPlan 描述一次受控运行；zv run 与 zv mcp 共用同一条授权链路。
+type runPlan struct {
+	Vault, Set string
+	Vars       []string // nil：整组（无 file-var 时）或不注入普通变量（有 file-var 时）
+	Map        mappings
+	FileVars   [][2]string
+	SSHKey     string
+	CleanEnv   bool
+	Argv       []string
+	Cwd        string
+	Source     string
+}
+
+type prepared struct {
+	path    string
+	argv    []string
+	env     []string
+	files   []fileInject
+	secrets map[string]string // 全部已放行的值，仅用于脱敏
+	release func()
+}
+
+func setEnv(env []string, key, value string) []string {
+	out := make([]string, 0, len(env)+1)
+	for _, pair := range env {
+		if k, _, _ := strings.Cut(pair, "="); k != key {
+			out = append(out, pair)
+		}
+	}
+	return append(out, key+"="+value)
+}
+
+func resolveCommand(argv0 string) (string, os.FileInfo, error) {
+	path, err := exec.LookPath(argv0)
+	if err != nil {
+		return "", nil, err
+	}
+	if path, err = filepath.Abs(path); err != nil {
+		return "", nil, err
+	}
+	if path, err = filepath.EvalSymlinks(path); err != nil {
+		return "", nil, err
+	}
+	target, err := os.Stat(path)
+	if err != nil {
+		return "", nil, err
+	}
+	if !target.Mode().IsRegular() {
+		return "", nil, errors.New("所选命令不是普通文件")
+	}
+	return path, target, nil
+}
+
+func prepare(b broker, p runPlan) (*prepared, error) {
+	if p.Vault == "" || len(p.Argv) == 0 {
+		return nil, errors.New("请指定保险箱、变量集与命令")
+	}
+	if p.Set == "" && (p.Vars != nil || len(p.FileVars) > 0) {
+		return nil, errors.New("请指定保险箱、变量集与命令")
+	}
+	if p.Set == "" && p.SSHKey == "" {
+		return nil, errors.New("请指定保险箱、变量集与命令")
+	}
+	argv := append([]string(nil), p.Argv...)
+	path, target, err := resolveCommand(argv[0])
+	if err != nil {
+		return nil, err
+	}
+	argv[0] = path
+	out := &prepared{path: path, argv: argv, secrets: map[string]string{}, release: func() {}}
+	plain := map[string]string{}
+	if p.Set != "" {
+		var requested []string
+		if p.Vars != nil || len(p.FileVars) > 0 {
+			requested = []string{}
+			for _, name := range p.Vars {
+				requested = append(requested, name)
+			}
+			for _, pair := range p.FileVars {
+				if !containsString(requested, pair[1]) {
+					requested = append(requested, pair[1])
+				}
+			}
+		}
+		released, err := b.values(request{Version: 1, Source: p.Source, Lease: b.lease(), SSHKey: p.SSHKey,
+			Vault: p.Vault, Set: p.Set, Argv: argv, Cwd: p.Cwd, Vars: requested})
+		if err != nil {
+			return nil, err
+		}
+		for _, pair := range p.FileVars {
+			value, ok := released[pair[1]]
+			if !ok {
+				return nil, fmt.Errorf("--file-var 的变量 %s 未被授权", pair[1])
+			}
+			out.files = append(out.files, fileInject{Env: pair[0], Value: value})
+			out.secrets[pair[1]] = value
+		}
+		for k, v := range released {
+			if p.Vars != nil && containsString(p.Vars, k) || p.Vars == nil && len(p.FileVars) == 0 {
+				plain[k] = v
+			}
+		}
+		if plain, err = applyMap(plain, p.Map); err != nil {
+			return nil, err
+		}
+		for k, v := range plain {
+			out.secrets[k] = v
+		}
+	}
+	out.env = buildEnv(os.Environ(), plain, p.CleanEnv)
+	if p.SSHKey != "" {
+		socket, release, err := b.scope(request{Version: 1, Source: p.Source, Lease: b.lease(), SSHKey: p.SSHKey,
+			Vault: p.Vault, Argv: argv, Cwd: p.Cwd})
+		if err != nil {
+			return nil, err
+		}
+		out.release = release
+		out.env = setEnv(out.env, "SSH_AUTH_SOCK", socket)
+	}
+	if err = verifyExecutable(path, target); err != nil {
+		out.release()
+		return nil, err
+	}
+	return out, nil
+}
+
+func resolveText(explicit bool, flagValue, configValue, envValue string) string {
+	switch {
+	case explicit:
+		return flagValue
+	case configValue != "":
+		return configValue
+	}
+	return envValue
 }
 
 func run(args []string, output io.Writer) error {
 	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
 		return printUsage(output)
 	}
+	if len(args) >= 1 && args[0] == "vars" {
+		return runVars(args[1:], output, &socketBroker{})
+	}
+	if len(args) >= 1 && args[0] == "mcp" {
+		return runMCP(os.Stdin, output, &socketBroker{})
+	}
 	if len(args) < 1 || args[0] != "run" {
 		return errors.New(usage)
 	}
 	flags := flag.NewFlagSet("run", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
-	vault := flags.String("vault", os.Getenv("ZV_VAULT"), "目标保险箱")
-	set := flags.String("set", os.Getenv("ZV_SET"), "环境变量集")
+	varsFlag := flags.String("vars", "", "仅注入的变量子集，逗号分隔")
+	redact := flags.Bool("redact", false, "脱敏子进程输出中的注入密钥")
+	cleanEnv := flags.Bool("clean-env", false, "仅保留基础环境与授权变量")
+	var mapped mappings
+	flags.Var(&mapped, "map", "变量名重映射 SRC=DST")
+	var files fileVars
+	flags.Var(&files, "file-var", "经匿名管道注入：ENV_NAME=KEY_NAME")
+	sshKey := flags.String("ssh-key", "", "仅暴露指定 SSH 密钥的代理")
+	vault := flags.String("vault", "", "目标保险箱")
+	set := flags.String("set", "", "环境变量集")
 	if err := flags.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return printUsage(output)
 		}
 		return err
 	}
-	argv := flags.Args()
-	if *vault == "" || *set == "" || len(argv) == 0 {
-		return errors.New("请指定保险箱、变量集与命令")
-	}
-	path, err := exec.LookPath(argv[0])
-	if err != nil {
-		return err
-	}
-	path, err = filepath.Abs(path)
-	if err != nil {
-		return err
-	}
-	path, err = filepath.EvalSymlinks(path)
-	if err != nil {
-		return err
-	}
-	target, err := os.Stat(path)
-	if err != nil {
-		return err
-	}
-	if !target.Mode().IsRegular() {
-		return errors.New("所选命令不是普通文件")
-	}
-	argv[0] = path
+	explicit := map[string]bool{}
+	flags.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
 	cwd, err := os.Getwd()
 	if err != nil {
 		return err
 	}
-	payload, err := json.Marshal(request{1, *vault, *set, argv, cwd})
+	cfg, err := findProjectConfig(cwd)
 	if err != nil {
 		return err
 	}
-	endpoint := os.Getenv("ZV_SOCKET")
-	if endpoint == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
+	if cfg == nil {
+		cfg = &projectConfig{}
+	}
+	plan := runPlan{Argv: flags.Args(), Cwd: cwd, Source: "zv", CleanEnv: *cleanEnv, FileVars: files.pairs}
+	plan.Vault = resolveText(explicit["vault"], *vault, cfg.Vault, os.Getenv("ZV_VAULT"))
+	plan.Set = resolveText(explicit["set"], *set, cfg.Set, os.Getenv("ZV_SET"))
+	if explicit["vars"] {
+		if plan.Vars, err = parseVars(*varsFlag); err != nil {
 			return err
 		}
-		endpoint = filepath.Join(home, "Library", "Containers", hostBundleIdentifier, "Data", "zv", "cli.sock")
+	} else {
+		plan.Vars = cfg.Vars
 	}
-	addr := &net.UnixAddr{Name: endpoint, Net: "unix"}
-	conn, err := net.DialUnix("unix", nil, addr)
-	if err != nil {
-		return errors.New("无法连接 ZeroVault，请解锁目标箱并启用本机代理")
-	}
-	defer conn.Close()
-	if err = verifyServer(conn); err != nil {
-		return err
-	}
-	if err = conn.SetDeadline(time.Now().Add(50 * time.Second)); err != nil {
-		return err
-	}
-	if len(payload) > 65536 {
-		return errors.New("命令过长")
-	}
-	w := bufio.NewWriter(conn)
-	if err = binary.Write(w, binary.BigEndian, uint32(len(payload))); err != nil {
-		return err
-	}
-	if _, err = w.Write(payload); err != nil {
-		return err
-	}
-	if err = w.Flush(); err != nil {
-		return err
-	}
-	var size uint32
-	if err = binary.Read(conn, binary.BigEndian, &size); err != nil {
-		return errors.New("请求未获授权")
-	}
-	if size == 0 || size > 1024*1024 {
-		return errors.New("响应无效")
-	}
-	data := make([]byte, size)
-	if _, err = io.ReadFull(conn, data); err != nil {
-		return err
-	}
-	var response struct {
-		Values map[string]string `json:"values"`
-	}
-	if json.Unmarshal(data, &response) != nil || len(response.Values) == 0 {
-		return errors.New("请求未获授权")
-	}
-	conn.Close()
-	env := make([]string, 0, len(os.Environ())+len(response.Values))
-	for _, pair := range os.Environ() {
-		key, _, _ := strings.Cut(pair, "=")
-		if _, found := response.Values[key]; !found {
-			env = append(env, pair)
+	// .zv.toml 的映射先生效，命令行的同源映射覆盖之。
+	for _, pair := range cfg.Map {
+		if !containsMapSource(mapped.pairs, pair[0]) && (plan.Vars == nil || containsString(plan.Vars, pair[0])) {
+			plan.Map.pairs = append(plan.Map.pairs, pair)
 		}
 	}
-	for k, v := range response.Values {
-		env = append(env, k+"="+v)
+	plan.Map.pairs = append(plan.Map.pairs, mapped.pairs...)
+	for _, pair := range mapped.pairs {
+		if plan.Vars != nil && !containsString(plan.Vars, pair[0]) {
+			return fmt.Errorf("--map 的来源变量 %s 不在 --vars 中", pair[0])
+		}
 	}
-	if err = verifyExecutable(path, target); err != nil {
+	switch {
+	case explicit["ssh-key"]:
+		if *sshKey == "" || (len(cfg.SSHKeys) > 0 && !containsString(cfg.SSHKeys, *sshKey)) {
+			return errors.New("--ssh-key 不在 .zv.toml 声明的 ssh_key 中")
+		}
+		plan.SSHKey = *sshKey
+		// 只要 SSH 密钥时不读取变量集。
+		if !explicit["vars"] && !explicit["set"] && len(files.pairs) == 0 {
+			plan.Set, plan.Vars, plan.Map = "", nil, mappings{}
+		}
+	case len(cfg.SSHKeys) == 1:
+		plan.SSHKey = cfg.SSHKeys[0]
+	}
+	prep, err := prepare(&socketBroker{}, plan)
+	if err != nil {
 		return err
 	}
-	return syscall.Exec(path, argv, env)
+	defer prep.release()
+	if !*redact && len(prep.files) == 0 && plan.SSHKey == "" {
+		prep.release()
+		return syscall.Exec(prep.path, prep.argv, prep.env)
+	}
+	opts := childOptions{Path: prep.path, Argv: prep.argv, Env: prep.env, Files: prep.files,
+		Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr}
+	if *redact {
+		opts.Redact = prep.secrets
+	}
+	_, err = runChild(opts)
+	return err
+}
+
+func containsMapSource(pairs [][2]string, src string) bool {
+	for _, pair := range pairs {
+		if pair[0] == src {
+			return true
+		}
+	}
+	return false
+}
+
+// runVars 只输出可用的变量名、服务名与 SSH 密钥名，绝不输出任何值。
+func runVars(args []string, output io.Writer, b broker) error {
+	flags := flag.NewFlagSet("vars", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	namesOnly := flags.Bool("names-only", false, "仅输出名称（必需）")
+	vault := flags.String("vault", "", "目标保险箱")
+	set := flags.String("set", "", "环境变量集")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if !*namesOnly || flags.NArg() != 0 {
+		return errors.New("用法：zv vars --names-only [--vault 箱名] [--set 变量集]")
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return err
+	}
+	result, err := describeFor(b, cwd, *vault, *set)
+	if err != nil {
+		return err
+	}
+	encoder := json.NewEncoder(output)
+	encoder.SetIndent("", "  ")
+	return encoder.Encode(result)
+}
+
+type capabilityView struct {
+	Vault     string        `json:"vault"`
+	Variables []namedItems  `json:"sets"`
+	Services  []serviceView `json:"services"`
+	SSHKeys   []sshKeyView  `json:"ssh_keys"`
+}
+
+type namedItems struct {
+	Name      string   `json:"name"`
+	Variables []string `json:"variables"`
+}
+
+type sshKeyView struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+}
+
+// describeFor 合并服务端的名称清单与 .zv.toml 的声明；声明存在时只显示其允许的变量与 SSH 密钥。
+func describeFor(b broker, cwd, vault, set string) (*capabilityView, error) {
+	cfg, err := findProjectConfig(cwd)
+	if err != nil {
+		return nil, err
+	}
+	if cfg == nil {
+		cfg = &projectConfig{}
+	}
+	if vault == "" {
+		vault = resolveText(false, "", cfg.Vault, os.Getenv("ZV_VAULT"))
+	}
+	if set == "" {
+		set = resolveText(false, "", cfg.Set, os.Getenv("ZV_SET"))
+	}
+	if vault == "" {
+		return nil, errors.New("请指定保险箱")
+	}
+	caps, err := b.describe(request{Version: 1, Vault: vault, Set: set, Argv: []string{}, Cwd: "/", Source: "zv"})
+	if err != nil {
+		return nil, err
+	}
+	view := &capabilityView{Vault: vault, Variables: []namedItems{}, Services: []serviceView{}, SSHKeys: []sshKeyView{}}
+	for _, s := range caps.Sets {
+		item := namedItems{Name: s.Name, Variables: []string{}}
+		for _, v := range s.Variables {
+			if cfg.Vars == nil || containsString(cfg.Vars, v) {
+				item.Variables = append(item.Variables, v)
+			}
+		}
+		view.Variables = append(view.Variables, item)
+	}
+	for _, s := range caps.Services {
+		if len(cfg.Services) == 0 || containsString(cfg.Services, s.Name) {
+			view.Services = append(view.Services, s)
+		}
+	}
+	for _, k := range caps.SSHKeys {
+		if len(cfg.SSHKeys) == 0 || containsString(cfg.SSHKeys, k.Name) {
+			view.SSHKeys = append(view.SSHKeys, sshKeyView{Name: k.Name, Description: k.Description})
+		}
+	}
+	return view, nil
+}
+
+func containsString(list []string, item string) bool {
+	for _, v := range list {
+		if v == item {
+			return true
+		}
+	}
+	return false
+}
+
+func runRedacted(path string, argv, env []string, values map[string]string) error {
+	_, err := runChild(childOptions{Path: path, Argv: argv, Env: env, Redact: values,
+		Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr})
+	return err
 }
 
 func verifyExecutable(path string, approved os.FileInfo) error {
@@ -163,6 +493,10 @@ func verifyExecutable(path string, approved os.FileInfo) error {
 
 func main() {
 	if err := run(os.Args[1:], os.Stdout); err != nil {
+		var code exitError
+		if errors.As(err, &code) {
+			os.Exit(int(code))
+		}
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
