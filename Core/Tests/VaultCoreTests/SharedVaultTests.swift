@@ -187,12 +187,12 @@ final class SharedVaultTests: XCTestCase {
         XCTAssertThrowsError(try removed.open(rewritten, epoch: 1, id: old.id))
     }
 
-    func testOwnerCannotRemoveSelfOrAddEditors() throws {
+    func testOwnerCannotRemoveSelfOrAddSecondOwner() throws {
         let admin = SharedAdminKey(vaultID: vaultID)
         let device = SharedDeviceIdentity()
         var (owner, _) = try SharedVaultOwner.create(admin: admin, device: device)
         XCTAssertThrowsError(try owner.remove([device.deviceID], liveRevisions: [])) { XCTAssertEqual($0 as? SharedVaultError, .lastOwner) }
-        XCTAssertThrowsError(try owner.add(SharedDeviceIdentity().publicKeys, role: .editor)) { XCTAssertEqual($0 as? SharedVaultError, .roleUnavailable) }
+        XCTAssertThrowsError(try owner.add(SharedDeviceIdentity().publicKeys, role: .owner)) { XCTAssertEqual($0 as? SharedVaultError, .roleUnavailable) }
     }
 
     func testUnknownDirectoryVersionIsRejected() throws {
@@ -203,5 +203,49 @@ final class SharedVaultTests: XCTestCase {
         let bumped = SharedDirectory(payload: try JSONSerialization.data(withJSONObject: payload), signature: first.signature, wraps: first.wraps)
         var trust = SharedTrust(invite: admin.invite)
         XCTAssertThrowsError(try trust.accept([bumped])) { XCTAssertEqual($0 as? VaultError, .version) }
+    }
+
+    func testEditorWritesButCannotDeleteAndBranchesAndRollbackWork() throws {
+        let admin = SharedAdminKey(vaultID: vaultID)
+        var (owner, first) = try SharedVaultOwner.create(admin: admin, device: SharedDeviceIdentity())
+        let editorDevice = SharedDeviceIdentity()
+        let added = try owner.add(editorDevice.publicKeys, role: .editor)
+        var editor = SharedVaultMember(invite: admin.invite, device: editorDevice)
+        try editor.accept([first, added])
+        XCTAssertEqual(editor.role, .editor)
+
+        // Editor creates and edits; the Owner verifies the author signature.
+        let item = UUID()
+        let created = note("Created", item: item)
+        let createdData = try editor.seal(created)
+        XCTAssertEqual(try owner.open(createdData.data, epoch: 0, id: created.id), created)
+        let ownerEdit = note("Owner edit", parents: [created.id], item: item)
+        let editorEdit = note("Editor edit", parents: [created.id], item: item)
+        XCTAssertEqual(try owner.open(try editor.seal(editorEdit).data, epoch: 0, id: editorEdit.id), editorEdit)
+        let ownerData = try owner.seal(ownerEdit)
+
+        // Deleting is refused by the Editor client and by every verifier, even for a hand-forged object.
+        let tombstone = Revision(id: UUID(), item: item, parents: [created.id], value: nil)
+        XCTAssertThrowsError(try editor.seal(tombstone)) { XCTAssertEqual($0 as? SharedVaultError, .roleDenied) }
+        var viewerLike = SharedVaultMember(invite: admin.invite, device: editorDevice)
+        try viewerLike.accept([first, added])
+        let forged = try SharedRevisionCodec.seal(tombstone, vault: vaultID, epoch: 0, key: try XCTUnwrap(viewerLike.keyring).key(0), author: editorDevice)
+        XCTAssertThrowsError(try owner.open(forged, epoch: 0, id: tombstone.id)) { XCTAssertEqual($0 as? SharedVaultError, .roleDenied) }
+        XCTAssertThrowsError(try editor.open(forged, epoch: 0, id: tombstone.id)) { XCTAssertEqual($0 as? SharedVaultError, .roleDenied) }
+        let ownerDelete = Revision(id: UUID(), item: item, parents: [created.id], value: nil)
+        XCTAssertNoThrow(try owner.open(owner.seal(ownerDelete).data, epoch: 0, id: ownerDelete.id))
+
+        // Concurrent edits stay as two heads; rollback merges them onto the original content.
+        var history = History()
+        for revision in [created, editorEdit, ownerEdit] { _ = try history.insert(revision) }
+        XCTAssertEqual(Set(history.heads().map(\.id)), [editorEdit.id, ownerEdit.id])
+        _ = ownerData
+        let restored = try SharedHistory.rollback(to: created, heads: history.heads())
+        XCTAssertEqual(restored.parents, [editorEdit.id, ownerEdit.id])
+        XCTAssertEqual(restored.value?.title, "Created")
+        XCTAssertEqual(try editor.open(try editor.seal(restored).data, epoch: 0, id: restored.id), restored)
+        _ = try history.insert(restored)
+        XCTAssertEqual(history.heads().map(\.id), [restored.id])
+        XCTAssertThrowsError(try SharedHistory.rollback(to: tombstone, heads: history.heads()))
     }
 }

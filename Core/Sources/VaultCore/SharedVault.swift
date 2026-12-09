@@ -21,7 +21,7 @@ public enum SharedVaultError: LocalizedError, Equatable {
         case .notMember: return "此设备不在共享箱成员目录中。"
         case .notOwner: return "只有 Owner 可以执行此操作。"
         case .roleDenied: return "该成员角色无权写入此修订，已拒绝。"
-        case .roleUnavailable: return "当前版本仅支持 Owner 与 Viewer 角色。"
+        case .roleUnavailable: return "该角色暂不可用。"
         case .keyUnavailable: return "此设备没有对应代际的共享箱密钥。"
         case .hardwareKey: return "共享箱不能保存硬件 Key（Secure Enclave SSH 密钥或设备绑定通行密钥）。请把它放在个人箱。"
         case .staleEpoch: return "该密钥代际已被轮换，不能再写入。"
@@ -229,7 +229,7 @@ public struct SharedTrust: Codable, Equatable, Sendable {
         let ids = payload.members.map(\.deviceID)
         guard payload.seq >= 1, payload.prev.count == 32, Set(ids).count == ids.count,
               payload.members.contains(where: { $0.role == .owner }),
-              payload.members.allSatisfy({ $0.role != .editor }) else { throw SharedVaultError.directoryInvalid }
+              payload.members.filter({ $0.role == .owner }).count >= 1 else { throw SharedVaultError.directoryInvalid }
         return VerifiedDirectory(payload: payload, directory: directory)
     }
 
@@ -447,7 +447,7 @@ public struct SharedVaultOwner: Sendable {
 
     /// Adds a device whose fingerprint the Owner has verified out of band.
     public mutating func add(_ keys: SharedDevicePublicKeys, role: SharedRole = .viewer) throws -> SharedDirectory {
-        guard role == .viewer else { throw SharedVaultError.roleUnavailable }
+        guard role != .owner else { throw SharedVaultError.roleUnavailable }
         guard current.member(keys.deviceID) == nil, keys.encryption.count == 32, keys.signing.count == 32 else { throw SharedVaultError.directoryInvalid }
         return try change(members: current.payload.members + [member(keys, role: role)], rotate: false)
     }
@@ -517,9 +517,29 @@ public struct SharedVaultMember: Sendable {
         return try SharedRevisionCodec.open(data, id: id, epoch: epoch, vault: trust.invite.vaultID, keyring: keyring, directory: directory)
     }
 
-    /// A Viewer can never write. Exposed so the UI and tests share one answer.
+    /// Seals a revision as Owner or Editor. Editors cannot author tombstones; viewers cannot write at all.
+    public func seal(_ revision: Revision) throws -> (epoch: UInt32, data: Data) {
+        try requireWritable()
+        guard let directory, let keyring else { throw SharedVaultError.notMember }
+        if role == .editor && revision.value == nil { throw SharedVaultError.roleDenied }
+        return (directory.epoch, try SharedRevisionCodec.seal(revision, vault: trust.invite.vaultID, epoch: directory.epoch,
+                                                              key: keyring.key(directory.epoch), author: device))
+    }
+
+    /// Owners and Editors may write. Exposed so the UI and tests share one answer.
     public func requireWritable() throws {
         guard let role else { throw SharedVaultError.notMember }
-        guard role == .owner else { throw SharedVaultError.roleDenied }
+        guard role == .owner || role == .editor else { throw SharedVaultError.roleDenied }
+    }
+}
+
+/// One-click rollback: a new revision that restores an older version's content on top of every current head.
+/// History stays immutable, and concurrent branches are merged rather than overwritten.
+public enum SharedHistory {
+    public static func rollback(to version: Revision, heads: [Revision]) throws -> Revision {
+        let current = heads.filter { $0.item == version.item }
+        guard let value = version.value, !current.isEmpty else { throw VaultError.invalid }
+        try SharedVaultPolicy.requireShareable(value)
+        return Revision(id: UUID(), item: version.item, parents: Set(current.map(\.id)), value: value, createdAt: Date())
     }
 }

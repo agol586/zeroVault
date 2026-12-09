@@ -59,4 +59,10 @@ ZV_APP_IDENTIFIER = com.example.ZeroVault
 - 共享箱拒绝硬件 Key（SEP SSH、设备绑定通行密钥），请保存在个人箱。
 - 移出成员会推进 `epoch + 1`，以新密钥重写活跃条目；旧明文无法撤回，`SharedRotationReport.notice` 提示轮换上游密码或 Token。
 
-限制：成员设备私钥的 Keychain 持久化、界面接入与 Editor 角色尚未实现。
+### Editor 角色
+
+- Owner 可添加 `editor`；Editor 可新增、查看、编辑条目，每条修订都带作者设备签名，所有客户端验签。
+- 非 Owner 签名的墓碑（删除）修订在验签时直接拒绝，即使存储层允许写入也无法逻辑删除条目。
+- Editor 与 Owner 并发编辑按修订图保留双分支，不静默覆盖；`SharedHistory.rollback` 以新修订把任意历史版本内容恢复到所有当前头之上，历史保持不可变。
+
+限制：成员设备私钥的 Keychain 持久化与界面接入尚未实现；仅支持单个 Owner 设备角色之外的 Viewer/Editor 添加。
