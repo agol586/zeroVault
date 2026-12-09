@@ -193,6 +193,188 @@ struct SSHSignatureAction: View {
     }
 }
 
+enum CLIPrompt: Identifiable {
+    enum Answer { case session(Session), decision(CLIApprovalDecision) }
+    case unlock(CLIUnlockRequest, UUID)
+    case approve(CLIApprovalRequest)
+
+    var id: UUID {
+        switch self {
+        case .unlock(_, let id): id
+        case .approve(let request): request.id
+        }
+    }
+}
+
+struct CLIPromptView: View {
+    @ObservedObject var model: VaultWorkspace
+    let prompt: CLIPrompt
+    @State private var password = ""
+    @State private var allowsMacPassword = false
+    @State private var canUseDevice = false
+    @FocusState private var passwordFocused: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            switch prompt {
+            case .unlock(let request, _): unlock(request)
+            case .approve(let request): approve(request)
+            }
+        }
+        .padding(20)
+        .frame(width: 460)
+    }
+
+    private func details(vault: String, set: String, argv0: String, cwd: String) -> some View {
+        Group {
+            LabeledContent(L("保险箱"), value: vault)
+            LabeledContent(L("变量集"), value: set).lineLimit(1)
+            LabeledContent(L("命令"), value: argv0).lineLimit(1).truncationMode(.middle)
+            LabeledContent(L("工作目录"), value: cwd).lineLimit(1).truncationMode(.middle)
+        }
+    }
+
+    private func unlock(_ request: CLIUnlockRequest) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label(L("解锁保险箱以运行 zv"), systemImage: "lock.open").font(.headline)
+            details(vault: request.vault, set: request.set, argv0: request.argv0, cwd: request.cwd)
+            SecureField(L("保险箱主密码"), text: $password)
+                .vaultPlainTextInput()
+                .focused($passwordFocused)
+                .onSubmit { if !password.isEmpty { submit(password: password) } }
+            if let error = model.cliPromptError { Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.secondary) }
+            HStack {
+                Button(L("拒绝")) { model.answerCLI(prompt, .deny) }.keyboardShortcut(.cancelAction)
+                Spacer()
+                if model.cliBusy { ProgressView().controlSize(.small).accessibilityLabel(L("正在解锁")) }
+                if canUseDevice {
+                    Button(allowsMacPassword ? L("用 Mac 验证解锁") : L("用 Touch ID 解锁")) { submit(password: nil) }
+                        .disabled(model.busy || model.cliBusy)
+                }
+                Button(L("解锁")) { submit(password: password) }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(model.busy || model.cliBusy || password.isEmpty)
+            }
+        }
+        .task {
+            passwordFocused = true
+            guard let store = model.store, let box = model.selected,
+                  let status = try? await store.localUnlockStatus(box), !status.requiresMasterPassword
+            else { return }
+            let enrollment = try? await store.biometricEnrollment(box)
+            guard !Task.isCancelled else { return }
+            allowsMacPassword = status.allowsMacPassword
+            canUseDevice = allowsMacPassword || enrollment?.isAvailableOnThisDevice == true && VaultStore.biometricsAvailable
+        }
+    }
+
+    private func submit(password: String?) {
+        model.submitCLIUnlock(prompt, password: password, allowMacPassword: allowsMacPassword)
+        self.password = ""
+    }
+
+    private func approve(_ request: CLIApprovalRequest) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label(L("允许 zv 注入环境变量？"), systemImage: "terminal").font(.headline)
+            details(vault: request.box.name, set: request.set, argv0: request.argv.first ?? "", cwd: request.cwd)
+            LabeledContent(L("变量")) { Text(request.variables.joined(separator: ", ")).font(.caption.monospaced()) }
+            if request.highRisk {
+                Label(L("此条目带有生产或高风险标签，不能设为始终允许。"), systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange).font(.caption)
+            }
+            if request.interpreter {
+                Label(L("命令是解释器或启动器，授权后它运行的任意脚本都能读取这些变量。"), systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange).font(.caption)
+            }
+            Text(L("本次会话：10 分钟内仅限相同目录与变量，锁定即失效。始终允许：仅限相同目录、条目与变量，可在设置中撤销。"))
+                .font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Button(L("拒绝")) { model.answerCLI(prompt, .deny) }.keyboardShortcut(.cancelAction)
+                Spacer()
+                Button(L("始终允许")) { model.answerCLI(prompt, .always) }.disabled(!request.allowsAlways)
+                Button(L("本次会话")) { model.answerCLI(prompt, .session) }
+                Button(L("允许一次")) { model.answerCLI(prompt, .once) }
+                    .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+            }
+        }
+    }
+}
+
+struct CLIAuthorizationSection: View {
+    let session: Session
+    @ObservedObject var model: VaultWorkspace
+    @State private var rules: [CLIRule] = []
+    @State private var events: [CLIAuditEvent] = []
+    @State private var failed = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(L("zv 始终允许规则")).font(.headline)
+                Spacer()
+                Button(L("全部撤销")) { revoke(nil) }.disabled(rules.isEmpty)
+            }
+            if failed { Label(L("暂时无法读取 zv 授权记录"), systemImage: "exclamationmark.circle").foregroundStyle(.secondary) }
+            if rules.isEmpty && !failed { Text(L("暂无规则")).font(.caption).foregroundStyle(.secondary) }
+            ForEach(rules) { rule in
+                HStack(alignment: .top) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(rule.title + " · " + rule.variables.joined(separator: ", ")).lineLimit(1)
+                        Text(rule.cwd).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle)
+                        if rule.interpreter {
+                            Label(L("解释器命令"), systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)
+                        }
+                    }
+                    Spacer()
+                    Button(L("撤销")) { revoke(rule.id) }
+                }
+            }
+            Text(L("zv 请求历史")).font(.headline)
+            ForEach(events.suffix(8).reversed()) { event in
+                Text(event.time.formatted(date: .abbreviated, time: .standard) + " · " + label(event.result) + " · "
+                     + event.variables.joined(separator: ", ")).font(.caption).lineLimit(1)
+            }
+        }
+        .task(id: session) {
+            while !Task.isCancelled {
+                guard let store = model.store else { return }
+                let latestRules = try? await store.cliRules(session)
+                let latestEvents = try? await store.cliAudit(session)
+                guard !Task.isCancelled, model.session == session else { return }
+                failed = latestRules == nil || latestEvents == nil
+                if let latestRules, latestRules != rules { rules = latestRules }
+                if let latestEvents, latestEvents != events { events = latestEvents }
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            }
+        }
+    }
+
+    private func revoke(_ id: UUID?) {
+        Task {
+            guard let store = model.store else { return }
+            do {
+                if let id { try await store.revokeCLIRule(id, session: session) }
+                else { try await store.revokeAllCLIAuthorizations(session) }
+                rules = (try? await store.cliRules(session)) ?? rules
+            } catch { failed = true }
+        }
+    }
+
+    private func label(_ result: CLIAuditEvent.Result) -> String {
+        switch result {
+        case .released: L("已放行")
+        case .denied: L("已拒绝")
+        case .cancelled: L("授权已取消")
+        case .timedOut: L("请求超时")
+        case .locked: L("保险箱已锁定")
+        case .changed: L("授权或条目已变更")
+        case .authenticationFailed: L("身份验证失败")
+        case .failed: L("请求失败")
+        }
+    }
+}
+
 struct SSHApprovalView: View {
     @ObservedObject var model: VaultWorkspace
     let request: SSHAgentRequest
@@ -373,8 +555,9 @@ struct DeveloperSettings: View {
                 Text(L("仅当前箱可用。SSH 签名按密钥的签名策略验证，变量注入需要本机生物识别。每次请求单独授权。"))
                 Button(L("启动本机代理")) { model.startSockets() }
             }
-            if model.session != nil {
+            if let session = model.session {
                 Button(L("查看 SSH 签名历史")) { showingAudit = true }
+                CLIAuthorizationSection(session: session, model: model)
             }
             if let error = model.error { Text(error).foregroundStyle(.red) }
             HStack { Spacer(); Button(L("完成")) { dismiss() }.keyboardShortcut(.cancelAction) }

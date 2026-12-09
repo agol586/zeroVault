@@ -54,7 +54,7 @@ public final class DeveloperSockets: @unchecked Sendable {
     private let store: VaultStore
     private let publicKeyFiles: SSHPublicKeyFiles
     private let sshReply: @Sendable (Data, SSHAgentPeer) async throws -> Data
-    private let cliSession: @Sendable () async -> Session?
+    private let cli: CLIHost
 
     public convenience init(directory: URL, trustedCLIHashes: Set<String> = [], store: VaultStore, session: Session) throws {
         try self.init(directory: directory, trustedCLIHashes: trustedCLIHashes, store: store,
@@ -62,9 +62,17 @@ public final class DeveloperSockets: @unchecked Sendable {
                       cliSession: { session })
     }
 
+    /// Without a host user interface a locked box is refused and an unlocked one needs only the system prompt.
+    public convenience init(directory: URL, trustedCLIHashes: Set<String> = [], store: VaultStore,
+                            sshReply: @escaping @Sendable (Data, SSHAgentPeer) async throws -> Data,
+                            cliSession: @escaping @Sendable () async -> Session?) throws {
+        try self.init(directory: directory, trustedCLIHashes: trustedCLIHashes, store: store, sshReply: sshReply,
+                      cli: CLIHost(session: cliSession, unlock: { _ in throw VaultError.locked }, approve: { _ in .once }))
+    }
+
     public init(directory: URL, trustedCLIHashes: Set<String> = [], store: VaultStore,
                 sshReply: @escaping @Sendable (Data, SSHAgentPeer) async throws -> Data,
-                cliSession: @escaping @Sendable () async -> Session?) throws {
+                cli: CLIHost) throws {
         cliRequirements = try trustedCLIHashes.map { hash in
             guard hash.utf8.count == 40, hash.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
                 throw VaultError.authentication
@@ -77,7 +85,7 @@ public final class DeveloperSockets: @unchecked Sendable {
         self.store = store
         publicKeyFiles = SSHPublicKeyFiles(root: directory)
         self.sshReply = sshReply
-        self.cliSession = cliSession
+        self.cli = cli
         agentURL = directory.appendingPathComponent("agent.sock")
         cliURL = directory.appendingPathComponent("cli.sock")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -228,9 +236,8 @@ public final class DeveloperSockets: @unchecked Sendable {
                             let peer = try self.verifyPeer(fd, agent: agent)
                             if agent { response = try await self.sshReply(packet, peer) }
                             else {
-                                guard let session = await self.cliSession() else { throw VaultError.locked }
                                 let request = try JSONDecoder().decode(RunRequest.self, from: packet)
-                                let values = try await self.store.releaseEnvironment(request, session: session)
+                                let values = try await self.store.releaseEnvironment(request, host: self.cli)
                                 _ = try self.verifyPeer(fd, agent: false)
                                 response = try JSONEncoder().encode(["values": values])
                             }

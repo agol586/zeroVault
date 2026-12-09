@@ -63,6 +63,7 @@ public actor VaultStore {
     let now: @Sendable () -> Date
     private var sessions: [UUID: (Session, SessionKey)] = [:]
     private var authentication: [UUID: LAContext] = [:]
+    var cliGrants: [Session: [CLISessionGrant]] = [:]
     private var pending: (id: UUID, archive: Archive, history: History, asCopy: Bool)?
     private var restoreAuthorization: Session?
     public static let archiveLimit = 64 * 1024 * 1024
@@ -324,12 +325,14 @@ public actor VaultStore {
     public func lock(_ box: Box) {
         invalidateAuthorization(for: box)
         sessions[box.id] = nil
+        cliGrants = cliGrants.filter { $0.key.box != box }
         cancelRestore()
     }
     public func lockAll() {
         for context in authentication.values { context.invalidate() }
         authentication.removeAll()
         sessions.removeAll()
+        cliGrants.removeAll()
         cancelRestore()
     }
     public func heads(_ s: Session) throws -> [Revision] {

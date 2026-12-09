@@ -122,6 +122,13 @@ struct BackupDocument: FileDocument {
     private var sshSigningID: UUID?
     private var sshApprovalTask: Task<Void, Never>?
     private var sshPanel: NSPanel?
+    @Published private(set) var cliPrompt: CLIPrompt?
+    @Published private(set) var cliPromptError: String?
+    @Published private(set) var cliBusy = false
+    private var cliContinuation: CheckedContinuation<CLIPrompt.Answer, Error>?
+    private var cliTimeout: Task<Void, Never>?
+    private var cliUnlockTask: Task<Void, Never>?
+    private var cliPanel: NSPanel?
     private var screenLocked = false
     private var sleeping = false
     private var desktopSessionActive = true
@@ -138,7 +145,7 @@ struct BackupDocument: FileDocument {
                                            store: store, sshReply: { [weak self] packet, peer in
                 guard let self else { throw VaultError.locked }
                 return try await self.sshReply(packet, peer: peer, box: box, socketID: id)
-            }, cliSession: { [weak self] in await self?.sshSession(socketID: id, box: box) })
+            }, cli: cliHost(socketID: id, box: box))
             sshSocketID = id
             sshIdentities = identities
         } catch { self.error = L(error.localizedDescription) }
@@ -313,7 +320,106 @@ struct BackupDocument: FileDocument {
         continuation.resume(with: result)
     }
 
+    private func cliHost(socketID: UUID, box: Box) -> CLIHost {
+        CLIHost(session: { [weak self] in await self?.sshSession(socketID: socketID, box: box) },
+                unlock: { [weak self] request in
+            guard let self, VaultName.key(request.vault) == VaultName.key(box.name) else { throw VaultError.locked }
+            guard case .session(let session) = try await self.presentCLI(.unlock(request, UUID()), socketID: socketID, box: box)
+            else { throw VaultError.locked }
+            return session
+        }, approve: { [weak self] request in
+            guard let self else { throw VaultError.locked }
+            guard case .decision(let decision) = try await self.presentCLI(.approve(request), socketID: socketID, box: box)
+            else { throw VaultError.locked }
+            return decision
+        })
+    }
+
+    private func presentCLI(_ prompt: CLIPrompt, socketID: UUID, box: Box) async throws -> CLIPrompt.Answer {
+        guard sshSocketID == socketID, selected == box, desktopCanPromptSSH, cliPrompt == nil else { throw CLIError.refused }
+        let id = prompt.id
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                cliContinuation = continuation
+                cliPrompt = prompt
+                cliPromptError = nil
+                cliTimeout = Task { [weak self] in
+                    do { try await Task.sleep(for: .seconds(45)) } catch { return }
+                    self?.finishCLI(id, result: .failure(CLIError.timedOut))
+                }
+                let window = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 460, height: 360),
+                                     styleMask: [.titled], backing: .buffered, defer: false)
+                window.title = L("zv 环境变量请求")
+                window.contentViewController = NSHostingController(rootView: CLIPromptView(model: self, prompt: prompt))
+                window.isReleasedWhenClosed = false
+                window.hidesOnDeactivate = false
+                window.center()
+                cliPanel = window
+                NSApp.activate(ignoringOtherApps: true)
+                window.makeKeyAndOrderFront(nil)
+            }
+        } onCancel: { [weak self] in
+            Task { @MainActor in self?.finishCLI(id, result: .failure(CancellationError())) }
+        }
+    }
+
+    func answerCLI(_ prompt: CLIPrompt, _ decision: CLIApprovalDecision) {
+        finishCLI(prompt.id, result: .success(.decision(decision)))
+    }
+
+    func submitCLIUnlock(_ prompt: CLIPrompt, password: String?, allowMacPassword: Bool) {
+        guard cliPrompt?.id == prompt.id, !busy, !cliBusy, let store, let box = selected else { return }
+        let started = epoch, barrier = pendingLock
+        cliPromptError = nil
+        cliBusy = true
+        cliUnlockTask = Task { [weak self] in
+            guard let self else { return }
+            var unlocked: Session?
+            do {
+                await barrier?.value
+                try Task.checkCancellation()
+                let session: Session
+                if let password { session = try await store.unlock(box, password: password) }
+                else { session = try await store.unlockDevice(box, allowMacPassword: allowMacPassword) }
+                unlocked = session
+                let contents = try await store.contents(session)
+                try Task.checkCancellation()
+                guard self.epoch == started, self.selected == box, self.desktopCanPromptSSH,
+                      self.cliPrompt?.id == prompt.id else { throw VaultError.locked }
+                self.show(contents, session: session)
+                self.lastActivity = Date()
+                self.finishCLI(prompt.id, result: .success(.session(session)))
+            } catch {
+                if let unlocked { await store.endSession(unlocked) }
+                if let code = (error as? LAError)?.code, [.userCancel, .systemCancel, .appCancel].contains(code) {
+                    self.finishCLI(prompt.id, result: .failure(CancellationError()))
+                } else if self.cliPrompt?.id == prompt.id {
+                    self.cliBusy = false
+                    self.cliUnlockTask = nil
+                    self.cliPromptError = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func finishCLI(_ id: UUID, result: Result<CLIPrompt.Answer, Error>) {
+        guard cliPrompt?.id == id, let continuation = cliContinuation else { return }
+        cliContinuation = nil
+        cliTimeout?.cancel()
+        cliTimeout = nil
+        if case .failure = result { cliUnlockTask?.cancel() }
+        cliUnlockTask = nil
+        cliPrompt = nil
+        cliBusy = false
+        cliPromptError = nil
+        cliPanel?.orderOut(nil)
+        cliPanel = nil
+        continuation.resume(with: result)
+    }
+
     private func cancelSSHRequests() {
+        if let cliPrompt { finishCLI(cliPrompt.id, result: .failure(CancellationError())) }
         sshSigningID = nil
         for request in sshRequests { finishSSHRequest(request.id, result: .failure(CancellationError())) }
     }

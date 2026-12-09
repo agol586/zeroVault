@@ -8,6 +8,12 @@ public struct RunRequest: Codable, Sendable {
     public let set: String
     public let argv: [String]
     public let cwd: String
+    /// Optional subset of variables to release. Omitted releases the whole set.
+    public let vars: [String]?
+
+    public init(version: Int = 1, vault: String, set: String, argv: [String], cwd: String, vars: [String]? = nil) {
+        self.version = version; self.vault = vault; self.set = set; self.argv = argv; self.cwd = cwd; self.vars = vars
+    }
 }
 public struct SSHSigningEvent: Codable, Equatable, Identifiable, Sendable {
     public let id: UUID
@@ -133,7 +139,7 @@ extension VaultStore {
         return "允许 \(process) 用「\(box) / \(title)」签名一次？\n指纹 \(keyID) · 请求 \(requestID)"
     }
 
-    private func usable(_ kind: Entry.Kind, _ session: Session) throws -> [Revision] {
+    func usable(_ kind: Entry.Kind, _ session: Session) throws -> [Revision] {
         let groups = Dictionary(grouping: try heads(session), by: \.item)
         return groups.values.compactMap { group in
             guard group.count == 1, group[0].value?.kind == kind else { return nil }
@@ -255,21 +261,5 @@ extension VaultStore {
         try await approveSSHPrivateKeyAccess(session, reason: reason)
         guard try usable(.ssh, session).contains(revision) else { throw VaultError.changed }
         return try identity.exportPrivateKey(source: entry.secret, comment: entry.sshComment)
-    }
-
-    public func releaseEnvironment(_ request: RunRequest, session: Session) async throws -> [String:String] {
-        guard request.version == 1, VaultName.key(request.vault) == VaultName.key(session.box.name),
-              let executable = request.argv.first, executable.hasPrefix("/"), request.cwd.hasPrefix("/"),
-              !request.argv.contains(where: { $0.contains("\0") }) else { throw AssetError.environment }
-        let entries = try usable(.environment, session).filter { $0.value?.title == request.set }
-        guard entries.count == 1, let selected = entries.first, let entry = selected.value else { throw VaultError.invalid }
-        let fields = try EnvironmentSet.parse(entry.secret)
-        guard try JSONEncoder().encode(["values": fields]).count <= 1_048_576 else { throw AssetError.environment }
-        let args = String(decoding: try JSONEncoder().encode(request.argv), as: UTF8.self)
-        let prompt = "允许 zv 运行 " + args + "？\n目录：" + request.cwd + "\n保险箱：" + session.box.name + "\n变量集：" + entry.title + "\n变量：" + fields.keys.sorted().joined(separator: ", ")
-        guard prompt.utf8.count <= 2048 else { throw AssetError.environment }
-        try await approveSensitiveUse(session, reason: prompt)
-        guard try usable(.environment, session).contains(selected) else { throw VaultError.changed }
-        return fields
     }
 }
