@@ -98,6 +98,18 @@ public actor SharedAutoFill {
         credentials = next
     }
 
+    /// Writes the current set into the encrypted cross-process store the AutoFill extension reads, then refreshes system candidates.
+    public func publish(to store: ProviderStore, vault: UUID, name: String) async throws {
+        try store.publishShared(Box(id: vault, name: name), credentials: credentials.values.map { ($0.identity, $0.entry) })
+        try await store.updateSystemIdentities()
+    }
+    /// Empties memory and the shared extension-side cache, then drops the system candidates.
+    public func clear(from store: ProviderStore) async throws {
+        clear()
+        try store.clearShared()
+        try await store.updateSystemIdentities()
+    }
+
     public func identities() -> [ProviderIdentity] { credentials.values.map(\.identity).sorted { $0.id < $1.id } }
     public func value(_ identity: ProviderIdentity) throws -> Entry {
         guard let found = credentials[identity.id] else { throw VaultError.locked }

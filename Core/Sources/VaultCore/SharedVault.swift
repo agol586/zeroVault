@@ -258,12 +258,23 @@ public struct SharedTrust: Codable, Equatable, Sendable {
             latest = item
         }
         self = next
-        return latest.map(SharedDirectorySnapshot.init)
+        return latest.map { SharedDirectorySnapshot(verified: $0, all: verified) }
     }
+}
+
+/// The newest verified directory of each epoch. A revision's author is checked against the directory of the epoch it was
+/// written in, so an Editor removed later keeps valid history while being rejected in every newer epoch.
+struct SharedEpochDirectories: Sendable {
+    private var byEpoch: [UInt32: VerifiedDirectory] = [:]
+    mutating func add(_ directories: [VerifiedDirectory]) {
+        for item in directories where item.seq >= (byEpoch[item.epoch]?.seq ?? 0) { byEpoch[item.epoch] = item }
+    }
+    func directory(for epoch: UInt32) -> VerifiedDirectory? { byEpoch[epoch] }
 }
 
 public struct SharedDirectorySnapshot: Sendable {
     let verified: VerifiedDirectory
+    let all: [VerifiedDirectory]
     public var seq: UInt64 { verified.seq }
     public var epoch: UInt32 { verified.epoch }
     public var memberIDs: [UUID] { verified.payload.members.map(\.deviceID) }
@@ -336,9 +347,9 @@ public enum SharedRevisionCodec {
     }
 
     /// Rejects viewer or unknown authors, non-Owner tombstones, hardware keys and anything that fails authentication.
-    static func open(_ data: Data, id: UUID, epoch: UInt32, vault: UUID, keyring: SharedKeyring, directory: VerifiedDirectory) throws -> Revision {
+    static func open(_ data: Data, id: UUID, epoch: UInt32, vault: UUID, keyring: SharedKeyring, directories: SharedEpochDirectories) throws -> Revision {
         let envelope = try JSONDecoder().decode(Envelope.self, from: data)
-        guard let member = directory.member(envelope.author) else { throw SharedVaultError.notMember }
+        guard let member = directories.directory(for: epoch)?.member(envelope.author) else { throw SharedVaultError.notMember }
         guard member.role != .viewer else { throw SharedVaultError.roleDenied }
         let plain = try Cipher.open(envelope.ciphertext, key: keyring.key(epoch), domain: domain(vault, epoch, id))
         let revision = try JSONDecoder().decode(Revision.self, from: plain)
@@ -376,6 +387,7 @@ public struct SharedVaultOwner: Sendable {
     private let admin: SharedAdminKey
     private let device: SharedDeviceIdentity
     private var current: VerifiedDirectory
+    private var epochs = SharedEpochDirectories()
     private var keyring: SharedKeyring
     private let trust: SharedTrust
 
@@ -391,6 +403,7 @@ public struct SharedVaultOwner: Sendable {
         self.current = current
         self.keyring = keyring
         self.trust = trust
+        epochs.add([current])
     }
 
     private static func publish(admin: SharedAdminKey, seq: UInt64, prev: Data, epoch: UInt32, members: [SharedMember],
@@ -428,9 +441,11 @@ public struct SharedVaultOwner: Sendable {
     public static func recover(admin: SharedAdminKey, device: SharedDeviceIdentity, directories: [SharedDirectory]) throws
         -> (owner: SharedVaultOwner, directory: SharedDirectory?) {
         var trust = SharedTrust(invite: admin.invite)
-        guard let latest = try trust.accept(directories)?.verified else { throw SharedVaultError.directoryInvalid }
+        guard let snapshot = try trust.accept(directories) else { throw SharedVaultError.directoryInvalid }
+        let latest = snapshot.verified
         let keyring = try SharedKeyring.open(latest, device: SharedDirectoryRules.nilDevice, privateKey: admin.recovery)
         var owner = SharedVaultOwner(admin: admin, device: device, current: latest, keyring: keyring, trust: trust)
+        owner.epochs.add(snapshot.all)
         guard latest.member(device.deviceID) == nil else { return (owner, nil) }
         let published = try owner.change(members: latest.payload.members + [owner.member(device.publicKeys, role: .owner)], rotate: false)
         return (owner, published)
@@ -443,6 +458,7 @@ public struct SharedVaultOwner: Sendable {
         let next = try Self.publish(admin: admin, seq: current.seq + 1, prev: current.hash, epoch: nextEpoch, members: members,
                                     keyring: nextKeyring, trust: trust)
         current = next
+        epochs.add([next])
         keyring = nextKeyring
         return next.directory
     }
@@ -476,7 +492,7 @@ public struct SharedVaultOwner: Sendable {
     }
 
     public func open(_ data: Data, epoch: UInt32, id: UUID) throws -> Revision {
-        try SharedRevisionCodec.open(data, id: id, epoch: epoch, vault: vaultID, keyring: keyring, directory: current)
+        try SharedRevisionCodec.open(data, id: id, epoch: epoch, vault: vaultID, keyring: keyring, directories: epochs)
     }
 }
 
@@ -487,6 +503,7 @@ public struct SharedVaultMember: Sendable {
     public private(set) var trust: SharedTrust
     private let device: SharedDeviceIdentity
     private var directory: VerifiedDirectory?
+    private var epochs = SharedEpochDirectories()
     private(set) var keyring: SharedKeyring?
 
     public init(invite: SharedInvite, device: SharedDeviceIdentity, trust: SharedTrust? = nil) {
@@ -500,7 +517,9 @@ public struct SharedVaultMember: Sendable {
     /// Applies directory objects from a pull. A device that is no longer listed loses access immediately.
     public mutating func accept(_ directories: [SharedDirectory]) throws {
         var next = trust
-        guard let latest = try next.accept(directories)?.verified else { return }
+        guard let snapshot = try next.accept(directories) else { return }
+        let latest = snapshot.verified
+        epochs.add(snapshot.all)
         guard latest.member(device.deviceID) != nil else {
             trust = next
             directory = nil
@@ -515,8 +534,8 @@ public struct SharedVaultMember: Sendable {
 
     /// Opens one revision; Viewer-signed and unknown authors are refused.
     public func open(_ data: Data, epoch: UInt32, id: UUID) throws -> Revision {
-        guard let directory, let keyring else { throw SharedVaultError.notMember }
-        return try SharedRevisionCodec.open(data, id: id, epoch: epoch, vault: trust.invite.vaultID, keyring: keyring, directory: directory)
+        guard directory != nil, let keyring else { throw SharedVaultError.notMember }
+        return try SharedRevisionCodec.open(data, id: id, epoch: epoch, vault: trust.invite.vaultID, keyring: keyring, directories: epochs)
     }
 
     /// Seals a revision as Owner or Editor. Editors cannot author tombstones; viewers cannot write at all.

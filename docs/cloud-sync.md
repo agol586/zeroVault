@@ -68,7 +68,8 @@ ZV_APP_IDENTIFIER = com.example.ZeroVault
 ### 扫码加人与 AutoFill
 
 - `SharedPairing` 编码/解析带校验和的二维码载荷：Owner 邀请（指纹钉扎）与设备公钥。二维码只是传输；双方还须核对 `checkCode`（20 位十六进制分组），不一致或被篡改一律拒绝。成员新增设备同样由新设备出示二维码，Owner 核对后 `add`。
-- `SharedAutoFill` 仅在内存持有已解锁共享箱的登录/TOTP/通行密钥身份（硬件 Key 除外），复用 `ProviderIdentity`；锁箱或被移出（`load` 失败）即清空，再调用 `ProviderStore.updateSystemIdentities(shared:)` 重新发布系统候选。
+- `SharedAutoFill` 在内存持有已解锁共享箱的登录/TOTP 身份（硬件 Key 除外），`publish(to:)` 将其以 catalog 密钥加密写入 `ProviderStore` 的独立 `.shared` 文件（零明文落盘），AutoFill 扩展经 `identities()`/`value()` 跨进程读取；锁箱或被移出（`load` 失败）时调用 `clear(from:)` 同时清空内存、扩展侧缓存与系统候选。限制：共享箱通行密钥暂不进入扩展（仅登录/TOTP）；扩展侧沿用现有用户验证流程，共享条目不经设备信封再包装。
+- 修订作者角色按修订所属 `epoch` 的已验签历史目录校验：被移出的 Editor 旧 epoch 合法历史仍可验证，新 epoch 写入一律拒绝；需拉取完整目录序列。
 - macOS 提供 `SharedPairingCodeView` / `SharedPairingEntryView`（中英文本地化）。
 
 限制：成员设备私钥的 Keychain 持久化、相机扫码与导航接入、共享箱凭据在 AutoFill 扩展内的取值授权尚未实现；仅支持单个 Owner 设备角色之外的 Viewer/Editor 添加。

@@ -1,5 +1,7 @@
 import CryptoKit
 import XCTest
+import LocalAuthentication
+import CryptoKit
 @testable import VaultCore
 
 private actor Objects: SharedObjectStore {
@@ -307,5 +309,70 @@ final class SharedVaultTests: XCTestCase {
         catch { XCTAssertEqual(error as? SharedVaultError, .notMember) }
         let afterRemoval = await autofill.identities()
         XCTAssertTrue(afterRemoval.isEmpty)
+    }
+
+    func testSharedAutoFillReachesProviderStoreAcrossInstancesAndClears() async throws {
+        let admin = SharedAdminKey(vaultID: vaultID)
+        var (owner, first) = try SharedVaultOwner.create(admin: admin, device: SharedDeviceIdentity())
+        let identity = SharedDeviceIdentity()
+        let added = try owner.add(identity.publicKeys)
+        var member = SharedVaultMember(invite: admin.invite, device: identity)
+        try member.accept([first, added])
+        var login = Entry(kind: .login, title: "Synthetic site", username: "alice", secret: "synthetic-secret")
+        login.service = "Example.com"
+        let autofill = SharedAutoFill()
+        try await autofill.load(vault: vaultID, name: "Team", heads: [Revision(id: UUID(), item: UUID(), parents: [], value: login)], member: member)
+
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file); try? FileManager.default.removeItem(at: file.appendingPathExtension("shared")) }
+        let catalog = SymmetricKey(size: .bits256)
+        let host = try ProviderStore(file: file, catalogKey: catalog)
+        try await autofill.publish(to: host, vault: vaultID, name: "Team")
+
+        let ext = try ProviderStore(file: file, catalogKey: catalog)
+        let listed = try ext.identities()
+        XCTAssertEqual(listed.map(\.domain), ["example.com"])
+        XCTAssertEqual(try ext.value(try XCTUnwrap(listed.first), context: LAContext()).secret, "synthetic-secret")
+        XCTAssertNil(try? Data(contentsOf: file.appendingPathExtension("shared")).range(of: Data("synthetic-secret".utf8)))
+        XCTAssertThrowsError(try ProviderStore(file: file, catalogKey: SymmetricKey(size: .bits256)).identities())
+
+        try await autofill.clear(from: host)
+        XCTAssertTrue(try ext.identities().isEmpty)
+        XCTAssertThrowsError(try ext.value(try XCTUnwrap(listed.first), context: LAContext()))
+    }
+
+    func testRemovedEditorHistoryStaysVerifiableButNewEpochWritesAreRejected() async throws {
+        let admin = SharedAdminKey(vaultID: vaultID)
+        var (owner, first) = try SharedVaultOwner.create(admin: admin, device: SharedDeviceIdentity())
+        let editorDevice = SharedDeviceIdentity(), viewerDevice = SharedDeviceIdentity()
+        let addedEditor = try owner.add(editorDevice.publicKeys, role: .editor)
+        let addedViewer = try owner.add(viewerDevice.publicKeys)
+        var editor = SharedVaultMember(invite: admin.invite, device: editorDevice)
+        try editor.accept([first, addedEditor, addedViewer])
+
+        let item = UUID()
+        let created = note("By editor", item: item)
+        let edited = note("Edited by editor", parents: [created.id], item: item)
+        let objects = [try editor.seal(created), try editor.seal(edited)]
+        let publication = try owner.remove([editorDevice.deviceID], liveRevisions: [edited])
+        XCTAssertEqual(owner.epoch, 1)
+
+        var viewer = SharedVaultMember(invite: admin.invite, device: viewerDevice)
+        try viewer.accept([first, addedEditor, addedViewer, publication.directory])
+        var history = History()
+        for (revision, object) in zip([created, edited], objects) {
+            _ = try history.insert(try viewer.open(object.data, epoch: 0, id: revision.id))
+        }
+        let rewritten = try XCTUnwrap(publication.revisions.first)
+        _ = try history.insert(try viewer.open(rewritten.data, epoch: rewritten.epoch, id: rewritten.id))
+        XCTAssertEqual(history.heads().map(\.id), [edited.id])
+
+        // A late write signed by the removed editor in the new epoch is refused.
+        let late = note("Late", parents: [edited.id], item: item)
+        let forged = try SharedRevisionCodec.seal(late, vault: vaultID, epoch: 1, key: try XCTUnwrap(viewer.keyring).key(1), author: editorDevice)
+        XCTAssertThrowsError(try viewer.open(forged, epoch: 1, id: late.id)) { XCTAssertEqual($0 as? SharedVaultError, .notMember) }
+        XCTAssertThrowsError(try owner.open(forged, epoch: 1, id: late.id)) { XCTAssertEqual($0 as? SharedVaultError, .notMember) }
+        XCTAssertThrowsError(try editor.accept([first, addedEditor, addedViewer, publication.directory]))
+        XCTAssertThrowsError(try editor.seal(late))
     }
 }

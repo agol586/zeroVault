@@ -52,8 +52,19 @@ struct ProviderEnrollment {
     }
 }
 
+private struct SharedProviderBox: Codable {
+    let box: Box
+    let rows: [SharedProviderRow]
+}
+private struct SharedProviderRow: Codable {
+    let identity: ProviderIdentity
+    let sealed: Data
+}
+
 public final class ProviderStore: Sendable {
     let file: URL
+    /// Shared-vault credentials live in a sibling file so personal-vault enrollment never sees them.
+    private var sharedFile: URL { file.appendingPathExtension("shared") }
     let catalogKey: SymmetricKey
     private let supportsEnvelope: @Sendable (DeviceEnvelope) -> Bool
     public static func configuredGroups(in bundle: Bundle = .main) -> (appGroup: String, keychainGroup: String)? {
@@ -77,6 +88,36 @@ public final class ProviderStore: Sendable {
         self.catalogKey = catalogKey
         self.supportsEnvelope = supportsEnvelope
         _ = try Database(file, create: true)
+        _ = try Database(file.appendingPathExtension("shared"), create: true)
+    }
+    private func sharedDomain(_ id: String) -> String { "provider-shared/1/" + id }
+    private func sharedBoxes() throws -> [SharedProviderBox] {
+        var rows: [SharedProviderBox] = []
+        try Database(sharedFile).revisions { id, bytes in
+            let value = try JSONDecoder().decode(SharedProviderBox.self, from: Cipher.open(bytes, key: catalogKey, domain: sharedDomain(id)))
+            guard value.box.id.uuidString == id else { throw VaultError.authentication }
+            rows.append(value)
+        }
+        return rows
+    }
+    /// Replaces one shared vault's AutoFill credentials. Entries are sealed under the catalog key, so nothing is plaintext on disk.
+    func publishShared(_ box: Box, credentials: [(identity: ProviderIdentity, entry: Entry)]) throws {
+        let id = box.id.uuidString
+        let rows = try credentials.filter { [.login, .totp].contains($0.entry.kind) && !$0.entry.isDeviceBound && $0.identity.box == box }.map {
+            SharedProviderRow(identity: $0.identity, sealed: try Cipher.seal(JSONEncoder().encode($0.entry), key: catalogKey,
+                                                                          domain: "provider-shared-entry/1/" + $0.identity.id))
+        }
+        try Database(sharedFile).put(id, Cipher.seal(JSONEncoder().encode(SharedProviderBox(box: box, rows: rows)),
+                                                     key: catalogKey, domain: sharedDomain(id)))
+    }
+    /// Call on lock, member removal or revoked access; follow with `updateSystemIdentities()`.
+    func clearShared(_ box: Box? = nil) throws {
+        let db = try Database(sharedFile)
+        try db.transaction {
+            var ids: [String] = []
+            try db.revisions { id, _ in ids.append(id) }
+            for id in ids where box == nil || box?.id.uuidString == id { try db.remove(id) }
+        }
     }
     private func decode(_ bytes: Data, id: String) throws -> ProviderBox {
         let value = try JSONDecoder().decode(ProviderBox.self, from: Cipher.open(bytes, key: catalogKey, domain: "provider-box/1/" + id))
@@ -97,7 +138,8 @@ public final class ProviderStore: Sendable {
     }
     public func boxes() throws -> [Box] { try all().filter { supportsEnvelope($0.device) }.map(\.box) }
     public func identities() throws -> [ProviderIdentity] {
-        try all().filter { supportsEnvelope($0.device) }.flatMap { $0.entries.map(\.identity).filter(\.hasSupportedAlgorithm) }
+        let personal = try all().filter { supportsEnvelope($0.device) }.flatMap { $0.entries.map(\.identity).filter(\.hasSupportedAlgorithm) }
+        return try personal + sharedBoxes().flatMap { $0.rows.map(\.identity) }
     }
 
     func isConfigured(_ box: Box) throws -> Bool { try all().contains { $0.box == box } }
@@ -123,7 +165,11 @@ public final class ProviderStore: Sendable {
         try JSONDecoder().decode(Entry.self, from: Cipher.open(row.sealed, key: key, domain: "provider-entry/1/" + row.identity.id))
     }
     public func value(_ identity: ProviderIdentity, context: LAContext) throws -> Entry {
-        try credential(identity) { try $0.unwrap(for: identity.box, context: context, purpose: .autoFill) }.value
+        if let shared = try sharedBoxes().first(where: { $0.box == identity.box }) {
+            guard let row = shared.rows.first(where: { $0.identity == identity }) else { throw VaultError.changed }
+            return try JSONDecoder().decode(Entry.self, from: Cipher.open(row.sealed, key: catalogKey, domain: "provider-shared-entry/1/" + identity.id))
+        }
+        return try credential(identity) { try $0.unwrap(for: identity.box, context: context, purpose: .autoFill) }.value
     }
     private func currentEntry(_ identity: ProviderIdentity, authorizedBy device: DeviceEnvelope, in db: Database) throws -> ProviderEntry {
         guard let box = try load(identity.box, db: db), box.device == device,
@@ -251,11 +297,10 @@ public final class ProviderStore: Sendable {
             try db.remove(box.id.uuidString)
         }
     }
-    /// `shared` carries unlocked shared-vault identities; the system store is replaced wholesale, so both sets go in together.
-    public func updateSystemIdentities(shared: [ProviderIdentity] = []) async throws {
+    public func updateSystemIdentities() async throws {
         let system = ASCredentialIdentityStore.shared
         guard await system.state().isEnabled else { return }
-        let identities: [any ASCredentialIdentity] = try (self.identities() + shared).compactMap { item in
+        let identities: [any ASCredentialIdentity] = try self.identities().compactMap { item in
             let service = ASCredentialServiceIdentifier(identifier: item.domain, type: .domain)
             switch item.kind {
             case .login: return ASPasswordCredentialIdentity(serviceIdentifier: service, user: item.user, recordIdentifier: item.id)
