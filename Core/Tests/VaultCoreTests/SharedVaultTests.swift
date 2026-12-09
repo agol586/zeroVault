@@ -1,0 +1,207 @@
+import CryptoKit
+import XCTest
+@testable import VaultCore
+
+private actor Objects: SharedObjectStore {
+    var objects: [String: Data] = [:]
+    var order: [String] = []
+    func list(since checkpoint: Data?) async throws -> (entries: [SharedObjectEntry], checkpoint: Data) {
+        let from = checkpoint.flatMap { String(data: $0, encoding: .utf8) }.flatMap(Int.init) ?? 0
+        let entries = order[from...].compactMap { name in
+            SyncObjectPath(path: name).map { SharedObjectEntry(path: $0, size: objects[name]!.count, handle: name) }
+        }
+        return (entries, Data(String(order.count).utf8))
+    }
+    func read(_ entry: SharedObjectEntry, limit: Int) async throws -> Data { objects[entry.handle]! }
+    func find(_ path: SyncObjectPath) async throws -> SharedObjectEntry? {
+        objects[path.path].map { SharedObjectEntry(path: path, size: $0.count, handle: path.path) }
+    }
+    func create(_ path: SyncObjectPath, data: Data) async throws { objects[path.path] = data; order.append(path.path) }
+}
+
+final class SharedVaultTests: XCTestCase {
+    private let password = "A synthetic shared vault phrase"
+    private let vaultID = UUID()
+
+    private func note(_ title: String, parents: Set<UUID> = [], id: UUID = UUID(), item: UUID = UUID()) -> Revision {
+        Revision(id: id, item: item, parents: parents, value: Entry(kind: .note, title: title, secret: "synthetic"))
+    }
+    private func hardwareKey() -> Entry {
+        let point = P256.Signing.PrivateKey().publicKey.x963Representation
+        let fields: [String: Any] = ["sealed": Data([1]).base64EncodedString(), "publicPoint": point.base64EncodedString()]
+        let secret = "sep-p256:" + ((try? JSONSerialization.data(withJSONObject: fields)) ?? Data()).base64EncodedString()
+        return Entry(kind: .ssh, title: "Synthetic SEP", secret: secret)
+    }
+    private func directories(_ pull: SharedPull) throws -> [SharedDirectory] {
+        try pull.external.filter { $0.key.hasPrefix("dir-") }.map { try SharedDirectory.decode($0.value) }
+    }
+    private func publish(_ directory: SharedDirectory, _ channel: SharedVaultChannel) async throws {
+        let seq = try JSONDecoder().decode(SharedDirectoryPayload.self, from: directory.payload).seq
+        try await channel.publish(.external(id: SharedDirectory.objectID(seq: seq)), directory.encoded())
+    }
+    private func channel(_ store: SharedObjectStore, floor: UInt32 = 0) -> SharedVaultChannel {
+        SharedVaultChannel(store: store, vault: vaultID, limit: .standard, epochFloor: floor, writable: true)
+    }
+
+    func testOwnerAdminKeyRecoversFromPersonalVaultBackup() async throws {
+        let source = try VaultStore(directory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString),
+                                    directoryKey: SymmetricKey(size: .bits256))
+        let session = try await source.createAndUnlock(name: "Personal", password: password)
+        let admin = SharedAdminKey(vaultID: vaultID)
+        try await source.save(admin.entry(vaultName: "Team"), item: UUID(), parents: [], session: session)
+        let oldDevice = SharedDeviceIdentity()
+        let (_, first) = try SharedVaultOwner.create(admin: admin, device: oldDevice)
+
+        let backup = try await source.export(session, password: password, authorization: .masterPassword(password))
+        let target = try VaultStore(directory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString),
+                                    directoryKey: SymmetricKey(size: .bits256))
+        let preview = try await target.inspect(backup, password: password)
+        let box = try await target.restore(preview, newPassword: password)
+        let restored = try await target.unlock(box, password: password)
+        let contents = try await target.contents(restored)
+        let recovered = try XCTUnwrap(SharedAdminKey.find(vaultID, in: contents.heads.compactMap(\.value)))
+        XCTAssertEqual(recovered.ownerFingerprint, admin.ownerFingerprint)
+
+        let newDevice = SharedDeviceIdentity()
+        var (owner, publication) = try SharedVaultOwner.recover(admin: recovered, device: newDevice, directories: [first])
+        let second = try XCTUnwrap(publication)
+        XCTAssertEqual(owner.seq, 2)
+        let viewer = SharedDeviceIdentity()
+        let added = try owner.add(viewer.publicKeys)
+        var member = SharedVaultMember(invite: admin.invite, device: viewer)
+        try member.accept([first, second, added])
+        XCTAssertEqual(member.role, .viewer)
+    }
+
+    func testViewerPinsFingerprintReadsAndCannotWrite() async throws {
+        let admin = SharedAdminKey(vaultID: vaultID)
+        let ownerDevice = SharedDeviceIdentity()
+        var (owner, first) = try SharedVaultOwner.create(admin: admin, device: ownerDevice)
+        let viewerDevice = SharedDeviceIdentity()
+        let added = try owner.add(viewerDevice.publicKeys)
+        let revision = note("Synthetic")
+        let sealed = try owner.seal(revision)
+
+        let store = Objects()
+        let shared = channel(store)
+        try await publish(first, shared)
+        try await publish(added, shared)
+        try await shared.publish(.revision(epoch: sealed.epoch, id: revision.id), sealed.data)
+
+        let pull = try await shared.pull(since: nil)
+        var member = SharedVaultMember(invite: admin.invite, device: viewerDevice)
+        try member.accept(try directories(pull))
+        let opened = try member.open(try XCTUnwrap(pull.revisions[SyncRevisionRef(epoch: 0, id: revision.id)]), epoch: 0, id: revision.id)
+        XCTAssertEqual(opened, revision)
+        XCTAssertThrowsError(try member.requireWritable()) { XCTAssertEqual($0 as? SharedVaultError, .roleDenied) }
+
+        // A Viewer-authored revision is refused by everyone.
+        let forged = note("Forged")
+        var viewerOnly = SharedVaultMember(invite: admin.invite, device: viewerDevice)
+        try viewerOnly.accept([first, added])
+        let forgedData = try SharedRevisionCodec.seal(forged, vault: vaultID, epoch: 0, key: try XCTUnwrap(viewerOnly.keyring).key(0), author: viewerDevice)
+        XCTAssertThrowsError(try owner.open(forgedData, epoch: 0, id: forged.id)) { XCTAssertEqual($0 as? SharedVaultError, .roleDenied) }
+
+        // A wrong pinned fingerprint refuses the directory.
+        let impostor = SharedInvite(vaultID: vaultID, ownerFingerprint: Data(repeating: 9, count: 32))
+        var wrong = SharedVaultMember(invite: impostor, device: viewerDevice)
+        XCTAssertThrowsError(try wrong.accept([first, added])) { XCTAssertEqual($0 as? SharedVaultError, .untrustedOwner) }
+    }
+
+    func testDirectoryRollbackForkAndBrokenChainAreRejected() throws {
+        let admin = SharedAdminKey(vaultID: vaultID)
+        var (owner, first) = try SharedVaultOwner.create(admin: admin, device: SharedDeviceIdentity())
+        let second = try owner.add(SharedDeviceIdentity().publicKeys)
+        let third = try owner.add(SharedDeviceIdentity().publicKeys)
+
+        var trust = SharedTrust(invite: admin.invite)
+        try trust.accept([first, second, third])
+        XCTAssertEqual(trust.seq, 3)
+        XCTAssertThrowsError(try trust.accept([first, second])) { XCTAssertEqual($0 as? SharedVaultError, .directoryRollback) }
+
+        // Same sequence number, different content: a fork from a second Owner device with a stale chain.
+        var (fork, _) = try SharedVaultOwner.create(admin: admin, device: SharedDeviceIdentity())
+        let forkedSecond = try fork.add(SharedDeviceIdentity().publicKeys)
+        XCTAssertThrowsError(try trust.accept([forkedSecond])) { XCTAssertNotNil($0 as? SharedVaultError) }
+
+        var fresh = SharedTrust(invite: admin.invite)
+        XCTAssertThrowsError(try fresh.accept([first, third])) { XCTAssertEqual($0 as? SharedVaultError, .directoryChain) }
+    }
+
+    func testHardwareKeysAreBlockedInSharedVault() throws {
+        let admin = SharedAdminKey(vaultID: vaultID)
+        let (owner, _) = try SharedVaultOwner.create(admin: admin, device: SharedDeviceIdentity())
+        let device = hardwareKey()
+        XCTAssertTrue(device.isDeviceBound)
+        let revision = Revision(id: UUID(), item: UUID(), parents: [], value: device)
+        XCTAssertThrowsError(try owner.seal(revision)) { XCTAssertEqual($0 as? SharedVaultError, .hardwareKey) }
+        XCTAssertThrowsError(try SharedVaultPolicy.requireShareable(device))
+        XCTAssertNoThrow(try SharedVaultPolicy.requireShareable(Entry(kind: .note, title: "Plain", secret: "x")))
+    }
+
+    func testRemovingMemberAdvancesEpochAndLocksThemOut() async throws {
+        let admin = SharedAdminKey(vaultID: vaultID)
+        let ownerDevice = SharedDeviceIdentity()
+        var (owner, first) = try SharedVaultOwner.create(admin: admin, device: ownerDevice)
+        let leaving = SharedDeviceIdentity(), staying = SharedDeviceIdentity()
+        let addedLeaving = try owner.add(leaving.publicKeys)
+        let addedStaying = try owner.add(staying.publicKeys)
+        let old = note("Old entry")
+        let oldSealed = try owner.seal(old)
+
+        let store = Objects()
+        let early = channel(store)
+        for directory in [first, addedLeaving, addedStaying] { try await publish(directory, early) }
+        try await early.publish(.revision(epoch: 0, id: old.id), oldSealed.data)
+
+        let publication = try owner.remove([leaving.deviceID], liveRevisions: [old])
+        XCTAssertEqual(owner.epoch, 1)
+        XCTAssertTrue(try XCTUnwrap(publication.report).notice.contains("无法撤回"))
+        XCTAssertEqual(publication.report?.affectedTitles, ["Old entry"])
+        let rotated = channel(store, floor: 1)
+        try await publish(publication.directory, rotated)
+        for item in publication.revisions { try await rotated.publish(.revision(epoch: item.epoch, id: item.id), item.data) }
+        // A stale epoch-0 write is refused after rotation.
+        do {
+            try await rotated.publish(.revision(epoch: 0, id: UUID()), Data([1]))
+            XCTFail("Old epoch must be closed")
+        } catch {}
+
+        let pull = try await channel(store, floor: 1).pull(since: nil)
+        XCTAssertEqual(pull.revisions.count, 2)
+        let oldObject = try XCTUnwrap(pull.revisions[SyncRevisionRef(epoch: 0, id: old.id)])
+        XCTAssertEqual(oldObject, oldSealed.data)
+
+        var remaining = SharedVaultMember(invite: admin.invite, device: staying)
+        try remaining.accept(try directories(pull))
+        XCTAssertEqual(remaining.epoch, 1)
+        XCTAssertEqual(try remaining.open(oldObject, epoch: 0, id: old.id), old)
+        let rewritten = try XCTUnwrap(pull.revisions[SyncRevisionRef(epoch: 1, id: old.id)])
+        XCTAssertEqual(try remaining.open(rewritten, epoch: 1, id: old.id), old)
+
+        // The removed member keeps its epoch-0 keys but gets nothing new.
+        var removed = SharedVaultMember(invite: admin.invite, device: leaving)
+        try removed.accept([first, addedLeaving, addedStaying])
+        XCTAssertEqual(removed.epoch, 0)
+        XCTAssertThrowsError(try removed.accept(try directories(pull))) { XCTAssertEqual($0 as? SharedVaultError, .notMember) }
+        XCTAssertThrowsError(try removed.open(rewritten, epoch: 1, id: old.id))
+    }
+
+    func testOwnerCannotRemoveSelfOrAddEditors() throws {
+        let admin = SharedAdminKey(vaultID: vaultID)
+        let device = SharedDeviceIdentity()
+        var (owner, _) = try SharedVaultOwner.create(admin: admin, device: device)
+        XCTAssertThrowsError(try owner.remove([device.deviceID], liveRevisions: [])) { XCTAssertEqual($0 as? SharedVaultError, .lastOwner) }
+        XCTAssertThrowsError(try owner.add(SharedDeviceIdentity().publicKeys, role: .editor)) { XCTAssertEqual($0 as? SharedVaultError, .roleUnavailable) }
+    }
+
+    func testUnknownDirectoryVersionIsRejected() throws {
+        let admin = SharedAdminKey(vaultID: vaultID)
+        let (_, first) = try SharedVaultOwner.create(admin: admin, device: SharedDeviceIdentity())
+        var payload = try XCTUnwrap(JSONSerialization.jsonObject(with: first.payload) as? [String: Any])
+        payload["version"] = 2
+        let bumped = SharedDirectory(payload: try JSONSerialization.data(withJSONObject: payload), signature: first.signature, wraps: first.wraps)
+        var trust = SharedTrust(invite: admin.invite)
+        XCTAssertThrowsError(try trust.accept([bumped])) { XCTAssertEqual($0 as? VaultError, .version) }
+    }
+}

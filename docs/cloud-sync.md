@@ -47,3 +47,16 @@ ZV_APP_IDENTIFIER = com.example.ZeroVault
 - Drive：个人箱仍只用 `drive.appdata` 与 `appDataFolder`；创建或加入共享箱时才增量申请 `drive.file`（`include_granted_scopes`），未授权时抛 `scopeRequired`。共享文件夹命名为 `ZeroVault-<uuid>`，增量使用 `changes.list`，游标失效时全量列举。
 - CloudKit：共享区域前缀为 `ZeroVaultS1-`（与个人箱 `ZeroVault1-` 区分），通过 `recordZoneChanges` 增量拉取；创建时生成区域级 `CKShare`。
 - 限制：`drive.file` 下加入者需通过 Picker 授权共享文件夹并提供文件夹 ID；CloudKit 共享路径未经真机验证；UI 尚未接入。
+
+## 只读共享箱（Owner + Viewer）
+
+`SharedVault.swift` 在共享通道之上提供密码学层，不新增数据库：
+
+- Owner 管理签名私钥（Ed25519）以 `zerovault-shared-admin:<vault-id>` 条目存放在 Owner 个人箱，随个人箱同步与 `.zvbackup` 恢复；新设备据此取回密钥环并继续管理。
+- 成员目录存于 `ext/dir-<seq>`，由 Owner 签名，带递增 `seq` 与前一目录哈希链；Viewer 钉扎 Owner 公钥指纹（带外核对），目录倒退、分叉、断链或指纹不符一律拒绝，未知高版本直接报版本错误。
+- 共享箱密钥按 epoch 用 HPKE（X25519）封装给各成员设备；目录对每代密钥签发承诺值。
+- 修订位于 `e/<epoch>/r/<id>`，带作者签名；Viewer 或未知作者的写入被拒绝。
+- 共享箱拒绝硬件 Key（SEP SSH、设备绑定通行密钥），请保存在个人箱。
+- 移出成员会推进 `epoch + 1`，以新密钥重写活跃条目；旧明文无法撤回，`SharedRotationReport.notice` 提示轮换上游密码或 Token。
+
+限制：成员设备私钥的 Keychain 持久化、界面接入与 Editor 角色尚未实现。
