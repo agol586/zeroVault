@@ -6,7 +6,7 @@ private let pw = "Synthetic fixture pw passphrase"
 
 /// In-memory Drive v3 subset: appDataFolder files, changes feed, multipart/resumable upload and OAuth token endpoint.
 private final class MockDrive: DriveTransport, @unchecked Sendable {
-    struct File { var name: String; var props: [String: String]; var data: Data; var trashed = false }
+    struct File { var name: String; var props: [String: String]; var data: Data; var trashed = false; var parents: [String] = []; var isFolder = false }
     private let lock = NSLock()
     var files: [String: File] = [:]
     var log: [String] = []
@@ -50,7 +50,7 @@ private final class MockDrive: DriveTransport, @unchecked Sendable {
             guard let from = Int(query["pageToken"] ?? ""), from <= changes.count else { return reply(404) }
             let list = changes[from...].compactMap { id -> [String: Any]? in
                 guard let file = files[id] else { return ["fileId": id, "removed": true] }
-                return ["fileId": id, "removed": false, "file": ["id": id, "name": file.name, "size": String(file.data.count), "trashed": file.trashed]]
+                return ["fileId": id, "removed": false, "file": ["id": id, "name": file.name, "size": String(file.data.count), "trashed": file.trashed, "parents": file.parents]]
             }
             return reply(200, ["changes": list, "newStartPageToken": String(changes.count)])
         case ("GET", "/drive/v3/files"):
@@ -64,12 +64,32 @@ private final class MockDrive: DriveTransport, @unchecked Sendable {
                 let vault = String(q[r.upperBound..<end])
                 matches = matches.filter { $0.value.props["zv"] == vault }
             }
+            if let r = q.range(of: "' in parents"), let start = q[..<r.lowerBound].lastIndex(of: "'") {
+                let parent = String(q[q.index(after: start)..<r.lowerBound])
+                matches = matches.filter { $0.value.parents.contains(parent) }
+            }
+            if q.contains("mimeType = 'application/vnd.google-apps.folder'") {
+                matches = matches.filter { $0.value.isFolder && $0.value.name.hasPrefix("ZeroVault-") }
+            } else if q.contains(" in parents") == false {
+                matches = matches.filter { !$0.value.isFolder }
+            }
+            if let r = q.range(of: "name = '"), let end = q[r.upperBound...].firstIndex(of: "'") {
+                let name = String(q[r.upperBound..<end])
+                matches = matches.filter { $0.value.name == name }
+            }
             if q.hasPrefix("name = '"), let end = q.dropFirst(8).firstIndex(of: "'") {
                 let name = String(q[q.index(q.startIndex, offsetBy: 8)..<end])
                 matches = matches.filter { $0.value.name == name }
             }
-            let list = matches.sorted { $0.key < $1.key }.map { ["id": $0.key, "name": $0.value.name, "size": String($0.value.data.count)] }
+            let list = matches.sorted { $0.key < $1.key }.map { ["id": $0.key, "name": $0.value.name, "size": String($0.value.data.count), "capabilities": ["canAddChildren": true]] as [String: Any] }
             return reply(200, ["files": list])
+        case ("POST", "/drive/v3/files"):
+            let meta = try! JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as! [String: Any]
+            nextID += 1
+            let id = "folder-\(nextID)"
+            files[id] = File(name: meta["name"] as! String, props: [:], data: Data(), isFolder: true)
+            changes.append(id)
+            return reply(200, ["id": id])
         case ("POST", "/upload/drive/v3/files"):
             uploads += 1
             if let limit = failUploadsAfter, uploads > limit { return reply(503) }
@@ -102,7 +122,8 @@ private final class MockDrive: DriveTransport, @unchecked Sendable {
     private func add(_ meta: [String: Any], _ data: Data) -> String {
         nextID += 1
         let id = "file-\(nextID)"
-        files[id] = File(name: meta["name"] as! String, props: meta["appProperties"] as! [String: String], data: Data(data))
+        files[id] = File(name: meta["name"] as! String, props: meta["appProperties"] as! [String: String], data: Data(data),
+                         parents: meta["parents"] as? [String] ?? [])
         changes.append(id)
         return id
     }
@@ -112,6 +133,9 @@ private final class MockDrive: DriveTransport, @unchecked Sendable {
 
 private final class MemoryTokens: GoogleDriveTokenStore, @unchecked Sendable {
     var token: GoogleDriveToken? = GoogleDriveToken(accessToken: "access-1", refreshToken: "refresh-1", expiresAt: .distantFuture)
+    init(sharing: Bool = false) {
+        if sharing { token?.scopes.append(GoogleDriveScope.file.rawValue) }
+    }
     func load() throws -> GoogleDriveToken? { token }
     func save(_ token: GoogleDriveToken) throws { self.token = token }
     func clear() throws { token = nil }
@@ -422,5 +446,164 @@ private extension VaultStore {
         state.masterDigest = nil
         let db = try Database(url(session.box.name))
         try db.transaction { try db.setCloudState(JSONEncoder().encode(state)) }
+    }
+}
+
+
+private actor MemoryObjects: SharedObjectStore {
+    var objects: [String: Data] = [:]
+    var order: [String] = []
+    func list(since checkpoint: Data?) async throws -> (entries: [SharedObjectEntry], checkpoint: Data) {
+        let from = checkpoint.flatMap { String(data: $0, encoding: .utf8) }.flatMap(Int.init) ?? 0
+        let entries = order[from...].compactMap { name in
+            SyncObjectPath(path: name).map { SharedObjectEntry(path: $0, size: objects[name]!.count, handle: name) }
+        }
+        return (entries, Data(String(order.count).utf8))
+    }
+    func read(_ entry: SharedObjectEntry, limit: Int) async throws -> Data { objects[entry.handle]! }
+    func find(_ path: SyncObjectPath) async throws -> SharedObjectEntry? {
+        objects[path.path].map { SharedObjectEntry(path: path, size: $0.count, handle: path.path) }
+    }
+    func create(_ path: SyncObjectPath, data: Data) async throws {
+        objects[path.path] = data
+        order.append(path.path)
+    }
+    func inject(_ name: String, _ data: Data) { objects[name] = data; order.append(name) }
+}
+
+final class SharedChannelTests: XCTestCase {
+    private let vault = UUID()
+    private func channel(_ store: SharedObjectStore, floor: UInt32 = 0, writable: Bool = true,
+                         limit: SyncBatchLimit = .standard) -> SharedVaultChannel {
+        SharedVaultChannel(store: store, vault: vault, limit: limit, epochFloor: floor, writable: writable)
+    }
+    private func driveBackend(_ drive: MockDrive, tokens: MemoryTokens) -> GoogleDriveSyncBackend {
+        GoogleDriveSyncBackend(oauth: GoogleDriveOAuth(clientID: "synthetic-client", redirectURI: "com.example.zv:/cb", transport: drive),
+                               tokens: tokens, transport: drive)
+    }
+
+    func testEpochsKeepSameRevisionIdSeparateAndStaleEpochIsRejected() async throws {
+        let store = MemoryObjects()
+        let id = UUID()
+        let old = channel(store)
+        try await old.publish(.revision(epoch: 0, id: id), Data("epoch0".utf8))
+        let rotated = channel(store, floor: 1)
+        try await rotated.publish(.revision(epoch: 1, id: id), Data("epoch1".utf8))
+        let pulled = try await rotated.pull(since: nil)
+        XCTAssertEqual(pulled.revisions[SyncRevisionRef(epoch: 0, id: id)], Data("epoch0".utf8))
+        XCTAssertEqual(pulled.revisions[SyncRevisionRef(epoch: 1, id: id)], Data("epoch1".utf8))
+        do { try await rotated.publish(.revision(epoch: 0, id: UUID()), Data("late".utf8)); XCTFail("stale epoch accepted") } catch {}
+        do { try await rotated.publish(.revision(epoch: 0, id: id), Data("other".utf8)); XCTFail("old epoch overwritten") } catch {}
+        try await rotated.publish(.revision(epoch: 1, id: id), Data("epoch1".utf8))
+        do { try await rotated.publish(.revision(epoch: 1, id: id), Data("changed".utf8)); XCTFail("overwrite accepted") } catch {}
+        do { try await channel(store, writable: false).publish(.external(id: "dir"), Data([1])); XCTFail("read-only write") } catch {}
+    }
+
+    func testExternalObjectsAboveSixteenKiBAreBounded() async throws {
+        let store = MemoryObjects()
+        let big = Data(repeating: 7, count: 1 << 20)
+        try await channel(store).publish(.external(id: "dir-1"), big)
+        let read = try await channel(store).external("dir-1")
+        XCTAssertEqual(read, big)
+        let missing = try await channel(store).external("none")
+        XCTAssertNil(missing)
+        let small = SyncBatchLimit(recordBytes: 1024, batchBytes: 2048, count: 8)
+        do { try await channel(store, limit: small).publish(.external(id: "x"), Data(count: 1025)); XCTFail("oversize write") } catch VaultSyncError.sizeLimit {}
+        do { _ = try await channel(store, limit: small).pull(since: nil); XCTFail("oversize pull") } catch VaultSyncError.sizeLimit {}
+    }
+
+    func testUnknownHigherManifestVersionIsRefusedOnWriteAndRead() async throws {
+        let store = MemoryObjects()
+        let future = Data(#"{"version":3,"future":"synthetic"}"#.utf8)
+        let hash = Data(SHA256.hash(data: future))
+        do { try await channel(store).publish(.manifest(hash: hash), future); XCTFail("write accepted") } catch VaultError.version {}
+        await store.inject(SyncObjectPath.manifest(hash: hash).path, future)
+        do { _ = try await channel(store).pull(since: nil); XCTFail("read ignored") } catch VaultError.version {}
+    }
+
+    func testPersonalDriveSyncRefusesUnknownManifestVersionWithoutWriting() async throws {
+        let drive = MockDrive()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let a = try VaultStore(directory: root, directoryKey: SymmetricKey(size: .bits256))
+        let sa = try await a.createAndUnlock(name: "合成高版本", password: pw)
+        let future = Data(#"{"version":3}"#.utf8)
+        let hash = Data(SHA256.hash(data: future))
+        drive.files["future"] = .init(name: "zv2/\(sa.box.id.uuidString)/" + SyncObjectPath.manifest(hash: hash).path,
+                                      props: ["zv": sa.box.id.uuidString, "kind": "manifest"], data: future, parents: ["appDataFolder"])
+        let sync = SyncCoordinator(backend: driveBackend(drive, tokens: MemoryTokens()), store: a)
+        do { try await sync.synchronize(sa, enable: true, passwordChoice: .automatic); XCTFail("accepted") } catch VaultError.version {}
+        XCTAssertEqual(drive.files.count, 1)
+    }
+
+    func testAuthorizationScopesAreIncremental() throws {
+        let oauth = GoogleDriveOAuth(clientID: "synthetic-client", redirectURI: "com.example.zv:/cb", transport: MockDrive())
+        let personal = try oauth.authorizationURL(challenge: "c", state: "s").absoluteString
+        XCTAssertTrue(personal.contains("drive.appdata"))
+        XCTAssertFalse(personal.contains("drive.file"))
+        XCTAssertFalse(personal.contains("include_granted_scopes"))
+        let sharing = try oauth.authorizationURL(challenge: "c", state: "s", scopes: [.file]).absoluteString
+        XCTAssertTrue(sharing.contains("drive.file"))
+        XCTAssertTrue(sharing.contains("include_granted_scopes=true"))
+        XCTAssertFalse(sharing.contains("drive.appdata"), "only the incremental scope is requested")
+    }
+
+    func testSharedOperationsNeedDriveFileScopeAndRefreshKeepsIt() async throws {
+        let drive = MockDrive()
+        let personal = driveBackend(drive, tokens: MemoryTokens())
+        do { _ = try await personal.sharedVaults(); XCTFail("scope missing") } catch VaultSyncError.scopeRequired {}
+        do { _ = try await personal.createSharedVault(id: vault); XCTFail("scope missing") } catch VaultSyncError.scopeRequired {}
+        XCTAssertFalse(drive.log.contains { $0.contains("/files") }, "no request without the scope")
+
+        let tokens = MemoryTokens(sharing: true)
+        tokens.token?.expiresAt = .distantPast
+        let backend = driveBackend(drive, tokens: tokens)
+        _ = try await backend.createSharedVault(id: vault)
+        XCTAssertEqual(drive.refreshCount, 1)
+        XCTAssertEqual(tokens.token?.grants(.file), true)
+        XCTAssertEqual(tokens.token?.grants(.appData), true)
+    }
+
+    func testDriveSharedFolderDiscoveryAndIncrementalExchange() async throws {
+        let drive = MockDrive()
+        let owner = driveBackend(drive, tokens: MemoryTokens(sharing: true))
+        let created = try await owner.createSharedVault(id: vault)
+        let ownerChannel = channel(try await owner.sharedStore(created))
+        let id = UUID()
+        try await ownerChannel.publish(.revision(epoch: 0, id: id), Data("r0".utf8))
+        try await ownerChannel.publish(.external(id: "dir"), Data(repeating: 9, count: 100_000))
+
+        let member = driveBackend(drive, tokens: MemoryTokens(sharing: true))
+        let found = try await member.sharedVaults()
+        XCTAssertEqual(found, [created])
+        let memberChannel = channel(try await member.sharedStore(found[0]))
+        let first = try await memberChannel.pull(since: nil)
+        XCTAssertEqual(first.revisions.count, 1)
+        XCTAssertEqual(first.external["dir"]?.count, 100_000)
+
+        try await ownerChannel.publish(.revision(epoch: 1, id: id), Data("r1".utf8))
+        drive.log.removeAll()
+        let second = try await memberChannel.pull(since: first.checkpoint)
+        XCTAssertEqual(second.revisions.keys.map(\.epoch), [1], "only the new epoch's revision is transferred")
+        XCTAssertTrue(drive.log.contains("GET /drive/v3/changes"))
+        XCTAssertFalse(drive.log.contains("GET /drive/v3/changes/startPageToken"))
+
+        drive.cursorInvalid = true
+        let third = try await memberChannel.pull(since: second.checkpoint)
+        XCTAssertEqual(third.revisions.count, 2, "invalid cursor falls back to a full listing")
+        XCTAssertTrue(drive.files.values.filter { $0.parents.contains("appDataFolder") }.isEmpty, "personal space untouched")
+    }
+
+    func testCloudKitRecordNamesRoundTrip() {
+        let id = UUID()
+        let paths: [SyncObjectPath] = [.manifest(hash: Data(repeating: 0xab, count: 32)), .revision(epoch: 0, id: id),
+                                       .revision(epoch: 7, id: id), .external(id: "dir-1")]
+        for path in paths { XCTAssertEqual(SyncObjectPath(recordName: path.recordName), path) }
+        XCTAssertNil(SyncObjectPath(recordName: "r-01-" + id.uuidString))
+        XCTAssertNil(SyncObjectPath(recordName: "manifest"))
+        let location = CloudKitSharing.location(shared: true, zone: .init(zoneName: CloudKitSharing.zoneName(id), ownerName: "_synthetic"))
+        XCTAssertEqual(CloudKitSharing.parse(location)?.shared, true)
+        XCTAssertEqual(CloudKitSharing.vault(zoneName: CloudKitSharing.parse(location)!.zone.zoneName), id)
+        XCTAssertNil(CloudKitSharing.vault(zoneName: CloudKitBackend.prefix + id.uuidString), "personal zones are not shared vaults")
     }
 }

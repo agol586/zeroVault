@@ -7,9 +7,10 @@ import Foundation
 actor CloudKitBackend: SyncBackend {
     nonisolated let kind = SyncBackendKind.cloudKit
     nonisolated let capabilities = SyncBackendCapabilities(pushNotifications: true, incrementalCursor: true,
-                                                           immutableManifests: false, externalObjects: false, limit: .standard)
+                                                           immutableManifests: false, externalObjects: false, limit: .standard,
+                                                           sharedVaults: true)
     private var subscriptions = Set<String>()
-    private let container: CKContainer
+    let container: CKContainer
     private let identifier: String
     static let prefix = "ZeroVault1-"
     private var prefix: String { Self.prefix }
@@ -47,7 +48,9 @@ actor CloudKitBackend: SyncBackend {
             let record = try await database.record(for: id)
             guard record.recordType == "ZVManifest", let bytes = record["payload"] as? Data else { throw VaultSyncError.record }
             guard bytes.count <= CloudManifest.maxBytes else { throw VaultSyncError.sizeLimit }
-            return try (record, JSONDecoder().decode(CloudManifest.self, from: bytes))
+            let manifest = try JSONDecoder().decode(CloudManifest.self, from: bytes)
+            guard manifest.isSupported else { throw VaultError.version }
+            return (record, manifest)
         } catch let error as CKError where error.code == .unknownItem || error.code == .zoneNotFound { return nil }
     }
     private func subscribe(zone: CKRecordZone.ID, account: String) async throws {
@@ -142,6 +145,9 @@ public actor CloudVaultSync {
     func migrate(_ session: Session, to target: SyncCoordinator) async throws {
         try await coordinator.migrate(session, to: target)
     }
+    /// Shared vault zones visible to this account (own zones and zones shared through `CKShare`).
+    public func sharedVaults() async throws -> [SharedVaultRef] { try await coordinator.sharedVaults() }
+    public func createSharedVault(id: UUID) async throws -> SharedVaultRef { try await coordinator.createSharedVault(id: id) }
     public func download(name: String, password: String) async throws -> Box {
         try await coordinator.download(name: name, credential: .masterPassword(password))
     }

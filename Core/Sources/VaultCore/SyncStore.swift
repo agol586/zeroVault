@@ -2,10 +2,10 @@ import Foundation
 import CryptoKit
 
 public enum VaultSyncError: LocalizedError {
-    case configuration, account, signedOut, restricted, accountUnavailable, disabled, missing, passwords, interrupted, record, sizeLimit, unsupported, authRequired, storageFull, migration
+    case scopeRequired, configuration, account, signedOut, restricted, accountUnavailable, disabled, missing, passwords, interrupted, record, sizeLimit, unsupported, authRequired, storageFull, migration
     public var kind: SyncErrorKind {
         switch self {
-        case .account, .signedOut, .restricted, .authRequired: .auth
+        case .account, .signedOut, .restricted, .authRequired, .scopeRequired: .auth
         case .accountUnavailable, .interrupted: .retryable
         case .passwords: .conflict
         case .sizeLimit, .storageFull: .quota
@@ -26,6 +26,7 @@ public enum VaultSyncError: LocalizedError {
         case .record: "云端记录无效或已被外部删除。已保留本机数据。"
         case .sizeLimit: "云端记录或本轮同步的数据超出大小上限。已保留本机数据和同步进度。"
         case .unsupported: "当前同步后端暂不支持此操作。"
+        case .scopeRequired: "共享保险箱需要额外的 Google Drive 授权。请在创建或加入共享箱时授权。"
         case .authRequired: "Google 账号授权已失效，请重新登录后再同步。"
         case .storageFull: "云端存储空间不足。已保留本机数据和同步进度。"
         case .migration: "此保险箱无法迁移同步后端。请先解决冲突并保持解锁。"
@@ -109,8 +110,12 @@ struct CloudManifest: Codable {
     /// Reads an object whose name must equal its content hash; version 1 records are addressed the same way.
     static func decode(_ bytes: Data, hash expected: Data) throws -> CloudManifest {
         guard bytes.count <= maxBytes else { throw VaultSyncError.sizeLimit }
+        struct Probe: Decodable { let version: Int }
+        // Unknown (higher) versions are refused outright instead of being skipped or half-parsed.
+        guard let probe = try? JSONDecoder().decode(Probe.self, from: bytes) else { throw VaultSyncError.record }
+        guard probe.version == 1 || probe.version == 2 else { throw VaultError.version }
         let manifest = try JSONDecoder().decode(CloudManifest.self, from: bytes)
-        guard manifest.isSupported, try manifest.hash() == expected else { throw VaultSyncError.record }
+        guard try manifest.hash() == expected else { throw VaultSyncError.record }
         return manifest
     }
 }

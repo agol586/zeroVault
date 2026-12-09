@@ -8,7 +8,8 @@ import Foundation
 actor GoogleDriveSyncBackend: SyncBackend {
     nonisolated let kind = SyncBackendKind.googleDrive
     nonisolated let capabilities = SyncBackendCapabilities(pushNotifications: false, incrementalCursor: true,
-                                                           immutableManifests: true, externalObjects: true, limit: .standard)
+                                                           immutableManifests: true, externalObjects: true, limit: .standard,
+                                                           sharedVaults: true)
     private let transport: DriveTransport
     private let tokens: GoogleDriveTokenStore
     private let oauth: GoogleDriveOAuth
@@ -59,6 +60,11 @@ actor GoogleDriveSyncBackend: SyncBackend {
         }
     }
 
+    private func requireSharingScope() throws {
+        guard let token = try tokens.load() else { throw VaultSyncError.authRequired }
+        guard token.grants(.file) else { throw VaultSyncError.scopeRequired }
+    }
+
     private func get(_ path: String, _ query: [String: String], allow: Set<Int> = []) async throws -> (Data, HTTPURLResponse) {
         var parts = URLComponents(string: api + path)!
         parts.queryItems = query.sorted { $0.key < $1.key }.map { URLQueryItem(name: $0.key, value: $0.value) }
@@ -98,12 +104,13 @@ actor GoogleDriveSyncBackend: SyncBackend {
         return (id, path)
     }
 
-    private func list(_ query: String) async throws -> [Remote] {
+    private func list(_ query: String, spaces: String? = "appDataFolder") async throws -> [Remote] {
         var result: [Remote] = []
         var page: String?
         repeat {
-            var params = ["spaces": "appDataFolder", "q": query, "pageSize": "1000", "fields": "nextPageToken,files(id,name,size)"]
+            var params = ["q": query, "pageSize": "1000", "fields": "nextPageToken,files(id,name,size)"]
             if let page { params["pageToken"] = page }
+            if let spaces { params["spaces"] = spaces }
             let (data, _) = try await get("files", params)
             let body = try json(data)
             for file in body["files"] as? [[String: Any]] ?? [] { result.append(try remote(file)) }
@@ -126,9 +133,9 @@ actor GoogleDriveSyncBackend: SyncBackend {
         return data
     }
 
-    private func store(name: String, vault: UUID, kind: String, bytes: Data) async throws {
+    private func store(name: String, vault: UUID, kind: String, bytes: Data, parent: String = "appDataFolder") async throws {
         let metadata = try JSONSerialization.data(withJSONObject: [
-            "name": name, "parents": ["appDataFolder"], "appProperties": ["zv": vault.uuidString, "kind": kind]
+            "name": name, "parents": [parent], "appProperties": ["zv": vault.uuidString, "kind": kind]
         ])
         if bytes.count <= Self.multipartLimit {
             let boundary = "zv" + UUID().uuidString
@@ -335,6 +342,135 @@ actor GoogleDriveSyncBackend: SyncBackend {
     }
 }
 
+// MARK: Shared folders (`drive.file`)
+
+extension GoogleDriveSyncBackend {
+    static let folderPrefix = "ZeroVault-"
+    private static let folderMime = "application/vnd.google-apps.folder"
+
+    private func safeID(_ id: String) throws -> String {
+        guard !id.isEmpty, id.utf8.allSatisfy({ ($0 >= 48 && $0 <= 57) || ($0 >= 65 && $0 <= 90) || ($0 >= 97 && $0 <= 122) || $0 == 45 || $0 == 95 })
+        else { throw VaultSyncError.record }
+        return id
+    }
+
+    func sharedVaults() async throws -> [SharedVaultRef] {
+        try requireSharingScope()
+        var refs: [SharedVaultRef] = []
+        var page: String?
+        repeat {
+            var params = ["q": "mimeType = '\(Self.folderMime)' and name contains '\(Self.folderPrefix)' and trashed = false",
+                          "pageSize": "1000", "fields": "nextPageToken,files(id,name,capabilities(canAddChildren))"]
+            if let page { params["pageToken"] = page }
+            let (data, _) = try await get("files", params)
+            let body = try json(data)
+            for file in body["files"] as? [[String: Any]] ?? [] {
+                guard let id = file["id"] as? String, let name = file["name"] as? String, name.hasPrefix(Self.folderPrefix),
+                      let vault = UUID(uuidString: String(name.dropFirst(Self.folderPrefix.count))),
+                      Self.folderPrefix + vault.uuidString == name, (try? safeID(id)) != nil else { continue }
+                let writable = (file["capabilities"] as? [String: Any])?["canAddChildren"] as? Bool ?? false
+                refs.append(SharedVaultRef(id: vault, location: id, writable: writable))
+            }
+            page = body["nextPageToken"] as? String
+        } while page != nil
+        return refs
+    }
+
+    func createSharedVault(id: UUID) async throws -> SharedVaultRef {
+        try requireSharingScope()
+        let metadata = try JSONSerialization.data(withJSONObject: ["name": Self.folderPrefix + id.uuidString, "mimeType": Self.folderMime])
+        let url = URL(string: api + "files?fields=id")!
+        let (data, _) = try await send({
+            var request = URLRequest(url: url)
+            request.httpMethod = "POST"
+            request.setValue("application/json; charset=UTF-8", forHTTPHeaderField: "Content-Type")
+            request.httpBody = metadata
+            return request
+        })
+        guard let folder = try json(data)["id"] as? String else { throw VaultSyncError.record }
+        return SharedVaultRef(id: id, location: try safeID(folder), writable: true)
+    }
+
+    func sharedStore(_ ref: SharedVaultRef) async throws -> SharedObjectStore {
+        try requireSharingScope()
+        return DriveFolderStore(backend: self, vault: ref.id, folder: try safeID(ref.location))
+    }
+
+    private func folderEntry(_ file: Remote) -> SharedObjectEntry? {
+        SyncObjectPath(path: file.name).map { SharedObjectEntry(path: $0, size: file.size, handle: file.id) }
+    }
+
+    fileprivate func folderFind(_ path: SyncObjectPath, folder: String) async throws -> SharedObjectEntry? {
+        try requireSharingScope()
+        guard !path.path.contains("'"), !path.path.contains("\\") else { throw VaultSyncError.record }
+        let found = try await list("'\(folder)' in parents and name = '\(path.path)' and trashed = false", spaces: nil)
+        guard found.count <= 1 else { throw VaultSyncError.record }
+        return found.first.flatMap(folderEntry)
+    }
+
+    fileprivate func folderCreate(_ path: SyncObjectPath, data: Data, vault: UUID, folder: String) async throws {
+        try requireSharingScope()
+        let kind: String
+        switch path {
+        case .manifest: kind = "manifest"
+        case .revision: kind = "rev"
+        case .external: kind = "ext"
+        }
+        try await store(name: path.path, vault: vault, kind: kind, bytes: data, parent: folder)
+    }
+
+    fileprivate func folderRead(_ entry: SharedObjectEntry, limit: Int) async throws -> Data {
+        try requireSharingScope()
+        return try await download(Remote(id: try safeID(entry.handle), name: entry.path.path, size: entry.size), limit: limit)
+    }
+
+    /// Entries changed since `token`; nil when the cursor is no longer valid.
+    private func folderChanges(since token: String, folder: String) async throws -> (entries: [SharedObjectEntry], next: String)? {
+        var page = token
+        var found: [String: SharedObjectEntry] = [:]
+        while true {
+            let (data, response) = try await get("changes", [
+                "pageToken": page, "pageSize": "1000", "includeRemoved": "true",
+                "fields": "nextPageToken,newStartPageToken,changes(fileId,removed,file(id,name,size,trashed,parents))"
+            ], allow: [400, 404, 410])
+            guard (200..<300).contains(response.statusCode) else { return nil }
+            let body = try json(data)
+            for change in body["changes"] as? [[String: Any]] ?? [] {
+                guard let file = change["file"] as? [String: Any], (file["parents"] as? [String])?.contains(folder) == true else { continue }
+                if change["removed"] as? Bool == true || file["trashed"] as? Bool == true { throw VaultSyncError.record }
+                if let entry = folderEntry(try remote(file)) { found[entry.handle] = entry }
+            }
+            if let next = body["nextPageToken"] as? String { page = next; continue }
+            guard let end = body["newStartPageToken"] as? String else { throw VaultSyncError.record }
+            return (Array(found.values), end)
+        }
+    }
+
+    fileprivate func folderList(since checkpoint: Data?, folder: String) async throws -> (entries: [SharedObjectEntry], checkpoint: Data) {
+        try requireSharingScope()
+        if let token = cursor(checkpoint), let incremental = try await folderChanges(since: token, folder: folder) {
+            return (incremental.entries, try encode(incremental.next))
+        }
+        let next = try await startToken()
+        let files = try await list("'\(folder)' in parents and trashed = false", spaces: nil)
+        return (files.compactMap(folderEntry), try encode(next))
+    }
+}
+
+private struct DriveFolderStore: SharedObjectStore {
+    let backend: GoogleDriveSyncBackend
+    let vault: UUID
+    let folder: String
+    func list(since checkpoint: Data?) async throws -> (entries: [SharedObjectEntry], checkpoint: Data) {
+        try await backend.folderList(since: checkpoint, folder: folder)
+    }
+    func read(_ entry: SharedObjectEntry, limit: Int) async throws -> Data { try await backend.folderRead(entry, limit: limit) }
+    func find(_ path: SyncObjectPath) async throws -> SharedObjectEntry? { try await backend.folderFind(path, folder: folder) }
+    func create(_ path: SyncObjectPath, data: Data) async throws {
+        try await backend.folderCreate(path, data: data, vault: vault, folder: folder)
+    }
+}
+
 /// Public Google Drive entry point used by the app; orchestration lives in `SyncCoordinator`.
 public actor GoogleDriveVaultSync {
     private let backend: GoogleDriveSyncBackend
@@ -351,6 +487,9 @@ public actor GoogleDriveVaultSync {
     public func download(name: String, password: String) async throws -> Box {
         try await coordinator.download(name: name, credential: .masterPassword(password))
     }
+    /// Shared vault folders visible to this account. Requires the `drive.file` scope (`scopeRequired` otherwise).
+    public func sharedVaults() async throws -> [SharedVaultRef] { try await coordinator.sharedVaults() }
+    public func createSharedVault(id: UUID) async throws -> SharedVaultRef { try await coordinator.createSharedVault(id: id) }
     /// Moves a vault bound to iCloud onto Google Drive; call again after an interruption to resume.
     public func migrate(_ session: Session, from cloudKit: CloudVaultSync) async throws {
         try await cloudKit.migrate(session, to: coordinator)

@@ -36,3 +36,14 @@ ZV_APP_IDENTIFIER = com.example.ZeroVault
 - 命名空间绑定 `permissionId` 与根目录 ID，不绑定 Token；切换 Google 账号会以账号不符拦截。
 - 增量拉取使用 `changes.list` 游标（存于 `SyncState.checkpoint`）；游标失效时先取新游标再全量列举。已存在的同名修订会回读，由提交事务认证并比对，不重复上传。
 - 单箱单活跃后端。`SyncCoordinator.migrate` 在解锁且无主密码冲突时重绑后端并分批上传，可中断续传；旧后端远端数据保留，`rollbackBackend` 可回退。
+
+## 共享传输通道（任务 04）
+
+`SharedVaultChannel` 在 `SharedObjectStore`（CloudKit Shared Database 的 `CKShare` 区域、Drive 普通共享文件夹）之上提供共享保险箱的传输契约：
+
+- 对象不可变：同名对象必须字节相同，否则拒绝；旧 `epoch` 的修订永不覆盖（`e/<epoch>/r/<uuid>` 按 epoch 分别保存），低于 `epochFloor` 的写入被拒绝。
+- `ext/<object-id>` 外置对象单条 ≤ 16 MiB，拉取按条数与总字节数有界。
+- 清单版本不是 1 或 2 时读写均抛 `VaultError.version`，不静默忽略（个人箱同步同样适用）。
+- Drive：个人箱仍只用 `drive.appdata` 与 `appDataFolder`；创建或加入共享箱时才增量申请 `drive.file`（`include_granted_scopes`），未授权时抛 `scopeRequired`。共享文件夹命名为 `ZeroVault-<uuid>`，增量使用 `changes.list`，游标失效时全量列举。
+- CloudKit：共享区域前缀为 `ZeroVaultS1-`（与个人箱 `ZeroVault1-` 区分），通过 `recordZoneChanges` 增量拉取；创建时生成区域级 `CKShare`。
+- 限制：`drive.file` 下加入者需通过 Picker 授权共享文件夹并提供文件夹 ID；CloudKit 共享路径未经真机验证；UI 尚未接入。

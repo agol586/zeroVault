@@ -44,6 +44,8 @@ public struct SyncBackendCapabilities: Equatable, Sendable {
     /// Large objects under `ext/` are available (shared-vault member directory).
     public let externalObjects: Bool
     public let limit: SyncBatchLimit
+    /// Shared vaults can be discovered and exchanged through `SharedObjectStore`.
+    public var sharedVaults = false
 }
 
 /// Stable identity of the remote account space. `id` is persisted in `SyncState.account`; credentials never are.
@@ -116,9 +118,18 @@ protocol SyncBackend: Sendable {
                   resolve: @Sendable ([CloudManifest]) async throws -> ManifestResolution) async throws -> SyncExchangeResult
     /// Runs after a successful commit, e.g. to register push subscriptions.
     func didCommit(box: Box, state: SyncState) async throws
+
+    /// Shared vaults other accounts made available to this account.
+    func sharedVaults() async throws -> [SharedVaultRef]
+    /// Creates the remote location (CloudKit shared zone or Drive folder) that will hold a shared vault.
+    func createSharedVault(id: UUID) async throws -> SharedVaultRef
+    func sharedStore(_ ref: SharedVaultRef) async throws -> SharedObjectStore
 }
 
 extension SyncBackend {
+    func sharedVaults() async throws -> [SharedVaultRef] { throw VaultSyncError.unsupported }
+    func createSharedVault(id: UUID) async throws -> SharedVaultRef { throw VaultSyncError.unsupported }
+    func sharedStore(_ ref: SharedVaultRef) async throws -> SharedObjectStore { throw VaultSyncError.unsupported }
     func didCommit(box: Box, state: SyncState) async throws {}
 }
 
@@ -196,6 +207,18 @@ actor SyncCoordinator {
             try await store.switchBackend(session, to: targetKind, account: destination)
         }
         try await target.synchronize(session, enable: false, passwordChoice: .automatic)
+    }
+
+    func sharedVaults() async throws -> [SharedVaultRef] {
+        try Task.checkCancellation()
+        return try await backend.sharedVaults()
+    }
+
+    func createSharedVault(id: UUID) async throws -> SharedVaultRef { try await backend.createSharedVault(id: id) }
+
+    func sharedChannel(_ ref: SharedVaultRef, epochFloor: UInt32 = 0) async throws -> SharedVaultChannel {
+        SharedVaultChannel(store: try await backend.sharedStore(ref), vault: ref.id, limit: backend.capabilities.limit,
+                           epochFloor: epochFloor, writable: ref.writable)
     }
 
     func download(name: String, credential: VaultDiscoveryCredential) async throws -> Box {
