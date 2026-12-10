@@ -182,6 +182,14 @@ final class SingleInstanceGuard {
         Task { _ = try? await CloudPush.receive(userInfo) }
     }
 
+    #if DEBUG
+    func application(_ application: NSApplication, userDidAcceptCloudKitShareWith metadata: CKShare.Metadata) {
+        guard !isDuplicateInstance else { return }
+        CloudKitShareProbe.shared.receive(metadata)
+        bringMainWindowForward()
+    }
+    #endif
+
     private func bringMainWindowForward() {
         NSApp.unhide(nil)
         NSApp.activate(ignoringOtherApps: true)

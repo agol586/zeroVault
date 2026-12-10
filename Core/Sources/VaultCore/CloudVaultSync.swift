@@ -196,6 +196,9 @@ public actor CloudVaultSync {
     /// Shared vault zones visible to this account (own zones and zones shared through `CKShare`).
     public func sharedVaults() async throws -> [SharedVaultRef] { try await coordinator.sharedVaults() }
     public func createSharedVault(id: UUID) async throws -> SharedVaultRef { try await coordinator.createSharedVault(id: id) }
+    #if DEBUG && os(macOS)
+    public nonisolated func shareProbeTransport() -> CloudKitShareProbeTransport { .init(backend: backend) }
+    #endif
     public func remoteVaultIDs() async throws -> [UUID] { try await coordinator.remoteVaultIDs() }
     public func discoverVaults(password: String) async throws -> CloudVaultDiscovery {
         try await coordinator.discoverVaults(password: password)

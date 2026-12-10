@@ -100,6 +100,9 @@ struct VaultWindow: View {
     @State var domainFilter: AssetDomainBadge.Domain?
     @State var showingCloud = false
     @State private var showingCloudAccounts = false
+    #if DEBUG && os(macOS)
+    @ObservedObject private var cloudKitShareProbe = CloudKitShareProbe.shared
+    #endif
     @State var showingCloudImport = false
     @State var biometricEnrollment: BiometricEnrollment?
     var deviceEnabled: Bool { biometricEnrollment?.isAvailableOnThisDevice == true }
@@ -333,6 +336,9 @@ struct VaultWindow: View {
             Button(L("系统环境检测…")) { showingEnvironmentCheck = true }
             Button(L("安全健康度…")) { openTool(.audit) }.disabled(model.session == nil)
             Button(L("云账号…")) { showingCloudAccounts = true }.disabled(!model.ready)
+            #if DEBUG && os(macOS)
+            Button(L("CloudKit 共享验收…")) { cloudKitShareProbe.presented = true }.disabled(model.cloud == nil)
+            #endif
             Button(L("当前箱同步…")) { showingCloud = true }.disabled(model.session == nil)
             Button(L("从云端添加保险箱…")) { showingCloudImport = true }.disabled(!model.ready)
             if let session = model.session, VaultStore.biometricsAvailable {
@@ -696,6 +702,11 @@ struct VaultWindow: View {
         }
         .sheet(isPresented: $showingCloudAccounts) { CloudAccounts(model: model).modifier(SheetPrivacy()) }
         .sheet(isPresented: $showingCloudImport) { CloudVaultImport(model: model).modifier(SheetPrivacy()) }
+        #if DEBUG && os(macOS)
+        .sheet(isPresented: $cloudKitShareProbe.presented) {
+            CloudKitShareProbeView(probe: cloudKitShareProbe, model: model).modifier(SheetPrivacy())
+        }
+        #endif
     }
 
     @ViewBuilder private func securityToolSheet(_ tool: SecurityTool) -> some View {

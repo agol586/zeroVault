@@ -2,6 +2,8 @@
 
 本页区分仓库现有能力与[首版交付约定](proposals/05-google-drive-sync-and-shared-ui.md)。个人箱现有 iCloud、Google Drive 同步实现。macOS 只读共享的 Core 协议和 CloudKit 通道已存在，产品入口和签名真机验收由任务 03 至 06 交付。
 
+macOS Debug 构建提供原生邀请验收入口，仅使用合成标记。[双 Mac 签名验收步骤](../.scratch/sync-architecture-and-shared-ui/issues/03-shared-vault-oauth-scope-and-channel-api.md#双-mac-真机验收)
+
 ## 签名构建
 
 给宿主 App ID 关联 CloudKit 容器并启用推送。同一同步环境使用匹配的团队、容器和分发配置。发布前把使用的记录类型部署到生产环境。[Apple CloudKit 配置](https://developer.apple.com/documentation/cloudkit/enabling-cloudkit-in-your-app)

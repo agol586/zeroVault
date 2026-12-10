@@ -72,6 +72,22 @@ final class CloudKitShareCreationTests: XCTestCase {
         XCTAssertEqual(database.shareSaves, 1)
     }
 
+    func testProbeShareCanBeReopenedButRejectsAChangedMarkerOrPublicAccess() async throws {
+        let database = Database()
+        let vault = UUID()
+        let type = "org.example.synthetic-share-check"
+        let created = try await database.confirmShare(vault, shareType: type)
+        let reopened = try await database.confirmShare(vault, shareType: type)
+        XCTAssertEqual(created.recordID, reopened.recordID)
+        XCTAssertEqual(try CloudKitSharing.validateReadOnlyShare(reopened, type: type), vault)
+        XCTAssertThrowsError(try CloudKitSharing.validateReadOnlyShare(reopened, type: "org.example.other"))
+
+        reopened.publicPermission = .readOnly
+        XCTAssertThrowsError(try CloudKitSharing.validateReadOnlyShare(reopened, type: type)) { error in
+            guard case VaultSyncError.restricted = error else { return XCTFail("Unexpected error: \(error)") }
+        }
+    }
+
     private final class Database {
         private(set) var zone: CKRecordZone?
         private var share: CKRecord?
@@ -81,8 +97,8 @@ final class CloudKitShareCreationTests: XCTestCase {
         var shareResponse: CKError.Code?
         var persistShare = true
 
-        func confirmShare(_ vault: UUID) async throws -> CKShare {
-            try await CloudKitSharing.confirmPrivateShare(vault: vault, fetchZone: fetchZone, saveZone: saveZone,
+        func confirmShare(_ vault: UUID, shareType: String? = nil) async throws -> CKShare {
+            try await CloudKitSharing.confirmPrivateShare(vault: vault, shareType: shareType, fetchZone: fetchZone, saveZone: saveZone,
                 fetchRecord: fetchRecord, saveRecord: saveRecord)
         }
 
