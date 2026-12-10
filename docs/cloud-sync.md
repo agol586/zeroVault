@@ -1,10 +1,12 @@
-# iCloud 逐箱同步
+# 云同步运行说明
+
+本页区分仓库现有能力与[首版交付约定](proposals/05-google-drive-sync-and-shared-ui.md)。个人箱现有 iCloud、Google Drive 同步实现。macOS 只读共享的 Core 协议和 CloudKit 通道已存在，产品入口和签名真机验收由任务 03 至 06 交付。
 
 ## 签名构建
 
-给宿主 App ID 关联已注册的 CloudKit 容器，并启用 Push Notifications。两端用同一个开发团队、容器和 CloudKit 环境。[Apple CloudKit 配置说明](https://developer.apple.com/documentation/cloudkit/enabling-cloudkit-in-your-app)
+给宿主 App ID 关联 CloudKit 容器并启用推送。同一同步环境使用匹配的团队、容器和分发配置。发布前把使用的记录类型部署到生产环境。[Apple CloudKit 配置](https://developer.apple.com/documentation/cloudkit/enabling-cloudkit-in-your-app)
 
-在本机建 `macOS/Signing/Cloud.local.xcconfig`，换成自己的 Team ID 和 Bundle ID，再用 Xcode 的 `ZeroVault` scheme 运行。
+本机构建可用 `macOS/Signing/Cloud.local.xcconfig`，配置开发团队、Bundle ID 和需要的容器。以下示例使用占位值。
 
 ```xcconfig
 #include "CloudKit.xcconfig"
@@ -12,64 +14,33 @@ DEVELOPMENT_TEAM = YOUR_TEAM_ID
 ZV_APP_IDENTIFIER = com.example.ZeroVault
 ```
 
-默认容器是 `iCloud.$(ZV_APP_IDENTIFIER)`，要换容器就设 `ZV_CLOUD_CONTAINER`。发布前把 schema 部署到生产环境，核对 `ZV_PUSH_ENVIRONMENT` 与分发描述文件。以前用本地开发版建的箱，可以导出备份，再用团队签名版恢复。[AutoFill 签名](developer-assets.md#配置-apple-系统能力)
+默认容器是 `iCloud.$(ZV_APP_IDENTIFIER)`，可通过 `ZV_CLOUD_CONTAINER` 指定。核对 `ZV_PUSH_ENVIRONMENT` 和分发描述文件。首版 Drive 连接使用构建注入的 OAuth Client ID 和回调、PKCE 与 `drive.appdata`。连接失败时检查构建配置与账号，Token 仅存本机 Keychain。[签名基线](implementation-roadmap.md#待验收)
 
-## 开启与下载
+## 个人箱同步
 
-1. 解锁保险箱，在「保险箱操作 → iCloud 同步」点「为本箱开启同步」。编辑后会发起同步，解锁期间也会定期检查。要手动触发就点「立即同步」。
-2. 在另一台设备上登录同一 iCloud 账号，选「从 iCloud 下载保险箱」，输入原箱名和主密码。
-3. 暂停后可以继续在本机用这个箱。如果同步提示账号不符，切回原账号再试。
+在已解锁的箱上启用同步。iCloud 使用 CloudKit 私有区，Drive 使用隐藏的 `appDataFolder`。两个后端都只保存已认证加密的箱内容和同步元数据。标题、账号、域名和凭据留在密文里。云端仍可观察对象数量、大小和活动时间。
 
-## 提交与兼容
+在另一台设备连接同一命名空间，通过云端导入输入该箱主密码。导入先核对 UUID 和修订图。已在本机的箱可以显式切换，同名异源箱可用源设备备份另名恢复。暂停或换号后可继续本机使用，连回原账号和命名空间后恢复同步。
 
-每个箱的同步状态绑定 iCloud 账号、容器和箱 ID。CloudKit 私有区每条修订存一份密文，删除也写成修订。两端同时改同一条目时，保留两个版本。清单包含主密码信封，箱名和信封指纹由 VEK 认证加密。两端同时改主密码时，由用户选保留哪份信封。
+两个设备同时改一条条目时保留冲突分支，删除使用墓碑。并发改主密码时在当前箱解决信封冲突。CloudKit 锁箱推送只暂存密文，Drive 使用变化游标和全量重验。两者均验证后把修订与游标一次提交。已确认远端内容缺失时保留本机数据和最后可信进度。[个人同步契约](proposals/02-pluggable-sync-backends.md)
 
-`CKSyncEngine` 可以先在后台暂存密文。箱解锁后再核对账号、验证整批修订，最后用同一个事务写入修订和游标。切账号、停用同步或撤销会话后，这一轮不能提交。
+### 首版迁移与回退
 
-每条最多 16 MiB，每轮最多 64 MiB 和 16,384 条。后台暂存和前台拉取共用上限，重复记录只算一次。超过上限时，当前箱的数据和游标照旧。
+1. 先请其他设备暂停编辑，确认源设备最后一次同步成功，所需改动已到本机，再导出加密备份。
+2. 另名恢复成新箱，核对内容和历史，在新箱上启用目标后端。成功后通知其他设备选用新箱，原箱、云端副本和备份作为回退来源保留。
+3. 目标同步失败可重试或继续用原箱。目标已有新改动时先备份目标箱。要带回这些改动，可把该备份另名恢复为独立箱，在原后端启用同步，保留原箱供对照。
 
-开发 schema 用 `ZVManifest.payload`（Bytes），修订用 `ZVRevision.payload`（Bytes）或 `ZVRevision.asset`（Asset）。[推送与跨设备验收](implementation-roadmap.md#待验收)
+首版迁移以新 UUID 和新 VEK 为界。Core 已有本机就地重绑和回退，但这两个操作不会自动协调其他设备。[备份与独立恢复](vault-format.md#备份与恢复)
 
-## Google Drive 后端与迁移
+### 云端副本丢失
 
-- `GoogleDriveSyncBackend` 把个人箱对象存放在 `appDataFolder`（仅 `drive.appdata` 权限，OAuth 2.0 + PKCE）。Token 只存 Keychain（`WhenUnlockedThisDeviceOnly`），不进入 SQLite、日志、备份或同步密文。
-- 命名空间绑定 `permissionId` 与根目录 ID，不绑定 Token；切换 Google 账号会以账号不符拦截。
-- 增量拉取使用 `changes.list` 游标（存于 `SyncState.checkpoint`）；游标失效时先取新游标再全量列举。已存在的同名修订会回读，由提交事务认证并比对，不重复上传。
-- 单箱单活跃后端。`SyncCoordinator.migrate` 在解锁且无主密码冲突时重绑后端并分批上传，可中断续传；旧后端远端数据保留，`rollbackBackend` 可回退。
+同步报告已确认的记录或区域缺失时，先检查原账号和服务状态。确认副本已丢失后保留暂停中的原箱。能打开最新完整本机箱时导出新备份，也可使用已有的有效备份。另名恢复、核对修订历史，然后对新箱启用同步。恢复前后的箱和备份都保留到确认成功。若找不到有效副本，无法找回仅存在于已丢失云端的改动。[现有硬删除边界](core-state-machines/README.md#仍有缺口的分支)
 
-## 共享传输通道（任务 04）
+## macOS 只读共享首版约定
 
-`SharedVaultChannel` 在 `SharedObjectStore`（CloudKit Shared Database 的 `CKShare` 区域、Drive 普通共享文件夹）之上提供共享保险箱的传输契约：
+1. Owner 在原指定 Mac 解锁个人箱并建箱，以系统面板发私有只读邀请。Viewer 点击系统邀请，再与 Owner 双向核对配对码，批准后才能在线只读打开。
+2. Owner 从个人箱复制允许共享的安全笔记，个人原件保留。Viewer 刷新可读取已发布的新条目。发布响应丢失时重试复用原签名密文。共享按全量历史设容量预算，到预算后仍可读和移除成员。
+3. 移出设备后，应用先确认签名目录与新 epoch，再提示处理不再需要的 Apple ID 分享权限。Viewer 若先失去云端访问会关闭会话并显示暂不可访问，已经取得的旧内容仍可能被保留。
+4. 停止分享时，Owner 暂停发布，在原生面板撤销 `CKShare`。回读确认后共享箱退役，个人原件和云端 Zone 保留。结果不明时继续暂停，恢复连接后复查。明确取消且确认云端分享仍在时可继续发布。Owner 设备永久丢失时，用个人原件另建并重新邀请。个人备份中的管理密钥本身不包含旧共享区的修订。
 
-- 对象不可变：同名对象必须字节相同，否则拒绝；旧 `epoch` 的修订永不覆盖（`e/<epoch>/r/<uuid>` 按 epoch 分别保存），低于 `epochFloor` 的写入被拒绝。
-- `ext/<object-id>` 外置对象单条 ≤ 16 MiB，拉取按条数与总字节数有界。
-- 清单版本不是 1 或 2 时读写均抛 `VaultError.version`，不静默忽略（个人箱同步同样适用）。
-- Drive：个人箱仍只用 `drive.appdata` 与 `appDataFolder`；创建或加入共享箱时才增量申请 `drive.file`（`include_granted_scopes`），未授权时抛 `scopeRequired`。共享文件夹命名为 `ZeroVault-<uuid>`，增量使用 `changes.list`，游标失效时全量列举。
-- CloudKit：共享区域前缀为 `ZeroVaultS1-`（与个人箱 `ZeroVault1-` 区分），通过 `recordZoneChanges` 增量拉取；创建时生成区域级 `CKShare`。
-- 限制：`drive.file` 下加入者需通过 Picker 授权共享文件夹并提供文件夹 ID；CloudKit 共享路径未经真机验证；UI 尚未接入。
-
-## 只读共享箱（Owner + Viewer）
-
-`SharedVault.swift` 在共享通道之上提供密码学层，不新增数据库：
-
-- Owner 管理签名私钥（Ed25519）以 `zerovault-shared-admin:<vault-id>` 条目存放在 Owner 个人箱，随个人箱同步与 `.zvbackup` 恢复；新设备据此取回密钥环并继续管理。
-- 成员目录存于 `ext/dir-<seq>`，由 Owner 签名，带递增 `seq` 与前一目录哈希链；Viewer 钉扎 Owner 公钥指纹（带外核对），目录倒退、分叉、断链或指纹不符一律拒绝，未知高版本直接报版本错误。
-- 共享箱密钥按 epoch 用 HPKE（X25519）封装给各成员设备；目录对每代密钥签发承诺值。
-- 修订位于 `e/<epoch>/r/<id>`，带作者签名；Viewer 或未知作者的写入被拒绝。
-- 共享箱拒绝硬件 Key（SEP SSH、设备绑定通行密钥），请保存在个人箱。
-- 移出成员会推进 `epoch + 1`，以新密钥重写活跃条目；旧明文无法撤回，`SharedRotationReport.notice` 提示轮换上游密码或 Token。
-
-### Editor 角色
-
-- Owner 可添加 `editor`；Editor 可新增、查看、编辑条目，每条修订都带作者设备签名，所有客户端验签。
-- 非 Owner 签名的墓碑（删除）修订在验签时直接拒绝，即使存储层允许写入也无法逻辑删除条目。
-- Editor 与 Owner 并发编辑按修订图保留双分支，不静默覆盖；`SharedHistory.rollback` 以新修订把任意历史版本内容恢复到所有当前头之上，历史保持不可变。
-
-### 扫码加人与 AutoFill
-
-- `SharedPairing` 编码/解析带校验和的二维码载荷：Owner 邀请（指纹钉扎）与设备公钥。二维码只是传输；双方还须核对 `checkCode`（20 位十六进制分组），不一致或被篡改一律拒绝。成员新增设备同样由新设备出示二维码，Owner 核对后 `add`。
-- `SharedAutoFill` 在内存持有已解锁共享箱的登录/TOTP 身份（硬件 Key 除外），`publish(to:)` 将其以 catalog 密钥加密写入 `ProviderStore` 的独立 `.shared` 文件（零明文落盘），AutoFill 扩展经 `identities()`/`value()` 跨进程读取；锁箱或被移出（`load` 失败）时调用 `clear(from:)` 同时清空内存、扩展侧缓存与系统候选。限制：共享箱通行密钥暂不进入扩展（仅登录/TOTP）；扩展侧沿用现有用户验证流程，共享条目不经设备信封再包装。
-- 修订作者角色按修订所属 `epoch` 的已验签历史目录校验：被移出的 Editor 旧 epoch 合法历史仍可验证，新 epoch 写入一律拒绝；需拉取完整目录序列。
-- macOS 提供 `SharedPairingCodeView` / `SharedPairingEntryView`（中英文本地化）。
-
-限制：成员设备私钥的 Keychain 持久化、相机扫码与导航接入、共享箱凭据在 AutoFill 扩展内的取值授权尚未实现；仅支持单个 Owner 设备角色之外的 Viewer/Editor 添加。
+Viewer 可移除本机缓存而保留信任头，设备更换走重新配对。锁箱、睡眠、超时、换号和授权异常时回收会话。恢复连接后先在线重验。首版共享凭据不进入系统 AutoFill。[共享协议](proposals/03-team-shared-vaults.md) · [真机验收任务](proposals/05-google-drive-sync-and-shared-ui.md#四任务与验收)

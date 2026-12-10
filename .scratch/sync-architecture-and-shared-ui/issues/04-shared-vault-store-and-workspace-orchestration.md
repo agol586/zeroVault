@@ -1,18 +1,18 @@
-# 04 实现后端无关 SharedVaultStore、单对象轮换与会话回收
+# 04 共享条目发布、目录恢复与撤销
 
-**交付** 在 `SharedTransportProvider` 与 `SharedDeviceIdentityStore` 之上构建完全后端无关的 `SharedVaultStore` 编排层与内存 `SharedSession`；精简 `SharedVaultOwner.remove` 为单对象轮换；首版支持单 Owner 写、Viewer 只读。
+**交付** 复用共享 v1 和已有对象通道，补齐本机注册、钥匙串门禁、在途发布与会话回收。共享写入只向已验签目录中的指定 Owner 设备开放。
 
-**规格** [macOS 只读共享箱设计](../../../docs/proposals/05-google-drive-sync-and-shared-ui.md#四macos-只读共享箱设计里程碑-2)
+**规格** [macOS 只读共享箱](../../../docs/proposals/05-google-drive-sync-and-shared-ui.md#三macos-只读共享箱)
 
-**Blocked by:** [03](03-shared-vault-oauth-scope-and-channel-api.md)
+**Blocked by:** [03 真机通过](03-shared-vault-oauth-scope-and-channel-api.md)
 
 **Status:** ready-for-agent
 
-- [ ] `SharedVaultStore` 仅依赖 `SharedTransportProvider` 与 `SharedDeviceIdentityStore`（零 CloudKit 耦合）；注册表按 `(backend, namespace, location, vaultID)` 绑定，持久化 `SharedTrust`、**完整已验签历史目录链（至少每个出现过的 epoch 的最新目录，启动时重放恢复 `SharedEpochDirectories` 以验签旧修订）**、本地显示名、加密缓存、游标及本机元数据（`itemCount` / `lastSyncedAt`）。
-- [ ] 管理密钥（`SharedAdminKey`）保存在 Owner 个人箱；建箱与批准先本地持久化待发目录字节，经 `SharedVaultChannel` 不可变发布并回读确认后才对外提供邀请或标记完成；拒绝 Viewer 写入、硬件 Key、旧目录倒退与目录分叉。
-- [ ] 精简 `SharedVaultOwner.remove` 为单对象原子轮换：移除前提交待发变更并暂停写入，仅发布 1 份推进 `epoch + 1` 的签名目录（旧对象原地保留，返回 `SharedRotationReport` 提醒轮换上游凭据），丢失响应先回读再幂等重试，链冲突则暂停写入。
-- [ ] 严格区分状态：仅已验签最新目录移除了本设备才标记「已移出」；网络失联、权限暂不可用或验签异常时关闭会话并保留信任与游标，恢复后按完整目录链重验。
-- [ ] 打开共享箱、回前台与手动刷新时在线复核；手动锁定、退出共享箱、锁屏、睡眠、超时或换号（含 `CKAccountChanged`）立即回收 `SharedSession`、清零密钥缓冲区、取消挂起任务并丢弃迟到结果；首版不发布至 AutoFill。
-- [ ] 基于内存 `SharedTransportProvider` 的自动化测试全覆盖建箱重试、待批准、单对象轮换中断与恢复、撤销/失联区分、锁定竞态与历史读取。
+- [ ] 按账号、位置和箱 UUID 绑定。设备私钥存受认证保护的 Keychain，管理密钥留在 Owner 个人箱。Core 仅允许把符合首版策略的条目复制为独立共享条目，拒绝设备绑定条目、内部管理密钥和授权材料。
+- [ ] 目录和普通修订在发送前持久化稳定路径与原始签名密文。写入、丢失响应、重启后先回读，缺失时复用原字节。冲突时停止写入并保留待办。Viewer 验签、解封和验证修订图后，原子提交完整连续目录链、信任头、缓存和游标。覆盖同 epoch 多次批准后重启。
+- [ ] 普通发布及批准后，累计历史不超过 32 MiB 与 8,192 个云端对象两项上限。余量留给移除目录。验证达到预算仍能全量加入并移出，超出普通预算时阻止新增，余量不足时走停止分享。
+- [ ] 移除前完成待发条目并暂停写入，精简现有 `SharedVaultOwner.remove` 为单对象轮换（不再批量重加密 `liveRevisions`，仅发布一份签名目录推进 epoch 并同步更新单测），回读确认后才恢复写入。测试轮换后旧历史保留，未获新 key 的设备无法读取新修订。
+- [ ] 以已验证历史区分待批准和已移出。账号失联、校验失败及云权限丢失先回收会话并保留可信进度。锁定或换号后取消任务并拒绝迟到结果。确认退役后阻止后续发布。Viewer 移除本机缓存后仍保留信任头。
+- [ ] 设备丢失路径可验收。Viewer 换机需重新配对。新 Owner Mac 无法在旧箱发布，原设备永久不可用时从个人原件另建并重邀。
 
 ## Comments

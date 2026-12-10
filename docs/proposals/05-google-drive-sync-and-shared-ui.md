@@ -1,199 +1,113 @@
-# 个人云同步与 macOS 共享箱分层架构方案
+# 云同步与 macOS 只读共享箱首版方案
 
-## 一、产品边界与核心决策
+本文件定义首版交付范围。个人箱可用 iCloud 或 Google Drive，离线照常使用。共享箱只交付 macOS 的 CloudKit 私有只读路径，单台 Owner Mac 发布，受邀 Viewer 在线打开。[个人同步契约](02-pluggable-sync-backends.md) · [共享协议](03-team-shared-vaults.md) · [运行说明](../cloud-sync.md)
 
-1. **后端职责清晰分离**
-   - **Google Drive：专注个人箱同步（`drive.appdata`），放弃共享箱。**
-     - 原因：Google `drive.file` 属于「按用户 × 按文件」授权，无法稳定支持跨账号共享文件夹内持续新增密文修订对象（Picker 选文件夹也不递归授权新文件），而升级 `drive.readonly`/`drive` 会触发 Restricted Scope 与高额 CASA 审计。
-   - **iCloud CloudKit：同时支持个人箱（Private Database）与 macOS 共享箱（`CKShare` Shared Database）。**
-     - 仓库已具备 `CloudKitSharedStore`（`ZeroVaultS1-<uuid>` Zone 级 `CKShare`），原生支持跨 Apple ID 读取已有与后续新增对象，零 CASA 审计、零 Picker、零自建服务端。
-   - **架构分层与接口抽象**：所有共享密码学、注册表、会话管理与 UI 均只依赖抽象协议（`SharedTransportProvider` / `SharedObjectStore`），**不耦合 CloudKit**；未来引入 Cloudflare Workers + R2、S3/WebDAV 或 Git 私有仓库作为跨平台团队共享后端时，只需新增一个传输适配器即可零侵入接入。
-2. **首版交付范围（聚焦可控）**
-   - **里程碑 1（个人云同步，可独立发布）**：iCloud + Google Drive 个人箱同步，每箱独立主密码、VEK 与同步绑定，保持单活跃后端、迁移断点续传与回退；移除可被密码器误填的 Client ID 输入框；拆分全局云账号、当前箱同步与从云端添加三层入口。
-   - **里程碑 2（macOS 只读共享箱）**：单台 Owner Mac 写入管理 + 受邀 Viewer Mac 在线解锁只读查看；复用共享 v1 签名成员目录、HPKE 密钥封装与 20 位核对码；配对使用复制/粘贴，首版共享凭据不进入 AutoFill。后续扩展 Editor、多端管理、跨平台后端（R2/S3）与共享 AutoFill 各自按需演进。
+## 一、架构与发布顺序
 
----
-
-## 二、四层解耦架构与可扩展接口
+个人箱复用 `SyncBackend`、`SyncCoordinator`、`VaultStore` 和备份恢复。共享箱复用 `SharedVaultChannel`、`SharedObjectStore` 和共享 v1 密码学，新增的本机注册、待发布记录和会话由现有工作区接入。原生邀请面板和回调留在 macOS AppKit。首版只实现一个共享适配器，Editor、多 Owner、跨平台共享、共享 AutoFill 和扫码留待有明确需求时再做。
 
 ```mermaid
-flowchart TB
-    subgraph L4["4. 界面层（macOS / SwiftUI）"]
-        UI1["全局云账号页<br/>（iCloud / Google Drive 连接与摘要）"]
-        UI2["当前个人箱同步页<br/>（开关 / 迁移 / 主密码冲突）"]
-        UI3["从云端添加个人箱<br/>（UUID 比对 + 零知识导入）"]
-        UI4["macOS 共享箱视图<br/>（建箱 / 配对 / 只读浏览 / 成员管理）"]
-    end
-
-    subgraph L3["3. 应用编排与会话层（VaultWorkspace + Store）"]
-        Acct["CloudAccountCoordinator<br/>账号连接 / 换号作废在途请求 / 摘要"]
-        PStore["VaultStore + SyncStore<br/>单箱 VEK / 本地 SyncState(itemCount, lastSyncedAt)"]
-        SStore["SharedVaultStore + SharedSession<br/>注册表 / 信任钉扎 / 单对象轮换 / 锁箱回收"]
-    end
-
-    subgraph L2["2. 密码学与通道契约层（VaultCore · 后端无关）"]
-        PCrypto["个人箱：Argon2id + VEK + 修订图 DAG"]
-        SCrypto["共享箱：SharedVaultOwner / SharedVaultMember<br/>SharedTrust / SharedKeyring(HPKE) / SharedVaultChannel"]
-        DevKey["SharedDeviceIdentityStore 协议<br/>（默认 Keychain + SecAccessControl）"]
-    end
-
-    subgraph L1["1. 传输与存储抽象层（可插拔后端）"]
-        SyncProto["SyncBackend 协议（个人箱）"]
-        ShareProto["SharedTransportProvider + SharedObjectStore 协议（共享箱）"]
-        CK["CloudKitBackend<br/>个人 + CKShare 共享（首版）"]
-        GD["GoogleDriveSyncBackend<br/>仅个人 drive.appdata（sharedVaults = false）"]
-        Future["未来扩展（零改动上层）<br/>R2 / S3 / WebDAV / Git 私有库"]
-    end
-
-    UI1 --> Acct
-    UI2 --> PStore
-    UI3 --> PStore
-    UI4 --> SStore
-
-    Acct --> SyncProto
-    PStore --> PCrypto --> SyncProto
-    SStore --> SCrypto --> ShareProto
-    SStore --> DevKey
-
-    SyncProto --> CK
-    SyncProto --> GD
-    SyncProto -.扩展.-> Future
-    ShareProto --> CK
-    ShareProto -.扩展.-> Future
+flowchart LR
+    Account["全局云账号"] --> Personal["现有个人同步和备份恢复"]
+    Current["当前箱同步"] --> Personal
+    Import["从云端添加"] --> Personal
+    Personal --> CK["CloudKit 私有区"]
+    Personal --> GD["Google Drive appDataFolder"]
+    UI["macOS 只读共享界面"] --> Workspace["工作区：会话、目录链、待发布密文"]
+    UI --> AppKit["AppKit 原生邀请与停止分享"]
+    Workspace --> Channel["现有共享通道与 v1 密码学"]
+    Channel --> Share["CloudKit 私有 CKShare 区域"]
+    AppKit --> Share
 ```
 
-### 核心接口抽象（扩展契约）
+个人同步在 01、02 通过签名真机验收后独立发布。任务 03 先用两台签名 Mac、两个 Apple ID 验证私有只读邀请和后续新增读取。验证通过才做共享编排和界面。真机记录包含系统版本、构建、云端前置条件、步骤及实际结果。
 
-| 抽象协议 / 组件 | 所在层 | 职责边界 | 首版实现 | 未来扩展方式 |
-| --- | --- | --- | --- | --- |
-| `SyncBackend`（已有） | 传输层 | 个人箱命名空间校验、清单列举、修订交换、后台拉取 | `CloudKitBackend`、`GoogleDriveSyncBackend` | 新增 R2/S3/WebDAV 实现 |
-| `SharedObjectStore`（已有） | 传输层 | 共享位置内不可变对象的 `list` / `read` / `find` / `create` | `CloudKitSharedStore` | 只需实现 4 个字节读写方法 |
-| `SharedTransportProvider`（新增） | 传输层 | 共享账号命名空间校验、创建共享位置、生成/接受后端分享邀请、列举 `SharedVaultRef`、构造 `SharedVaultChannel` | `CloudKitSharedTransport`（封装 `CKShare` + `CKAcceptSharesOperation`） | 新增后端只需实现分享授权与工厂方法，上层零改动 |
-| `SharedDeviceIdentityStore`（新增） | 密码学层 | 本机 X25519/Ed25519 设备密钥对的持久化与访问控制 | `KeychainSharedDeviceIdentityStore`（`WhenUnlockedThisDeviceOnly` + `SecAccessControl`） | 测试用内存实现；跨平台可替换系统钥匙库 |
-| `SharedVaultStore`（新增） | 编排层 | 按 `(backend, namespace, location, vaultID)` 绑定注册表、持久化 `SharedTrust` + 目录链 + 加密缓存 + 游标 | 唯一实现（完全后端无关） | 无需为新后端重写 |
+## 二、个人同步、迁移与恢复
 
----
+### 连接与导入
 
-## 三、个人云同步设计（里程碑 1）
+- App 尚未发布，直接使用各目标平台构建注入的 iOS 类型 Google OAuth Client ID 与原生回调。开发构建可使用独立项目，发布 UI 只提供连接、退出与账号摘要。Google Drive 只请求 `drive.appdata`，凭据仅存 Keychain。首次连接验证账号、授权范围和可刷新凭据。正常刷新未返回新 refresh token 时保留同账号的旧值。缺少账号摘要时降级为脱敏标识。
+- Google 换号先验证候选连接，取消或失败时保留原连接。确认换号或退出时作废旧会话代次，旧请求及重试不得借用新凭据，迟到结果不得提交数据或覆盖、清空 Keychain。收到 `CKAccountChanged` 立即作废旧代次、停止提交并关闭共享会话，再探测当前账号。原箱保留本机数据、绑定和游标，仅匹配原命名空间时恢复同步。
+- 全局账号、当前箱同步、从云端添加各有入口。仅当前箱同步随锁箱或切箱关闭。仅存本机 `cloud_state` 的 `SyncState` 向后兼容记录活跃条目数、最后修改时间与最后同步时间（绝不上传云端）。导入按 UUID 区分本机已有和待导入：已在本机的箱显示本机名称及上述本机摘要并可显式切换，未解密的远端箱仅显示短 ID。解开清单后检查同名冲突、账号和修订图，事务提交后再刷新列表。当前箱保持解锁，用户可选择切换。名称相同但 UUID 不同的箱保留双方，源设备可用时可走备份另名恢复。
+
+### 迁移回退和云端数据丢失
+
+首版跨后端迁移使用既有加密备份和独立恢复。新副本使用新 UUID、VEK 与主密码，原箱、原绑定和原云端副本保留。首版界面用备份迁移指引替代原 UUID 的就地跨后端切换，后者需要单独解决多设备分流。
+
+- **迁移**。先请其他设备暂停编辑，确认预期纳入迁移的改动已到源设备，完成最后一次成功同步并导出 `.zvbackup`。另名恢复，核对内容和历史，再在新副本上启用目标后端。确认后才把新箱作为写入入口，其他设备显式选择新箱。仍只存在于旧设备的改动可在原箱中保留或核对，原箱作为回退副本保留。
+- **回退**。目标同步失败时，保留源箱和备份，继续使用源箱，或在同一目标副本上重试。目标箱已有新改动时，先导出目标箱备份。需要把这些改动带回原后端时，用该备份另名恢复并绑定原后端，保留旧源箱。两个 UUID 的历史各自保留，用户明确选用哪一份继续写入。
+- **云端副本丢失**。缺少已确认的清单、修订或 Zone 时暂停同步并保留本机库和可信游标。确认不是换号或暂时失联后，从最新完整本机箱导出备份，或使用最近的可验证备份，另名恢复后再启用同步。失败保留原件。没有本机副本或有效备份时提示无法恢复。导出时如发现设备绑定条目，沿用现有的异机可用性说明。[备份格式与设备限制](../vault-format.md#备份与恢复)
 
 ```mermaid
 flowchart TD
-    Start["个人云同步"] --> Account["全局云账号"]
-    Start --> Vault["当前箱同步"]
-    Start --> Import["从云端添加"]
-
-    Account -->|"登录或换号"| Verify["核对 scope、刷新凭据和账号命名空间"]
-    Verify -->|"首次登录或原账号重连成功"| Connected["启用已验证的连接"]
-    Verify -->|"取消、拒绝、部分授权或校验失败"| Keep["保留原连接"]
-    Verify -->|"新账号验证通过并确认"| Pause["作废旧请求，暂停原箱同步，保留本机绑定"]
-    Account -->|"退出"| Pause
-    Pause --> Reconnect["连回原命名空间后恢复"]
-
-    Vault --> Controls["管理已解锁箱的同步、迁移与主密码冲突"]
-    Vault -->|"锁箱或切箱"| Close["关闭单箱同步页"]
-    Controls -->|"迁移中断"| Resume["按已保存进度续传，或回退至原后端"]
-
-    Import --> Compare["选择已连接后端并按 UUID 比对"]
-    Compare -->|"同 UUID（本机已有）"| LocalInfo["显示本机名 + 记录数 + 最后同步时间，可切换"]
-    Compare -->|"待导入（云端独有）"| Password["显示短 ID → 输入目标箱主密码"]
-    Password -->|"有匹配"| Check["复核命名空间、UUID、名称和修订图"]
-    Password -->|"无匹配"| Retry["显示原因，保留现有箱，可重试"]
-    Check -->|"同名、不同 UUID"| Conflict["提示名称冲突，保留双方（源设备可用备份另名恢复）"]
-    Check -->|"通过"| Commit["事务提交导入，当前箱保持解锁"]
-    Commit --> Switch["用户显式决定是否切换"]
+    Start["选择操作"] --> Import["云端导入：按 UUID 比对"]
+    Import -->|"同 UUID"| Switch["可切换到本机箱"]
+    Import -->|"待导入"| Verify["主密码、命名空间及修订图校验"]
+    Verify -->|"通过"| Commit["事务提交，保持当前箱解锁"]
+    Verify -->|"失败或同名冲突"| Safe["保留现有箱，提示原因和恢复路径"]
+    Start -->|"跨后端迁移"| Source["同步源箱并导出加密备份"]
+    Start -->|"确认云端副本丢失"| Lost["暂停同步，选择完整本机箱或有效备份"]
+    Source --> Restore["另名恢复为新箱并核对历史"]
+    Lost --> Restore
+    Lost -->|"无可验证副本"| Unrecoverable["提示无法恢复，保留现有资料"]
+    Restore --> Enable["在新箱启用目标后端并核对"]
+    Enable -->|"中断或失败，目标尚无新改动"| Keep["保留源箱与备份，重试或继续用源箱"]
+    Enable -->|"确认成功"| Use["显式选择新箱继续写入，保留原箱"]
+    Enable -->|"中断或失败，目标已有新改动"| Back["先备份目标箱，必要时另名恢复到原后端"]
+    Use -->|"以后需要回退且目标已有新改动"| Back
 ```
 
-### 关键细节与已核实边界
-1. **Google Drive OAuth 首发配置（彻底根治密码器串扰）**
-   - 构建期通过 `macOS/Signing/Defaults.xcconfig` / `Cloud.local.xcconfig` 注入 **iOS 类型 OAuth Client ID**（RFC 8252 公共客户端、无 `client_secret`）与 `com.googleusercontent.apps.<ID>:/oauth2redirect` 回调，配合 macOS/iOS 原生 `ASWebAuthenticationSession` + PKCE（`S256`）。开发构建可使用本地配置指向独立测试 GCP 项目。
-   - **移除发布界面中的 Client ID 输入框**，全局账号页仅保留连接、退出和账号摘要；缺少有效构建配置时提示 Google Drive 不可用。
-   - **修复 `GoogleDriveAuth.swift` 遗留问题并清理死代码**：仅申请 `drive.appdata`，移除 `GoogleDriveScope.file`、`include_granted_scopes=true` 及 `GoogleDriveSyncBackend.swift` 中遗留的 `drive.file` 共享文件夹代码；Token 交换时严格校验响应包含所需 `scope` 与 `refresh_token`，防止 Partial Grant 或静默降级。
-   - 账号摘要（`about?fields=user(emailAddress,displayName,permissionId)`）作为独立非致命查询，仅存内存展示；缺失或失败时降级为脱敏 `permissionId`，不阻断 `probeNamespace()` 与同步。
-   - `GoogleDriveSyncBackend` 明确设置 `capabilities.sharedVaults = false`。
-2. **三层界面分离与窗口生命周期**
-   - **全局云账号页**与**从云端添加页**均不随 `model.epoch`（锁箱/切箱）关闭；仅**当前箱同步页**随锁箱/切箱关闭；浏览其他后端不静默修改默认同步偏好。
-   - 换号、退出或监听到系统 `CKAccountChanged`（iCloud 账号退出/切换）前先核对新凭据；确认或生效后作废旧账号在途请求，保留本机数据、绑定与游标，旧箱暂停同步并提示重连原账号后恢复。
-3. **本机元数据展示（零知识安全、双后端一致）**
-   - 仅存本机 SQLite `cloud_state` 的 `SyncState` 向后兼容新增可选字段 `lastSyncedAt: Date?` 与 `itemCount: Int?`（**绝不上传云端**）：`itemCount` 统计活跃条目数（`value != nil`，排除删除墓碑），本机增删保存时刷新 `itemCount`，同步提交成功时刷新 `lastSyncedAt` 与 `itemCount`。
-   - 「从云端添加」按 UUID 比对本地与远端：已在本机的箱显示「本机名称 + 记录数 + 最后同步时间」并提供切换；云端未导入的箱在验证主密码前只显示短 ID；导入 Vault B 不静默锁当前已解锁的 Vault A；同名不同 UUID 提示名称冲突并引导通过加密备份另名恢复。
+## 三、macOS 只读共享箱
 
----
+### 账号邀请和设备批准
 
-## 四、macOS 只读共享箱设计（里程碑 2）
+Owner 从已解锁个人箱建箱。管理密钥随个人箱备份，设备私钥受本机 Keychain 认证保护。固定共享箱 UUID 和 CloudKit 位置，创建私有 Zone 级 `CKShare` 和初始签名目录，回读确认后才发邀请。原生面板限制为私有和只读，保存后回读确认实际权限。Viewer 点击系统邀请后接受分享，再用复制粘贴的邀请和设备公钥双向核对 20 位码。校验容器、Zone、箱 UUID 和 Owner 指纹后钉扎信任。新设备在已验签目录中从未获批准时显示待批准，曾获批准后被更新目录移除时显示已移出。入会前说明可读取已有共享历史。
+
+### 共享条目、历史和重试
+
+- 首版只交付「从个人箱复制一条到共享箱」及查看。复制产生独立条目，原件保留在个人箱，后续修改原件不会自动传播。首版仅开放安全笔记作为最小可验收类型（其他非硬件条目类型待后续逐项放开）。设备绑定条目、内部管理密钥和授权材料都要在 Core 拒绝共享。发布、批准与轮换只允许签名目录指定的本机 Owner 设备。
+- 变更保留稳定对象标识。目录和修订发送前持久化对象路径、原始签名密文字节及暂存进度，请求中断先回读，缺失才复用原字节重试。字节或目录链冲突时保留现场并停止写入。Viewer 验签、解封和验证修订图后，一起提交完整连续目录链、信任头、加密缓存和游标。重启从初始信任根重放至已保存的头。按 epoch 的验签索引可重建。
+- 首版按全量历史保留预算。普通发布及批准后，累计大小和数量都要在上限内，即 **32 MiB 和 8,192 个云端对象**。现有首拉硬上限是 64 MiB 和 16,384 个对象，剩余空间供移除目录使用。达到普通预算时继续读取，停止新增和批准。剩余空间不能容纳移除目录时改走停止 CloudKit 分享和退役。未来扩大容量前再实现可分页恢复。
+
+### 撤销、锁定和退役
+
+- **移出设备**。完成待发条目再暂停写入，提交一份签名目录推进 epoch，只为剩余成员封装新密钥。旧历史原地保留，后续条目用新密钥。回读确认后恢复写入，并提示在 CloudKit 管理面板移除该账号不再需要的权限。若先失去云端访问，Viewer 会关闭会话并显示暂不可访问，直到取得签名证据。旧内容可能已被阅读或留存，按需轮换上游密码或 Token。
+- **失联与锁定**。打开、回前台、手动刷新时在线核验，暂不可访问或验签失败立即关闭会话并保留可信进度。锁箱、睡眠、超时和换号同时取消在途任务并丢弃迟到结果。再次打开须重新核验。Viewer 可移除本机缓存并保留已知信任头，云端成员资格由邀请和批准流程管理。
+- **退役与设备丢失**。Owner 确认后记录待退役并暂停发布，在原生管理面板停止 `CKShare`。用原账号回读确认分享已停止后标记退役，保留个人原件和云端 Zone。明确取消并确认分享仍有效时可恢复发布。响应不明时保持暂停，重连后复查再重试。Viewer 换机重新配对。原 Owner 设备永久不可用时，首版只能从个人原件另建共享箱并重邀。管理密钥备份不包含旧共享区的修订。若旧分享仍可在同一 iCloud 账号的原生面板管理，另行停止它并核对结果，暂无法撤权时提示轮换上游凭据。
 
 ```mermaid
 sequenceDiagram
-    participant O as Owner (Mac A)
-    participant T as SharedTransportProvider<br/>(首版：CloudKit CKShare)
-    participant V as Viewer (Mac B)
-
-    Note over O,V: 业务与密码学只依赖 SharedTransportProvider + SharedObjectStore
-
-    O->>O: 解锁个人箱，保存 SharedAdminKey 与共享箱 UUID
-    O->>T: 创建共享 Zone (ZeroVaultS1-UUID) 与私有 CKShare，发布并回读初始目录 ext/dir-1
-    O->>T: 调用 macOS 原生 NSSharingService(.cloudSharing) 邀请指定 Apple ID（仅查看）
-    O-->>V: 系统发出私有 CKShare 邀请 + 可信渠道发送 SharedInvite 与 20 位核对码
-    V->>T: 点击邀请（userDidAcceptCloudKitShareWith）或粘贴链接 → CKAcceptSharesOperation 接受分享
-    V->>V: 校验位置与箱 UUID，带外核对 20 位码 → 钉扎 Owner 指纹（SharedTrust）
-    V-->>O: 发送本机 SharedDevicePublicKeys + 20 位核对码
-    O->>O: 带外核对 Viewer 核对码
-    O->>T: 发布并回读批准目录 ext/dir-2（HPKE 封装 keyring）
-    V->>T: 刷新拉取并验签目录链 → 解包 epoch 密钥 → 打开只读共享箱
-
-    opt Owner 移除 Viewer（单对象原子轮换）
-        O->>O: 提交待发布条目并暂停本箱写入，持久化新目录字节
-        O->>T: 仅发布 1 份新签名目录 ext/dir-3（移出设备 + epoch + 1 新密钥）
-        Note over O,T: 旧 epoch 密文原地保留，不批量重写；后续新写入使用新 epoch
-        O->>O: 回读校验确认后恢复写入，提示撤销不再需要的 CKShare 参与者与上游凭据
-    end
-
-    V->>T: 打开 / 回前台 / 手动刷新时在线复核目录
-    alt 已验签最新目录移除了本设备
-        V->>V: 回收 SharedSession、清零密钥，标记「已移出」
-    else 暂不可访问、iCloud 失联或校验失败
-        V->>V: 关闭会话，保留信任记录与游标，恢复连接后重新校验
-    else 校验通过
-        V->>V: 保持或恢复只读访问
+    participant O as Owner Mac
+    participant C as CloudKit
+    participant V as Viewer Mac
+    O->>C: 创建私有共享区与初始目录，回读确认
+    O->>C: 原生面板发出私有只读邀请
+    V->>C: 点击系统邀请并接受分享
+    O-->>V: 发箱邀请并带外核对 Owner 码
+    V-->>O: 发本机公钥并带外核对设备码
+    Note over O,V: 设备从未获批准时保持待批准
+    O->>C: 发布批准目录
+    O->>O: 从个人箱复制允许的条目，保存对象和原密文
+    O->>C: 发布并回读，失败时复用原字节
+    V->>C: 在线拉取目录及修订
+    V->>V: 验证后同时提交缓存、信任头和游标，只读打开
+    alt 移出设备
+        O->>C: 暂停写入，发布一份轮换目录并回读
+        O->>O: 新写入使用新 epoch，按需另行撤销账号权限
+        V->>V: 验签确认移出后回收会话
+    else 停止共享
+        O->>C: 暂停发布，原生面板停止 CKShare
+        O->>O: 回读确认才退役，结果不明继续暂停并复查
+        V->>V: 访问失败后回收会话，保留可信进度
     end
 ```
 
-### 关键设计约束
-1. **macOS 原生私有分享与系统接缝（CloudKit 首版）**
-   - `macOS/ZeroVault/Info.plist` 启用 `CKSharingSupported = true`；`CloudKitSharedTransport` 与 `CloudKitBackend` 复用同一 `CKContainer` 实例，但协议完全独立。
-   - `CKShare` 保持 `publicPermission = .none`（私有邀请）；创建共享 Zone 与 `CKShare` 支持幂等重试（若已存在则回读复用）。
-   - Owner 侧通过 macOS 原生 `NSSharingService(named: .cloudSharing)` 邀请指定 Apple ID（只读权限）并管理参与者；Viewer 侧支持系统点击邀请回调（`NSApplicationDelegate.application(_:userDidAcceptCloudKitShareWith:)`）以及粘贴链接后经 `container.shareMetadata(for:)` + `CKAcceptSharesOperation` 接受分享。
-2. **单对象原子轮换与完整历史目录链持久化**
-   - 移出 Viewer 时，先完成待发布条目并暂停本箱写入，仅发布 **1 份** 推进 `epoch + 1` 的新签名目录（向剩余成员封装含历史与新 epoch 的 `SharedKeyring`），旧密文对象原地保留，后续写入使用新 epoch。
-   - 精简 `SharedVaultOwner.remove`：仅接收 `liveTitles: [String]` 生成 `SharedRotationReport.notice`，不再输出批量重加密修订；发送前本地持久化待发目录字节，超时或响应丢失先回读确认再幂等重试，遇分叉/断链暂停写入并保留现场。
-   - **完整历史目录链持久化**：因 `SharedRevisionCodec.open` 校验每条历史修订时需按其 `epoch` 查找对应的已验签目录（`SharedEpochDirectories`），本地注册表必须持久化完整历史目录链（至少每个出现过的 `epoch` 的最新已验签目录），重启重建 `SharedSession` 时先重放目录链再增量拉取。
-3. **本地密钥门禁与会话生命周期**
-   - `SharedDeviceIdentity` 通过 `KeychainSharedDeviceIdentityStore` 存入 Keychain（`WhenUnlockedThisDeviceOnly` + `SecAccessControl` 用户存在/生物识别保护），运行时仅持有内存 `SharedSession`。
-   - 手动锁定、退出共享箱、锁屏、睡眠、空闲超时或切换/退出云账号（含 `CKAccountChanged`）时，立即回收 `SharedSession`、清零可控密钥缓冲区、取消挂起认证与同步任务并丢弃迟到结果。首版共享凭据不进入系统 AutoFill。
-4. **撤销与暂时失联严格区分**
-   - 仅当**已验签的最新目录移除了本设备**才标记「已移出」（再次加入须经 Owner 重新批准更高序号目录）。
-   - 网络中断、iCloud 账号不可用、CKShare 暂不可访问或目录校验异常时，关闭当前会话但**保留信任记录、目录链、加密缓存与最后成功游标**，恢复后用完整目录链重新校验。
-5. **本地显示名与透明告知**
-   - 兼容现有 `SharedDirectoryPayload` v1（不含明文箱名），Viewer 加入时设置本地显示名并支持本地重命名。
-   - 建箱时提示将原始资料保留在个人箱中；加入时提示 v1 会授予共享历史的读取权；移出后提示撤销 CKShare 参与者并按需轮换上游密码/Token。
+## 四、任务与验收
 
----
+| 阶段 | 任务及通过条件 |
+| --- | --- |
+| 个人同步 | [01 账号配置与切换](../../.scratch/sync-architecture-and-shared-ui/issues/01-fix-oauth-autofill-and-account-identity.md) → [02 导入、迁移回退与丢失恢复](../../.scratch/sync-architecture-and-shared-ui/issues/02-split-cloud-account-vault-sync-and-cloud-import.md)。按交付平台及后端，用两台签名设备验证正常同步、离线冲突和改密、换号、从备份迁移以及云端副本丢失恢复。 |
+| 共享可行性 | [03 CloudKit 原生邀请验证](../../.scratch/sync-architecture-and-shared-ui/issues/03-shared-vault-oauth-scope-and-channel-api.md)先在签名真机通过。 |
+| 只读共享 | [04 共享编排与发布恢复](../../.scratch/sync-architecture-and-shared-ui/issues/04-shared-vault-store-and-workspace-orchestration.md) → [05 macOS 共享操作](../../.scratch/sync-architecture-and-shared-ui/issues/05-shared-vault-macos-ui-and-pairing-flow.md) → [06 发布前验收](../../.scratch/sync-architecture-and-shared-ui/issues/06-shared-vault-tests-and-docs-sync.md)。05 同时依赖 02。 |
 
-## 五、信任边界与失败恢复
-
-| 场景 | 信任边界 | 失败与恢复策略 |
-| --- | --- | --- |
-| 密码器自动填充 | 发布版无 Client ID 输入框 | 零串扰，不会篡改账号配置或登录态 |
-| Google Partial Grant / 换号失败 | 核对实际返回 `scope`、`refresh_token`、命名空间后再提交 | 保留原 Keychain Token 与个人连接；换号确认后丢弃旧在途请求 |
-| 跨箱导入与同名冲突 | 每箱独立 VEK，UUID 区分唯一身份 | 导入 B 保持 A 解锁；同 UUID 引导切换；同名不同 UUID 保留双方并引导备份另名恢复 |
-| 共享箱设备私钥与会话 | Keychain `SecAccessControl` + 内存 `SharedSession` | 锁箱/锁屏/睡眠/超时/换号立即清零会话并取消挂起任务 |
-| 目录发布中断或冲突 | 单对象发布 + 发送前持久化字节 + 不可变对象幂等校验 | 响应丢失先回读，缺失则用原字节重试；分叉/断链暂停写入等待核对 |
-| 共享暂不可访问 vs 确认为已移出 | 目录链验签为唯一裁决依据 | 未验签移除前仅关闭会话并保留信任/游标；验签确认移除后立即清零并标「已移出」 |
-
----
-
-## 六、里程碑与任务拆分
-
-| 里程碑 | 任务单 | 交付与验收门槛 |
-| --- | --- | --- |
-| **里程碑 1：个人云同步**（可独立发布） | [01 首发 Google Drive 配置与账号状态](../../.scratch/sync-architecture-and-shared-ui/issues/01-fix-oauth-autofill-and-account-identity.md) → [02 拆分个人云同步入口与云端导入](../../.scratch/sync-architecture-and-shared-ui/issues/02-split-cloud-account-vault-sync-and-cloud-import.md) | 修复密码器清空、iOS 类型无 Secret OAuth 配置、三层 UI 拆分、本机元数据展示、多主密码无损导入；经签名真机验收后可独立发布 |
-| **里程碑 2：macOS 只读共享箱**（分层抽象 + CloudKit 首版） | [03 共享传输抽象与 CloudKitSharedTransport](../../.scratch/sync-architecture-and-shared-ui/issues/03-shared-vault-oauth-scope-and-channel-api.md) → [04 SharedVaultStore 与单对象轮换](../../.scratch/sync-architecture-and-shared-ui/issues/04-shared-vault-store-and-workspace-orchestration.md) → [05 macOS 共享箱界面与配对流程](../../.scratch/sync-architecture-and-shared-ui/issues/05-shared-vault-macos-ui-and-pairing-flow.md) → [06 自动化测试、真机验收与文档同步](../../.scratch/sync-architecture-and-shared-ui/issues/06-shared-vault-tests-and-docs-sync.md) | 抽象 `SharedTransportProvider` 与 `SharedDeviceIdentityStore`，首版走 CloudKit `CKShare`；两台签名 Mac + 两个 Apple ID 完成建箱、分享、双向配对、只读查看、新增同步、移除轮换与锁箱回收真机验收 |
+自动化覆盖故障注入、事务回滚及在途结果竞态。共享发布前用合成数据在真机验证完整流程。轮换用两名独立 Viewer，分别核对被移出的设备和仍有权限的设备。系统授权、实际云权限与客户端验签分别记录结果。[项目章程](../constitution.md#五安全声明可验证) · [签名与真机基线](../implementation-roadmap.md#待验收)
