@@ -1,5 +1,11 @@
 import CryptoKit
 import Foundation
+import os
+
+struct GoogleDriveAccountState: Sendable {
+    var generation = UUID()
+    var summary: String?
+}
 
 /// Google Drive implementation of `SyncBackend` for a personal vault stored in `appDataFolder`.
 ///
@@ -8,47 +14,116 @@ import Foundation
 actor GoogleDriveSyncBackend: SyncBackend {
     nonisolated let kind = SyncBackendKind.googleDrive
     nonisolated let capabilities = SyncBackendCapabilities(pushNotifications: false, incrementalCursor: true,
-                                                           immutableManifests: true, externalObjects: true, limit: .standard,
-                                                           sharedVaults: true)
+                                                           immutableManifests: true, externalObjects: true, limit: .standard)
     private let transport: DriveTransport
     private let tokens: GoogleDriveTokenStore
     private let oauth: GoogleDriveOAuth
+    // Every live service uses the same gate as its shared Keychain item.
+    static let liveAccount = OSAllocatedUnfairLock(initialState: GoogleDriveAccountState())
+    private nonisolated let account: OSAllocatedUnfairLock<GoogleDriveAccountState>
+    @TaskLocal private static var operationGeneration: UUID?
     private let api = "https://www.googleapis.com/drive/v3/"
     private let upload = "https://www.googleapis.com/upload/drive/v3/files"
     static let multipartLimit = 5 * 1024 * 1024
 
-    init(oauth: GoogleDriveOAuth, tokens: GoogleDriveTokenStore, transport: DriveTransport) {
+    init(oauth: GoogleDriveOAuth, tokens: GoogleDriveTokenStore, transport: DriveTransport,
+         account: OSAllocatedUnfairLock<GoogleDriveAccountState> = .init(initialState: GoogleDriveAccountState())) {
         self.oauth = oauth
         self.tokens = tokens
         self.transport = transport
+        self.account = account
     }
 
     // MARK: Authorized transport
 
-    private func bearer(forceRefresh: Bool) async throws -> String {
-        guard var token = try tokens.load() else { throw VaultSyncError.authRequired }
-        if forceRefresh || token.expiresAt < Date().addingTimeInterval(30) {
-            do { token = try await oauth.refresh(token) }
-            catch VaultSyncError.authRequired { try? tokens.clear(); throw VaultSyncError.authRequired }
-            try tokens.save(token)
-        }
-        return token.accessToken
+    private nonisolated var generation: UUID {
+        Self.operationGeneration ?? accountGeneration()
     }
 
-    /// Sends with a bearer token, refreshing once on 401. Statuses in `allow` are returned instead of thrown.
-    private func send(_ make: () -> URLRequest, allow: Set<Int> = []) async throws -> (Data, HTTPURLResponse) {
-        var refreshed = false
+    nonisolated func accountGeneration() -> UUID { account.withLock { $0.generation } }
+
+    private nonisolated func withGeneration<T>(_ generation: UUID, _ body: (inout GoogleDriveAccountState) throws -> T) throws -> T {
+        try Task.checkCancellation()
+        return try account.withLockUnchecked { state in
+            guard state.generation == generation else { throw VaultSyncError.account }
+            return try body(&state)
+        }
+    }
+
+    nonisolated func accountValidator() -> @Sendable () throws -> Void {
+        let generation = generation
+        return { try self.withGeneration(generation) { _ in } }
+    }
+
+    nonisolated func withAccount<T: Sendable>(_ operation: @Sendable () async throws -> T) async throws -> T {
+        let generation = generation
+        return try await Self.$operationGeneration.withValue(generation) {
+            let validate = accountValidator()
+            try validate()
+            let result = try await operation()
+            try validate()
+            return result
+        }
+    }
+
+    private func bearer(generation: UUID, rejected: String?) async throws -> String {
+        let previous = try withGeneration(generation) { _ in
+            guard let token = try tokens.load(), token.isPersonal else { throw VaultSyncError.authRequired }
+            return token
+        }
+        guard previous.accessToken == rejected || previous.expiresAt < Date().addingTimeInterval(30) else {
+            return previous.accessToken
+        }
+        let refreshed: GoogleDriveToken
+        do { refreshed = try await oauth.refresh(previous) }
+        catch {
+            let replacement = try withGeneration(generation) { state -> String? in
+                if let current = try tokens.load(), current != previous, current.isPersonal { return current.accessToken }
+                guard case VaultSyncError.authRequired = error else { throw error }
+                try tokens.clear()
+                state = GoogleDriveAccountState()
+                return nil
+            }
+            if let replacement { return replacement }
+            NotificationCenter.default.post(name: GoogleDriveVaultSync.accountDidChangeNotification, object: nil)
+            throw error
+        }
+        return try withGeneration(generation) { _ in
+            if let current = try tokens.load(), current != previous, current.isPersonal { return current.accessToken }
+            try tokens.save(refreshed)
+            return refreshed.accessToken
+        }
+    }
+
+    private struct Candidate {
+        let generation: UUID
+        let bearer: String
+    }
+
+    /// Sends with a bearer token, refreshing the active connection once on 401.
+    private func send(_ make: () -> URLRequest, allow: Set<Int> = [], candidate: Candidate? = nil) async throws -> (Data, HTTPURLResponse) {
+        let generation = candidate?.generation ?? generation
+        var rejected: String?
         while true {
             var request = make()
-            request.setValue("Bearer " + (try await bearer(forceRefresh: refreshed)), forHTTPHeaderField: "Authorization")
+            let accessToken: String
+            if let candidate { accessToken = candidate.bearer }
+            else { accessToken = try await bearer(generation: generation, rejected: rejected) }
+            try withGeneration(generation) { _ in }
+            request.setValue("Bearer " + accessToken, forHTTPHeaderField: "Authorization")
             let data: Data, response: HTTPURLResponse
             do { (data, response) = try await transport.send(request) }
-            catch is URLError { throw VaultSyncError.interrupted }
+            catch {
+                try withGeneration(generation) { _ in }
+                if error is URLError { throw VaultSyncError.interrupted }
+                throw error
+            }
+            try withGeneration(generation) { _ in }
             if (200..<300).contains(response.statusCode) || allow.contains(response.statusCode) { return (data, response) }
             switch response.statusCode {
             case 401:
-                guard !refreshed else { throw VaultSyncError.authRequired }
-                refreshed = true
+                guard candidate == nil, rejected == nil else { throw VaultSyncError.authRequired }
+                rejected = accessToken
             case 403:
                 let reason = String(decoding: data, as: UTF8.self)
                 if reason.contains("storageQuotaExceeded") || reason.contains("quotaExceeded") { throw VaultSyncError.storageFull }
@@ -60,16 +135,11 @@ actor GoogleDriveSyncBackend: SyncBackend {
         }
     }
 
-    private func requireSharingScope() throws {
-        guard let token = try tokens.load() else { throw VaultSyncError.authRequired }
-        guard token.grants(.file) else { throw VaultSyncError.scopeRequired }
-    }
-
-    private func get(_ path: String, _ query: [String: String], allow: Set<Int> = []) async throws -> (Data, HTTPURLResponse) {
+    private func get(_ path: String, _ query: [String: String], allow: Set<Int> = [], candidate: Candidate? = nil) async throws -> (Data, HTTPURLResponse) {
         var parts = URLComponents(string: api + path)!
         parts.queryItems = query.sorted { $0.key < $1.key }.map { URLQueryItem(name: $0.key, value: $0.value) }
         let url = parts.url!
-        return try await send({ URLRequest(url: url) }, allow: allow)
+        return try await send({ URLRequest(url: url) }, allow: allow, candidate: candidate)
     }
 
     private func json(_ data: Data) throws -> [String: Any] {
@@ -79,14 +149,139 @@ actor GoogleDriveSyncBackend: SyncBackend {
 
     // MARK: Namespace
 
+    private struct DriveIdentity: Sendable {
+        let permissionID: String
+        let folderID: String?
+
+        var namespace: SyncNamespace? {
+            folderID.map { SyncNamespace(kind: .googleDrive, id: Self.digest("googleDrive/" + permissionID + "/" + $0)) }
+        }
+
+        var masked: String { "•••• " + Self.digest("googleDrive/" + permissionID).prefix(8) }
+
+        private static func digest(_ input: String) -> String {
+            Data(SHA256.hash(data: Data(input.utf8))).hexString
+        }
+    }
+
     func probeNamespace() async throws -> SyncNamespace {
-        try Task.checkCancellation()
-        let (about, _) = try await get("about", ["fields": "user(permissionId)"])
-        let (root, _) = try await get("files/appDataFolder", ["fields": "id"])
-        guard let user = try json(about)["user"] as? [String: Any], let sub = user["permissionId"] as? String, !sub.isEmpty,
-              let folder = try json(root)["id"] as? String, !folder.isEmpty else { throw VaultSyncError.record }
-        let id = SHA256.hash(data: Data(("googleDrive/" + sub + "/" + folder).utf8)).map { String(format: "%02x", $0) }.joined()
-        return SyncNamespace(kind: .googleDrive, id: id)
+        try await withAccount {
+            guard let namespace = try await self.identity().namespace else { throw VaultSyncError.record }
+            return namespace
+        }
+    }
+
+    func namespaceIsEmpty() async throws -> Bool { try await identity().folderID == nil }
+
+    private func identity(candidate: Candidate? = nil) async throws -> DriveIdentity {
+        let (about, _) = try await get("about", ["fields": "user(permissionId)"], candidate: candidate)
+        guard let user = try json(about)["user"] as? [String: Any],
+              let sub = user["permissionId"] as? String, !sub.isEmpty else { throw VaultSyncError.record }
+        let (root, response) = try await get("files/appDataFolder", ["fields": "id"], allow: [404], candidate: candidate)
+        if response.statusCode != 404 {
+            guard let folder = try json(root)["id"] as? String, !folder.isEmpty else { throw VaultSyncError.record }
+            return DriveIdentity(permissionID: sub, folderID: folder)
+        }
+
+        // Google creates the folder on the first write. A read of its app-private space can verify an empty account.
+        var pages = Set<String>()
+        var query = ["spaces": "appDataFolder", "fields": "nextPageToken,files(parents)", "pageSize": "1"]
+        while true {
+            let (data, _) = try await get("files", query, candidate: candidate)
+            let page = try json(data)
+            if let first = (page["files"] as? [[String: Any]])?.first {
+                guard let parents = first["parents"] as? [String], parents.count == 1, !parents[0].isEmpty else {
+                    throw VaultSyncError.record
+                }
+                return DriveIdentity(permissionID: sub, folderID: parents[0])
+            }
+            guard let next = page["nextPageToken"] as? String else { return DriveIdentity(permissionID: sub, folderID: nil) }
+            guard pages.insert(next).inserted, pages.count <= CloudRevisionBuffer.countLimit else { throw VaultSyncError.record }
+            query["pageToken"] = next
+        }
+    }
+
+    /// Only explicit enable on a previously unbound vault may initialize a never-used Drive space.
+    func initializeNamespaceIfNeeded(validate: @Sendable () async throws -> Void) async throws {
+        guard try await identity().folderID == nil else { return }
+        try await validate()
+        let metadata = try JSONSerialization.data(withJSONObject: ["name": "zv2-namespace", "parents": ["appDataFolder"]])
+        let url = URL(string: api + "files?fields=id")!
+        _ = try await send({
+            var request = URLRequest(url: url)
+            request.httpMethod = "POST"
+            request.setValue("application/json; charset=UTF-8", forHTTPHeaderField: "Content-Type")
+            request.httpBody = metadata
+            return request
+        })
+    }
+
+    // MARK: Connection
+
+    func isSignedIn() -> Bool {
+        account.withLockUnchecked { _ in (try? tokens.load())?.isPersonal == true }
+    }
+
+    func signOut() throws {
+        try account.withLockUnchecked { state in
+            try tokens.clear()
+            state = GoogleDriveAccountState()
+        }
+        NotificationCenter.default.post(name: GoogleDriveVaultSync.accountDidChangeNotification, object: nil)
+    }
+
+    func connect(_ authorize: @Sendable (GoogleDriveOAuth) async throws -> (code: String, verifier: String)) async throws {
+        let generation = generation
+        let validate = accountValidator()
+        try validate()
+        let authorization = try await authorize(oauth)
+        try validate()
+        let token = try await oauth.exchange(code: authorization.code, verifier: authorization.verifier)
+        let first = try await identity(candidate: Candidate(generation: generation, bearer: token.accessToken))
+        try validate()
+        let refreshed = try await oauth.refresh(token)
+        let candidate = Candidate(generation: generation, bearer: refreshed.accessToken)
+        let verified = try await identity(candidate: candidate)
+        guard first.permissionID == verified.permissionID, first.folderID == nil || first.folderID == verified.folderID else {
+            throw VaultSyncError.account
+        }
+        let summary = await profile(verified, candidate: candidate)
+        try withGeneration(generation) { state in
+            try tokens.save(refreshed)
+            state = GoogleDriveAccountState(summary: summary)
+        }
+        NotificationCenter.default.post(name: GoogleDriveVaultSync.accountDidChangeNotification, object: nil)
+    }
+
+    func accountSummary() async throws -> String {
+        try await withAccount {
+            try await self.loadAccountSummary()
+        }
+    }
+
+    private func loadAccountSummary() async throws -> String {
+        let generation = generation
+        if let cached = try withGeneration(generation, { $0.summary }) { return cached }
+        let identity = try await identity()
+        let summary = await profile(identity)
+        return try withGeneration(generation) { state in
+            state.summary = summary
+            return summary
+        }
+    }
+
+    private func profile(_ identity: DriveIdentity, candidate: Candidate? = nil) async -> String {
+        guard let (data, _) = try? await get("about", ["fields": "user(permissionId,emailAddress,displayName)"], candidate: candidate),
+              let body = try? json(data), let user = body["user"] as? [String: Any],
+              user["permissionId"] as? String == identity.permissionID else {
+            return identity.masked
+        }
+        for field in ["emailAddress", "displayName"] {
+            if let value = (user[field] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty {
+                return String(value.prefix(160))
+            }
+        }
+        return identity.masked
     }
 
     // MARK: Listing and objects
@@ -104,13 +299,12 @@ actor GoogleDriveSyncBackend: SyncBackend {
         return (id, path)
     }
 
-    private func list(_ query: String, spaces: String? = "appDataFolder") async throws -> [Remote] {
+    private func list(_ query: String) async throws -> [Remote] {
         var result: [Remote] = []
         var page: String?
         repeat {
-            var params = ["q": query, "pageSize": "1000", "fields": "nextPageToken,files(id,name,size)"]
+            var params = ["q": query, "pageSize": "1000", "fields": "nextPageToken,files(id,name,size)", "spaces": "appDataFolder"]
             if let page { params["pageToken"] = page }
-            if let spaces { params["spaces"] = spaces }
             let (data, _) = try await get("files", params)
             let body = try json(data)
             for file in body["files"] as? [[String: Any]] ?? [] { result.append(try remote(file)) }
@@ -128,14 +322,15 @@ actor GoogleDriveSyncBackend: SyncBackend {
 
     private func download(_ remote: Remote, limit: Int) async throws -> Data {
         guard remote.size <= limit else { throw VaultSyncError.sizeLimit }
-        let (data, _) = try await get("files/" + remote.id, ["alt": "media"], allow: [404])
-        guard !data.isEmpty, data.count <= limit else { throw data.isEmpty ? VaultSyncError.record : VaultSyncError.sizeLimit }
+        let (data, response) = try await get("files/" + remote.id, ["alt": "media"], allow: [404])
+        guard response.statusCode != 404, !data.isEmpty else { throw VaultSyncError.record }
+        guard data.count <= limit else { throw VaultSyncError.sizeLimit }
         return data
     }
 
-    private func store(name: String, vault: UUID, kind: String, bytes: Data, parent: String = "appDataFolder") async throws {
+    private func store(name: String, vault: UUID, kind: String, bytes: Data) async throws {
         let metadata = try JSONSerialization.data(withJSONObject: [
-            "name": name, "parents": [parent], "appProperties": ["zv": vault.uuidString, "kind": kind]
+            "name": name, "parents": ["appDataFolder"], "appProperties": ["zv": vault.uuidString, "kind": kind]
         ])
         if bytes.count <= Self.multipartLimit {
             let boundary = "zv" + UUID().uuidString
@@ -216,7 +411,7 @@ actor GoogleDriveSyncBackend: SyncBackend {
     }
 
     /// Names changed since `token`; nil when the cursor is no longer valid.
-    private func changes(since token: String, vault: UUID) async throws -> (names: [Remote], next: String)? {
+    private func changes(since token: String, vault: UUID, confirmed: Set<UUID>) async throws -> (names: [Remote], next: String)? {
         var page = token
         var found: [String: Remote] = [:]
         while true {
@@ -234,7 +429,10 @@ actor GoogleDriveSyncBackend: SyncBackend {
                 }
                 let item = try remote(file)
                 guard let (_, path) = parse(item, vault: vault) else { continue }
-                if removed || file["trashed"] as? Bool == true { throw VaultSyncError.record }
+                if removed || file["trashed"] as? Bool == true {
+                    if case .revision(epoch: 0, let id) = path, confirmed.contains(id) { throw VaultSyncError.remoteDataLost }
+                    throw VaultSyncError.record
+                }
                 if case .revision = path { found[item.id] = item }
             }
             if let next = body["nextPageToken"] as? String { page = next; continue }
@@ -250,7 +448,7 @@ actor GoogleDriveSyncBackend: SyncBackend {
         var names: [Remote]
         var next: String
         var listed = false
-        if let token = cursor(checkpoint), let incremental = try await changes(since: token, vault: vault) {
+        if let token = cursor(checkpoint), let incremental = try await changes(since: token, vault: vault, confirmed: state.confirmed) {
             (names, next) = (incremental.names, incremental.next)
         } else {
             next = try await startToken() // taken first so nothing written during the listing is missed
@@ -266,6 +464,7 @@ actor GoogleDriveSyncBackend: SyncBackend {
             try await validate()
             try await buffer.insert(id) { capacity in try await self.download(file, limit: capacity) }
         }
+        if listed, !state.confirmed.isSubset(of: seen) { throw VaultSyncError.remoteDataLost }
         return (seen, listed, try encode(next))
     }
 
@@ -279,8 +478,11 @@ actor GoogleDriveSyncBackend: SyncBackend {
                   validate: @escaping @Sendable () async throws -> Void,
                   resolve: @Sendable ([CloudManifest]) async throws -> ManifestResolution) async throws -> SyncExchangeResult {
         let vault = offer.box.id
-        var (graph, present) = try await manifests(vault)
+        let (graph, present) = try await manifests(vault)
         let resolution = try await resolve(graph.heads())
+        var buffer = try CloudRevisionBuffer(records: offer.inbox?.records ?? [:], limit: batchLimit)
+        let pulled = try await pull(vault: vault, state: offer.state, checkpoint: offer.inbox?.checkpoint ?? offer.state.checkpoint,
+                                    into: &buffer, validate: validate)
         if let publish = resolution.publish {
             let hash = try publish.hash()
             if !present.contains(hash) {
@@ -288,9 +490,6 @@ actor GoogleDriveSyncBackend: SyncBackend {
                 try await store(name: name(vault, .manifest(hash: hash)), vault: vault, kind: "manifest", bytes: publish.encoded())
             }
         }
-        var buffer = try CloudRevisionBuffer(records: offer.inbox?.records ?? [:], limit: batchLimit)
-        let pulled = try await pull(vault: vault, state: offer.state, checkpoint: offer.inbox?.checkpoint ?? offer.state.checkpoint,
-                                    into: &buffer, validate: validate)
         // Same-name revisions already stored remotely are read back instead of rewritten; `VaultStore.commit` authenticates
         // and compares them against local history, and rejects a conflicting or tampered one.
         var upload: [UUID] = []
@@ -359,152 +558,24 @@ actor GoogleDriveSyncBackend: SyncBackend {
     }
 }
 
-// MARK: Shared folders (`drive.file`)
-
-extension GoogleDriveSyncBackend {
-    static let folderPrefix = "ZeroVault-"
-    private static let folderMime = "application/vnd.google-apps.folder"
-
-    private func safeID(_ id: String) throws -> String {
-        guard !id.isEmpty, id.utf8.allSatisfy({ ($0 >= 48 && $0 <= 57) || ($0 >= 65 && $0 <= 90) || ($0 >= 97 && $0 <= 122) || $0 == 45 || $0 == 95 })
-        else { throw VaultSyncError.record }
-        return id
-    }
-
-    func sharedVaults() async throws -> [SharedVaultRef] {
-        try requireSharingScope()
-        var refs: [SharedVaultRef] = []
-        var page: String?
-        repeat {
-            var params = ["q": "mimeType = '\(Self.folderMime)' and name contains '\(Self.folderPrefix)' and trashed = false",
-                          "pageSize": "1000", "fields": "nextPageToken,files(id,name,capabilities(canAddChildren))"]
-            if let page { params["pageToken"] = page }
-            let (data, _) = try await get("files", params)
-            let body = try json(data)
-            for file in body["files"] as? [[String: Any]] ?? [] {
-                guard let id = file["id"] as? String, let name = file["name"] as? String, name.hasPrefix(Self.folderPrefix),
-                      let vault = UUID(uuidString: String(name.dropFirst(Self.folderPrefix.count))),
-                      Self.folderPrefix + vault.uuidString == name, (try? safeID(id)) != nil else { continue }
-                let writable = (file["capabilities"] as? [String: Any])?["canAddChildren"] as? Bool ?? false
-                refs.append(SharedVaultRef(id: vault, location: id, writable: writable))
-            }
-            page = body["nextPageToken"] as? String
-        } while page != nil
-        return refs
-    }
-
-    func createSharedVault(id: UUID) async throws -> SharedVaultRef {
-        try requireSharingScope()
-        let metadata = try JSONSerialization.data(withJSONObject: ["name": Self.folderPrefix + id.uuidString, "mimeType": Self.folderMime])
-        let url = URL(string: api + "files?fields=id")!
-        let (data, _) = try await send({
-            var request = URLRequest(url: url)
-            request.httpMethod = "POST"
-            request.setValue("application/json; charset=UTF-8", forHTTPHeaderField: "Content-Type")
-            request.httpBody = metadata
-            return request
-        })
-        guard let folder = try json(data)["id"] as? String else { throw VaultSyncError.record }
-        return SharedVaultRef(id: id, location: try safeID(folder), writable: true)
-    }
-
-    func sharedStore(_ ref: SharedVaultRef) async throws -> SharedObjectStore {
-        try requireSharingScope()
-        return DriveFolderStore(backend: self, vault: ref.id, folder: try safeID(ref.location))
-    }
-
-    private func folderEntry(_ file: Remote) -> SharedObjectEntry? {
-        SyncObjectPath(path: file.name).map { SharedObjectEntry(path: $0, size: file.size, handle: file.id) }
-    }
-
-    fileprivate func folderFind(_ path: SyncObjectPath, folder: String) async throws -> SharedObjectEntry? {
-        try requireSharingScope()
-        guard !path.path.contains("'"), !path.path.contains("\\") else { throw VaultSyncError.record }
-        let found = try await list("'\(folder)' in parents and name = '\(path.path)' and trashed = false", spaces: nil)
-        guard found.count <= 1 else { throw VaultSyncError.record }
-        return found.first.flatMap(folderEntry)
-    }
-
-    fileprivate func folderCreate(_ path: SyncObjectPath, data: Data, vault: UUID, folder: String) async throws {
-        try requireSharingScope()
-        let kind: String
-        switch path {
-        case .manifest: kind = "manifest"
-        case .revision: kind = "rev"
-        case .external: kind = "ext"
-        }
-        try await store(name: path.path, vault: vault, kind: kind, bytes: data, parent: folder)
-    }
-
-    fileprivate func folderRead(_ entry: SharedObjectEntry, limit: Int) async throws -> Data {
-        try requireSharingScope()
-        return try await download(Remote(id: try safeID(entry.handle), name: entry.path.path, size: entry.size), limit: limit)
-    }
-
-    /// Entries changed since `token`; nil when the cursor is no longer valid.
-    private func folderChanges(since token: String, folder: String) async throws -> (entries: [SharedObjectEntry], next: String)? {
-        var page = token
-        var found: [String: SharedObjectEntry] = [:]
-        while true {
-            let (data, response) = try await get("changes", [
-                "pageToken": page, "pageSize": "1000", "includeRemoved": "true",
-                "fields": "nextPageToken,newStartPageToken,changes(fileId,removed,file(id,name,size,trashed,parents))"
-            ], allow: [400, 404, 410])
-            guard (200..<300).contains(response.statusCode) else { return nil }
-            let body = try json(data)
-            for change in body["changes"] as? [[String: Any]] ?? [] {
-                let removed = change["removed"] as? Bool == true
-                guard let file = change["file"] as? [String: Any] else {
-                    if removed { return nil }
-                    continue
-                }
-                guard (file["parents"] as? [String])?.contains(folder) == true else { continue }
-                if removed || file["trashed"] as? Bool == true { throw VaultSyncError.record }
-                if let entry = folderEntry(try remote(file)) { found[entry.handle] = entry }
-            }
-            if let next = body["nextPageToken"] as? String { page = next; continue }
-            guard let end = body["newStartPageToken"] as? String else { throw VaultSyncError.record }
-            return (Array(found.values), end)
-        }
-    }
-
-    fileprivate func folderList(since checkpoint: Data?, folder: String) async throws -> (entries: [SharedObjectEntry], checkpoint: Data) {
-        try requireSharingScope()
-        if let token = cursor(checkpoint), let incremental = try await folderChanges(since: token, folder: folder) {
-            return (incremental.entries, try encode(incremental.next))
-        }
-        let next = try await startToken()
-        let files = try await list("'\(folder)' in parents and trashed = false", spaces: nil)
-        return (files.compactMap(folderEntry), try encode(next))
-    }
-}
-
-private struct DriveFolderStore: SharedObjectStore {
-    let backend: GoogleDriveSyncBackend
-    let vault: UUID
-    let folder: String
-    func list(since checkpoint: Data?) async throws -> (entries: [SharedObjectEntry], checkpoint: Data) {
-        try await backend.folderList(since: checkpoint, folder: folder)
-    }
-    func read(_ entry: SharedObjectEntry, limit: Int) async throws -> Data { try await backend.folderRead(entry, limit: limit) }
-    func find(_ path: SyncObjectPath) async throws -> SharedObjectEntry? { try await backend.folderFind(path, folder: folder) }
-    func create(_ path: SyncObjectPath, data: Data) async throws {
-        try await backend.folderCreate(path, data: data, vault: vault, folder: folder)
-    }
-}
-
 /// Public Google Drive entry point used by the app; orchestration lives in `SyncCoordinator`.
 public actor GoogleDriveVaultSync {
+    public static let accountDidChangeNotification = Notification.Name("ZeroVault.GoogleDriveAccountDidChange")
+
     private let backend: GoogleDriveSyncBackend
     private let coordinator: SyncCoordinator
-    private let tokens: KeychainGoogleDriveTokenStore
+    private let store: VaultStore
 
     public init(clientID: String, redirectURI: String, store: VaultStore) {
         let transport = URLSessionDriveTransport()
-        let tokens = KeychainGoogleDriveTokenStore()
-        self.tokens = tokens
-        backend = GoogleDriveSyncBackend(oauth: GoogleDriveOAuth(clientID: clientID, redirectURI: redirectURI, transport: transport),
-                                         tokens: tokens, transport: transport)
+        self.init(backend: GoogleDriveSyncBackend(
+            oauth: GoogleDriveOAuth(clientID: clientID, redirectURI: redirectURI, transport: transport),
+            tokens: KeychainGoogleDriveTokenStore(), transport: transport, account: GoogleDriveSyncBackend.liveAccount), store: store)
+    }
+
+    init(backend: GoogleDriveSyncBackend, store: VaultStore) {
+        self.backend = backend
+        self.store = store
         coordinator = SyncCoordinator(backend: backend, store: store)
     }
 
@@ -520,39 +591,57 @@ public actor GoogleDriveVaultSync {
         return "com.googleusercontent.apps.\(prefix):/oauth2redirect"
     }
 
-    public func isSignedIn() -> Bool { (try? tokens.load()) != nil }
+    public func isSignedIn() async -> Bool { await backend.isSignedIn() }
 
-    public func signOut() throws { try tokens.clear() }
+    public nonisolated func accountGeneration() -> UUID { backend.accountGeneration() }
+
+    public func signOut() async throws { try await backend.signOut() }
+
+    public func accountSummary() async throws -> String { try await backend.accountSummary() }
 
     #if os(macOS) || canImport(UIKit)
-    @MainActor
-    public static func signIn(clientID: String, redirectURI: String) async throws {
-        let oauth = GoogleDriveOAuth(clientID: clientID, redirectURI: redirectURI, transport: URLSessionDriveTransport())
-        let token = try await GoogleDriveSignIn().authorize(oauth, scopes: [.appData])
-        try KeychainGoogleDriveTokenStore().save(token)
+    public func signIn() async throws {
+        try await backend.connect { oauth in
+            let browser = await GoogleDriveSignIn()
+            return try await browser.authorize(oauth)
+        }
     }
     #endif
 
     public func synchronize(_ session: Session, enable: Bool = false, passwordChoice: PasswordChoice = .automatic) async throws {
-        try await coordinator.synchronize(session, enable: enable, passwordChoice: passwordChoice)
+        try await backend.withAccount { [backend, coordinator, store] in
+            if enable, try await store.syncState(session.box) == nil {
+                try await backend.initializeNamespaceIfNeeded {
+                    _ = try await store.key(session)
+                    guard try await store.syncState(session.box) == nil else { throw VaultSyncError.disabled }
+                }
+            }
+            try await coordinator.synchronize(session, enable: enable, passwordChoice: passwordChoice)
+        }
+    }
+    public func remoteVaultIDs() async throws -> [UUID] {
+        try await backend.withAccount { [backend, coordinator] in
+            if try await backend.namespaceIsEmpty() { return [] }
+            return try await coordinator.remoteVaultIDs()
+        }
     }
     public func discoverVaults(password: String) async throws -> CloudVaultDiscovery {
-        try await coordinator.discoverVaults(password: password)
+        try await backend.withAccount { [backend, coordinator] in
+            if try await backend.namespaceIsEmpty() { return CloudVaultDiscovery(totalRemoteCount: 0, matches: []) }
+            return try await coordinator.discoverVaults(password: password)
+        }
     }
     public func download(vaultID: UUID, password: String) async throws -> Box {
-        try await coordinator.download(vaultID: vaultID, password: password)
+        try await backend.withAccount { [coordinator] in try await coordinator.download(vaultID: vaultID, password: password) }
     }
     public func download(name: String, password: String) async throws -> Box {
-        try await coordinator.download(name: name, credential: .masterPassword(password))
+        try await backend.withAccount { [coordinator] in try await coordinator.download(name: name, credential: .masterPassword(password)) }
     }
-    /// Shared vault folders visible to this account. Requires the `drive.file` scope (`scopeRequired` otherwise).
-    public func sharedVaults() async throws -> [SharedVaultRef] { try await coordinator.sharedVaults() }
-    public func createSharedVault(id: UUID) async throws -> SharedVaultRef { try await coordinator.createSharedVault(id: id) }
     /// Moves a vault bound to iCloud onto Google Drive; call again after an interruption to resume.
     public func migrate(_ session: Session, from cloudKit: CloudVaultSync) async throws {
-        try await cloudKit.migrate(session, to: coordinator)
+        try await backend.withAccount { [coordinator] in try await cloudKit.migrate(session, to: coordinator) }
     }
     func migrate(_ session: Session, to target: SyncCoordinator) async throws {
-        try await coordinator.migrate(session, to: target)
+        try await backend.withAccount { [coordinator] in try await coordinator.migrate(session, to: target) }
     }
 }

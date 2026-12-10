@@ -126,6 +126,10 @@ struct VaultForm: View {
     @State private var kind = Entry.Kind.note
     @State private var preview: RestorePreview?
     @State private var restoreAsCopy = false
+    private var forcesIndependentRestore: Bool {
+        if case .restore(_, independent: true) = panel { return true }
+        return false
+    }
     @State private var deleting = false
     @State private var useMasterForBackup = false
     @State private var discarding = false
@@ -134,7 +138,7 @@ struct VaultForm: View {
         model.boxes.contains { VaultName.key($0.name) == VaultName.key(name) }
     }
     private var usesSourceName: Bool {
-        guard restoreAsCopy, let preview else { return false }
+        guard forcesIndependentRestore || restoreAsCopy, let preview else { return false }
         return VaultName.key(name) == VaultName.key(preview.name)
     }
     private var existingKey: Entry? {
@@ -770,8 +774,8 @@ struct VaultForm: View {
         } else {
             VaultFormField(L("备份口令"), text: $pass, prompt: L("输入备份口令"), kind: .password)
                 .focused($focusedField, equals: .password)
-            Toggle(L("恢复为独立副本"), isOn: $restoreAsCopy)
-            if restoreAsCopy { Text(L("验证备份口令后，另取箱名恢复。")).font(.footnote) }
+            if !forcesIndependentRestore { Toggle(L("恢复为独立副本"), isOn: $restoreAsCopy) }
+            if forcesIndependentRestore || restoreAsCopy { Text(L("验证备份口令后，另取箱名恢复。")).font(.footnote) }
         }
     }
 
@@ -1005,9 +1009,9 @@ struct VaultForm: View {
                 let file = try await store.exportFile(session, password: password, authorization: authorization)
                 return { model.panel = nil; model.document = BackupDocument(file) }
             }
-        case .restore(let data):
+        case .restore(let data, let independent):
             guard let preview else {
-                let asCopy = restoreAsCopy
+                let asCopy = independent || restoreAsCopy
                 model.run { store in
                     let plan = try await store.inspect(data, password: password, asCopy: asCopy)
                     return { self.preview = plan; restoreAsCopy = asCopy; pass = ""; confirm = "" }

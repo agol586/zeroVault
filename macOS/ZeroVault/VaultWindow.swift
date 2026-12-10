@@ -99,11 +99,14 @@ struct VaultWindow: View {
     @State var mfaEditor: MFAEditorContext?
     @State var domainFilter: AssetDomainBadge.Domain?
     @State var showingCloud = false
+    @State private var showingCloudAccounts = false
+    @State var showingCloudImport = false
     @State var biometricEnrollment: BiometricEnrollment?
     var deviceEnabled: Bool { biometricEnrollment?.isAvailableOnThisDevice == true }
     @State var allowsSSHPrivateKeyPassword = false
     @State var unlockGate = UnlockGate()
     @State var opening = false
+    @State private var openingIndependentCopy = false
     @State var revealedLogin: UUID?
     @State var query = ""
     @State var searching = false
@@ -261,8 +264,9 @@ struct VaultWindow: View {
     #if os(macOS)
     private var windowActions: VaultWindowActions? {
         guard model.ready, !model.busy, model.panel == nil, !model.exporting, !opening,
-              !showingVersions, !showingCloud, securityTool == nil, !showingDeveloper else { return nil }
-        return VaultWindowActions(model: model, search: findEntries, restore: { opening = true },
+              !showingVersions, !showingCloud, !showingCloudAccounts, !showingCloudImport,
+              securityTool == nil, !showingDeveloper else { return nil }
+        return VaultWindowActions(model: model, search: findEntries, restore: { openBackup() },
                                   create: newEntry, command: { securityTool = .command })
     }
     #endif
@@ -328,7 +332,9 @@ struct VaultWindow: View {
             languageMenu
             Button(L("系统环境检测…")) { showingEnvironmentCheck = true }
             Button(L("安全健康度…")) { openTool(.audit) }.disabled(model.session == nil)
-            Button(L("云同步…")) { showingCloud = true }
+            Button(L("云账号…")) { showingCloudAccounts = true }.disabled(!model.ready)
+            Button(L("当前箱同步…")) { showingCloud = true }.disabled(model.session == nil)
+            Button(L("从云端添加保险箱…")) { showingCloudImport = true }.disabled(!model.ready)
             if let session = model.session, VaultStore.biometricsAvailable {
                 if biometricEnrollment != nil {
                     Button(L("重新设置本箱生物识别…")) { model.panel = .biometrics }
@@ -351,7 +357,7 @@ struct VaultWindow: View {
             Section(L("备份与恢复")) {
                 Button { model.panel = .backup } label: { Label(L("导出当前箱备份…"), systemImage: "square.and.arrow.up") }
                     .disabled(model.session == nil)
-                Button { opening = true } label: { Label(L("从备份恢复…"), systemImage: "arrow.counterclockwise") }
+                Button { openBackup() } label: { Label(L("从备份恢复…"), systemImage: "arrow.counterclockwise") }
             }
         } label: { Label(L("保险箱操作"), systemImage: "ellipsis.circle").labelStyle(.iconOnly) }
             .help(L("保险箱操作")).disabled(!model.ready || model.busy)
@@ -466,6 +472,9 @@ struct VaultWindow: View {
                     Text(model.syncStatusText ?? "")
                     if alert == .passwordConflict {
                         Button(L("解决冲突")) { showingCloud = true }
+                            .buttonStyle(.borderless).font(.footnote.weight(.medium)).touchTarget()
+                    } else if alert == .remoteMissing {
+                        Button(L("恢复选项")) { showingCloud = true }
                             .buttonStyle(.borderless).font(.footnote.weight(.medium)).touchTarget()
                     } else if let session = model.session {
                         Button(L("重试")) { Task { await model.synchronize(session) } }
@@ -676,7 +685,17 @@ struct VaultWindow: View {
         #if os(macOS)
         .sheet(isPresented: $showingDeveloper) { DeveloperSettings(model: model).modifier(SheetPrivacy()) }
         #endif
-        .sheet(isPresented: $showingCloud) { CloudSettings(model: model).modifier(SheetPrivacy()) }
+        .sheet(isPresented: $showingCloud, onDismiss: runNextToolAction) {
+            VaultSyncSettings(model: model, exportBackup: {
+                nextToolAction = { model.panel = .backup }
+                showingCloud = false
+            }, restoreCopy: {
+                nextToolAction = { openBackup(independent: true) }
+                showingCloud = false
+            }).modifier(SheetPrivacy())
+        }
+        .sheet(isPresented: $showingCloudAccounts) { CloudAccounts(model: model).modifier(SheetPrivacy()) }
+        .sheet(isPresented: $showingCloudImport) { CloudVaultImport(model: model).modifier(SheetPrivacy()) }
     }
 
     @ViewBuilder private func securityToolSheet(_ tool: SecurityTool) -> some View {
@@ -746,15 +765,17 @@ struct VaultWindow: View {
             })
         }
         .fileImporter(isPresented: $opening, allowedContentTypes: [.vaultBackup, .data]) { result in
+            let independent = openingIndependentCopy
+            openingIndependentCopy = false
             do {
                 let url = try result.get()
                 let scoped = url.startAccessingSecurityScopedResource()
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
                 let file = try FileHandle(forReadingFrom: url)
                 defer { try? file.close() }
-                guard let data = try file.read(upToCount: VaultStore.archiveLimit + 1),
-                      !data.isEmpty, data.count <= VaultStore.archiveLimit else { throw VaultError.invalid }
-                model.panel = .restore(data)
+                guard let data = try file.read(upToCount: VaultStore.archiveLimit + 1), !data.isEmpty else { throw VaultError.invalid }
+                guard data.count <= VaultStore.archiveLimit else { throw VaultError.backupSizeLimit }
+                model.panel = .restore(data, independent: independent)
             } catch { if (error as NSError).code != NSUserCancelledError { model.error = error.localizedDescription } }
         }
         .fileExporter(isPresented: $model.exporting, document: model.document, contentType: .vaultBackup,
@@ -772,6 +793,11 @@ struct VaultWindow: View {
         nextToolAction = nil
         guard model.session != nil else { return }
         action?()
+    }
+
+    func openBackup(independent: Bool = false) {
+        openingIndependentCopy = independent
+        opening = true
     }
 
     func unlock() {

@@ -3,7 +3,7 @@ import Foundation
 public enum VaultError: LocalizedError, Equatable {
     case masterConfirmationRequired
     case unsupportedAlgorithm
-    case name, duplicate, copyName, locked, invalid, version, changed, io, password, weakPassword, authentication, keychain, deviceEnvelopeKeychain, memory, deviceRequired, immutablePrivateKey
+    case name, duplicate, copyName, backupSizeLimit, locked, invalid, version, changed, io, password, weakPassword, authentication, keychain, deviceEnvelopeKeychain, memory, deviceRequired, immutablePrivateKey
     public var errorDescription: String? {
         switch self {
         case .masterConfirmationRequired: return "请重新输入保险箱主密码以继续使用本机解锁。"
@@ -13,6 +13,7 @@ public enum VaultError: LocalizedError, Equatable {
         case .copyName: return "请为独立副本选择与来源箱不同的名称。"
         case .locked: return "请先解锁目标保险箱。"
         case .invalid: return "保险箱内容或修订历史无效。"
+        case .backupSizeLimit: return "加密备份超过 64 MiB 上限。原保险箱和已有备份已保留。"
         case .version: return "此版本的格式暂不受支持。"
         case .changed: return "目标内容已变化，请重新核对。"
         case .io: return "无法读取或提交文件，请检查位置与可用空间。"

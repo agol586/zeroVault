@@ -14,7 +14,18 @@ DEVELOPMENT_TEAM = YOUR_TEAM_ID
 ZV_APP_IDENTIFIER = com.example.ZeroVault
 ```
 
-默认容器是 `iCloud.$(ZV_APP_IDENTIFIER)`，可通过 `ZV_CLOUD_CONTAINER` 指定。核对 `ZV_PUSH_ENVIRONMENT` 和分发描述文件。首版 Drive 连接使用构建注入的 OAuth Client ID 和回调、PKCE 与 `drive.appdata`。连接失败时检查构建配置与账号，Token 仅存本机 Keychain。[签名基线](implementation-roadmap.md#待验收)
+默认容器是 `iCloud.$(ZV_APP_IDENTIFIER)`，可通过 `ZV_CLOUD_CONTAINER` 指定。核对 `ZV_PUSH_ENVIRONMENT` 和分发描述文件。[签名基线](implementation-roadmap.md#待验收)
+
+在 Google Cloud 项目启用 Drive API，为签名宿主的 Bundle ID 注册 iOS 类型 OAuth Client ID。发布构建注入正式项目的各平台客户端，开发构建可在 `Cloud.local.xcconfig` 配置独立测试项目。以下值仅为示例。
+
+```xcconfig
+ZV_GOOGLE_DRIVE_MAC_CLIENT_ID = 1234-example-mac.apps.googleusercontent.com
+ZV_GOOGLE_DRIVE_MAC_CALLBACK_SCHEME = com.googleusercontent.apps.1234-example-mac
+ZV_GOOGLE_DRIVE_IOS_CLIENT_ID = 1234-example-ios.apps.googleusercontent.com
+ZV_GOOGLE_DRIVE_IOS_CALLBACK_SCHEME = com.googleusercontent.apps.1234-example-ios
+```
+
+回调 scheme 必须与同平台客户端的反转 ID 匹配。App 在「保险箱操作 → 云账号」连接 Google Drive，使用 PKCE 和 `drive.appdata`，令牌仅存本机 Keychain。构建缺少匹配配置时页面显示 Google Drive 不可用。[Google 的 Apple 平台客户端与回调配置](https://developers.google.com/identity/sign-in/ios/api-access)
 
 ## 个人箱同步
 
@@ -27,14 +38,14 @@ ZV_APP_IDENTIFIER = com.example.ZeroVault
 ### 首版迁移与回退
 
 1. 先请其他设备暂停编辑，确认源设备最后一次同步成功，所需改动已到本机，再导出加密备份。
-2. 另名恢复成新箱，核对内容和历史，在新箱上启用目标后端。成功后通知其他设备选用新箱，原箱、云端副本和备份作为回退来源保留。
-3. 目标同步失败可重试或继续用原箱。目标已有新改动时先备份目标箱。要带回这些改动，可把该备份另名恢复为独立箱，在原后端启用同步，保留原箱供对照。
+2. 选择「恢复为独立副本」并另取箱名，核对内容和历史，在新箱上启用目标后端。成功后通知其他设备选用新箱，原箱、云端副本和备份作为回退来源保留。
+3. 目标同步失败可重试或继续用原箱。目标已有新改动时，先暂停其他设备编辑，确认目标端改动已收齐再备份。要带回这些改动，选择「恢复为独立副本」并在新箱启用原后端。若还有未收齐的改动，继续保留目标箱和目标设备上的副本供核对。
 
 首版迁移以新 UUID 和新 VEK 为界。Core 已有本机就地重绑和回退，但这两个操作不会自动协调其他设备。[备份与独立恢复](vault-format.md#备份与恢复)
 
 ### 云端副本丢失
 
-同步报告已确认的记录或区域缺失时，先检查原账号和服务状态。确认副本已丢失后保留暂停中的原箱。能打开最新完整本机箱时导出新备份，也可使用已有的有效备份。另名恢复、核对修订历史，然后对新箱启用同步。恢复前后的箱和备份都保留到确认成功。若找不到有效副本，无法找回仅存在于已丢失云端的改动。[现有硬删除边界](core-state-machines/README.md#仍有缺口的分支)
+同步报告已确认的记录或区域缺失时，先检查原账号和服务状态。确认副本已丢失后保留暂停中的原箱和最后可信游标。能打开最新完整本机箱时导出新备份，也可使用已有的有效备份。恢复为独立副本并核对历史，然后对新箱启用同步。加密备份编码后上限为 64 MiB，超限或验证失败时保留原箱和已有备份。若找不到有效副本，无法找回仅存在于已丢失云端的改动。[现有硬删除边界](core-state-machines/README.md#仍有缺口的分支)
 
 ## macOS 只读共享首版约定
 

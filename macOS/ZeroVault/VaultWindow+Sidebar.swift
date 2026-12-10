@@ -146,7 +146,7 @@ extension VaultWindow {
 
     private var syncSymbol: String {
         switch model.syncState {
-        case .passwordConflict, .error: "exclamationmark.icloud.fill"
+        case .passwordConflict, .remoteMissing, .error: "exclamationmark.icloud.fill"
         case .synced: "checkmark.icloud.fill"
         default: "icloud"
         }
@@ -154,7 +154,7 @@ extension VaultWindow {
 
     private var syncColor: Color {
         switch model.syncState {
-        case .passwordConflict, .error: VaultPalette.danger
+        case .passwordConflict, .remoteMissing, .error: VaultPalette.danger
         case .syncing: VaultPalette.info
         case .synced: VaultPalette.success
         case .paused: VaultPalette.warning
@@ -200,7 +200,7 @@ extension VaultWindow {
             Section(L("连接")) {
                 Button { showingCloud = true } label: {
                     Label(model.syncDisplayName, systemImage: model.activeSyncBackend.symbol)
-                }
+                }.disabled(model.session == nil)
             }.buttonStyle(.borderless).disabled(model.busy)
         }
         .listStyle(.sidebar)
@@ -253,8 +253,11 @@ extension VaultWindow {
         Button { model.panel = .create } label: {
             Label(L("新建保险箱"), systemImage: "plus.circle").vaultSidebarAction()
         }
-        Button { opening = true } label: {
+        Button { openBackup() } label: {
             Label(L("从备份恢复"), systemImage: "arrow.counterclockwise").vaultSidebarAction()
+        }
+        Button { showingCloudImport = true } label: {
+            Label(L("从云端添加保险箱"), systemImage: "icloud.and.arrow.down").vaultSidebarAction()
         }
     }
 
@@ -383,7 +386,7 @@ extension VaultWindow {
                     connectionLabel(model.syncDisplayName,
                                     status: model.cloudConnectionStatus,
                                     symbol: syncSymbol, color: syncColor)
-                }
+                }.disabled(model.session == nil)
                 if let session = model.session, model.cloudDomainEnabled {
                     if model.cloudBusy {
                         ProgressView().controlSize(.small).accessibilityLabel(L("正在同步"))

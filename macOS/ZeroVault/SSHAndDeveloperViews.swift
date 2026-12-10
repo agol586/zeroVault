@@ -1,312 +1,407 @@
 import SwiftUI
+import AuthenticationServices
 import LocalAuthentication
 import UniformTypeIdentifiers
 import VaultCore
 
-struct CloudSettings: View {
+struct CloudAccounts: View {
     @ObservedObject var model: VaultWorkspace
     @Environment(\.dismiss) private var dismiss
-    @State private var backend: SyncBackendKind = .cloudKit
-    @State private var clientID = ""
-    @State private var showGuide = false
-    @State private var enabled = false
-    @State private var password = ""
-    @State private var discovered: CloudVaultDiscovery?
     @State private var problem: String?
-    @State private var working = false
-    @State private var choosePassword = false
-    @State private var transfer: Task<Void, Never>?
-
-    private var bundleID: String { Bundle.main.bundleIdentifier ?? "com.zerovault.app" }
-    private var derivedRedirectURI: String? { GoogleDriveVaultSync.defaultRedirectURI(for: clientID) }
-    private var trimmedClientID: String { clientID.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            VaultHeading(title: L("云同步"), subtitle: model.selected?.name ?? "", symbol: backend.symbol)
-            Picker(L("同步方式"), selection: $backend) {
-                Text("iCloud").tag(SyncBackendKind.cloudKit)
-                Text("Google Drive").tag(SyncBackendKind.googleDrive)
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .onChange(of: backend) { _, next in
-                model.selectedSyncBackend = next
-                discovered = nil
-                problem = nil
-            }
-
-            if backend == .cloudKit {
-                iCloudContent
-            } else {
-                googleDriveContent
-            }
-
-            if let status = problem ?? model.syncStatusText {
-                Text(status).font(.callout).foregroundStyle(problem != nil ? VaultPalette.danger : .secondary)
-            }
+            VaultHeading(title: L("云账号"), subtitle: "", symbol: "icloud")
+            Form {
+                Section("iCloud") {
+                    if model.cloud == nil {
+                        Text(L("此构建无法使用 iCloud。"))
+                    } else if let summary = model.iCloudAccountSummary {
+                        Text(summary)
+                    } else if let error = model.iCloudAccountError {
+                        Text(error).foregroundStyle(.secondary)
+                    } else {
+                        ProgressView(L("正在检查 iCloud 账号…"))
+                    }
+                    if model.cloud != nil {
+                        Text(L("在系统设置中管理 iCloud 账号。"))
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
+                Section("Google Drive") {
+                    if model.googleDrive == nil {
+                        Text(L("此构建无法使用 Google Drive。"))
+                    } else if model.googleDriveSignedIn {
+                        Text(model.googleDriveAccountSummary ?? L("已登录 Google 账号"))
+                        Button(L("切换 Google 账号")) { changeGoogleAccount { try await model.signInGoogleDrive() } }
+                        Button(L("退出 Google 账号"), role: .destructive) {
+                            changeGoogleAccount { try await model.signOutGoogleDrive() }
+                        }
+                    } else {
+                        Button(L("登录 Google 账号")) { changeGoogleAccount { try await model.signInGoogleDrive() } }
+                    }
+                    if model.googleDriveAccountBusy { ProgressView().controlSize(.small) }
+                    if let problem { Text(problem).font(.callout).foregroundStyle(VaultPalette.danger) }
+                }
+                .disabled(model.googleDriveAccountBusy)
+            }.formStyle(.grouped)
             HStack {
-                if working || model.cloudBusy { ProgressView().controlSize(.small) }
                 Spacer()
-                Button(L("完成")) { dismiss() }.keyboardShortcut(.cancelAction).disabled(working)
+                Button(L("完成")) { dismiss() }.keyboardShortcut(.cancelAction).disabled(model.googleDriveAccountBusy)
             }
         }.padding(24)
         #if os(macOS)
-        .frame(width: 520, height: 560)
+        .frame(width: 440, height: 380)
         #endif
-        .onChange(of: password) { _, _ in discovered = nil }
-        .onDisappear { transfer?.cancel() }
-        .interactiveDismissDisabled(working)
-        .task {
-            backend = model.activeSyncBackend
-            clientID = model.googleDriveClientID
-            showGuide = clientID.isEmpty
-            if let box = model.selected { enabled = (try? await model.store?.syncEnabled(box)) == true }
-            if let session = model.session { await model.refreshCloudDomain(session) }
+        .interactiveDismissDisabled(model.googleDriveAccountBusy)
+        .task { await model.refreshICloudAccount() }
+        .task { await model.refreshGoogleDriveAccount() }
+    }
+
+    private func changeGoogleAccount(_ change: @escaping @MainActor () async throws -> Void) {
+        problem = nil
+        Task {
+            do { try await change() }
+            catch is CancellationError {}
+            catch let error as ASWebAuthenticationSessionError where error.code == .canceledLogin {}
+            catch { problem = error.localizedDescription }
         }
+    }
+}
+
+struct VaultSyncSettings: View {
+    @ObservedObject var model: VaultWorkspace
+    let exportBackup: () -> Void
+    let restoreCopy: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var backend: SyncBackendKind = .cloudKit
+    @State private var problem: String?
+    @State private var choosePassword = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            if let session = model.session {
+                VaultHeading(title: L("当前箱同步"), subtitle: session.box.name, symbol: backend.symbol)
+                Picker(L("同步方式"), selection: $backend) {
+                    Text("iCloud").tag(SyncBackendKind.cloudKit)
+                    Text("Google Drive").tag(SyncBackendKind.googleDrive)
+                }.pickerStyle(.segmented).labelsHidden()
+                Form {
+                    if model.vaultSyncSummary?.remoteMissing == true || model.syncState == .remoteMissing {
+                        recovery
+                    } else if let source = model.vaultSyncBackend, source != backend {
+                        migration(from: source, session: session)
+                    } else {
+                        syncControls(for: session)
+                    }
+                }.formStyle(.grouped).disabled(model.cloudBusy)
+                if let status = problem ?? model.syncStatusText {
+                    Text(status).font(.callout).foregroundStyle(problem != nil ? VaultPalette.danger : .secondary)
+                }
+            }
+            HStack {
+                if model.cloudBusy { ProgressView().controlSize(.small) }
+                Spacer()
+                Button(L("完成")) { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+        }.padding(24)
+        #if os(macOS)
+        .frame(width: 520, height: 480)
+        #endif
+        .task {
+            if let session = model.session { await model.refreshCloudDomain(session) }
+            backend = model.activeSyncBackend
+        }
+        .onChange(of: backend) { _, _ in problem = nil }
         .confirmationDialog(L("两端改过主密码。此选择会更新另一端的主密码信封。"), isPresented: $choosePassword) {
-            if let session = model.session, let store = model.store {
-                Button(L("保留本机主密码")) { sync(session, store: store, backend: backend, choice: .local) }
-                Button(L("采用云端主密码")) { sync(session, store: store, backend: backend, choice: .cloud) }
+            if let session = model.session {
+                Button(L("保留本机主密码")) { sync(session, backend: backend, choice: .local) }
+                Button(L("采用云端主密码")) { sync(session, backend: backend, choice: .cloud) }
             }
             Button(L("取消"), role: .cancel) {}
         }
     }
 
-    @ViewBuilder private var iCloudContent: some View {
-        if let service = model.cloud, let store = model.store {
-            Form {
-                if let session = model.session {
-                    Section(L("当前保险箱 · %@", session.box.name)) {
-                        if model.vaultSyncBackend == .googleDrive {
-                            Text(L("此保险箱当前绑定 Google Drive。可将加密修订迁移到 iCloud（保留原 Google Drive 副本）。"))
-                            migrateButton(L("从 Google Drive 迁移到 iCloud"), session: session, store: store, target: .cloudKit)
-                                .disabled(model.googleDrive == nil || !model.googleDriveSignedIn)
-                        } else {
-                            Text(enabled ? L("已绑定 iCloud 账号。保存条目后自动同步，解锁期间也会定期检查变更。")
-                                 : L("开启后，加密的修订将上传到当前 iCloud 私有数据库。"))
-                            syncControls(session: session, store: store, backend: .cloudKit)
-                        }
-                    }
+    @ViewBuilder private func syncControls(for session: Session) -> some View {
+        if let issue = model.syncAvailabilityIssue(for: backend) {
+            Text(issue).foregroundStyle(.secondary)
+        } else if let enabled = model.cloudSyncEnabled {
+            Section {
+                Text(enabled ? L("保存条目后自动同步，解锁期间也会定期检查变更。")
+                             : L("开启后，加密的修订将上传到 %@。", backend.displayName))
+                Button(enabled ? L("立即同步") : L("为本箱开启同步")) {
+                    sync(session, backend: backend, enable: !enabled)
                 }
-                downloadSection(
-                    title: L("从 iCloud 添加保险箱"),
-                    discover: { try await service.discoverVaults(password: password) },
-                    download: { id in try await service.download(vaultID: id, password: password) }
-                )
-            }.formStyle(.grouped).disabled(working || model.cloudBusy)
+                if enabled {
+                    Button(L("暂停本箱同步")) { pauseSync(session) }
+                }
+                if model.syncState == .passwordConflict {
+                    Button(L("选择要保留的主密码…")) { choosePassword = true }
+                }
+            }
         } else {
-            Text(model.cloudConfigurationInvalid ? L("此构建的 iCloud 容器配置无效。离线保险箱与文件备份可正常使用。")
-                 : L("此构建未配置 iCloud 容器。离线保险箱与文件备份可正常使用。"))
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            ProgressView()
         }
     }
 
-    @ViewBuilder private var googleDriveContent: some View {
-        Form {
-            Section(L("Google OAuth 配置")) {
-                VaultFormField(L("OAuth 客户端 ID"), text: $clientID,
-                               prompt: L("例如：123456-xxxx.apps.googleusercontent.com"))
-                    .onChange(of: clientID) { _, newValue in
-                        Task { await model.configureGoogleDrive(clientID: newValue) }
-                    }
-                if let redirectURI = derivedRedirectURI {
-                    Text(L("回调 URI：%@", redirectURI))
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                } else if !trimmedClientID.isEmpty {
-                    Text(L("客户端 ID 应以 .apps.googleusercontent.com 结尾"))
-                        .font(.caption)
-                        .foregroundStyle(VaultPalette.danger)
-                }
-                HStack {
-                    if model.googleDriveSignedIn {
-                        Label(L("已登录 Google 账号"), systemImage: "checkmark.circle.fill")
-                            .foregroundStyle(VaultPalette.success)
-                        Spacer()
-                        Button(L("退出 Google 账号"), role: .destructive) {
-                            problem = nil
-                            discovered = nil
-                            password = ""
-                            Task {
-                                do { try await model.signOutGoogleDrive() }
-                                catch { problem = error.localizedDescription }
-                            }
-                        }
-                    } else {
-                        Button(L("登录 Google 账号")) {
-                            working = true
-                            problem = nil
-                            Task {
-                                defer { working = false }
-                                do {
-                                    await model.configureGoogleDrive(clientID: clientID)
-                                    try await model.signInGoogleDrive()
-                                    showGuide = false
-                                } catch { problem = error.localizedDescription }
-                            }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(derivedRedirectURI == nil)
-                    }
-                }
-                DisclosureGroup(L("如何获取 Google OAuth 客户端 ID"), isExpanded: $showGuide) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(L("1. 打开 console.cloud.google.com，创建或选择一个项目。"))
-                        Text(L("2. 在「API 和服务 → 库」中启用 Google Drive API。"))
-                        Text(L("3. 在「OAuth 同意屏幕」选择外部（External），并在测试用户中添加你的 Google 邮箱。"))
-                        Text(L("4. 在「凭据 → 创建凭据 → OAuth 客户端 ID」选择应用类型为 iOS（无需密钥，支持 PKCE），Bundle ID 填 %@。", bundleID))
-                        Text(L("5. 复制生成的客户端 ID（以 .apps.googleusercontent.com 结尾）粘贴到上方，点击「登录 Google 账号」。"))
-                        if let consoleURL = URL(string: "https://console.cloud.google.com/apis/credentials") {
-                            Link(L("打开 Google Cloud Console"), destination: consoleURL)
-                                .padding(.top, 2)
-                        }
-                    }
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .padding(.top, 4)
-                }
-            }
-
-            if let session = model.session, let store = model.store, model.googleDrive != nil, model.googleDriveSignedIn {
-                Section(L("当前保险箱 · %@", session.box.name)) {
-                    if model.vaultSyncBackend == .cloudKit {
-                        Text(L("此保险箱当前绑定 iCloud。可将加密修订迁移到 Google Drive（保留原 iCloud 副本）。"))
-                        migrateButton(L("从 iCloud 迁移到 Google Drive"), session: session, store: store, target: .googleDrive)
-                            .disabled(model.cloud == nil)
-                    } else {
-                        Text(enabled ? L("已绑定 Google Drive（appDataFolder）。保存条目后自动同步，解锁期间也会定期检查变更。")
-                             : L("开启后，加密的修订将上传到 Google Drive 隐藏应用数据目录（仅本应用可见）。"))
-                        syncControls(session: session, store: store, backend: .googleDrive)
-                    }
-                }
-            }
-
-            if let drive = model.googleDrive, model.googleDriveSignedIn {
-                downloadSection(
-                    title: L("从 Google Drive 添加保险箱"),
-                    discover: { try await drive.discoverVaults(password: password) },
-                    download: { id in try await drive.download(vaultID: id, password: password) }
-                )
-            }
-        }.formStyle(.grouped).disabled(working || model.cloudBusy)
-    }
-
-    @ViewBuilder
-    private func syncControls(session: Session, store: VaultStore, backend: SyncBackendKind) -> some View {
-        Button(enabled ? L("立即同步") : L("为本箱开启同步")) {
-            sync(session, store: store, backend: backend, enable: !enabled)
-        }
-        if enabled {
-            Button(L("暂停本箱同步")) {
-                Task {
-                    do {
-                        try await store.pauseSync(session.box)
-                        await model.refreshCloudDomain(session)
-                        guard model.session == session else { return }
-                        enabled = false
-                        model.syncState = .paused
-                    }
-                    catch { problem = error.localizedDescription }
-                }
-            }
-        }
-        if model.syncState == .passwordConflict {
-            Button(L("选择要保留的主密码…")) { choosePassword = true }
+    private func migration(from source: SyncBackendKind, session: Session) -> some View {
+        Section(L("通过加密备份迁移")) {
+            Text(L("先暂停其他设备编辑，等改动到齐，再完成最后一次 %@ 同步。", source.displayName))
+            Button(L("同步源箱")) {
+                sync(session, backend: source, enable: model.cloudSyncEnabled == false)
+            }.disabled(model.syncAvailabilityIssue(for: source) != nil)
+            Text(L("导出源箱备份，恢复为独立副本并核对条目和历史。在新箱上启用 %@ 同步，再通知其他设备选择新箱。", backend.displayName))
+            Button(L("导出加密备份…"), action: exportBackup).disabled(model.syncState != .synced(vaultName: session.box.name))
+            Button(L("恢复为独立副本…"), action: restoreCopy)
+            Text(L("目标同步失败时，可重试或继续用原箱。目标箱已有新改动时，先暂停其他设备编辑，收齐改动并导出备份。要回到原后端时，将备份恢复为独立副本。"))
+                .font(.footnote).foregroundStyle(.secondary)
         }
     }
 
-    private func migrateButton(_ title: String, session: Session, store: VaultStore, target: SyncBackendKind) -> some View {
-        Button(title) {
-            working = true
-            problem = nil
-            Task {
-                defer { working = false }
-                do {
-                    try await model.migrateSync(session, to: target)
-                    enabled = (try? await store.syncEnabled(session.box)) == true
-                } catch { problem = error.localizedDescription }
-            }
+    private var recovery: some View {
+        Section(L("恢复云端副本")) {
+            Text(L("云端副本已确认丢失，本箱同步已暂停。用完整本机箱导出加密备份，或选用已有的有效备份。"))
+            Button(L("导出加密备份…"), action: exportBackup)
+            Button(L("恢复为独立副本…"), action: restoreCopy)
+            Text(L("恢复为独立副本后核对条目和历史，再对新箱启用同步。没有完整本机箱或有效备份时，无法找回只在已丢失云端的改动。"))
+                .font(.footnote).foregroundStyle(.secondary)
         }
     }
 
-    private func downloadSection(
-        title: String,
-        discover: @escaping () async throws -> CloudVaultDiscovery,
-        download: @escaping (UUID) async throws -> Box
-    ) -> some View {
-        Section(title) {
-            VaultFormField(L("主密码"), text: $password, prompt: L("输入主密码"), kind: .password)
-            Button(L("查找云端保险箱")) {
-                working = true
-                problem = nil
-                discovered = nil
-                transfer = Task {
-                    defer { working = false }
-                    do {
-                        discovered = try await discover()
-                    } catch { problem = error.localizedDescription }
-                }
-            }.disabled(password.isEmpty)
-
-            if let result = discovered {
-                if result.matches.isEmpty {
-                    Text(result.totalRemoteCount == 0
-                         ? L("云端暂无保险箱。")
-                         : L("云端找到 %d 个保险箱，但当前主密码未能解开。", result.totalRemoteCount))
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(result.matches) { match in
-                        HStack {
-                            Label(match.box.name, systemImage: "lock.shield")
-                                .font(.callout.weight(.medium))
-                            Spacer()
-                            if match.alreadyLocal {
-                                Text(L("本机已有"))
-                                    .font(.footnote)
-                                    .foregroundStyle(.secondary)
-                            } else {
-                                Button(L("下载")) {
-                                    guard let store = model.store else { return }
-                                    working = true
-                                    problem = nil
-                                    let epoch = model.epoch
-                                    transfer = Task {
-                                        defer { working = false }
-                                        do {
-                                            let box = try await download(match.box.id)
-                                            let boxes = try await store.list()
-                                            guard model.epoch == epoch else { return }
-                                            password = ""
-                                            discovered = nil
-                                            model.select(box); model.boxes = boxes
-                                            dismiss()
-                                        } catch { problem = error.localizedDescription }
-                                    }
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.small)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private func sync(_ session: Session, store: VaultStore, backend: SyncBackendKind,
-                      enable: Bool = false, choice: PasswordChoice = .automatic) {
-        working = true
+    private func sync(_ session: Session, backend: SyncBackendKind, enable: Bool = false,
+                      choice: PasswordChoice = .automatic) {
         problem = nil
+        Task { await model.synchronize(session, backend: backend, enable: enable, choice: choice) }
+    }
+
+    private func pauseSync(_ session: Session) {
+        guard let store = model.store else { return }
         Task {
-            await model.synchronize(session, backend: backend, enable: enable, choice: choice)
-            enabled = (try? await store.syncEnabled(session.box)) == true
-            working = false
+            do {
+                try await store.pauseSync(session.box)
+                await model.refreshCloudDomain(session)
+                guard model.session == session else { return }
+                model.syncState = .paused
+            } catch {
+                guard model.session == session else { return }
+                problem = error.localizedDescription
+            }
         }
     }
+}
+
+struct CloudVaultImport: View {
+    private struct Query: Equatable {
+        let backend: SyncBackendKind
+        let account: UUID
+        let available: Bool
+        let retry: UUID
+    }
+
+    @ObservedObject var model: VaultWorkspace
+    @Environment(\.dismiss) private var dismiss
+    @State private var backend: SyncBackendKind
+    @State private var retry = UUID()
+    @State private var resultQuery: Query?
+    @State private var ids: [UUID] = []
+    @State private var summaries: [UUID: VaultSyncSummary] = [:]
+    @State private var proof: [UUID: CloudVaultDiscovery.Match]?
+    @State private var password = ""
+    @State private var problem: String?
+    @State private var transfer: Task<Void, Never>?
+
+    init(model: VaultWorkspace) {
+        self.model = model
+        _backend = State(initialValue: model.activeSyncBackend)
+    }
+
+    private var query: Query {
+        Query(backend: backend, account: model.accountGeneration(for: backend),
+              available: model.syncAvailabilityIssue(for: backend) == nil, retry: retry)
+    }
+
+    var body: some View {
+        let request = query
+        VStack(alignment: .leading, spacing: 14) {
+            VaultHeading(title: L("从云端添加保险箱"), subtitle: "", symbol: backend.symbol)
+            Picker(L("同步方式"), selection: $backend) {
+                Text("iCloud").tag(SyncBackendKind.cloudKit)
+                Text("Google Drive").tag(SyncBackendKind.googleDrive)
+            }.pickerStyle(.segmented).labelsHidden()
+            Form {
+                if let issue = model.syncAvailabilityIssue(for: backend) {
+                    Text(issue).foregroundStyle(.secondary)
+                } else if resultQuery != request {
+                    ProgressView()
+                } else {
+                    cloudVaults
+                }
+                if resultQuery == request, let problem {
+                    Text(problem).font(.callout).foregroundStyle(VaultPalette.danger)
+                }
+            }.formStyle(.grouped).disabled(transfer != nil)
+            HStack {
+                if transfer != nil { ProgressView().controlSize(.small) }
+                Spacer()
+                Button(L("完成")) { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+        }.padding(24)
+        #if os(macOS)
+        .frame(width: 520, height: 520)
+        #endif
+        .task(id: request) { await listVaults(request) }
+        .onChange(of: password) { _, _ in proof = nil }
+        .onDisappear { transfer?.cancel() }
+    }
+
+    @ViewBuilder private var cloudVaults: some View {
+        let localBoxes = Dictionary(uniqueKeysWithValues: model.boxes.map { ($0.id, $0) })
+        let local = ids.compactMap { localBoxes[$0] }
+        let pending = ids.filter { localBoxes[$0] == nil }
+        if ids.isEmpty {
+            if problem == nil { Text(L("云端暂无保险箱。")) }
+            Button(L("重新检查")) { retry = UUID() }
+        }
+        if !local.isEmpty {
+            Section(L("本机已有")) {
+                ForEach(local) { box in
+                    VStack(alignment: .leading, spacing: 5) {
+                        Label(box.name, systemImage: "lock.shield")
+                        if let summary = summaries[box.id] {
+                            if let count = summary.itemCount { Text(L("%d 个条目", count)).font(.footnote).foregroundStyle(.secondary) }
+                            if let date = summary.lastModifiedAt {
+                                Text(L("最后修改 %@", date.formatted(date: .abbreviated, time: .shortened))).font(.footnote).foregroundStyle(.secondary)
+                            }
+                            if let date = summary.lastSyncedAt {
+                                Text(L("最后同步 %@", date.formatted(date: .abbreviated, time: .shortened))).font(.footnote).foregroundStyle(.secondary)
+                            }
+                        }
+                        if model.selected != box {
+                            Button(L("切换到此箱")) { model.select(box); dismiss() }.buttonStyle(.bordered)
+                        }
+                    }
+                }
+            }
+        }
+        if !pending.isEmpty {
+            Section(L("待导入")) {
+                VaultFormField(L("主密码"), text: $password, prompt: L("输入主密码"), kind: .password)
+                Button(L("验证主密码")) { verifyPassword() }.disabled(password.isEmpty)
+                if let proof, pending.allSatisfy({ proof[$0] == nil }) {
+                    Text(L("当前主密码未能解开待导入的保险箱。")).font(.footnote).foregroundStyle(.secondary)
+                }
+                ForEach(pending, id: \.self) { id in
+                    if let match = proof?[id] {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Label(match.box.name, systemImage: "lock.shield")
+                            if match.nameConflict {
+                                Text(L("本机有同名的其他箱。请在源设备导出加密备份，再恢复为独立副本。"))
+                                    .font(.footnote).foregroundStyle(.secondary)
+                            } else {
+                                Button(L("导入")) { importVault(id) }.buttonStyle(.bordered)
+                            }
+                        }
+                    } else {
+                        Text(String(id.uuidString.prefix(8))).font(.body.monospaced())
+                    }
+                }
+            }
+        }
+    }
+
+    private func listVaults(_ origin: Query) async {
+        guard isCurrent(origin) else { return }
+        transfer?.cancel()
+        transfer = nil
+        resultQuery = nil
+        password = ""
+        proof = nil
+        problem = nil
+        ids = []
+        summaries = [:]
+        guard origin.available, let store = model.store else { return }
+        do {
+            let remote = try await remoteIDs(for: origin.backend)
+            var stats: [UUID: VaultSyncSummary] = [:]
+            let remoteSet = Set(remote)
+            for box in model.boxes where remoteSet.contains(box.id) {
+                stats[box.id] = try await store.syncSummary(box)
+            }
+            guard isCurrent(origin) else { return }
+            ids = remote
+            summaries = stats
+            resultQuery = origin
+        } catch {
+            guard isCurrent(origin) else { return }
+            problem = error.localizedDescription
+            resultQuery = origin
+        }
+    }
+
+    private func verifyPassword() {
+        let password = password
+        perform { origin in
+            let result: CloudVaultDiscovery
+            switch origin.backend {
+            case .cloudKit:
+                guard let cloud = model.cloud else { throw VaultSyncError.configuration }
+                result = try await cloud.discoverVaults(password: password)
+            case .googleDrive:
+                guard let drive = model.googleDrive else { throw VaultSyncError.configuration }
+                result = try await drive.discoverVaults(password: password)
+            }
+            guard isCurrent(origin) else { return }
+            proof = Dictionary(uniqueKeysWithValues: result.matches.map { ($0.id, $0) })
+        }
+    }
+
+    private func importVault(_ id: UUID) {
+        let password = password
+        perform { origin in
+            guard let store = model.store else { return }
+            let box: Box
+            switch origin.backend {
+            case .cloudKit:
+                guard let cloud = model.cloud else { throw VaultSyncError.configuration }
+                box = try await cloud.download(vaultID: id, password: password)
+            case .googleDrive:
+                guard let drive = model.googleDrive else { throw VaultSyncError.configuration }
+                box = try await drive.download(vaultID: id, password: password)
+            }
+            let summary = try await model.finishCloudImport(box, from: store)
+            guard isCurrent(origin) else { return }
+            summaries[id] = summary
+            self.password = ""
+            model.notify(L("已添加「%@」。", box.name), severity: .success, autoDismissAfter: .seconds(5))
+        }
+    }
+
+    private func remoteIDs(for backend: SyncBackendKind) async throws -> [UUID] {
+        switch backend {
+        case .cloudKit:
+            guard let cloud = model.cloud else { throw VaultSyncError.configuration }
+            return try await cloud.remoteVaultIDs()
+        case .googleDrive:
+            guard let drive = model.googleDrive else { throw VaultSyncError.configuration }
+            return try await drive.remoteVaultIDs()
+        }
+    }
+
+    private func perform(_ operation: @escaping @MainActor (Query) async throws -> Void) {
+        let origin = query
+        problem = nil
+        transfer = Task {
+            do { try await operation(origin) }
+            catch {
+                guard isCurrent(origin) else { return }
+                problem = error.localizedDescription
+            }
+            if isCurrent(origin) { transfer = nil }
+        }
+    }
+
+    private func isCurrent(_ origin: Query) -> Bool { !Task.isCancelled && query == origin }
 }
 
 #if os(macOS)

@@ -46,6 +46,53 @@ enum CloudKitSharing {
         guard parts.count == 3, parts[0] == "private" || parts[0] == "shared", vault(zoneName: parts[1]) != nil, !parts[2].isEmpty else { return nil }
         return (parts[0] == "shared", CKRecordZone.ID(zoneName: parts[1], ownerName: parts[2]))
     }
+
+    static func confirmPrivateShare(
+        vault id: UUID,
+        fetchZone: (CKRecordZone.ID) async throws -> CKRecordZone,
+        saveZone: (CKRecordZone) async throws -> CKRecordZone,
+        fetchRecord: (CKRecord.ID) async throws -> CKRecord,
+        saveRecord: (CKRecord) async throws -> CKRecord
+    ) async throws -> CKShare {
+        let zoneID = CKRecordZone.ID(zoneName: zoneName(id))
+        let zone = try await fetchOrCreate(missing: .zoneNotFound) {
+            try await fetchZone(zoneID)
+        } create: {
+            _ = try await saveZone(CKRecordZone(zoneID: zoneID))
+        }
+        guard zone.zoneID == zoneID else { throw VaultSyncError.record }
+
+        let shareID = CKRecord.ID(recordName: CKRecordNameZoneWideShare, zoneID: zoneID)
+        let record = try await fetchOrCreate(missing: .unknownItem) {
+            try await fetchRecord(shareID)
+        } create: {
+            let share = CKShare(recordZoneID: zoneID)
+            share.publicPermission = .none
+            _ = try await saveRecord(share)
+        }
+        try Task.checkCancellation()
+        guard let share = record as? CKShare, share.recordID == shareID,
+              share.publicPermission == .none else { throw VaultSyncError.record }
+        return share
+    }
+
+    private static func fetchOrCreate<T>(missing: CKError.Code, fetch: () async throws -> T,
+                                         create: () async throws -> Void) async throws -> T {
+        try Task.checkCancellation()
+        do { return try await fetch() }
+        catch let error as CKError where error.code == missing {}
+
+        try Task.checkCancellation()
+        do { try await create() }
+        catch {
+            guard !(error is CancellationError), (error as? CKError)?.code != .operationCancelled else { throw error }
+            // A committed write can lose its response or race another creation.
+            try Task.checkCancellation()
+            do { return try await fetch() }
+            catch let readError as CKError where readError.code == missing { throw error }
+        }
+        return try await fetch()
+    }
 }
 
 actor CloudKitSharedStore: SharedObjectStore {
@@ -163,16 +210,12 @@ extension CloudKitBackend {
 
     func createSharedVault(id: UUID) async throws -> SharedVaultRef {
         try Self.requireAvailableAccount(await container.accountStatus())
-        let zone = CKRecordZone(zoneName: CloudKitSharing.zoneName(id))
-        let share = CKShare(recordZoneID: zone.zoneID)
-        share.publicPermission = .none
+        let database = container.privateCloudDatabase
         do {
-            let result = try await container.privateCloudDatabase.modifyRecordZones(saving: [zone], deleting: [])
-            _ = try result.saveResults[zone.zoneID]?.get()
-            let saved = try await container.privateCloudDatabase.modifyRecords(saving: [share], deleting: [], savePolicy: .ifServerRecordUnchanged)
-            _ = try saved.saveResults[share.recordID]?.get()
+            let share = try await CloudKitSharing.confirmPrivateShare(vault: id, fetchZone: database.recordZone(for:),
+                saveZone: database.save, fetchRecord: database.record(for:), saveRecord: database.save)
+            return SharedVaultRef(id: id, location: CloudKitSharing.location(shared: false, zone: share.recordID.zoneID), writable: true)
         } catch let error as CKError { throw CloudKitSharedStore.map(error) }
-        return SharedVaultRef(id: id, location: CloudKitSharing.location(shared: false, zone: zone.zoneID), writable: true)
     }
 
     func sharedStore(_ ref: SharedVaultRef) async throws -> SharedObjectStore {

@@ -5,6 +5,12 @@
 <key>ZeroVaultKeychainGroup</key><string>$(ZV_KEYCHAIN_GROUP)</string>
 <key>UIBackgroundModes</key><array><string>remote-notification</string></array>
 <key>ZeroVaultCloudContainer</key><string>$(ZV_CLOUD_CONTAINER)</string>
+<key>ZeroVaultGoogleDriveClientID</key><string>$(ZV_GOOGLE_DRIVE_CLIENT_ID)</string>
+<key>CFBundleURLTypes</key><array><dict>
+    <key>CFBundleURLName</key><string>$(PRODUCT_BUNDLE_IDENTIFIER).google-drive</string>
+    <key>CFBundleTypeRole</key><string>Editor</string>
+    <key>CFBundleURLSchemes</key><array><string>$(ZV_GOOGLE_DRIVE_CALLBACK_SCHEME)</string></array>
+</dict></array>
 <key>LSMultipleInstancesProhibited</key><true/>
 <key>NSFaceIDUsageDescription</key><string>在此设备上验证身份以解锁你启用了生物识别的保险箱。</string>
 <key>UTExportedTypeDeclarations</key><array><dict>

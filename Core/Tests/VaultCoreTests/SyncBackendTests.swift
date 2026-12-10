@@ -13,8 +13,16 @@ private final class FakeBackend: SyncBackend, @unchecked Sendable {
     var graph = ManifestGraph()
     var revisions: [UUID: Data] = [:]
     var failNext: Error?
+    var accountGeneration = UUID()
+    var changeAccountAfterExchange = false
 
     func probeNamespace() async throws -> SyncNamespace { SyncNamespace(kind: kind, id: namespace) }
+    func accountValidator() -> @Sendable () throws -> Void {
+        let generation = accountGeneration
+        return { [self] in
+            guard accountGeneration == generation else { throw VaultSyncError.account }
+        }
+    }
     func discover(name: String, credential: VaultDiscoveryCredential, open: VaultManifestOpener) async throws -> DiscoveredVault {
         throw VaultSyncError.unsupported
     }
@@ -29,6 +37,7 @@ private final class FakeBackend: SyncBackend, @unchecked Sendable {
         try await validate()
         if let failure = failNext { failNext = nil; throw failure }
         revisions.merge(offer.pending) { old, _ in old }
+        if changeAccountAfterExchange { accountGeneration = UUID() }
         return SyncExchangeResult(delta: SyncDelta(records: revisions, acknowledged: Set(offer.pending.keys), checkpoint: Data([1])),
                                   manifest: resolution.selected)
     }
@@ -204,5 +213,71 @@ final class SyncBackendTests: XCTestCase {
             try await sync.synchronize(session, enable: false, passwordChoice: .automatic)
             XCTFail("Account switch accepted")
         } catch VaultSyncError.account {}
+    }
+
+    func testReturningToTheSameAccountDoesNotCommitAnOldRound() async throws {
+        let store = try device()
+        let session = try await store.createAndUnlock(name: "合成账号切换", password: pw)
+        try await store.save(Entry(kind: .note, title: "合成", secret: "synthetic"), item: UUID(), parents: [], session: session)
+        let backend = FakeBackend()
+        let sync = SyncCoordinator(backend: backend, store: store)
+        backend.changeAccountAfterExchange = true
+
+        do {
+            try await sync.synchronize(session, enable: true, passwordChoice: .automatic)
+            XCTFail("An old round committed after an account change")
+        } catch VaultSyncError.account {}
+        let state = try await store.syncState(session.box)
+        XCTAssertNil(state?.checkpoint)
+        XCTAssertTrue(state?.confirmed.isEmpty == true)
+    }
+
+    func testConfirmedRemoteLossPausesWithoutDiscardingLocalHistoryOrCursor() async throws {
+        let store = try device()
+        let session = try await store.createAndUnlock(name: "合成云端丢失", password: pw)
+        let item = UUID()
+        try await store.save(Entry(kind: .note, title: "合成", secret: "synthetic"), item: item, parents: [], session: session)
+        let backend = FakeBackend()
+        let sync = SyncCoordinator(backend: backend, store: store)
+        try await sync.synchronize(session, enable: true, passwordChoice: .automatic)
+        let saved = try await store.syncState(session.box)
+
+        backend.failNext = VaultSyncError.remoteDataLost
+        do {
+            try await sync.synchronize(session, enable: false, passwordChoice: .automatic)
+            XCTFail("Missing remote data was accepted")
+        } catch VaultSyncError.remoteDataLost {}
+        let after = try await store.syncState(session.box)
+        let local = try await store.heads(session)
+        XCTAssertEqual(after?.checkpoint, saved?.checkpoint)
+        XCTAssertEqual(after?.confirmed, saved?.confirmed)
+        XCTAssertEqual(after?.account, saved?.account)
+        XCTAssertEqual(after?.enabled, false)
+        XCTAssertEqual(after?.remoteMissing, true)
+        XCTAssertEqual(local.map(\.item), [item])
+        do {
+            try await sync.synchronize(session, enable: true, passwordChoice: .automatic)
+            XCTFail("The old binding was re-enabled")
+        } catch VaultSyncError.remoteDataLost {}
+    }
+
+    func testLocalSyncSummaryCountsLiveItemsAndRetainsTheLastSyncTime() async throws {
+        let store = try device()
+        let session = try await store.createAndUnlock(name: "合成同步摘要", password: pw)
+        let item = UUID()
+        try await store.save(Entry(kind: .note, title: "合成", secret: "synthetic"), item: item, parents: [], session: session)
+        let backend = FakeBackend()
+        let sync = SyncCoordinator(backend: backend, store: store)
+        try await sync.synchronize(session, enable: true, passwordChoice: .automatic)
+        let shown = try await store.syncSummary(session.box)
+        XCTAssertEqual(shown?.itemCount, 1)
+        XCTAssertNotNil(shown?.lastSyncedAt)
+
+        let heads = try await store.heads(session)
+        try await store.save(nil, item: item, parents: Set(heads.map(\.id)), session: session)
+        let updated = try await store.syncSummary(session.box)
+        XCTAssertEqual(updated?.itemCount, 0)
+        XCTAssertEqual(updated?.lastSyncedAt, shown?.lastSyncedAt)
+        XCTAssertNotNil(updated?.lastModifiedAt)
     }
 }

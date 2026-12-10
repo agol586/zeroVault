@@ -8,11 +8,11 @@ extension VaultWindow {
             Button { model.panel = .create } label: {
                 Label(L("创建保险箱"), systemImage: "plus").frame(maxWidth: .infinity)
             }.vaultAction(prominent: true)
-            Button { opening = true } label: {
+            Button { openBackup() } label: {
                 Label(L("从备份恢复"), systemImage: "arrow.counterclockwise").frame(maxWidth: .infinity)
             }.vaultAction()
-            Button { showingCloud = true } label: {
-                Label(L("从云端下载保险箱"), systemImage: "icloud.and.arrow.down").frame(maxWidth: .infinity)
+            Button { showingCloudImport = true } label: {
+                Label(L("从云端添加保险箱"), systemImage: "icloud.and.arrow.down").frame(maxWidth: .infinity)
             }.vaultAction()
         }
     }
@@ -138,7 +138,7 @@ extension VaultWindow {
                     Button(action: newEntry) {
                         Label(L("创建第一个条目"), systemImage: "plus").frame(maxWidth: .infinity)
                     }.vaultAction(prominent: true)
-                    Button(L("从备份恢复…")) { opening = true }
+                    Button(L("从备份恢复…")) { openBackup() }
                 }.navigationTitle(active.box.name)
             }
         } else {

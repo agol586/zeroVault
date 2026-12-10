@@ -6,6 +6,23 @@ import os
 @testable import VaultCore
 @testable import ZeroVaultWorkspace
 
+final class GoogleDriveBuildConfigurationTests: XCTestCase {
+    func testRequiresMatchingClientIDAndRegisteredCallback() throws {
+        let clientID = "1234-synthetic.apps.googleusercontent.com"
+        let scheme = "com.googleusercontent.apps.1234-synthetic"
+        let info: [String: Any] = ["ZeroVaultGoogleDriveClientID": clientID,
+                                   "CFBundleURLTypes": [["CFBundleURLSchemes": [scheme]]]]
+
+        let configuration = try XCTUnwrap(GoogleDriveBuildConfiguration(info: info))
+        XCTAssertEqual(configuration.clientID, clientID)
+        XCTAssertEqual(configuration.redirectURI, "com.googleusercontent.apps.1234-synthetic:/oauth2redirect")
+        XCTAssertNil(GoogleDriveBuildConfiguration(info: [:]))
+        XCTAssertNil(GoogleDriveBuildConfiguration(info: ["ZeroVaultGoogleDriveClientID": clientID]))
+        XCTAssertNil(GoogleDriveBuildConfiguration(info: ["ZeroVaultGoogleDriveClientID": clientID,
+                                                            "CFBundleURLTypes": [["CFBundleURLSchemes": ["com.example.other"]]]]))
+    }
+}
+
 final class UnlockPageTests: XCTestCase {
     let box = UUID()
     let biometric = (title: "Touch ID", symbol: "touchid")
@@ -81,6 +98,19 @@ final class WorkspaceIntegrationTests: XCTestCase {
         model.selected = session.box
         model.session = session
         return (model, store, session)
+    }
+
+    func testFinishingCloudImportAddsVaultWithoutChangingTheUnlockedSession() async throws {
+        let (model, store, session) = try await fixture()
+        let originalEpoch = model.epoch
+        let downloaded = try await store.create(name: "Imported cloud fixture", password: password)
+
+        _ = try await model.finishCloudImport(downloaded, from: store)
+
+        XCTAssertTrue(model.boxes.contains(downloaded))
+        XCTAssertEqual(model.selected, session.box)
+        XCTAssertEqual(model.session, session)
+        XCTAssertEqual(model.epoch, originalEpoch)
     }
 
     private func waitForOperation(_ model: VaultWorkspace) async throws {

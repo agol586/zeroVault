@@ -25,8 +25,6 @@ struct URLSessionDriveTransport: DriveTransport {
 enum GoogleDriveScope: String, Sendable {
     /// Personal vaults, hidden in `appDataFolder`.
     case appData = "https://www.googleapis.com/auth/drive.appdata"
-    /// Shared vault folders only; requested incrementally when a shared vault is created or joined.
-    case file = "https://www.googleapis.com/auth/drive.file"
 }
 
 struct GoogleDriveToken: Codable, Equatable, Sendable {
@@ -48,7 +46,9 @@ struct GoogleDriveToken: Codable, Equatable, Sendable {
         expiresAt = try values.decode(Date.self, forKey: .expiresAt)
         scopes = try values.decodeIfPresent([String].self, forKey: .scopes) ?? [GoogleDriveScope.appData.rawValue]
     }
-    func grants(_ scope: GoogleDriveScope) -> Bool { scopes.contains(scope.rawValue) }
+    var isPersonal: Bool {
+        Set(scopes) == [GoogleDriveScope.appData.rawValue] && !accessToken.isEmpty && !refreshToken.isEmpty
+    }
 }
 
 /// Tokens live only here. They never reach SQLite, logs, backups or synced ciphertext.
@@ -117,24 +117,28 @@ struct GoogleDriveOAuth: Sendable {
     static func base64URL(_ data: Data) -> String {
         data.base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
     }
-    /// Personal sign-in asks for `drive.appdata` only. Sharing adds `drive.file` on top of what was already granted.
-    func authorizationURL(challenge: String, state: String, scopes: [GoogleDriveScope] = [.appData]) throws -> URL {
+    func authorizationURL(challenge: String, state: String) throws -> URL {
         var parts = URLComponents(string: Self.authorizationEndpoint)!
         parts.queryItems = [
             .init(name: "client_id", value: clientID), .init(name: "redirect_uri", value: redirectURI),
-            .init(name: "response_type", value: "code"), .init(name: "scope", value: scopes.map(\.rawValue).joined(separator: " ")),
+            .init(name: "response_type", value: "code"), .init(name: "scope", value: GoogleDriveScope.appData.rawValue),
             .init(name: "code_challenge", value: challenge), .init(name: "code_challenge_method", value: "S256"),
-            .init(name: "state", value: state), .init(name: "access_type", value: "offline"), .init(name: "prompt", value: "consent")
+            .init(name: "state", value: state), .init(name: "access_type", value: "offline"), .init(name: "prompt", value: "consent select_account")
         ]
-        if scopes.contains(.file) { parts.queryItems?.append(.init(name: "include_granted_scopes", value: "true")) }
         guard let url = parts.url else { throw VaultSyncError.configuration }
         return url
     }
     /// Extracts the code from the redirect, rejecting a mismatched `state` or an error response.
     func code(from callback: URL, state: String) throws -> String {
-        let items = URLComponents(url: callback, resolvingAgainstBaseURL: false)?.queryItems ?? []
-        func value(_ name: String) -> String? { items.first { $0.name == name }?.value }
-        guard value("state") == state, value("error") == nil, let code = value("code"), !code.isEmpty else { throw VaultSyncError.authRequired }
+        guard let expected = URLComponents(string: redirectURI),
+              var actual = URLComponents(url: callback, resolvingAgainstBaseURL: false) else { throw VaultSyncError.authRequired }
+        let items = actual.queryItems ?? []
+        actual.query = nil
+        let states = items.filter { $0.name == "state" }
+        let codes = items.filter { $0.name == "code" }
+        guard expected == actual, states.count == 1, states.first?.value == state,
+              !items.contains(where: { $0.name == "error" }), codes.count == 1,
+              let code = codes.first?.value, !code.isEmpty else { throw VaultSyncError.authRequired }
         return code
     }
     func exchange(code: String, verifier: String) async throws -> GoogleDriveToken {
@@ -155,13 +159,17 @@ struct GoogleDriveOAuth: Sendable {
         request.httpBody = Data(form.sorted { $0.key < $1.key }.map {
             $0.key + "=" + ($0.value.addingPercentEncoding(withAllowedCharacters: allowed) ?? "")
         }.joined(separator: "&").utf8)
-        let (data, response) = try await transport.send(request)
+        let data: Data, response: HTTPURLResponse
+        do { (data, response) = try await transport.send(request) }
+        catch is URLError { throw VaultSyncError.interrupted }
         switch response.statusCode {
         case 200..<300:
-            guard let parsed = try? JSONDecoder().decode(Response.self, from: data),
+            guard let parsed = try? JSONDecoder().decode(Response.self, from: data), parsed.expires_in.isFinite, parsed.expires_in > 0,
                   let refresh = parsed.refresh_token ?? previous else { throw VaultSyncError.authRequired }
-            return GoogleDriveToken(accessToken: parsed.access_token, refreshToken: refresh, expiresAt: Date().addingTimeInterval(parsed.expires_in),
-                                    scopes: parsed.scope.map { $0.split(separator: " ").map(String.init) } ?? scopes)
+            let token = GoogleDriveToken(accessToken: parsed.access_token, refreshToken: refresh, expiresAt: Date().addingTimeInterval(parsed.expires_in),
+                                         scopes: parsed.scope.map { $0.split(whereSeparator: \.isWhitespace).map(String.init) } ?? scopes)
+            guard token.isPersonal else { throw VaultSyncError.authRequired }
+            return token
         case 400, 401: throw VaultSyncError.authRequired
         case 408, 429, 500...599: throw VaultSyncError.interrupted
         default: throw VaultSyncError.authRequired
@@ -174,21 +182,27 @@ struct GoogleDriveOAuth: Sendable {
 @MainActor
 final class GoogleDriveSignIn: NSObject, ASWebAuthenticationPresentationContextProviding {
     private var session: ASWebAuthenticationSession?
-    func authorize(_ oauth: GoogleDriveOAuth, scopes: [GoogleDriveScope] = [.appData]) async throws -> GoogleDriveToken {
+    func authorize(_ oauth: GoogleDriveOAuth) async throws -> (code: String, verifier: String) {
         let (verifier, challenge) = try GoogleDriveOAuth.pkce()
         let state = GoogleDriveOAuth.base64URL(try Cipher.random(16))
-        let url = try oauth.authorizationURL(challenge: challenge, state: state, scopes: scopes)
+        let url = try oauth.authorizationURL(challenge: challenge, state: state)
         guard let scheme = URL(string: oauth.redirectURI)?.scheme else { throw VaultSyncError.configuration }
-        let callback: URL = try await withCheckedThrowingContinuation { continuation in
-            let session = ASWebAuthenticationSession(url: url, callbackURLScheme: scheme) { url, error in
-                if let url { continuation.resume(returning: url) } else { continuation.resume(throwing: error ?? VaultSyncError.authRequired) }
+        defer { session = nil }
+        let callback: URL = try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                let session = ASWebAuthenticationSession(url: url, callbackURLScheme: scheme) { url, error in
+                    if let url { continuation.resume(returning: url) }
+                    else { continuation.resume(throwing: error ?? VaultSyncError.authRequired) }
+                }
+                session.presentationContextProvider = self
+                self.session = session
+                if !session.start() { continuation.resume(throwing: VaultSyncError.authRequired) }
             }
-            session.presentationContextProvider = self
-            self.session = session
-            if !session.start() { continuation.resume(throwing: VaultSyncError.authRequired) }
+        } onCancel: {
+            Task { @MainActor in self.session?.cancel() }
         }
-        session = nil
-        return try await oauth.exchange(code: oauth.code(from: callback, state: state), verifier: verifier)
+        return (try oauth.code(from: callback, state: state), verifier)
     }
     func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
         #if os(macOS)

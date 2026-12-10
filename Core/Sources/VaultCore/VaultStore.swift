@@ -153,7 +153,8 @@ public actor VaultStore {
               try JSONDecoder().decode(WireRevision.self, from: clear).value?.kind != .hardware else { return data }
         return try sealRevision(revision, box: box, key: key)
     }
-    func publish(_ box: Box, password: String, key: SymmetricKey, revisions: [Revision], importedMaster: Envelope? = nil, sync: SyncState? = nil) throws {
+    func publish(_ box: Box, password: String, key: SymmetricKey, revisions: [Revision], importedMaster: Envelope? = nil,
+                 sync: SyncState? = nil, validateAccount: SyncAccountValidation = {}) throws {
         let final = url(box.name)
         guard !FileManager.default.fileExists(atPath: final.path) else { throw VaultError.duplicate }
         if importedMaster == nil { try VaultPasswordPolicy.validate(password) }
@@ -172,6 +173,7 @@ public actor VaultStore {
         }
         // Link publishes only the committed file and fails atomically if the name was taken.
         try Task.checkCancellation()
+        try validateAccount()
         do { try FileManager.default.linkItem(at: temp, to: final) }
         catch {
             if FileManager.default.fileExists(atPath: final.path) { throw VaultError.duplicate }
@@ -423,7 +425,7 @@ public actor VaultStore {
         let vek = try key(s)
         let db = try Database(url(s.box.name))
         try db.transaction {
-            let graph = try history(db, s.box, vek)
+            var graph = try history(db, s.box, vek)
             let heads = graph.heads().filter { $0.item == item }
             guard Set(heads.map(\.id)) == parents else { throw VaultError.changed }
             guard value != nil || !parents.isEmpty else { throw VaultError.invalid }
@@ -431,6 +433,8 @@ public actor VaultStore {
             try graph.validatePrivateKeyEdits([r])
             try provider?.invalidate(s.box, items: [item], committed: Set(graph.byID.keys))
             try encodeRevision(r, in: db, box: s.box, key: vek)
+            _ = try graph.insert(r)
+            try updateSyncSummary(graph, in: db)
         }
     }
     public func changePassword(_ s: Session, current: String, new: String) throws {
@@ -466,7 +470,7 @@ public actor VaultStore {
         let archive = Archive(exportedAt: exportedAt, version: 1, box: s.box, vek: vek.withUnsafeBytes { Data($0) }, revisions: Array(revisions.byID.values))
         let envelope = try Envelope(JSONEncoder().encode(archive), password: password, domain: "zvbackup/1")
         let data = try JSONEncoder().encode(envelope)
-        guard data.count <= Self.archiveLimit else { throw VaultError.invalid }
+        guard data.count <= Self.archiveLimit else { throw VaultError.backupSizeLimit }
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.calendar = Calendar(identifier: .gregorian)
@@ -480,7 +484,7 @@ public actor VaultStore {
 
     public func inspect(_ data: Data, password: String, asCopy: Bool = false) throws -> RestorePreview {
         cancelRestore()
-        guard data.count <= Self.archiveLimit else { throw VaultError.invalid }
+        guard data.count <= Self.archiveLimit else { throw VaultError.backupSizeLimit }
         let envelope = try JSONDecoder().decode(Envelope.self, from: data)
         let clear = try envelope.open(password: password, domain: "zvbackup/1")
         let archive = try JSONDecoder().decode(Archive.self, from: clear)
@@ -584,6 +588,7 @@ public actor VaultStore {
                 for r in incoming.byID.values where local.byID[r.id] == nil || approved.enrichedIDs.contains(r.id) {
                     try encodeRevision(r, in: db, box: target, key: vek)
                 }
+                if try db.cloudState() != nil { try updateSyncSummary(history(db, target, vek), in: db) }
             }
             box = target
         }

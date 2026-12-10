@@ -6,7 +6,7 @@ private let pw = "Synthetic fixture pw passphrase"
 
 /// In-memory Drive v3 subset: appDataFolder files, changes feed, multipart/resumable upload and OAuth token endpoint.
 private final class MockDrive: DriveTransport, @unchecked Sendable {
-    struct File { var name: String; var props: [String: String]; var data: Data; var trashed = false; var parents: [String] = []; var isFolder = false }
+    struct File { var name: String; var props: [String: String]; var data: Data; var trashed = false }
     private let lock = NSLock()
     var files: [String: File] = [:]
     var log: [String] = []
@@ -21,9 +21,20 @@ private final class MockDrive: DriveTransport, @unchecked Sendable {
     var uploads = 0
     var pendingResumable: (Data, URL)?
     var nextID = 0
+    var folderCreated = true
+    var candidateScope = "https://www.googleapis.com/auth/drive.appdata"
+    var candidateRefreshToken: String? = "candidate-refresh"
+    var candidateRefreshFails = false
+    var candidateAccountChangesOnRefresh = false
+    var profileUnavailable = false
+    var intercept: (@Sendable (URLRequest) async -> (Data, HTTPURLResponse)?)?
 
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        lock.lock(); defer { lock.unlock() }
+        if let response = await intercept?(request) { return response }
+        return lock.withLock { respond(request) }
+    }
+
+    private func respond(_ request: URLRequest) -> (Data, HTTPURLResponse) {
         let url = request.url!
         log.append((request.httpMethod ?? "GET") + " " + url.path)
         func reply(_ status: Int, _ body: Any? = nil, raw: Data? = nil, headers: [String: String] = [:]) -> (Data, HTTPURLResponse) {
@@ -33,27 +44,48 @@ private final class MockDrive: DriveTransport, @unchecked Sendable {
         let query = Dictionary(uniqueKeysWithValues: (URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []).map { ($0.name, $0.value ?? "") })
         if url.host == "oauth2.googleapis.com" {
             let form = String(decoding: request.httpBody ?? Data(), as: UTF8.self)
+            if form.contains("grant_type=authorization_code") {
+                var result: [String: Any] = ["access_token": "candidate-initial", "expires_in": 3600, "scope": candidateScope]
+                result["refresh_token"] = candidateRefreshToken
+                return reply(200, result)
+            }
+            if form.contains("refresh_token=candidate-refresh") {
+                if candidateRefreshFails { return reply(400, ["error": "invalid_grant"]) }
+                return reply(200, ["access_token": "candidate-renewed", "expires_in": 3600])
+            }
             if refreshFails { return reply(400, ["error": "invalid_grant"]) }
             refreshCount += 1
             accessToken = "access-\(refreshCount + 1)"
-            _ = form
             return reply(200, ["access_token": accessToken, "expires_in": 3600])
         }
-        guard request.value(forHTTPHeaderField: "Authorization") == "Bearer " + accessToken else { return reply(401) }
+        let authorization = request.value(forHTTPHeaderField: "Authorization")
+        let candidate = authorization == "Bearer candidate-initial" || authorization == "Bearer candidate-renewed"
+        guard candidate || authorization == "Bearer " + accessToken else { return reply(401) }
         let path = url.path
         switch (request.httpMethod ?? "GET", path) {
-        case ("GET", "/drive/v3/about"): return reply(200, ["user": ["permissionId": permission]])
-        case ("GET", "/drive/v3/files/appDataFolder"): return reply(200, ["id": folder])
+        case ("GET", "/drive/v3/about"):
+            let wrongCandidate = candidateAccountChangesOnRefresh && authorization == "Bearer candidate-renewed"
+            let key = candidate ? (wrongCandidate ? "wrong-candidate" : "candidate-sub") : permission
+            var user = ["permissionId": key]
+            if query["fields"]?.contains("emailAddress") == true {
+                if profileUnavailable { return reply(503) }
+                user["emailAddress"] = candidate ? "candidate@example.invalid" : "old@example.invalid"
+            }
+            return reply(200, ["user": user])
+        case ("GET", "/drive/v3/files/appDataFolder"):
+            guard folderCreated else { return reply(404) }
+            return reply(200, ["id": candidate ? "candidate-folder" : folder])
         case ("GET", "/drive/v3/changes/startPageToken"): return reply(200, ["startPageToken": String(changes.count)])
         case ("GET", "/drive/v3/changes"):
             if cursorInvalid { return reply(410) }
             guard let from = Int(query["pageToken"] ?? ""), from <= changes.count else { return reply(404) }
             let list = changes[from...].compactMap { id -> [String: Any]? in
                 guard let file = files[id] else { return ["fileId": id, "removed": true] }
-                return ["fileId": id, "removed": false, "file": ["id": id, "name": file.name, "size": String(file.data.count), "trashed": file.trashed, "parents": file.parents]]
+                return ["fileId": id, "removed": false, "file": ["id": id, "name": file.name, "size": String(file.data.count), "trashed": file.trashed]]
             }
             return reply(200, ["changes": list, "newStartPageToken": String(changes.count)])
         case ("GET", "/drive/v3/files"):
+            guard query["spaces"] == "appDataFolder" else { return reply(400) }
             let q = query["q"] ?? ""
             var matches = files.filter { !$0.value.trashed }
             if let r = q.range(of: "key='kind' and value='"), let end = q[r.upperBound...].firstIndex(of: "'") {
@@ -64,15 +96,6 @@ private final class MockDrive: DriveTransport, @unchecked Sendable {
                 let vault = String(q[r.upperBound..<end])
                 matches = matches.filter { $0.value.props["zv"] == vault }
             }
-            if let r = q.range(of: "' in parents"), let start = q[..<r.lowerBound].lastIndex(of: "'") {
-                let parent = String(q[q.index(after: start)..<r.lowerBound])
-                matches = matches.filter { $0.value.parents.contains(parent) }
-            }
-            if q.contains("mimeType = 'application/vnd.google-apps.folder'") {
-                matches = matches.filter { $0.value.isFolder && $0.value.name.hasPrefix("ZeroVault-") }
-            } else if q.contains(" in parents") == false {
-                matches = matches.filter { !$0.value.isFolder }
-            }
             if let r = q.range(of: "name = '"), let end = q[r.upperBound...].firstIndex(of: "'") {
                 let name = String(q[r.upperBound..<end])
                 matches = matches.filter { $0.value.name == name }
@@ -81,15 +104,11 @@ private final class MockDrive: DriveTransport, @unchecked Sendable {
                 let name = String(q[q.index(q.startIndex, offsetBy: 8)..<end])
                 matches = matches.filter { $0.value.name == name }
             }
-            let list = matches.sorted { $0.key < $1.key }.map { ["id": $0.key, "name": $0.value.name, "size": String($0.value.data.count), "capabilities": ["canAddChildren": true]] as [String: Any] }
+            let list = matches.sorted { $0.key < $1.key }.map { ["id": $0.key, "name": $0.value.name, "size": String($0.value.data.count)] }
             return reply(200, ["files": list])
         case ("POST", "/drive/v3/files"):
-            let meta = try! JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as! [String: Any]
-            nextID += 1
-            let id = "folder-\(nextID)"
-            files[id] = File(name: meta["name"] as! String, props: [:], data: Data(), isFolder: true)
-            changes.append(id)
-            return reply(200, ["id": id])
+            folderCreated = true
+            return reply(200, ["id": "namespace-marker"])
         case ("POST", "/upload/drive/v3/files"):
             uploads += 1
             if let limit = failUploadsAfter, uploads > limit { return reply(503) }
@@ -122,8 +141,7 @@ private final class MockDrive: DriveTransport, @unchecked Sendable {
     private func add(_ meta: [String: Any], _ data: Data) -> String {
         nextID += 1
         let id = "file-\(nextID)"
-        files[id] = File(name: meta["name"] as! String, props: meta["appProperties"] as! [String: String], data: Data(data),
-                         parents: meta["parents"] as? [String] ?? [])
+        files[id] = File(name: meta["name"] as! String, props: meta["appProperties"] as! [String: String], data: Data(data))
         changes.append(id)
         return id
     }
@@ -133,12 +151,36 @@ private final class MockDrive: DriveTransport, @unchecked Sendable {
 
 private final class MemoryTokens: GoogleDriveTokenStore, @unchecked Sendable {
     var token: GoogleDriveToken? = GoogleDriveToken(accessToken: "access-1", refreshToken: "refresh-1", expiresAt: .distantFuture)
-    init(sharing: Bool = false) {
-        if sharing { token?.scopes.append(GoogleDriveScope.file.rawValue) }
-    }
     func load() throws -> GoogleDriveToken? { token }
     func save(_ token: GoogleDriveToken) throws { self.token = token }
     func clear() throws { token = nil }
+}
+
+private actor PausedDriveResponse {
+    private var request: URLRequest?
+    private var blocked: CheckedContinuation<Void, Never>?
+    private var observed: CheckedContinuation<Void, Never>?
+
+    func intercept(_ request: URLRequest, status: Int, body: String = "") async -> (Data, HTTPURLResponse)? {
+        guard self.request == nil else { return nil }
+        self.request = request
+        await withCheckedContinuation { continuation in
+            blocked = continuation
+            observed?.resume()
+            observed = nil
+        }
+        return (Data(body.utf8), HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!)
+    }
+
+    func waitUntilBlocked() async {
+        guard blocked == nil else { return }
+        await withCheckedContinuation { observed = $0 }
+    }
+
+    func resume() {
+        blocked?.resume()
+        blocked = nil
+    }
 }
 
 /// Legacy-style backend standing in for CloudKit during migration tests.
@@ -172,6 +214,141 @@ final class GoogleDriveSyncTests: XCTestCase {
     }
     private func note(_ store: VaultStore, _ session: Session, _ title: String) async throws {
         try await store.save(Entry(kind: .note, title: title, secret: "synthetic"), item: UUID(), parents: [], session: session)
+    }
+
+    private func connect(_ backend: GoogleDriveSyncBackend) async throws {
+        try await backend.connect { _ in (code: "synthetic-code", verifier: "synthetic-verifier") }
+    }
+
+    func testCandidateMustBePersonalRefreshableAndInTheSameNamespace() async throws {
+        let drive = MockDrive(), tokens = MemoryTokens()
+        let backend = backend(drive, tokens: tokens)
+        let old = tokens.token
+
+        do {
+            try await backend.connect { _ in throw CancellationError() }
+            XCTFail("Canceled authorization succeeded")
+        } catch is CancellationError {}
+        XCTAssertEqual(tokens.token, old)
+
+        drive.candidateScope += " https://www.googleapis.com/auth/drive.file"
+        do { try await connect(backend); XCTFail("Unexpected scope accepted") } catch VaultSyncError.authRequired {}
+        XCTAssertEqual(tokens.token, old)
+        drive.candidateScope = "https://www.googleapis.com/auth/drive.appdata"
+
+        drive.candidateRefreshToken = nil
+        do { try await connect(backend); XCTFail("A first connection needs its own refresh token") } catch VaultSyncError.authRequired {}
+        XCTAssertEqual(tokens.token, old)
+        drive.candidateRefreshToken = "candidate-refresh"
+
+        drive.candidateRefreshFails = true
+        do { try await connect(backend); XCTFail("Unrefreshable candidate accepted") } catch VaultSyncError.authRequired {}
+        XCTAssertEqual(tokens.token, old)
+        drive.candidateRefreshFails = false
+
+        drive.candidateAccountChangesOnRefresh = true
+        do { try await connect(backend); XCTFail("Refresh switched candidate accounts") } catch VaultSyncError.account {}
+        XCTAssertEqual(tokens.token, old)
+        drive.candidateAccountChangesOnRefresh = false
+
+        try await connect(backend)
+        let summary = try await backend.accountSummary()
+        XCTAssertEqual(summary, "candidate@example.invalid")
+        XCTAssertEqual(tokens.token?.accessToken, "candidate-renewed")
+        XCTAssertEqual(tokens.token?.refreshToken, "candidate-refresh")
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(tokens.token), as: UTF8.self).contains(summary))
+    }
+
+    func testEmptyAppDataIsReadOnlyUntilEnableAndProfileFallsBackToMaskedIdentity() async throws {
+        let drive = MockDrive(), store = try device(), tokens = MemoryTokens()
+        tokens.token = nil
+        drive.folderCreated = false
+        drive.profileUnavailable = true
+        let backend = backend(drive, tokens: tokens)
+        let sync = GoogleDriveVaultSync(backend: backend, store: store)
+        try await connect(backend)
+        let summary = try await sync.accountSummary()
+        XCTAssertNotNil(summary.range(of: #"^•••• [0-9a-f]{8}$"#, options: .regularExpression))
+        let remoteIDs = try await sync.remoteVaultIDs()
+        XCTAssertTrue(remoteIDs.isEmpty)
+        XCTAssertFalse(drive.log.contains { $0.hasPrefix("POST /drive/") })
+
+        let session = try await store.createAndUnlock(name: "合成空云盘", password: pw)
+        try await note(store, session, "首个条目")
+        try await sync.synchronize(session, enable: true)
+        XCTAssertTrue(drive.folderCreated)
+        XCTAssertEqual(drive.names(kind: "rev").count, 1)
+        let binding = try await store.syncState(session.box)
+        XCTAssertNotNil(binding?.checkpoint)
+    }
+
+    func testLateRefreshCannotRestoreCredentialsAfterSignOutOrClearReplacement() async throws {
+        for status in [200, 400] {
+            let drive = MockDrive(), tokens = MemoryTokens(), pause = PausedDriveResponse()
+            tokens.token?.expiresAt = .distantPast
+            drive.intercept = { request in
+                let form = String(decoding: request.httpBody ?? Data(), as: UTF8.self)
+                guard form.contains("refresh_token=refresh-1") else { return nil }
+                let body = status == 200 ? #"{"access_token":"late-old","expires_in":3600}"# : #"{"error":"invalid_grant"}"#
+                return await pause.intercept(request, status: status, body: body)
+            }
+            let backend = backend(drive, tokens: tokens)
+            let old = Task { try await backend.probeNamespace() }
+            await pause.waitUntilBlocked()
+            if status == 200 { try await backend.signOut() }
+            else { try await connect(backend) }
+            await pause.resume()
+            do { _ = try await old.value; XCTFail("A stale refresh completed") } catch VaultSyncError.account {}
+            XCTAssertEqual(tokens.token?.accessToken, status == 200 ? nil : "candidate-renewed")
+        }
+    }
+
+    func testSwitchDuringUploadDoesNotRetryWithReplacementCredentialsOrCommit() async throws {
+        let drive = MockDrive(), tokens = MemoryTokens(), store = try device()
+        let backend = backend(drive, tokens: tokens)
+        let sync = GoogleDriveVaultSync(backend: backend, store: store)
+        let session = try await store.createAndUnlock(name: "合成上传竞态", password: pw)
+        try await sync.synchronize(session, enable: true)
+        try await note(store, session, "等待上传")
+        let before = try await store.syncState(session.box)
+        let pause = PausedDriveResponse()
+        let uploads = drive.uploads
+        drive.intercept = { request in
+            guard request.httpMethod == "POST", request.url?.path == "/upload/drive/v3/files" else { return nil }
+            return await pause.intercept(request, status: 401)
+        }
+        let old = Task { try await sync.synchronize(session) }
+        await pause.waitUntilBlocked()
+        try await connect(backend)
+        await pause.resume()
+        do { try await old.value; XCTFail("Old upload completed after switching accounts") } catch VaultSyncError.account {}
+        let after = try await store.syncState(session.box)
+        XCTAssertEqual(after, before)
+        XCTAssertEqual(drive.uploads, uploads)
+        XCTAssertEqual(drive.refreshCount, 0)
+    }
+
+    func testFullListingMissingConfirmedRevisionPausesWithoutPublishingOrAdvancingCursor() async throws {
+        let drive = MockDrive(), store = try device()
+        let sync = GoogleDriveVaultSync(backend: backend(drive), store: store)
+        let session = try await store.createAndUnlock(name: "合成远端丢失", password: pw)
+        try await note(store, session, "已确认条目")
+        try await sync.synchronize(session, enable: true)
+        let before = try await store.syncState(session.box)
+        let remoteID = try XCTUnwrap(drive.files.first { $0.value.props["kind"] == "rev" }?.key)
+        drive.files.removeValue(forKey: remoteID)
+        drive.cursorInvalid = true
+        let uploads = drive.uploads
+        try await note(store, session, "待上传条目")
+
+        do { try await sync.synchronize(session); XCTFail("Missing confirmed revision accepted") } catch VaultSyncError.remoteDataLost {}
+        let after = try await store.syncState(session.box)
+        XCTAssertEqual(after?.enabled, false)
+        XCTAssertEqual(after?.checkpoint, before?.checkpoint)
+        XCTAssertEqual(after?.confirmed, before?.confirmed)
+        let heads = try await store.heads(session)
+        XCTAssertEqual(heads.count, 2)
+        XCTAssertEqual(drive.uploads, uploads)
     }
 
     func testTwoDevicesConvergeThroughDriveIncrementally() async throws {
@@ -597,76 +774,30 @@ final class SharedChannelTests: XCTestCase {
         let future = Data(#"{"version":3}"#.utf8)
         let hash = Data(SHA256.hash(data: future))
         drive.files["future"] = .init(name: "zv2/\(sa.box.id.uuidString)/" + SyncObjectPath.manifest(hash: hash).path,
-                                      props: ["zv": sa.box.id.uuidString, "kind": "manifest"], data: future, parents: ["appDataFolder"])
+                                      props: ["zv": sa.box.id.uuidString, "kind": "manifest"], data: future)
         let sync = SyncCoordinator(backend: driveBackend(drive, tokens: MemoryTokens()), store: a)
         do { try await sync.synchronize(sa, enable: true, passwordChoice: .automatic); XCTFail("accepted") } catch VaultError.version {}
         XCTAssertEqual(drive.files.count, 1)
     }
 
-    func testAuthorizationScopesAreIncremental() throws {
+    func testAuthorizationRequestsPersonalScopeAndAccountSelection() throws {
         let oauth = GoogleDriveOAuth(clientID: "synthetic-client", redirectURI: "com.example.zv:/cb", transport: MockDrive())
-        let personal = try oauth.authorizationURL(challenge: "c", state: "s").absoluteString
-        XCTAssertTrue(personal.contains("drive.appdata"))
-        XCTAssertFalse(personal.contains("drive.file"))
-        XCTAssertFalse(personal.contains("include_granted_scopes"))
-        let sharing = try oauth.authorizationURL(challenge: "c", state: "s", scopes: [.file]).absoluteString
-        XCTAssertTrue(sharing.contains("drive.file"))
-        XCTAssertTrue(sharing.contains("include_granted_scopes=true"))
-        XCTAssertFalse(sharing.contains("drive.appdata"), "only the incremental scope is requested")
+        let personal = try oauth.authorizationURL(challenge: "c", state: "s")
+        let items = URLComponents(url: personal, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        XCTAssertEqual(items.first { $0.name == "scope" }?.value, "https://www.googleapis.com/auth/drive.appdata")
+        XCTAssertEqual(items.first { $0.name == "prompt" }?.value, "consent select_account")
+        XCTAssertEqual(items.first { $0.name == "code_challenge_method" }?.value, "S256")
+        XCTAssertEqual(items.first { $0.name == "access_type" }?.value, "offline")
+        XCTAssertFalse(items.contains { $0.name == "include_granted_scopes" })
     }
 
-    func testSharedOperationsNeedDriveFileScopeAndRefreshKeepsIt() async throws {
-        let drive = MockDrive()
-        let personal = driveBackend(drive, tokens: MemoryTokens())
-        do { _ = try await personal.sharedVaults(); XCTFail("scope missing") } catch VaultSyncError.scopeRequired {}
-        do { _ = try await personal.createSharedVault(id: vault); XCTFail("scope missing") } catch VaultSyncError.scopeRequired {}
-        XCTAssertFalse(drive.log.contains { $0.contains("/files") }, "no request without the scope")
-
-        let tokens = MemoryTokens(sharing: true)
-        tokens.token?.expiresAt = .distantPast
-        let backend = driveBackend(drive, tokens: tokens)
-        _ = try await backend.createSharedVault(id: vault)
-        XCTAssertEqual(drive.refreshCount, 1)
-        XCTAssertEqual(tokens.token?.grants(.file), true)
-        XCTAssertEqual(tokens.token?.grants(.appData), true)
-    }
-
-    func testDriveSharedFolderDiscoveryAndIncrementalExchange() async throws {
-        let drive = MockDrive()
-        let owner = driveBackend(drive, tokens: MemoryTokens(sharing: true))
-        let created = try await owner.createSharedVault(id: vault)
-        let ownerChannel = channel(try await owner.sharedStore(created))
-        let id = UUID()
-        try await ownerChannel.publish(.revision(epoch: 0, id: id), Data("r0".utf8))
-        try await ownerChannel.publish(.external(id: "dir"), Data(repeating: 9, count: 100_000))
-
-        let member = driveBackend(drive, tokens: MemoryTokens(sharing: true))
-        let found = try await member.sharedVaults()
-        XCTAssertEqual(found, [created])
-        let memberChannel = channel(try await member.sharedStore(found[0]))
-        let first = try await memberChannel.pull(since: nil)
-        XCTAssertEqual(first.revisions.count, 1)
-        XCTAssertEqual(first.external["dir"]?.count, 100_000)
-
-        try await ownerChannel.publish(.revision(epoch: 1, id: id), Data("r1".utf8))
-        drive.log.removeAll()
-        let second = try await memberChannel.pull(since: first.checkpoint)
-        XCTAssertEqual(second.revisions.keys.map(\.epoch), [1], "only the new epoch's revision is transferred")
-        XCTAssertTrue(drive.log.contains("GET /drive/v3/changes"))
-        XCTAssertFalse(drive.log.contains("GET /drive/v3/changes/startPageToken"))
-
-        drive.cursorInvalid = true
-        let third = try await memberChannel.pull(since: second.checkpoint)
-        XCTAssertEqual(third.revisions.count, 2, "invalid cursor falls back to a full listing")
-        XCTAssertTrue(drive.files.values.filter { $0.parents.contains("appDataFolder") }.isEmpty, "personal space untouched")
-
-        // Hard-deleted file (removed: true without file object) must trigger full listing instead of silent skip.
-        drive.cursorInvalid = false
-        drive.changes.append("deleted-without-file-object")
-        drive.log.removeAll()
-        let fourth = try await memberChannel.pull(since: third.checkpoint)
-        XCTAssertEqual(fourth.revisions.count, 2)
-        XCTAssertTrue(drive.log.contains("GET /drive/v3/changes/startPageToken"), "removed without file falls back to full listing")
+    func testOAuthCallbackChecksRedirectAndState() throws {
+        let oauth = GoogleDriveOAuth(clientID: "synthetic-client", redirectURI: "com.example.zv:/cb", transport: MockDrive())
+        let callback = URL(string: "com.example.zv:/cb?state=synthetic-state&code=synthetic-code")!
+        XCTAssertEqual(try oauth.code(from: callback, state: "synthetic-state"), "synthetic-code")
+        XCTAssertThrowsError(try oauth.code(from: callback, state: "wrong-state"))
+        let wrongPath = URL(string: "com.example.zv:/other?state=synthetic-state&code=synthetic-code")!
+        XCTAssertThrowsError(try oauth.code(from: wrongPath, state: "synthetic-state"))
     }
 
     func testCloudKitRecordNamesRoundTrip() {

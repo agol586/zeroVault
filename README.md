@@ -1,6 +1,6 @@
 # ZeroVault
 
-ZeroVault 是一个还在开发中的本地加密保险箱，可以存密码、SSH 密钥、通行密钥和助记词。想在多台设备上使用同一个箱时，可以给它打开 iCloud 同步。
+ZeroVault 是一个还在开发中的本地加密保险箱，可以存密码、SSH 密钥、通行密钥和助记词。个人箱可以选择 iCloud 或 Google Drive 同步，每个箱绑定一个后端。
 
 ## 开始使用
 
@@ -14,6 +14,6 @@ ZeroVault 是一个还在开发中的本地加密保险箱，可以存密码、S
 
 ## 文档
 
-- 用法和配置。[SSH、CLI 与系统填充](docs/developer-assets.md) · [iCloud 同步](docs/cloud-sync.md) · [界面与快捷键](docs/design.md)
+- 用法和配置。[SSH、CLI 与系统填充](docs/developer-assets.md) · [云同步](docs/cloud-sync.md) · [界面与快捷键](docs/design.md)
 - 实现和测试。[架构](docs/architecture.md) · [术语](GLOSSARY.md) · [验证与待办](docs/implementation-roadmap.md)
 - 开发约定。[项目章程](docs/constitution.md) · [Codex 开发环境](docs/agents/setup.md)

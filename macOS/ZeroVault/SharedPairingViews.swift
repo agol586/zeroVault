@@ -1,3 +1,4 @@
+#if os(macOS)
 import AppKit
 import SwiftUI
 import VaultCore
@@ -45,3 +46,4 @@ struct SharedPairingEntryView: View {
         .padding()
     }
 }
+#endif

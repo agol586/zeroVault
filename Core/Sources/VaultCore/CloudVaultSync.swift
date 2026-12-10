@@ -2,6 +2,17 @@ import CloudKit
 import CryptoKit
 import Darwin
 import Foundation
+import os
+
+private enum CloudKitAccountGeneration {
+    static let value = OSAllocatedUnfairLock(initialState: UUID())
+    static let observe: Void = {
+        _ = NotificationCenter.default.addObserver(forName: .CKAccountChanged, object: nil, queue: nil) { _ in
+            value.withLock { $0 = UUID() }
+            NotificationCenter.default.post(name: CloudVaultSync.accountDidChangeNotification, object: nil)
+        }
+    }()
+}
 
 /// CloudKit implementation of `SyncBackend`: one private-database zone per vault and a single mutable manifest record.
 actor CloudKitBackend: SyncBackend {
@@ -18,6 +29,13 @@ actor CloudKitBackend: SyncBackend {
         guard containerID.hasPrefix("iCloud."), !containerID.contains("$") else { throw VaultSyncError.configuration }
         self.identifier = containerID
         self.container = CKContainer(identifier: containerID)
+        _ = CloudKitAccountGeneration.observe
+    }
+    nonisolated func accountValidator() -> SyncAccountValidation {
+        let generation = CloudVaultSync.accountGeneration()
+        return {
+            guard CloudVaultSync.accountGeneration() == generation else { throw VaultSyncError.account }
+        }
     }
     private var database: CKDatabase { container.privateCloudDatabase }
     static func requireAvailableAccount(_ status: CKAccountStatus) throws {
@@ -30,9 +48,11 @@ actor CloudKitBackend: SyncBackend {
         }
     }
     func probeNamespace() async throws -> SyncNamespace {
+        let validateAccount = accountValidator()
         try Task.checkCancellation()
         try Self.requireAvailableAccount(await container.accountStatus())
         let record = try await container.userRecordID()
+        try validateAccount()
         let id = SHA256.hash(data: Data((identifier + "/" + record.recordName).utf8)).map { String(format: "%02x", $0) }.joined()
         return SyncNamespace(kind: .cloudKit, id: id)
     }
@@ -74,7 +94,7 @@ actor CloudKitBackend: SyncBackend {
     func stageBackground(box: Box, state: SyncState, validate: @escaping @Sendable () async throws -> Void) async throws -> SyncDelta {
         try await check(state.account)
         let zone = CKRecordZone.ID(zoneName: prefix + box.id.uuidString)
-        let round = try RevisionExchange(zone: zone, outgoing: [:], limit: capabilities.limit) { [self] in
+        let round = try RevisionExchange(zone: zone, outgoing: [:], state: state, limit: capabilities.limit) { [self] in
             try await check(state.account)
             try await validate()
         }
@@ -94,11 +114,13 @@ actor CloudKitBackend: SyncBackend {
             let record = remote?.0 ?? CKRecord(recordType: "ZVManifest", recordID: .init(recordName: "manifest", zoneID: zone.zoneID))
             record["payload"] = try JSONEncoder().encode(resolution.selected)
             try await check(identity)
+            try await validate()
             let result = try await database.modifyRecords(saving: [record], deleting: [], savePolicy: .ifServerRecordUnchanged)
             guard let saved = result.saveResults[record.recordID] else { throw VaultSyncError.interrupted }
             _ = try saved.get()
         }
-        let round = try RevisionExchange(zone: zone.zoneID, outgoing: offer.pending, initialRecords: offer.inbox?.records ?? [:], limit: batchLimit) { [self] in
+        let round = try RevisionExchange(zone: zone.zoneID, outgoing: offer.pending, initialRecords: offer.inbox?.records ?? [:],
+                                         state: offer.state, limit: batchLimit) { [self] in
             try await check(identity)
             try await validate()
         }
@@ -142,6 +164,11 @@ actor CloudKitBackend: SyncBackend {
 
 /// Public CloudKit entry point used by the app; orchestration lives in `SyncCoordinator`.
 public actor CloudVaultSync {
+    public nonisolated static let accountDidChangeNotification = Notification.Name("ZeroVault.CloudKitAccountDidChange")
+    public nonisolated static func accountGeneration() -> UUID {
+        _ = CloudKitAccountGeneration.observe
+        return CloudKitAccountGeneration.value.withLock { $0 }
+    }
     private let backend: CloudKitBackend
     private let coordinator: SyncCoordinator
     private let store: VaultStore
@@ -151,6 +178,7 @@ public actor CloudVaultSync {
         self.store = store
     }
     static func requireAvailableAccount(_ status: CKAccountStatus) throws { try CloudKitBackend.requireAvailableAccount(status) }
+    public func accountSummary() async throws -> String { String(try await backend.probeNamespace().id.prefix(8)) }
     public func receivePush(zoneName: String) async throws -> Bool {
         guard let id = backend.boxID(zoneName: zoneName), let box = try await store.list().first(where: { $0.id == id }) else { return false }
         return try await coordinator.receivePush(box: box)
@@ -168,6 +196,7 @@ public actor CloudVaultSync {
     /// Shared vault zones visible to this account (own zones and zones shared through `CKShare`).
     public func sharedVaults() async throws -> [SharedVaultRef] { try await coordinator.sharedVaults() }
     public func createSharedVault(id: UUID) async throws -> SharedVaultRef { try await coordinator.createSharedVault(id: id) }
+    public func remoteVaultIDs() async throws -> [UUID] { try await coordinator.remoteVaultIDs() }
     public func discoverVaults(password: String) async throws -> CloudVaultDiscovery {
         try await coordinator.discoverVaults(password: password)
     }
@@ -182,16 +211,18 @@ public actor CloudVaultSync {
 private actor RevisionExchange: CKSyncEngineDelegate {
     let zone: CKRecordZone.ID
     let outgoing: [UUID: Data]
+    private let syncState: SyncState?
     let validate: @Sendable () async throws -> Void
     private var delta = SyncDelta()
     private var received: CloudRevisionBuffer
     private var failure: Error?
     private var assets: [URL] = []
 
-    init(zone: CKRecordZone.ID, outgoing: [UUID: Data], initialRecords: [UUID: Data] = [:], limit: SyncBatchLimit,
+    init(zone: CKRecordZone.ID, outgoing: [UUID: Data], initialRecords: [UUID: Data] = [:], state: SyncState? = nil, limit: SyncBatchLimit,
          validate: @escaping @Sendable () async throws -> Void) throws {
         self.zone = zone
         self.outgoing = outgoing
+        self.syncState = state
         self.validate = validate
         received = try CloudRevisionBuffer(records: initialRecords, limit: limit)
     }
@@ -205,6 +236,9 @@ private actor RevisionExchange: CKSyncEngineDelegate {
         try await validate()
         try await engine.fetchChanges(.init(scope: .zoneIDs([zone])))
         if let failure { throw failure }
+        if checkpoint == nil, let confirmed = syncState?.confirmed, !confirmed.isSubset(of: received.records.keys) {
+            throw VaultSyncError.remoteDataLost
+        }
         try await validate()
         let saves = outgoing.keys.filter { received.records[$0] == nil }.map {
             CKSyncEngine.PendingRecordZoneChange.saveRecord(.init(recordName: $0.uuidString, zoneID: zone))
@@ -262,12 +296,21 @@ private actor RevisionExchange: CKSyncEngineDelegate {
                 if case .signIn = change.changeType { try await validate() }
                 else { throw VaultSyncError.account }
             case .fetchedRecordZoneChanges(let changes):
-                guard !changes.deletions.contains(where: { $0.recordID.zoneID == zone }) else { throw VaultSyncError.record }
+                for deletion in changes.deletions where deletion.recordID.zoneID == zone {
+                    let name = deletion.recordID.recordName
+                    if (name == "manifest" && syncState?.masterDigest != nil)
+                        || UUID(uuidString: name).map({ syncState?.confirmed.contains($0) == true }) == true {
+                        throw VaultSyncError.remoteDataLost
+                    }
+                    throw VaultSyncError.record
+                }
                 for modification in changes.modifications where modification.record.recordID.zoneID == zone {
                     try receive(modification.record)
                 }
             case .fetchedDatabaseChanges(let changes):
-                if changes.deletions.contains(where: { $0.zoneID == zone }) { throw VaultSyncError.record }
+                if changes.deletions.contains(where: { $0.zoneID == zone }) {
+                    throw syncState?.masterDigest != nil ? VaultSyncError.remoteDataLost : VaultSyncError.record
+                }
             case .sentRecordZoneChanges(let changes):
                 for saved in changes.savedRecords {
                     guard saved.recordID.zoneID == zone, let id = UUID(uuidString: saved.recordID.recordName) else { throw VaultSyncError.record }
@@ -279,7 +322,10 @@ private actor RevisionExchange: CKSyncEngineDelegate {
                     syncEngine.state.remove(pendingRecordZoneChanges: [.saveRecord(server.recordID)])
                 }
             case .didFetchRecordZoneChanges(let result):
-                if let error = result.error { throw error }
+                if let error = result.error {
+                    if error.code == .zoneNotFound, syncState?.masterDigest != nil { throw VaultSyncError.remoteDataLost }
+                    throw error
+                }
             default: break
             }
         } catch { failure = error }

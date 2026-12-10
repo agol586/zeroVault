@@ -7,7 +7,7 @@ import UniformTypeIdentifiers
 import VaultCore
 
 enum VaultPanel: Identifiable {
-    case create, edit(UUID, [Revision]), backup, restore(Data), password, biometrics
+    case create, edit(UUID, [Revision]), backup, restore(Data, independent: Bool = false), password, biometrics
     var id: String {
         switch self {
         case .create: "create"
@@ -44,6 +44,21 @@ extension SyncBackendKind {
     var symbol: String { self == .googleDrive ? "externaldrive.badge.icloud" : "icloud" }
 }
 
+struct GoogleDriveBuildConfiguration {
+    let clientID: String
+    let redirectURI: String
+
+    init?(info: [String: Any]) {
+        guard let clientID = info["ZeroVaultGoogleDriveClientID"] as? String,
+              let redirectURI = GoogleDriveVaultSync.defaultRedirectURI(for: clientID),
+              let scheme = URL(string: redirectURI)?.scheme,
+              let types = info["CFBundleURLTypes"] as? [[String: Any]],
+              types.contains(where: { ($0["CFBundleURLSchemes"] as? [String])?.contains(scheme) == true }) else { return nil }
+        self.clientID = clientID.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.redirectURI = redirectURI
+    }
+}
+
 private struct ActiveSyncBackendKey: EnvironmentKey {
     static let defaultValue: SyncBackendKind = .cloudKit
 }
@@ -62,12 +77,13 @@ enum VaultSyncState: Equatable {
     case synced(vaultName: String)
     case paused
     case passwordConflict
+    case remoteMissing
     case error(message: String)
 
     /// States that need user attention and may surface in the floating bar.
     var needsAttention: Bool {
         switch self {
-        case .passwordConflict, .error: true
+        case .passwordConflict, .remoteMissing, .error: true
         default: false
         }
     }
@@ -99,6 +115,7 @@ struct WorkspaceToast: Identifiable, Equatable {
             verifiedWalletAddresses = [:]
             cloudSyncEnabled = nil
             vaultSyncBackend = nil
+            vaultSyncSummary = nil
             syncState = .idle
             dismissedSyncAlert = nil
         }
@@ -154,21 +171,34 @@ struct WorkspaceToast: Identifiable, Equatable {
     @Published var dismissedSyncAlert: VaultSyncState?
     @Published private(set) var cloudSyncEnabled: Bool?
     @Published private(set) var vaultSyncBackend: SyncBackendKind?
+    @Published private(set) var vaultSyncSummary: VaultSyncSummary?
     @Published var selectedSyncBackend: SyncBackendKind = {
         let raw = UserDefaults.standard.string(forKey: "SyncBackendPreference") ?? ""
         return SyncBackendKind(rawValue: raw) ?? .cloudKit
     }() {
         didSet { UserDefaults.standard.set(selectedSyncBackend.rawValue, forKey: "SyncBackendPreference") }
     }
-    @Published var googleDriveClientID: String = UserDefaults.standard.string(forKey: "GoogleDriveClientID") ?? ""
     @Published private(set) var googleDriveSignedIn = false
+    @Published private(set) var googleDriveAccountSummary: String?
+    @Published private(set) var googleDriveAccountBusy = false
+    @Published private(set) var iCloudAccountSummary: String?
+    @Published private(set) var iCloudAccountError: String?
+    @Published private(set) var iCloudAccountGeneration = CloudVaultSync.accountGeneration()
+    @Published private(set) var googleDriveAccountGeneration = UUID()
+    private var iCloudAccountObserver: AnyCancellable?
+    private var googleDriveAccountObserver: AnyCancellable?
     var cloudDomainEnabled: Bool { cloudSyncEnabled == true }
     var activeSyncBackend: SyncBackendKind { vaultSyncBackend ?? selectedSyncBackend }
     var syncDisplayName: String { activeSyncBackend.displayName }
-    var activeSyncServiceReady: Bool {
-        switch activeSyncBackend {
-        case .cloudKit: cloud != nil
-        case .googleDrive: googleDrive != nil && googleDriveSignedIn
+    var activeSyncServiceReady: Bool { syncAvailabilityIssue(for: activeSyncBackend) == nil }
+
+    func syncAvailabilityIssue(for backend: SyncBackendKind) -> String? {
+        switch backend {
+        case .cloudKit:
+            return cloud == nil ? L("此构建无法使用 iCloud。") : nil
+        case .googleDrive:
+            guard googleDrive != nil else { return L("此构建无法使用 Google Drive。") }
+            return googleDriveSignedIn ? nil : L("在「云账号」中登录 Google 账号。")
         }
     }
 
@@ -179,6 +209,7 @@ struct WorkspaceToast: Identifiable, Equatable {
         case .synced(let name): L("已同步「%@」", name)
         case .paused: L("本箱已暂停同步")
         case .passwordConflict: VaultSyncError.passwords.localizedDescription
+        case .remoteMissing: L("云端副本已丢失，本箱同步已暂停。")
         case .error(let message): message
         }
     }
@@ -669,70 +700,139 @@ struct WorkspaceToast: Identifiable, Equatable {
         selected = boxes.first
         store = db
         if let cloudContainerID, !cloudContainerID.isEmpty {
-            do { cloud = try CloudVaultSync(containerID: cloudContainerID, store: db) }
+            do {
+                cloud = try CloudVaultSync(containerID: cloudContainerID, store: db)
+                iCloudAccountObserver = NotificationCenter.default.publisher(for: CloudVaultSync.accountDidChangeNotification)
+                    .receive(on: DispatchQueue.main)
+                    .sink { [weak self] _ in self?.iCloudAccountDidChange() }
+                iCloudAccountGeneration = CloudVaultSync.accountGeneration()
+            }
             catch { cloudConfigurationInvalid = true }
         }
-        await configureGoogleDrive(clientID: googleDriveClientID, persist: false)
+        if let configuration = GoogleDriveBuildConfiguration(info: Bundle.main.infoDictionary ?? [:]) {
+            let service = GoogleDriveVaultSync(clientID: configuration.clientID, redirectURI: configuration.redirectURI, store: db)
+            googleDrive = service
+            googleDriveAccountObserver = NotificationCenter.default.publisher(for: GoogleDriveVaultSync.accountDidChangeNotification)
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in self?.googleDriveAccountDidChange() }
+            let generation = service.accountGeneration()
+            googleDriveAccountGeneration = generation
+            let signedIn = await service.isSignedIn()
+            if service.accountGeneration() == generation { googleDriveSignedIn = signedIn }
+        }
         ready = true
     }
 
-    func configureGoogleDrive(clientID: String, persist: Bool = true) async {
-        let trimmed = clientID.trimmingCharacters(in: .whitespacesAndNewlines)
-        googleDriveClientID = trimmed
-        if persist { UserDefaults.standard.set(trimmed, forKey: "GoogleDriveClientID") }
-        guard let store, let redirectURI = GoogleDriveVaultSync.defaultRedirectURI(for: trimmed) else {
-            googleDrive = nil
-            googleDriveSignedIn = false
-            return
+    func accountGeneration(for backend: SyncBackendKind) -> UUID {
+        switch backend {
+        case .cloudKit: CloudVaultSync.accountGeneration()
+        case .googleDrive: googleDrive?.accountGeneration() ?? googleDriveAccountGeneration
         }
-        let service = GoogleDriveVaultSync(clientID: trimmed, redirectURI: redirectURI, store: store)
-        googleDrive = service
-        googleDriveSignedIn = await service.isSignedIn()
+    }
+
+    private func iCloudAccountDidChange() {
+        let generation = CloudVaultSync.accountGeneration()
+        guard iCloudAccountGeneration != generation else { return }
+        iCloudAccountGeneration = generation
+        iCloudAccountSummary = nil
+        iCloudAccountError = nil
+        resetSyncStatus(afterAccountChange: .cloudKit)
+        Task {
+            await refreshICloudAccount()
+            guard iCloudAccountSummary != nil, accountGeneration(for: .cloudKit) == generation,
+                  let session, vaultSyncBackend == .cloudKit else { return }
+            await synchronize(session, backend: .cloudKit, queueIfBusy: true)
+        }
+    }
+
+    private func googleDriveAccountDidChange() {
+        guard let googleDrive else { return }
+        let generation = googleDrive.accountGeneration()
+        guard googleDriveAccountGeneration != generation else { return }
+        googleDriveAccountGeneration = generation
+        googleDriveSignedIn = false
+        googleDriveAccountSummary = nil
+        resetSyncStatus(afterAccountChange: .googleDrive)
+        Task {
+            let signedIn = await googleDrive.isSignedIn()
+            guard googleDrive.accountGeneration() == generation else { return }
+            googleDriveSignedIn = signedIn
+            guard signedIn else { return }
+            await refreshGoogleDriveAccount()
+            guard googleDrive.accountGeneration() == generation, googleDriveSignedIn,
+                  let session, vaultSyncBackend == .googleDrive else { return }
+            await synchronize(session, backend: .googleDrive, queueIfBusy: true)
+        }
+    }
+
+    func refreshICloudAccount() async {
+        guard let cloud else { return }
+        let generation = accountGeneration(for: .cloudKit)
+        do {
+            let summary = try await cloud.accountSummary()
+            guard !Task.isCancelled, accountGeneration(for: .cloudKit) == generation else { return }
+            iCloudAccountSummary = summary
+            iCloudAccountError = nil
+        } catch {
+            guard !Task.isCancelled, accountGeneration(for: .cloudKit) == generation else { return }
+            iCloudAccountSummary = nil
+            iCloudAccountError = error.localizedDescription
+        }
+    }
+
+    func refreshGoogleDriveAccount() async {
+        guard let googleDrive, googleDriveSignedIn else { return }
+        let generation = googleDrive.accountGeneration()
+        do {
+            let summary = try await googleDrive.accountSummary()
+            guard !Task.isCancelled, googleDrive.accountGeneration() == generation else { return }
+            googleDriveAccountSummary = summary
+        } catch VaultSyncError.authRequired {
+            guard !Task.isCancelled, googleDrive.accountGeneration() == generation else { return }
+            googleDriveSignedIn = false
+            googleDriveAccountSummary = nil
+        } catch {
+            // A temporarily unavailable Drive connection can still be retried with the stored credentials.
+        }
     }
 
     func signInGoogleDrive() async throws {
-        let trimmed = googleDriveClientID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let redirectURI = GoogleDriveVaultSync.defaultRedirectURI(for: trimmed) else {
-            throw VaultSyncError.configuration
-        }
-        try await GoogleDriveVaultSync.signIn(clientID: trimmed, redirectURI: redirectURI)
-        await configureGoogleDrive(clientID: trimmed)
+        guard let googleDrive else { throw VaultSyncError.configuration }
+        guard !googleDriveAccountBusy else { return }
+        googleDriveAccountBusy = true
+        defer { googleDriveAccountBusy = false }
+        try await googleDrive.signIn()
+        googleDriveAccountDidChange()
     }
 
     func signOutGoogleDrive() async throws {
-        try await googleDrive?.signOut()
-        googleDriveSignedIn = false
+        guard let googleDrive, !googleDriveAccountBusy else { return }
+        googleDriveAccountBusy = true
+        defer { googleDriveAccountBusy = false }
+        try await googleDrive.signOut()
+        googleDriveAccountDidChange()
+    }
+
+    private func resetSyncStatus(afterAccountChange backend: SyncBackendKind) {
+        guard activeSyncBackend == backend else { return }
+        pendingEditSync = nil
+        syncState = vaultSyncSummary?.remoteMissing == true ? .remoteMissing : .idle
+        dismissedSyncAlert = nil
     }
 
     private func applySyncError(_ error: Error, for active: Session, backend: SyncBackendKind) {
         guard session == active else { return }
-        if case VaultSyncError.passwords = error { syncState = .passwordConflict }
-        else { syncState = .error(message: error.localizedDescription) }
+        switch error {
+        case VaultSyncError.passwords: syncState = .passwordConflict
+        case VaultSyncError.remoteDataLost: syncState = .remoteMissing
+        default: syncState = .error(message: error.localizedDescription)
+        }
         if case VaultSyncError.authRequired = error, backend == .googleDrive {
             googleDriveSignedIn = false
+            googleDriveAccountSummary = nil
         }
     }
 
-    func migrateSync(_ active: Session, to target: SyncBackendKind) async throws {
-        guard let cloud, let googleDrive, session == active else { throw VaultSyncError.configuration }
-        guard !cloudBusy else { return }
-        cloudBusy = true
-        defer { cloudBusy = false }
-        syncState = .syncing(vaultName: active.box.name)
-        dismissedSyncAlert = nil
-        do {
-            switch target {
-            case .googleDrive: try await googleDrive.migrate(active, from: cloud)
-            case .cloudKit: try await cloud.migrate(active, from: googleDrive)
-            }
-            selectedSyncBackend = target
-            await refreshCloudDomain(active)
-            syncState = .synced(vaultName: active.box.name)
-        } catch {
-            applySyncError(error, for: active, backend: target)
-            throw error
-        }
-    }
     // Apply UI changes only if the originating window session is still current.
     func run(_ operation: @escaping (VaultStore) async throws -> (@MainActor () -> Void)) {
         guard let store, !busy else { return }
@@ -911,16 +1011,28 @@ struct WorkspaceToast: Identifiable, Equatable {
         guard let store else { return }
         let enabled = try? await store.syncEnabled(active.box)
         let backend = try? await store.syncBackend(active.box)
+        let summary = try? await store.syncSummary(active.box)
         if session == active {
             cloudSyncEnabled = enabled
             vaultSyncBackend = backend
+            vaultSyncSummary = summary
+            if summary?.remoteMissing == true { syncState = .remoteMissing }
         }
+    }
+
+    func finishCloudImport(_ box: Box, from source: VaultStore) async throws -> VaultSyncSummary? {
+        let updated = try await source.list()
+        guard store === source else { return nil }
+        boxes = updated
+        return try await source.syncSummary(box)
     }
 
     func synchronize(_ active: Session, backend: SyncBackendKind? = nil, enable: Bool = false,
                      choice: PasswordChoice = .automatic, queueIfBusy: Bool = false) async {
         guard let store, session == active else { return }
         let target = backend ?? vaultSyncBackend ?? selectedSyncBackend
+        let generation = accountGeneration(for: target)
+        func isCurrent() -> Bool { session == active && accountGeneration(for: target) == generation }
         switch target {
         case .cloudKit: guard cloud != nil else { return }
         case .googleDrive: guard googleDrive != nil else { return }
@@ -938,14 +1050,18 @@ struct WorkspaceToast: Identifiable, Equatable {
             }
         }
         do {
-            if !enable, try await !store.syncEnabled(active.box) { return }
-            guard session == active else { return }
+            if !enable, try await !store.syncEnabled(active.box) {
+                if isCurrent() { await refreshCloudDomain(active) }
+                return
+            }
+            guard isCurrent() else { return }
             syncState = .syncing(vaultName: active.box.name)
             dismissedSyncAlert = nil
             switch target {
             case .cloudKit:
                 guard let cloud else { return }
                 try await cloud.synchronize(active, enable: enable, passwordChoice: choice)
+                guard isCurrent() else { return }
                 if !UserDefaults.standard.bool(forKey: "CloudNotificationsEnabled") {
                     UserDefaults.standard.set(true, forKey: "CloudNotificationsEnabled")
                     registerCloudNotifications()
@@ -954,11 +1070,14 @@ struct WorkspaceToast: Identifiable, Equatable {
                 guard let googleDrive else { return }
                 try await googleDrive.synchronize(active, enable: enable, passwordChoice: choice)
             }
+            guard isCurrent() else { return }
             let contents = try await store.contents(active)
-            guard session == active else { return }
+            guard isCurrent() else { return }
             show(contents, session: active)
             syncState = .synced(vaultName: active.box.name)
+            if enable, selectedSyncBackend != target { selectedSyncBackend = target }
         } catch {
+            guard isCurrent() else { return }
             applySyncError(error, for: active, backend: target)
         }
         await refreshCloudDomain(active)
