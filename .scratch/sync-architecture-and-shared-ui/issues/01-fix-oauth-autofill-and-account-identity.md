@@ -1,17 +1,17 @@
-# 01: 修复 Google OAuth 密码器串扰清空问题并展示已登录账号信息
+# 01 首发 Google Drive 个人配置与账号状态
 
-**What to build:** 修复触发密码器输入主密码时清空 Google OAuth 客户端 ID 与登录态的缺陷，引入内置默认 Google OAuth Client ID 机制，并在 UI 明确展示当前已登录的 Google 账号身份。
-1. 支持从 `Info.plist` 读取构建期注入的默认 Client ID（`ZVGoogleDriveClientID` / `ZV_GOOGLE_DRIVE_CLIENT_ID`），并将用户自定义 Client ID 收纳到「高级」折叠区，采用显式「编辑/保存/恢复默认」模式（已登录时默认只读折叠，移除 `onChange` 即时覆写 `UserDefaults` 与重置 `googleDriveSignedIn` 的逻辑）；
-2. 在 `GoogleDriveSyncBackend` / `GoogleDriveVaultSync` 增加独立的非致命 `accountProfile()` 查询（`about?fields=user(emailAddress,displayName,permissionId)`）并仅在内存中展示。
+**交付** 从构建配置加载 iOS 类型无 Secret 的 Google OAuth Client ID 和原生回调，Google Drive 专注个人箱（`drive.appdata`，`sharedVaults = false`）。全局云账号页提供连接、退出和账号摘要，移除 Client ID 输入框。
+
+**规格** [个人云同步设计](../../../docs/proposals/05-google-drive-sync-and-shared-ui.md#三个人云同步设计里程碑-1)
 
 **Blocked by:** 无
 
 **Status:** ready-for-agent
 
-- [ ] 支持构建期默认 Client ID（`ZV_GOOGLE_DRIVE_CLIENT_ID` -> `Info.plist` `ZVGoogleDriveClientID`）与「高级：自定义 OAuth Client ID」覆盖/恢复默认；未配置构建期默认值时仍可通过高级区手动填写
-- [ ] 已配置且已登录 Google Drive 时，`clientID` 以只读摘要展示，不与主密码 `SecureField` 同处可编辑表单；在主密码框触发系统/第三方密码器自动填充不会篡改或清空 `GoogleDriveClientID` 与登录态
-- [ ] 修改 `clientID` 需显式进入编辑态并点击保存，未保存或格式无效时不覆写 `UserDefaults`、不销毁现有 Keychain Token
-- [ ] `GoogleDriveVaultSync` 提供独立的非致命 `accountProfile()` 账号摘要查询（`emailAddress` / `displayName` 均为可选，缺失时降级为脱敏 `permissionId`，绝不修改 `probeNamespace()` 也不阻断同步，不写入 SQLite、日志或备份），登录成功及重启恢复会话后界面可见当前 Google 账号标识
-- [ ] 单元测试覆盖 `configureGoogleDrive` 边界情况与账号摘要解析（含缺失邮箱降级场景）
+- [ ] 签名构建注入 iOS 类型 OAuth Client ID 与 `com.googleusercontent.apps.<ID>:/oauth2redirect` 回调，开发构建可通过本地构建配置指定独立测试项目；配置缺失或无效时仅提示 Drive 不可用。
+- [ ] `GoogleDriveAuth` 仅请求 `drive.appdata`（移除 `GoogleDriveScope.file` 与 `include_granted_scopes`），清理 `GoogleDriveSyncBackend.swift` 中遗留的 `drive.file` 共享文件夹死代码；严格校验 Token 响应中的实际 `scope` 与 `refresh_token`，防 Partial Grant 或静默降级；`GoogleDriveSyncBackend` 明确 `capabilities.sharedVaults = false`。
+- [ ] 账号摘要（`accountProfile()`）独立于 `probeNamespace()` 且仅在内存显示，邮箱/名称缺失或失败时降级为脱敏标识，不阻断个人同步。
+- [ ] 连接或换号核对授权与命名空间后再提交；取消、拒绝、部分授权或验证失败保留原连接；确认换号或退出后作废旧请求、保留本机数据/绑定/游标，重连原命名空间可恢复。
+- [ ] 自动化测试覆盖 scope 校验、账号摘要降级与换号竞态；签名真机验收干净安装、登录回调、重启刷新、密码器填充不串扰与换号重连。
 
 ## Comments

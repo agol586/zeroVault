@@ -1,24 +1,18 @@
-# 02: 拆清「全局云账号 / 单箱同步 / 从云端添加箱」三层 UI 架构并修复跨箱下载行为
+# 02 拆分个人云同步入口、本机元数据与云端导入
 
-**What to build:** 将当前混合在 `CloudSettings` 中的三层职责彻底拆离：
-1. **全局云账号设置**：独立管理 iCloud 状态与 Google OAuth 配置/登录/退出；
-2. **当前保险箱同步设置**：仅控制当前已解锁 Vault 的开启/暂停/立即同步/后端迁移/主密码冲突，不混入 OAuth 编辑或其他箱查找；
-3. **从云端添加保险箱**：独立弹窗，挂在侧边栏「添加保险箱」入口（与「新建保险箱」「从备份恢复」并列）及未解锁引导页。
+**交付** 全局云账号、当前箱同步、从云端添加各有独立入口；仅存本机的 `SyncState` 补充 `lastSyncedAt` 与 `itemCount`（双后端通用、零知识不上传）；复用现有 CloudKit 和 Drive 个人箱同步、迁移与备份恢复。
 
-同时修正多 Vault 不同主密码下的跨箱查找与下载体验：明确提示远端加密保险箱总数与「仅展示匹配当前输入主密码的箱」；在 Vault A 解锁状态下导入 Vault B 后仅将 Vault B 加入本机列表并询问是否切换，不再静默锁定 Vault A；本机已有的匹配箱提供显式「切换」入口。
+**规格** [个人云同步设计](../../../docs/proposals/05-google-drive-sync-and-shared-ui.md#三个人云同步设计里程碑-1)
 
-**Blocked by:** 01: 修复 Google OAuth 密码器串扰清空问题并展示已登录账号信息
+**Blocked by:** [01](01-fix-oauth-autofill-and-account-identity.md)
 
 **Status:** ready-for-agent
 
-- [ ] 「全局云账号设置」「当前箱同步设置」「从云端添加保险箱」三个入口与视图边界清晰，无跨层混排；仅「当前箱同步设置」随 `model.epoch` 关闭，查看其他后端不静默修改默认同步偏好
-- [ ] 「从云端添加保险箱」支持免密按 UUID 区分「已在本机（直接展示本地箱名）」与「云端未导入加密箱（展示数量与短 ID）」；多 Vault 使用不同主密码时可依次用对应主密码解锁导入
-- [ ] 云端 Vaults 列表展示关键元数据（不破坏零知识与密文格式）：
-  - `SyncState`（仅存本机 `cloud_state`）向后兼容新增 `lastSyncedAt`、`lastModifiedAt`、`itemCount`，在已解锁写入及同步提交时更新；
-  - `GoogleDriveSyncBackend` 列举远端对象时附带 `modifiedTime` 聚合出每个云端箱的 `remoteModifiedAt` 与 `remoteRevisionCount`；
-  - 已在本机的同步箱展示 **记录数、最后修改时间、最后同步时间**；云端未导入加密箱免密展示 **云端最后修改时间、云端修订数、未导入状态**（导入解锁后转为精确记录数与同步时间）
-- [ ] 在 Vault A 已解锁时通过云端导入 Vault B，导入完成后 Vault A 仍保持原解锁状态，UI 提示已添加并提供显式「切换到 Vault B」按钮
-- [ ] 匹配到本机已存在的保险箱时，明确标注「本机已有」且可选择切换（不误导为失败或重复下载）
-- [ ] macOS/iOS 界面与 `WorkspaceTests` 覆盖上述交互状态，作为里程碑 1 独立验收
+- [ ] 仅「当前箱同步页」随锁箱或切箱关闭；浏览全局账号与后端列表不静默改默认同步偏好。单箱页保留启用、暂停、立即同步、后端迁移和主密码冲突处理。
+- [ ] `SyncState`（仅存本机 SQLite `cloud_state`，绝不上传云端）向后兼容新增 `lastSyncedAt: Date?` 与 `itemCount: Int?`：`itemCount` 统计活跃条目数（`value != nil`，排除删除墓碑），本机增删保存刷新 `itemCount`，同步提交成功刷新 `lastSyncedAt` 与 `itemCount`。
+- [ ] 监听系统 `CKAccountChanged` 通知，iCloud 退出或切换账号时与 Google Drive 换号同等处理（暂停个人同步、保留本地绑定与游标）。
+- [ ] 侧边栏与空库引导页提供「从云端添加」。iCloud、Drive 统一按 UUID 比对：已在本机的箱显示「本机名称 + 记录数 + 最后同步时间」并可切换；未导入的箱验证主密码前只显示短 ID；输入主密码只匹配可解开的箱。
+- [ ] 同名不同 UUID 提示名称冲突并保留双方，引导源设备走既有加密备份另名恢复；导入 B 时先复核命名空间与修订图再单事务提交，A 保持解锁，由用户显式决定是否切换。
+- [ ] 单元测试与 `WorkspaceTests` 覆盖错误密码、同 UUID 并发导入、下载中断与换号竞态；签名真机验收双设备同步、多主密码 A/B 导入与迁移回退后，个人里程碑可独立发布。
 
 ## Comments

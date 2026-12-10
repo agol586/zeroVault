@@ -1,19 +1,16 @@
-# 03: 打通 SharedVault Core 层增量 OAuth 授权、传输通道暴露与设备私钥持久化
+# 03 抽象共享传输与设备密钥接口，实现 CloudKitSharedTransport
 
-**What to build:** 补齐 `VaultCore` 共享箱进入真实应用层前的三处 API 断点：
-1. `GoogleDriveVaultSync` 新增 `authorizeSharing(clientID:redirectURI:)`（以 `[.appData, .file]` + `include_granted_scopes=true` 增量授权）及 `hasSharingScope() -> Bool`；
-2. `GoogleDriveVaultSync` 与 `CloudVaultSync` 对外暴露 `sharedChannel(_:epochFloor:)`，并为 Google Drive 增加按分享链接或 Folder ID 解析并校验 `SharedVaultRef` 的方法（提取 folder ID、查询 `capabilities(canAddChildren)` 与目录名 `ZeroVault-<uuid>`）；
-3. 为 `SharedDeviceIdentity` 提供 `KeychainSharedDeviceIdentityStore`（`WhenUnlockedThisDeviceOnly`，按需生成并读取本机设备 X25519/Ed25519 密钥对，绝不落 SQLite、日志或备份）。
+**交付** 在 `VaultCore` 建立后端无关的共享抽象层（`SharedTransportProvider`、`SharedDeviceIdentityStore`，复用现有 `SharedObjectStore` / `SharedVaultChannel`），首版落地 `CloudKitSharedTransport`（基于现有 `CloudKitSharedStore` + `CKShare` Zone 共享），为后续扩展 R2/S3/WebDAV/Git 留好零侵入接缝。
 
-**Blocked by:** 01: 修复 Google OAuth 密码器串扰清空问题并展示已登录账号信息
+**规格** [四层解耦架构与可扩展接口](../../../docs/proposals/05-google-drive-sync-and-shared-ui.md#二四层解耦架构与可扩展接口)
+
+**Blocked by:** 无（可与 01/02 并行或在其后执行）
 
 **Status:** ready-for-agent
 
-- [ ] 个人箱登录仍仅申请 `drive.appdata`；仅在用户触发共享箱功能时增量申请 `drive.file`，授权后 `hasSharingScope()` 返回 `true` 且保留原 `drive.appdata` 能力
-- [ ] `GoogleDriveVaultSync` 支持通过完整 Drive 文件夹 URL 或纯 Folder ID 解析 `SharedVaultRef` 并正确识别只读/可写权限（`canAddChildren`）；非法 ID、非共享箱文件夹，或不同自建 OAuth Client ID 下因 `drive.file` 隔离导致的 404 均返回可区分的明确错误
-- [ ] `GoogleDriveSyncBackend` 在全量列举共享目录返回空时二次探测 `files.get(folderId)`，区分「空目录」与「访问权限被撤销/文件夹被删除」
-- [ ] 同 OAuth Client ID 下 `sharedVaults()` 可自动列举他人共享给当前 Google 账号的 `ZeroVault-<uuid>` 文件夹（区分已加入与待加入）
-- [ ] `GoogleDriveVaultSync` 与 `CloudVaultSync` 均可通过公开 API 获取 `SharedVaultChannel`
-- [ ] `KeychainSharedDeviceIdentityStore` 使用 `WhenUnlockedThisDeviceOnly` + `SecAccessControl`（用户存在/生物识别门禁）持久化本机设备私钥，支持创建、读取、复用，并有单元测试覆盖
+- [ ] 定义 `SharedTransportProvider` 协议（命名空间校验、创建共享位置、触发/接受后端分享邀请、列举可见 `SharedVaultRef`、构造 `SharedVaultChannel`），不暴露任何 CloudKit 专属类型给上层编排与 UI。
+- [ ] 实现 `CloudKitSharedTransport`（与 `CloudKitBackend` 共享同一 `CKContainer` 实例，协议独立）：在 `macOS/ZeroVault/Info.plist` 启用 `CKSharingSupported = true`；`ZeroVaultS1-<uuid>` Zone 与私有 `CKShare`（`publicPermission = .none`）创建支持幂等重试与回读复用；支持 macOS 原生 `NSSharingService(.cloudSharing)` 邀请、系统回调 `userDidAcceptCloudKitShareWith` 及粘贴链接 `shareMetadata(for:)` + `CKAcceptSharesOperation` 接收。
+- [ ] 定义 `SharedDeviceIdentityStore` 协议并实现 `KeychainSharedDeviceIdentityStore`（`WhenUnlockedThisDeviceOnly` + `SecAccessControl` 用户存在/生物识别保护）及测试用内存实现。
+- [ ] 单元测试覆盖 `SharedTransportProvider` 契约、内存传输适配器、`KeychainSharedDeviceIdentityStore` 读写与 `CloudKitSharedStore` 不可变对象幂等发布。
 
 ## Comments

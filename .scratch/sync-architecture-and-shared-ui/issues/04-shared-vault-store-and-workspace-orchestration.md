@@ -1,20 +1,18 @@
-# 04: 实现 SharedVaultStore 本地编排与 VaultWorkspace 共享箱生命周期
+# 04 实现后端无关 SharedVaultStore、单对象轮换与会话回收
 
-**What to build:** 在 `VaultCore` 与 `macOS/ZeroVault/VaultWorkspace.swift` 之间补齐共享保险箱的完整应用编排层：
-- 持久化本机共享箱注册表（`vaultID`、`name`、`backend`、`location`、`role`、`SharedTrust` 钉扎状态、增量 `checkpoint`、仅存本机的元数据摘要 `itemCount`/`lastModifiedAt`/`lastSyncedAt` 与本地加密缓存）；
-- 实现 Owner 端闭环：从当前已解锁个人箱读写 `SharedAdminKey` → 创建远端共享目录 → 发布初始目录 `ext/dir-1` → 添加/移出成员（Editor/Viewer）→ 轮换 epoch 并重写活跃条目 → 返回 `SharedRotationReport`；
-- 实现 Member（Editor/Viewer）端闭环：校验 `SharedInvite` 与 20 位 `checkCode` → 钉扎 `SharedTrust` → 拉取并验证完整目录链与历史作者签名 → 按 epoch 解密条目 → Editor 新增/编辑并签名发布（拒绝墓碑删除与硬件 Key）；
-- 在 `VaultWorkspace` 接入共享箱列表、选中、同步、编辑、锁箱/移出清理（同步调用 `SharedAutoFill.clear`）。
+**交付** 在 `SharedTransportProvider` 与 `SharedDeviceIdentityStore` 之上构建完全后端无关的 `SharedVaultStore` 编排层与内存 `SharedSession`；精简 `SharedVaultOwner.remove` 为单对象轮换；首版支持单 Owner 写、Viewer 只读。
 
-**Blocked by:** 03: 打通 SharedVault Core 层增量 OAuth 授权、传输通道暴露与设备私钥持久化
+**规格** [macOS 只读共享箱设计](../../../docs/proposals/05-google-drive-sync-and-shared-ui.md#四macos-只读共享箱设计里程碑-2)
+
+**Blocked by:** [03](03-shared-vault-oauth-scope-and-channel-api.md)
 
 **Status:** ready-for-agent
 
-- [ ] Owner 可基于已解锁个人箱创建共享箱，`SharedAdminKey` 正确写入个人箱条目，换设备同步/恢复个人箱后可继续管理该共享箱
-- [ ] 编排层显式建模共享箱加入状态机：`discoveredPendingInvite`（已发现待核对邀请）→ `awaitingOwnerApproval`（已钉扎指纹，等待 Owner 加入目录）→ `active`（已加入可用）→ `revoked`（已被移出或目录权限撤销），已登录 GD 收到他人共享时零干扰个人箱
-- [ ] 运行时仅持有内存 `SharedSession`（经 `SharedDeviceIdentity` 访问控制解锁），`model.lock()` / 锁屏 / 睡眠 / 空闲超时同步销毁 `SharedSession`、清零内存密钥并调用 `SharedAutoFill.clear`；支持为 Viewer/Editor 保存与修改本地显示名称（兼容 `SharedDirectoryPayload` v1）
-- [ ] Viewer/Editor 通过 `SharedInvite` + `checkCode` 加入后，目录验签、倒退/分叉/断链检测、角色权限（Viewer 不可写、Editor 不可删、全角色禁硬件 Key）均在编排层严格生效；当 ZeroVault 角色为 `Editor` 但远端 `writable == false` 时暴露明确的只读权限冲突状态
-- [ ] 移出成员后自动推进 `epoch + 1` 并重加密活跃条目，被移出设备或 Drive 权限被撤销的设备再次同步时切换为 `revoked` 并清理本地共享会话与 `SharedAutoFill` 缓存
-- [ ] 集成测试覆盖 Owner + Editor + Viewer 在共享通道上的发现、配对、等待批准、协作编辑、并发分支、移出轮换与锁箱回收完整流程
+- [ ] `SharedVaultStore` 仅依赖 `SharedTransportProvider` 与 `SharedDeviceIdentityStore`（零 CloudKit 耦合）；注册表按 `(backend, namespace, location, vaultID)` 绑定，持久化 `SharedTrust`、**完整已验签历史目录链（至少每个出现过的 epoch 的最新目录，启动时重放恢复 `SharedEpochDirectories` 以验签旧修订）**、本地显示名、加密缓存、游标及本机元数据（`itemCount` / `lastSyncedAt`）。
+- [ ] 管理密钥（`SharedAdminKey`）保存在 Owner 个人箱；建箱与批准先本地持久化待发目录字节，经 `SharedVaultChannel` 不可变发布并回读确认后才对外提供邀请或标记完成；拒绝 Viewer 写入、硬件 Key、旧目录倒退与目录分叉。
+- [ ] 精简 `SharedVaultOwner.remove` 为单对象原子轮换：移除前提交待发变更并暂停写入，仅发布 1 份推进 `epoch + 1` 的签名目录（旧对象原地保留，返回 `SharedRotationReport` 提醒轮换上游凭据），丢失响应先回读再幂等重试，链冲突则暂停写入。
+- [ ] 严格区分状态：仅已验签最新目录移除了本设备才标记「已移出」；网络失联、权限暂不可用或验签异常时关闭会话并保留信任与游标，恢复后按完整目录链重验。
+- [ ] 打开共享箱、回前台与手动刷新时在线复核；手动锁定、退出共享箱、锁屏、睡眠、超时或换号（含 `CKAccountChanged`）立即回收 `SharedSession`、清零密钥缓冲区、取消挂起任务并丢弃迟到结果；首版不发布至 AutoFill。
+- [ ] 基于内存 `SharedTransportProvider` 的自动化测试全覆盖建箱重试、待批准、单对象轮换中断与恢复、撤销/失联区分、锁定竞态与历史读取。
 
 ## Comments
