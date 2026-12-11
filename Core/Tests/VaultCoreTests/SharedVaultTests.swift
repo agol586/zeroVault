@@ -7,12 +7,12 @@ import CryptoKit
 private actor Objects: SharedObjectStore {
     var objects: [String: Data] = [:]
     var order: [String] = []
-    func list(since checkpoint: Data?) async throws -> (entries: [SharedObjectEntry], checkpoint: Data) {
+    func list(since checkpoint: Data?) async throws -> (entries: [SharedObjectEntry], checkpoint: Data, isFullSnapshot: Bool) {
         let from = checkpoint.flatMap { String(data: $0, encoding: .utf8) }.flatMap(Int.init) ?? 0
         let entries = order[from...].compactMap { name in
             SyncObjectPath(path: name).map { SharedObjectEntry(path: $0, size: objects[name]!.count, handle: name) }
         }
-        return (entries, Data(String(order.count).utf8))
+        return (entries, Data(String(order.count).utf8), checkpoint == nil)
     }
     func read(_ entry: SharedObjectEntry, limit: Int) async throws -> Data { objects[entry.handle]! }
     func find(_ path: SyncObjectPath) async throws -> SharedObjectEntry? {
@@ -45,14 +45,16 @@ final class SharedVaultTests: XCTestCase {
         SharedVaultChannel(store: store, vault: vaultID, limit: .standard, epochFloor: floor, writable: true)
     }
 
-    func testOwnerAdminKeyRecoversFromPersonalVaultBackup() async throws {
+    func testBackedUpAdminKeyRestoresOnlyTheOriginalOwnerDevice() async throws {
         let source = try VaultStore(directory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString),
                                     directoryKey: SymmetricKey(size: .bits256))
         let session = try await source.createAndUnlock(name: "Personal", password: password)
         let admin = SharedAdminKey(vaultID: vaultID)
         try await source.save(admin.entry(vaultName: "Team"), item: UUID(), parents: [], session: session)
-        let oldDevice = SharedDeviceIdentity()
-        let (_, first) = try SharedVaultOwner.create(admin: admin, device: oldDevice)
+        let originalDevice = SharedDeviceIdentity()
+        var (originalOwner, first) = try SharedVaultOwner.create(admin: admin, device: originalDevice)
+        let firstViewer = SharedDeviceIdentity()
+        let approved = try originalOwner.add(firstViewer.publicKeys)
 
         let backup = try await source.export(session, password: password, authorization: .masterPassword(password))
         let target = try VaultStore(directory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString),
@@ -64,14 +66,22 @@ final class SharedVaultTests: XCTestCase {
         let recovered = try XCTUnwrap(SharedAdminKey.find(vaultID, in: contents.heads.compactMap(\.value)))
         XCTAssertEqual(recovered.ownerFingerprint, admin.ownerFingerprint)
 
+        let chain = [first, approved]
         let newDevice = SharedDeviceIdentity()
-        var (owner, publication) = try SharedVaultOwner.recover(admin: recovered, device: newDevice, directories: [first])
-        let second = try XCTUnwrap(publication)
+        let replacementKeys = SharedDeviceIdentity(deviceID: originalDevice.deviceID)
+        for device in [newDevice, replacementKeys, firstViewer] {
+            XCTAssertThrowsError(try SharedVaultOwner.recover(admin: recovered, device: device, directories: chain)) {
+                XCTAssertEqual($0 as? SharedVaultError, .notOwner)
+            }
+        }
+
+        let restoredIdentity = try SharedDeviceIdentity(archive: originalDevice.archive())
+        var owner = try SharedVaultOwner.recover(admin: recovered, device: restoredIdentity, directories: chain)
         XCTAssertEqual(owner.seq, 2)
         let viewer = SharedDeviceIdentity()
         let added = try owner.add(viewer.publicKeys)
         var member = SharedVaultMember(invite: admin.invite, device: viewer)
-        try member.accept([first, second, added])
+        try member.accept(chain + [added])
         XCTAssertEqual(member.role, .viewer)
     }
 
@@ -141,6 +151,35 @@ final class SharedVaultTests: XCTestCase {
         XCTAssertNoThrow(try SharedVaultPolicy.requireShareable(Entry(kind: .note, title: "Plain", secret: "x")))
     }
 
+    func testOwnerCopiesOnlyNoteTitleAndBodyIntoIndependentHistory() throws {
+        let admin = SharedAdminKey(vaultID: vaultID)
+        let (owner, _) = try SharedVaultOwner.create(admin: admin, device: SharedDeviceIdentity())
+        var personal = Entry(kind: .note, title: "Synthetic note", username: "private metadata", secret: "Synthetic body")
+        personal.service = "example.com"
+        personal.tags = ["Personal"]
+        personal.isFavorite = true
+
+        let first = try owner.copyNote(personal)
+        let second = try owner.copyNote(personal)
+        XCTAssertEqual(first.value, Entry(kind: .note, title: personal.title, secret: personal.secret))
+        XCTAssertTrue(first.parents.isEmpty)
+        XCTAssertNotEqual(first.id, second.id)
+        XCTAssertNotEqual(first.item, second.item)
+
+        for kind in Entry.Kind.allCases where kind != .note {
+            let entry = Entry(kind: kind, title: "Other entry", secret: "Synthetic")
+            XCTAssertThrowsError(try owner.copyNote(entry)) {
+                XCTAssertEqual($0 as? SharedVaultError, .entryNotShareable)
+            }
+        }
+        XCTAssertThrowsError(try owner.copyNote(admin.entry(vaultName: "Team"))) {
+            XCTAssertEqual($0 as? SharedVaultError, .entryNotShareable)
+        }
+        XCTAssertThrowsError(try owner.copyNote(hardwareKey())) {
+            XCTAssertEqual($0 as? SharedVaultError, .hardwareKey)
+        }
+    }
+
     func testRemovingMemberAdvancesEpochAndLocksThemOut() async throws {
         let admin = SharedAdminKey(vaultID: vaultID)
         let ownerDevice = SharedDeviceIdentity()
@@ -156,44 +195,51 @@ final class SharedVaultTests: XCTestCase {
         for directory in [first, addedLeaving, addedStaying] { try await publish(directory, early) }
         try await early.publish(.revision(epoch: 0, id: old.id), oldSealed.data)
 
-        let publication = try owner.remove([leaving.deviceID], liveRevisions: [old])
+        let publication = try owner.remove([leaving.deviceID])
         XCTAssertEqual(owner.epoch, 1)
-        XCTAssertTrue(try XCTUnwrap(publication.report).notice.contains("无法撤回"))
-        XCTAssertEqual(publication.report?.affectedTitles, ["Old entry"])
+        XCTAssertEqual(publication.report.epoch, 1)
+        XCTAssertEqual(publication.report.removed, [leaving.deviceID])
+        XCTAssertTrue(publication.report.notice.contains("无法撤回"))
+        XCTAssertFalse(publication.directory.wraps.contains { $0.device == leaving.deviceID })
         let rotated = channel(store, floor: 1)
         try await publish(publication.directory, rotated)
-        for item in publication.revisions { try await rotated.publish(.revision(epoch: item.epoch, id: item.id), item.data) }
+        let afterRotation = try await rotated.pull(since: nil)
+        XCTAssertEqual(afterRotation.external.count, 4)
+        XCTAssertEqual(afterRotation.revisions, [SyncRevisionRef(epoch: 0, id: old.id): oldSealed.data])
+
         // A stale epoch-0 write is refused after rotation.
         do {
             try await rotated.publish(.revision(epoch: 0, id: UUID()), Data([1]))
             XCTFail("Old epoch must be closed")
         } catch {}
 
-        let pull = try await channel(store, floor: 1).pull(since: nil)
-        XCTAssertEqual(pull.revisions.count, 2)
-        let oldObject = try XCTUnwrap(pull.revisions[SyncRevisionRef(epoch: 0, id: old.id)])
-        XCTAssertEqual(oldObject, oldSealed.data)
+        let new = note("New revision", parents: [old.id], item: old.item)
+        let newSealed = try owner.seal(new)
+        XCTAssertEqual(newSealed.epoch, 1)
+        try await rotated.publish(.revision(epoch: newSealed.epoch, id: new.id), newSealed.data)
+        let pull = try await rotated.pull(since: nil)
+        let newObject = try XCTUnwrap(pull.revisions[SyncRevisionRef(epoch: 1, id: new.id)])
 
         var remaining = SharedVaultMember(invite: admin.invite, device: staying)
         try remaining.accept(try directories(pull))
         XCTAssertEqual(remaining.epoch, 1)
-        XCTAssertEqual(try remaining.open(oldObject, epoch: 0, id: old.id), old)
-        let rewritten = try XCTUnwrap(pull.revisions[SyncRevisionRef(epoch: 1, id: old.id)])
-        XCTAssertEqual(try remaining.open(rewritten, epoch: 1, id: old.id), old)
+        XCTAssertEqual(try remaining.open(oldSealed.data, epoch: 0, id: old.id), old)
+        XCTAssertEqual(try remaining.open(newObject, epoch: 1, id: new.id), new)
 
-        // The removed member keeps its epoch-0 keys but gets nothing new.
+        // The old authorization only opens old ciphertext.
         var removed = SharedVaultMember(invite: admin.invite, device: leaving)
         try removed.accept([first, addedLeaving, addedStaying])
-        XCTAssertEqual(removed.epoch, 0)
+        XCTAssertEqual(try removed.open(oldSealed.data, epoch: 0, id: old.id), old)
+        XCTAssertThrowsError(try removed.open(newObject, epoch: 1, id: new.id))
         XCTAssertThrowsError(try removed.accept(try directories(pull))) { XCTAssertEqual($0 as? SharedVaultError, .notMember) }
-        XCTAssertThrowsError(try removed.open(rewritten, epoch: 1, id: old.id))
+        XCTAssertThrowsError(try removed.open(newObject, epoch: 1, id: new.id))
     }
 
     func testOwnerCannotRemoveSelfOrAddSecondOwner() throws {
         let admin = SharedAdminKey(vaultID: vaultID)
         let device = SharedDeviceIdentity()
         var (owner, _) = try SharedVaultOwner.create(admin: admin, device: device)
-        XCTAssertThrowsError(try owner.remove([device.deviceID], liveRevisions: [])) { XCTAssertEqual($0 as? SharedVaultError, .lastOwner) }
+        XCTAssertThrowsError(try owner.remove([device.deviceID])) { XCTAssertEqual($0 as? SharedVaultError, .lastOwner) }
         XCTAssertThrowsError(try owner.add(SharedDeviceIdentity().publicKeys, role: .owner)) { XCTAssertEqual($0 as? SharedVaultError, .roleUnavailable) }
     }
 
@@ -303,7 +349,7 @@ final class SharedVaultTests: XCTestCase {
 
         // Removal: the removed device's next load fails and leaves nothing behind.
         try await autofill.load(vault: vaultID, name: "Team", heads: heads, member: member)
-        let publication = try owner.remove([identity.deviceID], liveRevisions: [])
+        let publication = try owner.remove([identity.deviceID])
         do { try member.accept([first, added, publication.directory]); XCTFail("removed") } catch {}
         do { try await autofill.load(vault: vaultID, name: "Team", heads: heads, member: member); XCTFail("removed") }
         catch { XCTAssertEqual(error as? SharedVaultError, .notMember) }
@@ -354,7 +400,7 @@ final class SharedVaultTests: XCTestCase {
         let created = note("By editor", item: item)
         let edited = note("Edited by editor", parents: [created.id], item: item)
         let objects = [try editor.seal(created), try editor.seal(edited)]
-        let publication = try owner.remove([editorDevice.deviceID], liveRevisions: [edited])
+        let publication = try owner.remove([editorDevice.deviceID])
         XCTAssertEqual(owner.epoch, 1)
 
         var viewer = SharedVaultMember(invite: admin.invite, device: viewerDevice)
@@ -363,8 +409,6 @@ final class SharedVaultTests: XCTestCase {
         for (revision, object) in zip([created, edited], objects) {
             _ = try history.insert(try viewer.open(object.data, epoch: 0, id: revision.id))
         }
-        let rewritten = try XCTUnwrap(publication.revisions.first)
-        _ = try history.insert(try viewer.open(rewritten.data, epoch: rewritten.epoch, id: rewritten.id))
         XCTAssertEqual(history.heads().map(\.id), [edited.id])
 
         // A late write signed by the removed editor in the new epoch is refused.

@@ -107,7 +107,7 @@ sequenceDiagram
 | 阶段 | 任务及通过条件 |
 | --- | --- |
 | 个人同步 | [01 账号配置与切换](../../.scratch/sync-architecture-and-shared-ui/issues/01-fix-oauth-autofill-and-account-identity.md) → [02 导入、迁移回退与丢失恢复](../../.scratch/sync-architecture-and-shared-ui/issues/02-split-cloud-account-vault-sync-and-cloud-import.md)。按交付平台及后端，用两台签名设备验证正常同步、离线冲突和改密、换号、从备份迁移以及云端副本丢失恢复。 |
-| 共享可行性 | [03 CloudKit 原生邀请验证](../../.scratch/sync-architecture-and-shared-ui/issues/03-shared-vault-oauth-scope-and-channel-api.md)先在签名真机通过。 |
+| 共享可行性 | [03 CloudKit 原生邀请验证](../../.scratch/sync-architecture-and-shared-ui/issues/03-shared-vault-oauth-scope-and-channel-api.md)须在签名真机通过，04 才接入 CloudKit 产品流程。04 可先用模拟存储验证 Core。 |
 | 只读共享 | [04 共享编排与发布恢复](../../.scratch/sync-architecture-and-shared-ui/issues/04-shared-vault-store-and-workspace-orchestration.md) → [05 macOS 共享操作](../../.scratch/sync-architecture-and-shared-ui/issues/05-shared-vault-macos-ui-and-pairing-flow.md) → [06 发布前验收](../../.scratch/sync-architecture-and-shared-ui/issues/06-shared-vault-tests-and-docs-sync.md)。05 同时依赖 02。 |
 
 自动化覆盖故障注入、事务回滚及在途结果竞态。共享发布前用合成数据在真机验证完整流程。轮换用两名独立 Viewer，分别核对被移出的设备和仍有权限的设备。系统授权、实际云权限与客户端验签分别记录结果。[项目章程](../constitution.md#五安全声明可验证) · [签名与真机基线](../implementation-roadmap.md#待验收)

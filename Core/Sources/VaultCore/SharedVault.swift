@@ -9,6 +9,7 @@ public enum SharedRole: String, Codable, Sendable { case owner, editor, viewer }
 public enum SharedVaultError: LocalizedError, Equatable {
     case untrustedOwner, badSignature, directoryRollback, directoryFork, directoryChain, directoryInvalid
     case pairing, codeMismatch, notMember, notOwner, roleDenied, roleUnavailable, keyUnavailable, hardwareKey, staleEpoch, lastOwner
+    case entryNotShareable
 
     public var errorDescription: String? {
         switch self {
@@ -28,6 +29,7 @@ public enum SharedVaultError: LocalizedError, Equatable {
         case .hardwareKey: return "共享箱不能保存硬件 Key（Secure Enclave SSH 密钥或设备绑定通行密钥）。请把它放在个人箱。"
         case .staleEpoch: return "该密钥代际已被轮换，不能再写入。"
         case .lastOwner: return "不能移出 Owner 本人。"
+        case .entryNotShareable: return "目前仅支持将安全笔记复制到共享箱。"
         }
     }
 }
@@ -109,7 +111,7 @@ public struct SharedInvite: Codable, Equatable, Sendable {
     public var credential: VaultDiscoveryCredential { .sharedInvite(ownerFingerprint: ownerFingerprint) }
 }
 
-/// Per-vault Owner signing key. It lives in the Owner's personal vault, so personal sync and `.zvbackup` restore carry it to a new device.
+/// Per-vault Owner signing key, stored and backed up with the Owner's personal vault.
 public struct SharedAdminKey: Sendable {
     public let vaultID: UUID
     let signing: Curve25519.Signing.PrivateKey
@@ -367,19 +369,15 @@ public enum SharedRevisionCodec {
 public struct SharedRotationReport: Equatable, Sendable {
     public let epoch: UInt32
     public let removed: [UUID]
-    /// Entries whose current plaintext the removed members may already have seen.
-    public let affectedTitles: [String]
     public var notice: String {
-        "已移出成员并推进到新的密钥代际。对方此前已解密的内容无法撤回，请立即轮换以下条目对应的上游密码或 Token："
-            + (affectedTitles.isEmpty ? "（无活跃条目）" : affectedTitles.joined(separator: "、"))
+        "对方此前已解密的内容无法撤回。请按需轮换此前分享过的上游密码或 Token。"
     }
 }
 
-/// Objects the Owner publishes after a membership change, oldest dependency first (directory, then revisions).
+/// The signed directory to publish for a removal and the resulting rotation details.
 public struct SharedPublication: Sendable {
     public let directory: SharedDirectory
-    public let revisions: [(epoch: UInt32, id: UUID, data: Data)]
-    public let report: SharedRotationReport?
+    public let report: SharedRotationReport
 }
 
 public struct SharedVaultOwner: Sendable {
@@ -436,19 +434,20 @@ public struct SharedVaultOwner: Sendable {
         return (SharedVaultOwner(admin: admin, device: device, current: first, keyring: keyring, trust: trust), first.directory)
     }
 
-    /// Owner on a new device: the admin key comes from the restored personal vault and the keyring from its recovery wrap.
-    /// Returns a directory to publish when this device was not yet a member.
+    /// Restores a verified directory and keyring on the original Owner device.
     public static func recover(admin: SharedAdminKey, device: SharedDeviceIdentity, directories: [SharedDirectory]) throws
-        -> (owner: SharedVaultOwner, directory: SharedDirectory?) {
+        -> SharedVaultOwner {
         var trust = SharedTrust(invite: admin.invite)
         guard let snapshot = try trust.accept(directories) else { throw SharedVaultError.directoryInvalid }
         let latest = snapshot.verified
+        let keys = device.publicKeys
+        let member = SharedMember(deviceID: keys.deviceID, encryption: keys.encryption, signing: keys.signing, role: .owner)
+        guard snapshot.all.first?.member(device.deviceID) == member,
+              latest.member(device.deviceID) == member else { throw SharedVaultError.notOwner }
         let keyring = try SharedKeyring.open(latest, device: SharedDirectoryRules.nilDevice, privateKey: admin.recovery)
         var owner = SharedVaultOwner(admin: admin, device: device, current: latest, keyring: keyring, trust: trust)
         owner.epochs.add(snapshot.all)
-        guard latest.member(device.deviceID) == nil else { return (owner, nil) }
-        let published = try owner.change(members: latest.payload.members + [owner.member(device.publicKeys, role: .owner)], rotate: false)
-        return (owner, published)
+        return owner
     }
 
     private mutating func change(members: [SharedMember], rotate: Bool) throws -> SharedDirectory {
@@ -472,20 +471,22 @@ public struct SharedVaultOwner: Sendable {
         return try change(members: current.payload.members + [member(keys, role: role)], rotate: false)
     }
 
-    /// Removes members, starts epoch + 1 with a fresh key and rewrites every live head under it. Old-epoch objects are untouched.
-    public mutating func remove(_ devices: Set<UUID>, liveRevisions: [Revision]) throws -> SharedPublication {
+    /// Removes members and publishes a fresh epoch for subsequent writes. Existing revisions stay in their original epochs.
+    public mutating func remove(_ devices: Set<UUID>) throws -> SharedPublication {
         guard !devices.isEmpty, devices.isSubset(of: Set(memberIDs)) else { throw SharedVaultError.notMember }
-        guard !devices.contains(device.deviceID), !current.payload.members.filter({ devices.contains($0.deviceID) }).contains(where: { $0.role == .owner })
+        guard !current.payload.members.contains(where: { $0.role == .owner && devices.contains($0.deviceID) })
         else { throw SharedVaultError.lastOwner }
         let directory = try change(members: current.payload.members.filter { !devices.contains($0.deviceID) }, rotate: true)
-        let key = try keyring.key(current.epoch)
-        let live = liveRevisions.filter { $0.value != nil }
-        let rewritten = try live.map {
-            (epoch: current.epoch, id: $0.id, data: try SharedRevisionCodec.seal($0, vault: vaultID, epoch: current.epoch, key: key, author: device))
-        }
-        let titles = live.compactMap { $0.value?.title }.sorted()
-        return SharedPublication(directory: directory, revisions: rewritten,
-                                 report: SharedRotationReport(epoch: current.epoch, removed: devices.sorted { $0.uuidString < $1.uuidString }, affectedTitles: titles))
+        let report = SharedRotationReport(epoch: current.epoch, removed: devices.sorted { $0.uuidString < $1.uuidString })
+        return SharedPublication(directory: directory, report: report)
+    }
+
+    /// Starts an independent shared history using only the personal note's title and body.
+    public func copyNote(_ entry: Entry) throws -> Revision {
+        try SharedVaultPolicy.requireShareable(entry)
+        guard entry.kind == .note else { throw SharedVaultError.entryNotShareable }
+        let note = Entry(kind: .note, title: entry.title, secret: entry.secret)
+        return Revision(id: UUID(), item: UUID(), parents: [], value: note)
     }
 
     /// Seals a new revision at the current epoch. Hardware keys are refused.

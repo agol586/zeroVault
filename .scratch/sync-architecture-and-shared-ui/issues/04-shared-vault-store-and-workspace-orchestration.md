@@ -4,7 +4,7 @@
 
 **规格** [macOS 只读共享箱](../../../docs/proposals/05-google-drive-sync-and-shared-ui.md#三macos-只读共享箱)
 
-**Blocked by:** [03 真机通过](03-shared-vault-oauth-scope-and-channel-api.md)
+**Blocked by:** CloudKit 产品接入须等 [03 真机通过](03-shared-vault-oauth-scope-and-channel-api.md)。本地 Core 和模拟存储测试可先推进。
 
 **Status:** ready-for-agent
 
@@ -16,3 +16,7 @@
 - [ ] 设备丢失路径可验收。Viewer 换机需重新配对。新 Owner Mac 无法在旧箱发布，原设备永久不可用时从个人原件另建并重邀。
 
 ## Comments
+
+- 本地 Core 已覆盖仅复制安全笔记、原 Owner 设备恢复、发布前留存原字节、写入回读与冲突保留、普通发布预算和移除预留。移除时只写一份签名目录，旧修订保留，留任成员仍可读取历史。
+- Viewer 本地测试覆盖同一代际连续批准后重启、无效修订图回滚、清缓存或云端游标过期后拒绝目录倒退。原账号在提交期间失效时，发布事务回滚并保留待发对象。
+- 设备注册、受认证保护的 Keychain、发布和轮换的产品级串行编排、权限变化时的会话回收及撤销后退役仍待接入。CloudKit 端到端验收依赖 03。

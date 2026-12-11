@@ -697,12 +697,12 @@ private extension VaultStore {
 private actor MemoryObjects: SharedObjectStore {
     var objects: [String: Data] = [:]
     var order: [String] = []
-    func list(since checkpoint: Data?) async throws -> (entries: [SharedObjectEntry], checkpoint: Data) {
+    func list(since checkpoint: Data?) async throws -> (entries: [SharedObjectEntry], checkpoint: Data, isFullSnapshot: Bool) {
         let from = checkpoint.flatMap { String(data: $0, encoding: .utf8) }.flatMap(Int.init) ?? 0
         let entries = order[from...].compactMap { name in
             SyncObjectPath(path: name).map { SharedObjectEntry(path: $0, size: objects[name]!.count, handle: name) }
         }
-        return (entries, Data(String(order.count).utf8))
+        return (entries, Data(String(order.count).utf8), checkpoint == nil)
     }
     func read(_ entry: SharedObjectEntry, limit: Int) async throws -> Data { objects[entry.handle]! }
     func find(_ path: SyncObjectPath) async throws -> SharedObjectEntry? {

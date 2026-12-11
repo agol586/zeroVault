@@ -260,7 +260,7 @@ actor SyncCoordinator {
 
     func sharedChannel(_ ref: SharedVaultRef, epochFloor: UInt32 = 0) async throws -> SharedVaultChannel {
         SharedVaultChannel(store: try await backend.sharedStore(ref), vault: ref.id, limit: backend.capabilities.limit,
-                           epochFloor: epochFloor, writable: ref.writable)
+                           epochFloor: epochFloor, writable: ref.writable, location: ref.location)
     }
 
     func remoteVaultIDs() async throws -> [UUID] {

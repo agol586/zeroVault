@@ -132,8 +132,9 @@ actor CloudKitSharedStore: SharedObjectStore {
         return SharedObjectEntry(path: path, size: size(record), handle: record.recordID.recordName)
     }
 
-    func list(since checkpoint: Data?) async throws -> (entries: [SharedObjectEntry], checkpoint: Data) {
+    func list(since checkpoint: Data?) async throws -> (entries: [SharedObjectEntry], checkpoint: Data, isFullSnapshot: Bool) {
         var token = checkpoint.flatMap { try? NSKeyedUnarchiver.unarchivedObject(ofClass: CKServerChangeToken.self, from: $0) }
+        var isFullSnapshot = token == nil
         var entries: [SharedObjectEntry] = []
         while true {
             let changes: (modificationResultsByID: [CKRecord.ID: Result<CKDatabase.RecordZoneChange.Modification, Error>],
@@ -141,6 +142,7 @@ actor CloudKitSharedStore: SharedObjectStore {
             do { changes = try await database.recordZoneChanges(inZoneWith: zone, since: token) }
             catch let error as CKError where error.code == .changeTokenExpired && token != nil {
                 token = nil
+                isFullSnapshot = true
                 entries = []
                 continue
             } catch let error as CKError { throw Self.map(error) }
@@ -150,7 +152,7 @@ actor CloudKitSharedStore: SharedObjectStore {
             }
             token = changes.changeToken
             if !changes.moreComing {
-                return (entries, try NSKeyedArchiver.archivedData(withRootObject: changes.changeToken, requiringSecureCoding: true))
+                return (entries, try NSKeyedArchiver.archivedData(withRootObject: changes.changeToken, requiringSecureCoding: true), isFullSnapshot)
             }
         }
     }
