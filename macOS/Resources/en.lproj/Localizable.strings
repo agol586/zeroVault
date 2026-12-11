@@ -808,4 +808,5 @@
 "CloudKit 已拒绝写入。" = "CloudKit denied the write.";
 "在这台 Mac 上点击系统分享邀请。" = "Open the system sharing invitation on this Mac.";
 "确认云端分享已停止。" = "Confirmed that CloudKit sharing stopped.";
+"共享尚未建立，可继续使用原测试箱。" = "Sharing is not set up yet. You can continue with the same test vault.";
 "确认私有只读，%d 位参加者。" = "Confirmed private, read-only access for %d participants.";

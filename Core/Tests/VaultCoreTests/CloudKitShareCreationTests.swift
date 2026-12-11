@@ -88,6 +88,54 @@ final class CloudKitShareCreationTests: XCTestCase {
         }
     }
 
+    #if DEBUG && os(macOS)
+    func testProbeStatusDistinguishesInterruptedCreationFromStoppedShare() async throws {
+        let missingZone = try await CloudKitShareProbeTransport.ownerStatus(fetchShare: { throw CKError(.zoneNotFound) }) {
+            XCTFail("Cannot have a marker before the zone exists")
+            return false
+        }
+        XCTAssertEqual(missingZone, .preparing)
+
+        let incomplete = try await CloudKitShareProbeTransport.ownerStatus(fetchShare: { nil }) { false }
+        XCTAssertEqual(incomplete, .preparing)
+
+        let share = CKShare(recordZoneID: CKRecordZone.ID(zoneName: CloudKitSharing.zoneName(UUID())))
+        let missingMarker = try await CloudKitShareProbeTransport.ownerStatus(fetchShare: { share }) { false }
+        XCTAssertEqual(missingMarker, .preparing)
+
+        let active = try await CloudKitShareProbeTransport.ownerStatus(fetchShare: { share }) { true }
+        XCTAssertEqual(active, .active(participants: 0))
+
+        let stopped = try await CloudKitShareProbeTransport.ownerStatus(fetchShare: { nil }) { true }
+        XCTAssertEqual(stopped, .stopped)
+    }
+
+    func testProbeRetriesReadbackWithoutResubmittingAnAcceptedInvitation() async throws {
+        var status: CKShare.ParticipantAcceptanceStatus = .pending
+        var submissions = 0
+        var readbacks = 0
+        func submit() async throws {
+            submissions += 1
+            status = .accepted
+        }
+        func readBack() async throws {
+            readbacks += 1
+            if readbacks == 1 { throw CKError(.zoneNotFound) }
+        }
+
+        do {
+            try await CloudKitShareProbeTransport.confirmViewerAccess(status, submit: submit, readBack: readBack)
+            XCTFail("Expected the shared zone to be temporarily unavailable")
+        } catch let error as CKError {
+            XCTAssertEqual(error.code, .zoneNotFound)
+        }
+
+        try await CloudKitShareProbeTransport.confirmViewerAccess(status, submit: submit, readBack: readBack)
+        XCTAssertEqual(submissions, 1)
+        XCTAssertEqual(readbacks, 2)
+    }
+    #endif
+
     private final class Database {
         private(set) var zone: CKRecordZone?
         private var share: CKRecord?

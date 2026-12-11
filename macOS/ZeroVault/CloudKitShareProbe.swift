@@ -181,12 +181,17 @@ struct CloudKitShareProbeView: View {
 
     private func verify(_ transport: CloudKitShareProbeTransport, id: UUID) {
         run {
-            guard let count = try await transport.participantCount(id: id, namespace: savedNamespace) else {
+            switch try await transport.ownerStatus(id: id, namespace: savedNamespace) {
+            case .preparing:
+                guard !stopped else { throw VaultSyncError.missing }
+                return L("共享尚未建立，可继续使用原测试箱。")
+            case .active(let count):
+                stopped = false
+                return L("确认私有只读，%d 位参加者。", count)
+            case .stopped:
                 stopped = true
                 return L("确认云端分享已停止。")
             }
-            stopped = false
-            return L("确认私有只读，%d 位参加者。", count)
         }
     }
 

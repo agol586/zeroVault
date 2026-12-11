@@ -243,6 +243,7 @@ extension CloudKitBackend {
 public struct CloudKitShareProbeTransport: Sendable {
     private let backend: CloudKitBackend
     private static let shareType = "org.zerovault.cloudkit.share-check"
+    private static let initialMarkerID = "check-initial"
     private static let initial = Data([0x5A, 0x56, 0x01])
     private static let later = Data([0x5A, 0x56, 0x02])
 
@@ -251,6 +252,12 @@ public struct CloudKitShareProbeTransport: Sendable {
     public struct Invitation: Sendable {
         public let share: CKShare
         public let container: CKContainer
+    }
+
+    public enum OwnerStatus: Equatable, Sendable {
+        case preparing
+        case active(participants: Int)
+        case stopped
     }
 
     public func accountNamespace() async throws -> String { try await backend.probeNamespace().id }
@@ -272,27 +279,55 @@ public struct CloudKitShareProbeTransport: Sendable {
                 return try await database.record(for: $0)
             }, saveRecord: {
                 try validate()
+                let zone = $0.recordID.zoneID
+                // A stopped share leaves the initial marker in its original zone.
+                guard try await hasInitialMarker(id: id, zone: zone, database: database) == false else {
+                    throw VaultSyncError.restricted
+                }
+                try validate()
                 return try await database.save($0)
             })
             let channel = channel(for: share.recordID.zoneID, id: id, database: database, writable: true)
             try validate()
-            try await channel.publish(.external(id: "check-initial"), Self.initial)
-            guard try await channel.external("check-initial") == Self.initial else { throw VaultSyncError.record }
+            try await channel.publish(.external(id: Self.initialMarkerID), Self.initial)
+            guard try await channel.external(Self.initialMarkerID) == Self.initial else { throw VaultSyncError.record }
         } else {
             guard let current = try await ownerShare(id: id, database: database) else { throw VaultSyncError.missing }
+            try validate()
+            guard try await hasInitialMarker(id: id, zone: current.recordID.zoneID, database: database) else {
+                throw VaultSyncError.missing
+            }
             share = current
         }
         try validate()
         return Invitation(share: share, container: container)
     }
 
-    /// Nil confirms the share record is gone in the original private zone.
-    public func participantCount(id: UUID, namespace: String) async throws -> Int? {
+    public func ownerStatus(id: UUID, namespace: String) async throws -> OwnerStatus {
         let validate = try await authorize(namespace)
         let database = backend.container.privateCloudDatabase
-        let share = try await ownerShare(id: id, database: database)
+        let status = try await Self.ownerStatus(fetchShare: {
+            try await ownerShare(id: id, database: database)
+        }, hasInitialMarker: {
+            try validate()
+            let zone = CKRecordZone.ID(zoneName: CloudKitSharing.zoneName(id))
+            return try await hasInitialMarker(id: id, zone: zone, database: database)
+        })
         try validate()
-        return share.map { $0.participants.filter { $0.role != .owner }.count }
+        return status
+    }
+
+    static func ownerStatus(fetchShare: () async throws -> CKShare?,
+                            hasInitialMarker: () async throws -> Bool) async throws -> OwnerStatus {
+        do {
+            let share = try await fetchShare()
+            // A share can be saved before its initial marker is confirmed.
+            guard try await hasInitialMarker() else { return .preparing }
+            guard let share else { return .stopped }
+            return .active(participants: share.participants.filter { $0.role != .owner }.count)
+        } catch let error as CKError where error.code == .zoneNotFound {
+            return .preparing
+        }
     }
 
     public func publishLater(id: UUID, namespace: String) async throws {
@@ -310,22 +345,47 @@ public struct CloudKitShareProbeTransport: Sendable {
         guard CloudVaultSync.accountGeneration() == accountGeneration else { throw VaultSyncError.account }
         let validate = try await authorize()
         let container = backend.container
-        guard metadata.containerIdentifier == container.containerIdentifier,
-              metadata.participantRole == .privateUser, metadata.participantPermission == .readOnly else {
-            throw VaultSyncError.restricted
+        func validateInvitation(_ invitation: CKShare.Metadata) throws -> UUID {
+            guard invitation.containerIdentifier == container.containerIdentifier,
+                  invitation.participantRole == .privateUser, invitation.participantPermission == .readOnly else {
+                throw VaultSyncError.restricted
+            }
+            return try CloudKitSharing.validateReadOnlyShare(invitation.share, type: Self.shareType)
         }
-        let id = try CloudKitSharing.validateReadOnlyShare(metadata.share, type: Self.shareType)
+        let id = try validateInvitation(metadata)
+        let recordID = metadata.share.recordID
         try validate()
         guard CloudVaultSync.accountGeneration() == accountGeneration else { throw VaultSyncError.account }
-        switch metadata.participantStatus {
-        case .pending: _ = try await container.accept(metadata)
+        let current: CKShare.Metadata
+        if metadata.participantStatus == .pending {
+            // Acceptance can have reached CloudKit even if the caller saw a readback error.
+            guard let url = metadata.share.url else { throw VaultSyncError.record }
+            current = try await container.shareMetadata(for: url)
+            guard current.share.recordID == recordID else { throw VaultSyncError.record }
+            _ = try validateInvitation(current)
+        } else {
+            current = metadata
+        }
+        let zone = recordID.zoneID
+        try await Self.confirmViewerAccess(current.participantStatus, submit: {
+            try validate()
+            _ = try await container.accept(current)
+        }, readBack: {
+            try validate()
+            _ = try await viewerShare(id: id, zone: zone, database: container.sharedCloudDatabase)
+        })
+        try validate()
+        return SharedVaultRef(id: id, location: CloudKitSharing.location(shared: true, zone: zone), writable: false)
+    }
+
+    static func confirmViewerAccess(_ status: CKShare.ParticipantAcceptanceStatus,
+                                    submit: () async throws -> Void, readBack: () async throws -> Void) async throws {
+        switch status {
+        case .pending: try await submit()
         case .accepted: break
         default: throw VaultSyncError.restricted
         }
-        let zone = metadata.share.recordID.zoneID
-        _ = try await viewerShare(id: id, zone: zone, database: container.sharedCloudDatabase)
-        try validate()
-        return SharedVaultRef(id: id, location: CloudKitSharing.location(shared: true, zone: zone), writable: false)
+        try await readBack()
     }
 
     public func readMarkers(_ ref: SharedVaultRef) async throws -> (initial: Bool, later: Bool) {
@@ -333,7 +393,7 @@ public struct CloudKitShareProbeTransport: Sendable {
         let (database, zone) = try await viewerLocation(ref)
         try validate()
         let channel = channel(for: zone, id: ref.id, database: database, writable: false)
-        let initial = try await channel.external("check-initial")
+        let initial = try await channel.external(Self.initialMarkerID)
         let later = try await channel.external("check-later")
         try validate()
         return (initial == Self.initial, later == Self.later)
@@ -387,6 +447,13 @@ public struct CloudKitShareProbeTransport: Sendable {
               let viewer = share.currentUserParticipant, viewer.role == .privateUser,
               viewer.permission == .readOnly, viewer.acceptanceStatus == .accepted else { throw VaultSyncError.restricted }
         return share
+    }
+
+    private func hasInitialMarker(id: UUID, zone: CKRecordZone.ID, database: CKDatabase) async throws -> Bool {
+        let channel = channel(for: zone, id: id, database: database, writable: false)
+        guard let marker = try await channel.external(Self.initialMarkerID) else { return false }
+        guard marker == Self.initial else { throw VaultSyncError.record }
+        return true
     }
 
     private func channel(for zone: CKRecordZone.ID, id: UUID, database: CKDatabase, writable: Bool) -> SharedVaultChannel {
