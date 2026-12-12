@@ -61,10 +61,12 @@ public struct CLIHost: Sendable {
     }
 }
 
-/// An Always rule binds one entry, one variable subset and one working directory.
+/// An Always rule binds one entry revision, one variable subset and one working directory.
 public struct CLIRule: Codable, Equatable, Identifiable, Sendable {
     public let id: UUID
     public let item: UUID
+    /// Older rules lack a revision and require fresh approval.
+    public let revision: UUID?
     public let title: String
     public let variables: [String]
     public let cwd: String
@@ -110,7 +112,7 @@ public struct CLIAuditEvent: Codable, Equatable, Identifiable, Sendable {
 }
 
 struct CLISessionGrant {
-    let item: UUID
+    let revision: UUID
     let variables: [String]
     let cwd: String
     let expires: Date
@@ -166,8 +168,10 @@ extension VaultStore {
     // MARK: Management
 
     public func cliRules(_ session: Session) throws -> [CLIRule] {
-        _ = try key(session)
-        return try readCLIRules(Database(url(session.box.name)), box: session.box).items
+        let revisions = Set(try usable(.environment, session).map(\.id))
+        return try readCLIRules(Database(url(session.box.name)), box: session.box).items.filter { rule in
+            rule.revision.map(revisions.contains) == true
+        }
     }
 
     public func revokeCLIRule(_ id: UUID, session: Session) throws {
@@ -232,12 +236,16 @@ extension VaultStore {
         }
     }
 
-    private func saveCLIRule(_ rule: CLIRule, box: Box) throws {
+    private func saveCLIRule(_ rule: CLIRule, box: Box, currentRevisions: Set<UUID>) throws {
         let db = try Database(url(box.name))
         _ = try readHeader(db, box: box)
         try db.transaction {
             var log = try readCLIRules(db, box: box)
-            log.items.removeAll { $0.item == rule.item && $0.variables == rule.variables && $0.cwd == rule.cwd }
+            log.items.removeAll { existing in
+                guard existing.revision.map(currentRevisions.contains) == true else { return true }
+                return existing.item == rule.item && existing.variables == rule.variables && existing.cwd == rule.cwd
+                    && (existing.source ?? "zv") == rule.source && existing.sshKey == rule.sshKey
+            }
             guard log.items.count < Self.cliRuleLimit else { throw VaultError.invalid }
             log.items.append(rule)
             try writeCLI(log, table: "cli_rules", domain: "cli-rules/1/", db: db, box: box)
@@ -270,13 +278,13 @@ extension VaultStore {
                       argv0: attempt.argv0, cwd: attempt.cwd)
     }
 
-    private func grantIndex(_ session: Session, _ item: UUID, _ names: [String], _ cwd: String,
-                            _ source: String, _ sshKey: String?, _ lease: UUID?) -> Int? {
+    private func grantIndex(_ session: Session, revision: UUID, scope: CLIScope) -> Int? {
         let now = now()
         return cliGrants[session]?.firstIndex {
-            $0.item == item && $0.variables == names && $0.cwd == cwd && $0.source == source && $0.sshKey == sshKey
-                && $0.lease == (source == "zv" ? nil : lease) && $0.expires > now
-                && (source == "zv" || $0.uses < Self.cliLeaseUses)
+            $0.revision == revision && $0.variables == scope.names && $0.cwd == scope.cwd
+                && $0.source == scope.source && $0.sshKey == scope.sshKey
+                && $0.lease == (scope.source == "zv" ? nil : scope.lease) && $0.expires > now
+                && (scope.source == "zv" || $0.uses < Self.cliLeaseUses)
         }
     }
 
@@ -438,11 +446,14 @@ extension VaultStore {
         cliGrants[session] = (cliGrants[session] ?? []).filter { $0.expires > now }
         if !afterUnlock, !entry.isHighRisk,
            let rule = try readCLIRules(Database(url(session.box.name)), box: session.box).items
-               .first(where: { $0.item == item && $0.variables == names && $0.cwd == cwd && ($0.source ?? "zv") == source && $0.sshKey == sshKey }) {
+               .first(where: {
+                   $0.item == item && $0.revision == selected.id && $0.variables == names && $0.cwd == cwd
+                       && ($0.source ?? "zv") == source && $0.sshKey == sshKey
+               }) {
             return (.always, rule.id)
         }
         if !afterUnlock, source == "zv" || leaseActive,
-           grantIndex(session, item, names, cwd, source, sshKey, lease) != nil {
+           grantIndex(session, revision: selected.id, scope: scope) != nil {
             return (.session, nil)
         }
         let decision = try await host.approve(approval)
@@ -457,17 +468,19 @@ extension VaultStore {
         }
         guard prompt.utf8.count <= 2048 else { throw AssetError.environment }
         try await approveSensitiveUse(session, reason: prompt)
+        let current = try usable(.environment, session)
+        guard current.contains(selected) else { throw VaultError.changed }
         if tier == .always {
             // Persist only after the system prompt succeeds; `confirm` checks the rule survived.
-            let rule = CLIRule(id: UUID(), item: item, title: entry.title, variables: names, cwd: cwd,
+            let rule = CLIRule(id: UUID(), item: item, revision: selected.id, title: entry.title, variables: names, cwd: cwd,
                                argv0: argv0, interpreter: approval.interpreter, created: self.now(),
                                source: source, sshKey: sshKey)
-            try saveCLIRule(rule, box: session.box)
+            try saveCLIRule(rule, box: session.box, currentRevisions: Set(current.map(\.id)))
             ruleID = rule.id
         } else if tier == .session {
             let ttl = source != "zv" ? Self.cliLeaseTTL : Self.cliSessionTTL
             cliGrants[session, default: []].append(CLISessionGrant(
-                item: item, variables: names, cwd: cwd, expires: self.now().addingTimeInterval(ttl),
+                revision: selected.id, variables: names, cwd: cwd, expires: self.now().addingTimeInterval(ttl),
                 source: source, sshKey: sshKey, lease: source != "zv" ? lease : nil))
         }
         return (tier, ruleID)
@@ -483,7 +496,7 @@ extension VaultStore {
         }
         if tier == .session {
             let leaseActive = scope.lease.map(cliLeases.contains) ?? false
-            guard let index = grantIndex(session, scope.item, scope.names, scope.cwd, scope.source, scope.sshKey, scope.lease),
+            guard let index = grantIndex(session, revision: selected.id, scope: scope),
                   scope.source == "zv" || leaseActive else { throw CLIError.refused }
             cliGrants[session]![index].uses += 1
             if scope.source != "zv", cliGrants[session]![index].uses >= Self.cliLeaseUses { cliGrants[session]!.remove(at: index) }

@@ -342,6 +342,45 @@ final class ProviderTests: XCTestCase {
         }) { XCTAssertEqual($0 as? VaultError, .changed) }
     }
 
+    func testBackupIncludesRegistrationBeforeHostRefresh() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let index = try ProviderStore(file: root.appendingPathComponent("index"), catalogKey: .init(size: .bits256))
+        let vault = try VaultStore(directory: root.appendingPathComponent("source"), directoryKey: .init(size: .bits256), provider: index)
+        let password = "Synthetic source vault passphrase"
+        let backupPassword = "Synthetic archive passphrase"
+        let session = try await vault.createAndUnlock(name: "Source", password: password)
+        let projection = SymmetricKey(size: .bits256)
+        let device = DeviceEnvelope(version: 1, boxID: session.box.id, protectedKey: Data(), peer: Data(), wrapped: Data())
+        try await vault.refreshPublishedCredentials(session, fresh: ProviderEnrollment(key: projection, device: device))
+        let registered = try index.register(box: session.box, rp: "fixture.example", user: "fixture",
+                                            handle: Data([1]), excluding: []) { _ in projection }
+        let target = try VaultStore(directory: root.appendingPathComponent("restored"), directoryKey: .init(size: .bits256))
+        let backup = try await vault.export(session, password: backupPassword, authorization: .masterPassword(password))
+        let preview = try await target.inspect(backup, password: backupPassword)
+        let box = try await target.restore(preview, newPassword: password)
+        let restored = try await target.unlock(box, password: password)
+        let heads = try await target.heads(restored)
+        XCTAssertEqual(heads.count, 1)
+        let restoredKey = try VaultPasskey(entry: XCTUnwrap(heads.first?.value))
+        XCTAssertTrue(restoredKey == registered)
+
+        let contents = try await vault.contents(session)
+        XCTAssertEqual(contents.heads.map(\.id), heads.map(\.id))
+        let retry = try await vault.export(session, password: backupPassword, authorization: .masterPassword(password))
+        let merge = try await target.inspect(retry, password: backupPassword)
+        XCTAssertEqual(merge.addedRevisions, 0)
+        XCTAssertEqual(merge.existingRevisions, 1)
+
+        // An unreadable extension journal must not silently produce a partial archive.
+        try Database(index.file).put(session.box.id.uuidString, Data([0xff]))
+        do {
+            _ = try await vault.export(session, password: backupPassword, authorization: .masterPassword(password))
+            XCTFail("Export succeeded with an unreadable credential journal")
+        } catch VaultError.authentication {}
+    }
+
     func testCredentialJournalRestartRevocationAndExclusions() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

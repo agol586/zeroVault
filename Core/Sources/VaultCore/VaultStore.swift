@@ -466,7 +466,16 @@ public actor VaultStore {
         }
         try Task.checkCancellation()
         let vek = try key(s)
-        let revisions = try history(Database(url(s.box.name)), s.box, vek)
+        let db = try Database(url(s.box.name))
+        let revisions = try db.transaction {
+            // Hold the vault snapshot while reading the extension journal. Host import commits
+            // to this database before clearing a pending row, so neither side can miss it.
+            var graph = try history(db, s.box, vek)
+            let pending = try provider?.pending(s.box, vek: vek) ?? []
+            try graph.validatePrivateKeyEdits(pending)
+            for revision in pending { try graph.insert(revision) }
+            return graph
+        }
         let exportedAt = now()
         let archive = Archive(exportedAt: exportedAt, version: 1, box: s.box, vek: vek.withUnsafeBytes { Data($0) }, revisions: Array(revisions.byID.values))
         let envelope = try Envelope(JSONEncoder().encode(archive), password: password, domain: "zvbackup/1")

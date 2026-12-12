@@ -170,6 +170,35 @@ final class CLIAuthorizationTests: XCTestCase {
         XCTAssertEqual(script.approvals.count, 5)
     }
 
+    func testLegacyStandingRuleRequiresApprovalAndCanBeReplaced() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let script = Script([.always], current: f.session)
+        _ = try await f.store.releaseEnvironment(request(), host: script.host)
+
+        // Re-encode the persisted rule exactly as a client predating revision binding would.
+        let domain = "cli-rules/1/" + f.session.box.id.uuidString
+        let catalog = await f.store.directoryKey
+        let key = HKDF<SHA256>.deriveKey(inputKeyMaterial: catalog, info: Data(domain.utf8), outputByteCount: 32)
+        let db = try Database(await f.store.url(f.session.box.name))
+        let sealed = try XCTUnwrap(db.localBlob("cli_rules"))
+        let bytes = try Cipher.open(sealed, key: key, domain: domain)
+        var log = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+        var rules = try XCTUnwrap(log["items"] as? [[String: Any]])
+        XCTAssertNotNil(rules[0].removeValue(forKey: "revision"))
+        log["items"] = rules
+        try db.setLocalBlob("cli_rules", Cipher.seal(JSONSerialization.data(withJSONObject: log), key: key, domain: domain))
+
+        do {
+            _ = try await f.store.releaseEnvironment(request(), host: script.host)
+            XCTFail("Legacy rule granted access")
+        } catch CLIError.refused {}
+        script.push(.always)
+        _ = try await f.store.releaseEnvironment(request(), host: script.host)
+        _ = try await f.store.releaseEnvironment(request(), host: script.host)
+        XCTAssertEqual(script.approvals.count, 3)
+    }
+
     func testHighRiskEntriesNeverGetStandingAuthorization() async throws {
         let f = try await fixture(tags: ["Production"])
         defer { try? FileManager.default.removeItem(at: f.root) }
@@ -199,10 +228,41 @@ final class CLIAuthorizationTests: XCTestCase {
         XCTAssertEqual(script.approvals.count, 2)
     }
 
+    func testRotationRequiresFreshCLIStandingAndMCPSessionApproval() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let lease = UUID()
+        await f.store.beginCLILease(lease)
+        let script = Script([.always, .session], current: f.session)
+        for req in [request(), mcp(lease)] {
+            _ = try await f.store.releaseEnvironment(req, host: script.host)
+            _ = try await f.store.releaseEnvironment(req, host: script.host)
+        }
+        XCTAssertEqual(script.approvals.count, 2)
+
+        let heads = try await f.store.heads(f.session)
+        let old = try XCTUnwrap(heads.first)
+        let rotated = Entry(kind: .environment, title: "dev", secret: "API_TOKEN=synthetic-rotated")
+        try await f.store.save(rotated, item: f.item, parents: [old.id], session: f.session)
+        for req in [request(), mcp(lease)] {
+            do {
+                _ = try await f.store.releaseEnvironment(req, host: script.host)
+                XCTFail("Previous approval released a new revision")
+            } catch CLIError.refused {}
+        }
+        XCTAssertEqual(script.approvals.count, 4)
+        script.push(.always)
+        for _ in 0..<2 {
+            let result = try await f.store.releaseEnvironment(request(), host: script.host)
+            XCTAssertEqual(result, ["API_TOKEN": "synthetic-rotated"])
+        }
+        XCTAssertEqual(script.approvals.count, 5)
+    }
+
     func testRevisionChangedDuringApprovalIsRefusedAndAudited() async throws {
         let f = try await fixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let script = Script([.once], current: f.session)
+        let script = Script([.always], current: f.session)
         script.onApprove = { [f] in
             let head = try await f.store.heads(f.session).first { $0.item == f.item }
             try await f.store.save(Entry(kind: .environment, title: "dev", secret: "API_TOKEN=synthetic-token-c\n"),
@@ -210,6 +270,8 @@ final class CLIAuthorizationTests: XCTestCase {
         }
         do { _ = try await f.store.releaseEnvironment(request(), host: script.host); XCTFail("Released a stale revision") }
         catch VaultError.changed {}
+        let rules = try await f.store.cliRules(f.session)
+        XCTAssertTrue(rules.isEmpty)
         let v6 = try await f.store.cliAudit(f.session)
         XCTAssertEqual(v6.map(\.result), [.changed])
     }
@@ -400,6 +462,26 @@ final class CLIAuthorizationTests: XCTestCase {
         do { _ = try await f.store.performHTTP(call(), host: script.host, transport: wire.transport); XCTFail() }
         catch CLIError.rateLimited {}
         XCTAssertEqual(script.approvals.count, 1, "Always rule covers the repeat calls")
+    }
+
+    func testHTTPDoesNotSendRotatedCredentialUnderOldApproval() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        try await service(f)
+        let wire = Wire()
+        let script = Script([.always], current: f.session)
+        _ = try await f.store.performHTTP(call(), host: script.host, transport: wire.transport)
+        let heads = try await f.store.heads(f.session)
+        let old = try XCTUnwrap(heads.first { $0.value?.title == "gh" })
+        var entry = try XCTUnwrap(old.value)
+        entry.secret = entry.secret.replacingOccurrences(of: "synthetic-http-token", with: "synthetic-rotated")
+        try await f.store.save(entry, item: old.item, parents: [old.id], session: f.session)
+        do {
+            _ = try await f.store.performHTTP(call(), host: script.host, transport: wire.transport)
+            XCTFail("HTTP used a rotated credential without approval")
+        } catch CLIError.refused {}
+        XCTAssertEqual(wire.requests.count, 1)
+        XCTAssertEqual(script.approvals.count, 2)
     }
 
     func testHTTPOnlyEntryRefusesPlaintextDelivery() async throws {
