@@ -289,12 +289,13 @@ func (s *mcpServer) runWithSecrets(arguments json.RawMessage) toolResult {
 	} else {
 		plan.Vars = cfg.Vars
 	}
+	var mapped mappings
 	for _, src := range sortedKeys(args.Map) {
-		if err := plan.Map.Set(src + "=" + args.Map[src]); err != nil {
+		if err := mapped.Set(src + "=" + args.Map[src]); err != nil {
 			return textResult(err.Error(), true)
 		}
 	}
-	for _, pair := range plan.Map.pairs {
+	for _, pair := range mapped.pairs {
 		if plan.Vars != nil && !containsString(plan.Vars, pair[0]) {
 			return textResult(fmt.Sprintf("map 的来源变量 %s 不在 vars 中", pair[0]), true)
 		}
@@ -306,6 +307,7 @@ func (s *mcpServer) runWithSecrets(arguments json.RawMessage) toolResult {
 		}
 	}
 	plan.FileVars = files.pairs
+	plan.setMappings(cfg.Map, mapped)
 	switch {
 	case args.SSHKey != "":
 		if len(cfg.SSHKeys) > 0 && !containsString(cfg.SSHKeys, args.SSHKey) {

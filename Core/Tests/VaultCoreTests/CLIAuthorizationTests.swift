@@ -431,6 +431,48 @@ final class CLIAuthorizationTests: XCTestCase {
         XCTAssertFalse(json.contains("synthetic-http-token") || json.contains("synthetic-query") || json.contains("Bearer"))
     }
 
+    private final class EchoProtocol: URLProtocol, @unchecked Sendable {
+        override class func canInit(with request: URLRequest) -> Bool { true }
+        override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+        override func startLoading() {
+            guard let url = request.url, url.host == "api.example.com", url.path == "/repos/echo",
+                  request.httpMethod == "GET",
+                  let nonce = request.value(forHTTPHeaderField: "X-Acceptance"),
+                  let auth = request.value(forHTTPHeaderField: "Authorization"), auth == "Bearer synthetic-http-token",
+                  let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1",
+                                                 headerFields: ["Content-Type": "text/plain"]) else {
+                client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+                return
+            }
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data("\(nonce)\n\(auth)".utf8))
+            client?.urlProtocolDidFinishLoading(self)
+        }
+
+        override func stopLoading() {}
+    }
+
+    func testApprovedHTTPRoundTripRedactsEchoedCredential() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        try await service(f)
+        let nonce = UUID().uuidString
+        let script = Script([.once], current: f.session)
+        var transport = HTTPTransport.live(protocolClasses: [EchoProtocol.self])
+        // URLSession delivers this fixture in-process. DNS is also local to this test.
+        transport.resolve = { _ in ["203.0.113.10"] }
+        let reply = try await f.store.performHTTP(call("GET", "/repos/echo", headers: ["X-Acceptance": nonce]),
+                                                 host: script.host, transport: transport)
+        XCTAssertEqual(reply.status, 200)
+        XCTAssertEqual(reply.body, "\(nonce)\n[REDACTED:AUTH]")
+        XCTAssertEqual(reply.redacted, 1)
+        XCTAssertFalse(reply.truncated)
+        XCTAssertEqual(script.approvals.map(\.source), ["mcp_http"])
+        let audit = try await f.store.cliAudit(f.session)
+        XCTAssertEqual(audit.first?.result, .released)
+    }
+
     func testHTTPRejectsUnsafeRequests() async throws {
         let f = try await fixture()
         defer { try? FileManager.default.removeItem(at: f.root) }

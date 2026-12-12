@@ -305,6 +305,37 @@ func TestMCPRunWithSecretsRedactsBindsSourceAndLease(t *testing.T) {
 	}
 }
 
+func TestMCPRunUsesProjectMappings(t *testing.T) {
+	root := t.TempDir()
+	config := "vault = \"合成箱\"\nset = \"dev\"\n[map]\nAPI_TOKEN = \"PROJECT_TOKEN\"\nDB_PASSWORD = \"PROJECT_DB\"\n"
+	if err := os.WriteFile(filepath.Join(root, projectConfigName), []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		options map[string]any
+		check   string
+	}{
+		{"project defaults", map[string]any{}, `test "$PROJECT_TOKEN" = synthetic-token-a && test "$PROJECT_DB" = synthetic-token-b && test -z "${API_TOKEN+x}"`},
+		{"explicit override", map[string]any{"map": map[string]string{"API_TOKEN": "CUSTOM"}}, `test "$CUSTOM" = synthetic-token-a && test "$PROJECT_DB" = synthetic-token-b && test -z "${PROJECT_TOKEN+x}"`},
+		{"selected subset", map[string]any{"vars": []string{"DB_PASSWORD"}}, `test "$PROJECT_DB" = synthetic-token-b && test -z "${PROJECT_TOKEN+x}"`},
+		{"file only", map[string]any{"file_vars": map[string]string{"INPUT": "API_TOKEN"}}, `test -p "$INPUT" && test -z "${PROJECT_TOKEN+x}" && test -z "${API_TOKEN+x}"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.options["argv"] = []string{"/bin/sh", "-c", tc.check}
+			tc.options["cwd"] = root
+			arguments, err := json.Marshal(tc.options)
+			if err != nil {
+				t.Fatal(err)
+			}
+			server := mcpServer{b: newFake()}
+			if result := server.runWithSecrets(arguments); result.IsError {
+				t.Fatal(result.Content)
+			}
+		})
+	}
+}
+
 func TestMCPRunRejectsShellStringsAndEscalation(t *testing.T) {
 	root := t.TempDir()
 	b := newFake()

@@ -327,13 +327,7 @@ func run(args []string, output io.Writer) error {
 	} else {
 		plan.Vars = cfg.Vars
 	}
-	// .zv.toml 的映射先生效，命令行的同源映射覆盖之。
-	for _, pair := range cfg.Map {
-		if !containsMapSource(mapped.pairs, pair[0]) && (plan.Vars == nil || containsString(plan.Vars, pair[0])) {
-			plan.Map.pairs = append(plan.Map.pairs, pair)
-		}
-	}
-	plan.Map.pairs = append(plan.Map.pairs, mapped.pairs...)
+	plan.setMappings(cfg.Map, mapped)
 	for _, pair := range mapped.pairs {
 		if plan.Vars != nil && !containsString(plan.Vars, pair[0]) {
 			return fmt.Errorf("--map 的来源变量 %s 不在 --vars 中", pair[0])
@@ -368,6 +362,17 @@ func run(args []string, output io.Writer) error {
 	}
 	_, err = runChild(opts)
 	return err
+}
+
+func (p *runPlan) setMappings(defaults [][2]string, explicit mappings) {
+	var merged [][2]string
+	allVars := p.Vars == nil && len(p.FileVars) == 0
+	for _, pair := range defaults {
+		if (allVars || containsString(p.Vars, pair[0])) && !containsMapSource(explicit.pairs, pair[0]) {
+			merged = append(merged, pair)
+		}
+	}
+	p.Map.pairs = append(merged, explicit.pairs...)
 }
 
 func containsMapSource(pairs [][2]string, src string) bool {
