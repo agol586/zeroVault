@@ -499,11 +499,11 @@ struct VaultForm: View {
         }
     }
 
-    private func multilineEntryField(_ title: String) -> some View {
+    private func multilineEntryField(_ title: String, lines: ClosedRange<Int>) -> some View {
         TextField(title, text: $text, prompt: Text(title), axis: .vertical)
             .labelsHidden()
             .multilineTextAlignment(.leading)
-            .lineLimit(3...8)
+            .lineLimit(lines)
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 
@@ -635,7 +635,7 @@ struct VaultForm: View {
 
     @ViewBuilder private var entryKindFields: some View {
         switch kind {
-        case .note: multilineEntryField(L("正文"))
+        case .note: multilineEntryField(L("正文"), lines: 10...18)
         case .login:
             VaultFormField(L("服务域名（可选）"), text: $service, prompt: L("例如 github.com"))
             VaultFormField(L("用户名"), text: $username, prompt: L("输入用户名或邮箱"), kind: .username)
@@ -667,7 +667,7 @@ struct VaultForm: View {
                     Link(L("打开 %@", domain), destination: site)
                 }
             }
-        case .environment: multilineEntryField(L("每行一个 NAME=value"))
+        case .environment: multilineEntryField(L("每行一个 NAME=value"), lines: 3...8)
         case .seed: walletEditor
         case .token:
             VaultFormField("API Token", text: $text, prompt: L("输入 API Token"),
