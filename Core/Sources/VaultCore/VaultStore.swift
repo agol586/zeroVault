@@ -92,15 +92,27 @@ public actor VaultStore {
         return directory.appendingPathComponent(filename + ".sqlite")
     }
     public func list() throws -> [Box] {
+        try catalog(strict: true).boxes
+    }
+
+    /// Browsing isolates unreadable files. Operations that need a complete identity inventory use list().
+    public func catalog(strict: Bool = false) throws -> (boxes: [Box], unreadableFiles: [String]) {
         let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil,
-                                                                options: [.skipsHiddenFiles])
-        return try files.filter { $0.pathExtension == "sqlite" }.map { file in
-            let db = try Database(file)
-            let clear = try Cipher.open(db.read("name"), key: directoryKey, domain: "catalog/1/" + file.lastPathComponent)
-            let box = try JSONDecoder().decode(Box.self, from: clear)
-            guard url(box.name).lastPathComponent == file.lastPathComponent else { throw VaultError.invalid }
-            return box
-        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+                                                               options: [.skipsHiddenFiles])
+        var boxes: [Box] = [], unreadable: [String] = []
+        for file in files where file.pathExtension == "sqlite" {
+            do {
+                let db = try Database(file)
+                let clear = try Cipher.open(db.read("name"), key: directoryKey, domain: "catalog/1/" + file.lastPathComponent)
+                let box = try JSONDecoder().decode(Box.self, from: clear)
+                guard url(box.name).lastPathComponent == file.lastPathComponent else { throw VaultError.invalid }
+                boxes.append(box)
+            } catch {
+                if strict { throw error }
+                unreadable.append(file.lastPathComponent)
+            }
+        }
+        return (boxes.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }, unreadable.sorted())
     }
     func readHeader(_ db: Database, box: Box) throws -> Header {
         let header = try JSONDecoder().decode(Header.self, from: db.read("header"))

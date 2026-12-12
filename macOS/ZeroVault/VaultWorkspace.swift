@@ -696,7 +696,11 @@ struct WorkspaceToast: Identifiable, Equatable {
     }
 
     func loadDirectory(_ db: VaultStore, cloudContainerID: String?) async throws {
-        boxes = try await db.list()
+        let catalog = try await db.catalog()
+        boxes = catalog.boxes
+        if !catalog.unreadableFiles.isEmpty {
+            error = L("以下保险箱文件无法读取：%@", catalog.unreadableFiles.joined(separator: ", "))
+        }
         selected = boxes.first
         store = db
         if let cloudContainerID, !cloudContainerID.isEmpty {
@@ -929,7 +933,7 @@ struct WorkspaceToast: Identifiable, Equatable {
     func restoreBackup(_ preview: RestorePreview, alias: String, password: String) {
         run { store in
             let box = try await store.restore(preview, alias: alias, newPassword: password)
-            let boxes = try await store.list()
+            let boxes = try await store.catalog().boxes
             return {
                 if case .merge = preview.route, !preview.hasChanges {
                     self.select(box)

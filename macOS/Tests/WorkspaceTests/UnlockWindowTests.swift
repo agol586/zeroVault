@@ -100,6 +100,27 @@ final class WorkspaceIntegrationTests: XCTestCase {
         return (model, store, session)
     }
 
+    func testDamagedCatalogFileDoesNotPreventOpeningAnotherVault() async throws {
+        let (model, store, session) = try await fixture()
+        let damaged = try await store.create(name: "Damaged fixture", password: password)
+        let file = await store.url(damaged.name)
+        let invalid = Data([0xff])
+        try Database(file).put("name", invalid)
+        await store.lockAll()
+        try await model.loadDirectory(store, cloudContainerID: nil)
+        XCTAssertTrue(model.ready)
+        XCTAssertEqual(model.boxes, [session.box])
+        XCTAssertEqual(model.selected, session.box)
+        XCTAssertTrue(model.error?.contains(file.lastPathComponent) == true)
+        let opened = try await store.unlock(session.box, password: password)
+        XCTAssertEqual(opened.box, session.box)
+        XCTAssertEqual(try Database(file).read("name"), invalid)
+        do {
+            _ = try await store.list()
+            XCTFail("A complete inventory is required for identity collision checks")
+        } catch VaultError.authentication {}
+    }
+
     func testFinishingCloudImportAddsVaultWithoutChangingTheUnlockedSession() async throws {
         let (model, store, session) = try await fixture()
         let originalEpoch = model.epoch

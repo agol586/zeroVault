@@ -46,7 +46,7 @@ public final class DeveloperSockets: @unchecked Sendable {
     private let slots = DispatchSemaphore(value: 8)
     private var listeners: [DispatchSourceRead] = []
     private let guardLock = NSLock()
-    private var clients = Set<Int32>()
+    private var clients: [Int32: URL] = [:]
     private var userInitiatedTests = Set<pid_t>()
     private var stopped = false
     private var bound: [URL] = []
@@ -92,8 +92,12 @@ public final class DeveloperSockets: @unchecked Sendable {
         var info = stat()
         guard lstat(directory.path, &info) == 0, info.st_uid == getuid(),
               (info.st_mode & S_IFMT) == S_IFDIR, (info.st_mode & 0o077) == 0 else { throw VaultError.io }
-        do { try listen(on: agentURL, agent: true); try listen(on: cliURL, agent: false) }
-        catch { stop(); throw error }
+        do {
+            guardLock.lock()
+            defer { guardLock.unlock() }
+            try listen(on: agentURL, agent: true)
+            try listen(on: cliURL, agent: false)
+        } catch { stop(); throw error }
         try? publicKeyFiles.clear() // Discard any projection left by an interrupted host.
     }
     deinit { stop() }
@@ -104,7 +108,7 @@ public final class DeveloperSockets: @unchecked Sendable {
         if stopped { return }
         stopped = true
         listeners.forEach { $0.cancel() }
-        for fd in clients { shutdown(fd, SHUT_RDWR) }
+        for fd in clients.keys { shutdown(fd, SHUT_RDWR) }
         if bound.contains(agentURL) { try? publicKeyFiles.clear() }
         for url in bound { unlink(url.path) }
     }
@@ -125,7 +129,7 @@ public final class DeveloperSockets: @unchecked Sendable {
     public func disconnectClients() {
         guardLock.lock()
         defer { guardLock.unlock() }
-        for fd in clients { shutdown(fd, SHUT_RDWR) }
+        for fd in clients.keys { shutdown(fd, SHUT_RDWR) }
     }
 
     /// OpenSSH generates a challenge, requests an agent signature and verifies it
@@ -156,7 +160,7 @@ public final class DeveloperSockets: @unchecked Sendable {
     }
 
     @discardableResult
-    private func listen(on url: URL, agent: Bool, allowed: Set<Data>? = nil) throws -> DispatchSourceRead {
+    private func listen(on url: URL, agent: Bool, scope: SSHScope? = nil) throws -> DispatchSourceRead {
         var addr = sockaddr_un()
         let path = Array(url.path.utf8CString)
         guard path.count <= MemoryLayout.size(ofValue: addr.sun_path) else { throw VaultError.io }
@@ -191,7 +195,7 @@ public final class DeveloperSockets: @unchecked Sendable {
               fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else { throw VaultError.io }
         let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
         source.setCancelHandler { close(fd) }
-        source.setEventHandler { [weak self] in self?.acceptConnection(fd, agent: agent, allowed: allowed) }
+        source.setEventHandler { [weak self] in self?.acceptConnection(fd, at: url, agent: agent, scope: scope) }
         listeners.append(source)
         listening = true
         source.resume()
@@ -199,34 +203,60 @@ public final class DeveloperSockets: @unchecked Sendable {
     }
 
     /// A per-request agent socket that exposes only the named key's blobs. It is removed with the CLI connection.
-    private func scopedSocket(allowed: Set<Data>) throws -> (URL, DispatchSourceRead) {
+    func scopedSocket(allowed: Set<Data>, owner: Int32) throws -> (URL, DispatchSourceRead) {
         let url = cliURL.deletingLastPathComponent().appendingPathComponent("s-" + UUID().uuidString.prefix(8).lowercased() + ".sock")
         guardLock.lock()
         defer { guardLock.unlock() }
         guard !stopped else { throw VaultError.locked }
-        return (url, try listen(on: url, agent: true, allowed: allowed))
+        return (url, try listen(on: url, agent: true, scope: SSHScope(keys: allowed, owner: owner)))
     }
 
-    private func removeScopedSocket(_ url: URL, _ source: DispatchSourceRead) {
-        source.cancel()
-        unlink(url.path)
+    func removeScopedSocket(_ url: URL, _ source: DispatchSourceRead) {
         guardLock.lock()
+        defer { guardLock.unlock() }
+        source.cancel()
+        if !stopped { unlink(url.path) }
+        for (fd, endpoint) in clients where endpoint == url { shutdown(fd, SHUT_RDWR) }
         bound.removeAll { $0 == url }
         listeners.removeAll { $0 === source }
-        guardLock.unlock()
     }
 
-    private func acceptConnection(_ listener: Int32, agent: Bool, allowed: Set<Data>? = nil) {
+    private struct SSHScope {
+        let keys: Set<Data>
+        let owner: Int32
+    }
+
+    private func scopeIsActive(_ scope: SSHScope, at url: URL) -> Bool {
+        guardLock.lock()
+        defer { guardLock.unlock() }
+        // Removing the listener happens before the owning CLI descriptor can be closed and reused.
+        return !stopped && bound.contains(url) && !peerDisconnected(scope.owner)
+    }
+
+    /// Track before authenticating the peer so revocation also interrupts connections in setup.
+    func trackClient(_ fd: Int32, at url: URL) -> Bool {
+        guardLock.lock()
+        defer { guardLock.unlock() }
+        guard !stopped, bound.contains(url) else { return false }
+        clients[fd] = url
+        return true
+    }
+
+    func closeClient(_ fd: Int32) {
+        guardLock.lock()
+        defer { guardLock.unlock() }
+        clients.removeValue(forKey: fd)
+        close(fd)
+    }
+
+    private func acceptConnection(_ listener: Int32, at url: URL, agent: Bool, scope: SSHScope?) {
         let fd = accept(listener, nil, nil)
         guard fd >= 0 else { return }
         guard slots.wait(timeout: .now()) == .success else { close(fd); return }
-        guardLock.lock()
-        if stopped { guardLock.unlock(); close(fd); slots.signal(); return }
-        clients.insert(fd)
-        guardLock.unlock()
+        guard trackClient(fd, at: url) else { close(fd); slots.signal(); return }
         DispatchQueue.global(qos: .userInitiated).async { [self] in
             defer {
-                guardLock.lock(); clients.remove(fd); close(fd); guardLock.unlock()
+                closeClient(fd)
                 slots.signal()
             }
             _ = fcntl(fd, F_SETFL, 0)
@@ -235,7 +265,7 @@ public final class DeveloperSockets: @unchecked Sendable {
             setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout)))
             setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, 4)
             do {
-                _ = try verifyPeer(fd, agent: agent)
+                _ = try verifyPeer(fd, agent: agent, scoped: scope != nil)
                 repeat {
                     var size = try SSHReader(data: readBytes(4, fd: fd))
                     let count = try Int(size.word())
@@ -258,12 +288,15 @@ public final class DeveloperSockets: @unchecked Sendable {
                             try? self.sendBytes(SSHWire.field(data), fd: fd)
                         }
                         do {
-                            let peer = try self.verifyPeer(fd, agent: agent)
+                            let peer = try self.verifyPeer(fd, agent: agent, scoped: scope != nil)
                             if agent {
-                                guard let allowed else { response = try await self.sshReply(packet, peer); return await finish(response) }
+                                guard let scope else { response = try await self.sshReply(packet, peer); return await finish(response) }
+                                guard self.scopeIsActive(scope, at: url) else { return }
+                                let allowed = scope.keys
                                 guard SSHAgentScope.permits(packet, allowed: allowed) else { response = Data([5]); return await finish(response) }
                                 var reply = try await self.sshReply(packet, peer)
                                 if packet.first == 11 { reply = SSHAgentScope.filter(reply, allowed: allowed) }
+                                guard self.scopeIsActive(scope, at: url) else { return }
                                 response = reply
                             } else {
                                 let request = try JSONDecoder().decode(RunRequest.self, from: packet)
@@ -282,7 +315,7 @@ public final class DeveloperSockets: @unchecked Sendable {
                                     return
                                 case "ssh":
                                     let blobs = try await self.store.prepareSSHScope(request, host: self.cli)
-                                    let (url, source) = try self.scopedSocket(allowed: blobs)
+                                    let (url, source) = try self.scopedSocket(allowed: blobs, owner: fd)
                                     try? self.sendBytes(SSHWire.field(JSONEncoder().encode(["socket": url.path])), fd: fd)
                                     while !Task.isCancelled, !self.isStopped, !self.peerDisconnected(fd) {
                                         try? await Task.sleep(nanoseconds: 200_000_000)
@@ -305,7 +338,7 @@ public final class DeveloperSockets: @unchecked Sendable {
                         try? self.sendBytes(SSHWire.field(response), fd: fd)
                     }
                     while done.wait(timeout: .now() + .milliseconds(200)) == .timedOut {
-                        if self.peerDisconnected(fd) {
+                        if self.peerDisconnected(fd) || scope.map({ !self.scopeIsActive($0, at: url) }) == true {
                             task.cancel()
                             done.wait()
                             return
@@ -321,7 +354,7 @@ public final class DeveloperSockets: @unchecked Sendable {
         return stopped
     }
 
-    private func verifyPeer(_ fd: Int32, agent: Bool) throws -> SSHAgentPeer {
+    private func verifyPeer(_ fd: Int32, agent: Bool, scoped: Bool = false) throws -> SSHAgentPeer {
         var uid: uid_t = 0, gid: gid_t = 0, token = audit_token_t()
         var length = socklen_t(MemoryLayout.size(ofValue: token))
         guard getpeereid(fd, &uid, &gid) == 0, uid == getuid(),
@@ -335,7 +368,7 @@ public final class DeveloperSockets: @unchecked Sendable {
         let attrs = [kSecGuestAttributeAudit as String: audit] as CFDictionary
         guard SecCodeCopyGuestWithAttributes(nil, attrs, [], &code) == errSecSuccess, let code else { throw VaultError.authentication }
         if agent {
-            for identifier in ["com.apple.ssh", "com.apple.ssh-add"] {
+            for identifier in scoped ? ["com.apple.ssh"] : ["com.apple.ssh", "com.apple.ssh-add"] {
                 var requirement: SecRequirement?
                 guard SecRequirementCreateWithString(("anchor apple and identifier \"" + identifier + "\"") as CFString, [], &requirement) == errSecSuccess,
                       let requirement else { throw VaultError.authentication }

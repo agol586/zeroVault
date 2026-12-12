@@ -84,7 +84,17 @@ enum EnclaveP384Primitive: EnclaveSigningPrimitive {
 
 @available(macOS 26, iOS 26, *)
 enum EnclaveMLDSA65Primitive: EnclaveSigningPrimitive {
-    static var isSupported: Bool { SecureEnclave.isAvailable }
+    static var isSupported: Bool {
+        guard SecureEnclave.isAvailable,
+              let access = SecAccessControlCreateWithFlags(nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+                                                            .privateKeyUsage, nil) else { return false }
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        defer { context.invalidate() }
+        guard let key = try? create(accessControl: access, context: context),
+              let reopened = try? open(sealed: key.sealed, context: context) else { return false }
+        return reopened.publicKey == key.publicKey
+    }
 
     static func create(accessControl: SecAccessControl, context: LAContext) throws -> (sealed: Data, publicKey: Data) {
         let key = try SecureEnclave.MLDSA65.PrivateKey(accessControl: accessControl, authenticationContext: context)

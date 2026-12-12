@@ -381,6 +381,64 @@ final class ProviderTests: XCTestCase {
         } catch VaultError.authentication {}
     }
 
+    func testRevokingAutoFillWithDamagedHistoryPreservesPendingRegistration() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let file = root.appendingPathComponent("index"), catalog = SymmetricKey(size: .bits256)
+        let provider = try ProviderStore(file: file, catalogKey: catalog, supportsEnvelope: { _ in true })
+        let vault = try VaultStore(directory: root.appendingPathComponent("vault"), directoryKey: catalog, provider: provider)
+        let password = "Synthetic registration recovery passphrase"
+        let session = try await vault.createAndUnlock(name: "Recovery", password: password)
+        try await vault.save(Entry(kind: .note, title: "Note", secret: "fixture"), item: UUID(), parents: [], session: session)
+        let heads = try await vault.heads(session)
+        let note = try XCTUnwrap(heads.first)
+        let projection = SymmetricKey(size: .bits256)
+        let device = DeviceEnvelope(version: 1, boxID: session.box.id, protectedKey: Data(), peer: Data(), wrapped: Data())
+        try await vault.refreshPublishedCredentials(session, fresh: .init(key: projection, device: device))
+        let passkey = try provider.register(box: session.box, rp: "fixture.example", user: "fixture", handle: Data([1]),
+                                            excluding: []) { _ in projection }
+        let identity = try XCTUnwrap(provider.identities().first)
+        let db = try await Database(vault.url(session.box.name))
+        let saved = try db.read(note.id.uuidString)
+        try db.put(note.id.uuidString, Data([0xff]))
+        _ = try await vault.setCredentials(session, enabled: false)
+        let reopened = try ProviderStore(file: file, catalogKey: catalog, supportsEnvelope: { _ in true })
+        XCTAssertNil(try reopened.enrollment(for: session.box))
+        XCTAssertTrue(try reopened.boxes().isEmpty)
+        XCTAssertTrue(try reopened.identities().isEmpty)
+        XCTAssertThrowsError(try reopened.assertion(identity, unlock: { _ in
+            XCTFail("Revoked credentials must not request device access")
+            return projection
+        }, sign: { _ in throw VaultError.invalid })) { XCTAssertEqual($0 as? VaultError, .changed) }
+        XCTAssertThrowsError(try reopened.register(box: session.box, rp: "fixture.example", user: "new", handle: Data([2]),
+                                                  excluding: []) { _ in projection })
+        let vek = try await vault.key(session)
+        XCTAssertEqual(try reopened.pending(session.box, vek: vek).map(\.id), [identity.revision])
+        try db.put(note.id.uuidString, saved)
+        for _ in 0..<2 {
+            let contents = try await vault.contents(session)
+            XCTAssertFalse(contents.credentialRefreshFailed)
+            let imported = try XCTUnwrap(contents.heads.first { $0.id == identity.revision })
+            XCTAssertEqual(try VaultPasskey(entry: XCTUnwrap(imported.value)).credentialID, passkey.credentialID)
+            XCTAssertEqual(contents.heads.count, 2)
+        }
+        XCTAssertTrue(try reopened.pending(session.box, vek: vek).isEmpty)
+        XCTAssertTrue(try reopened.boxes().isEmpty)
+    }
+
+    func testPasskeyNegotiationWithES256OnlyHardware() throws {
+        guard #available(macOS 26, iOS 26, *) else { throw XCTSkip("ML-DSA requires OS 26") }
+        let signer = MLDSA65PasskeySigning(supportsHardwareRegistration: { false })
+        XCTAssertTrue(signer.isAvailableForRegistration(hardwareBound: false))
+        XCTAssertFalse(signer.isAvailableForRegistration(hardwareBound: true))
+        func available(_ algorithm: PasskeyAlgorithm) -> Bool {
+            algorithm == .es256 || signer.isAvailableForRegistration(hardwareBound: true)
+        }
+        XCTAssertEqual(PasskeyAlgorithm.preferred(from: [-49, -7], available: available), .es256)
+        XCTAssertNil(PasskeyAlgorithm.preferred(from: [-49], available: available))
+    }
+
     func testCredentialJournalRestartRevocationAndExclusions() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -400,7 +458,6 @@ final class ProviderTests: XCTestCase {
         let b = try await vault.createAndUnlock(name: "Second", password: "Synthetic fixture fixture passphrase")
         try await publish(b)
         XCTAssertThrowsError(try index.register(box: b.box, rp: rp, user: user, handle: handle, excluding: [key.credentialID]) { _ in projection })
-        XCTAssertThrowsError(try index.disable(a.box))
         let reopened = try ProviderStore(file: file, catalogKey: catalog, supportsEnvelope: { $0.algorithm != nil })
         XCTAssertEqual(try reopened.identities().map(\.user), [user])
         let raw = try Data(contentsOf: file)

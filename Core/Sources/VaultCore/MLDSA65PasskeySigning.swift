@@ -3,9 +3,14 @@ import Foundation
 import LocalAuthentication
 
 struct MLDSA65PasskeySigning: PasskeySigning {
+    var supportsHardwareRegistration: () -> Bool = {
+        guard #available(macOS 26, iOS 26, *) else { return false }
+        return SSHSigningPolicy.biometrics.isAvailable && EnclaveMLDSA65Primitive.isSupported
+    }
+
     func isAvailableForRegistration(hardwareBound: Bool) -> Bool {
         guard #available(macOS 26, iOS 26, *) else { return false }
-        return !hardwareBound || SSHSigningPolicy.biometrics.isAvailable
+        return !hardwareBound || supportsHardwareRegistration()
     }
 
     // Opening the sealed reference also checks device binding for non-interactive availability queries.

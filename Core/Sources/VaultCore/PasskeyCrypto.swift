@@ -15,9 +15,11 @@ public enum PasskeyAlgorithm: Int, Codable, Sendable {
 
     /// Registration offers are ordered by the relying party's preference.
     public static func preferred(from offered: [Int], hardwareBound: Bool) -> Self? {
-        offered.lazy.compactMap(Self.init(rawValue:)).first {
-            $0.signing.isAvailableForRegistration(hardwareBound: hardwareBound)
-        }
+        preferred(from: offered) { $0.signing.isAvailableForRegistration(hardwareBound: hardwareBound) }
+    }
+
+    static func preferred(from offered: [Int], available: (Self) -> Bool) -> Self? {
+        offered.lazy.compactMap(Self.init(rawValue:)).first(where: available)
     }
 
     var signing: any PasskeySigning {

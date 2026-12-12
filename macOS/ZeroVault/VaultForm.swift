@@ -906,7 +906,7 @@ struct VaultForm: View {
             let label = name
             model.run { store in
                 let session = try await store.createAndUnlock(name: label, password: password)
-                let boxes = try await store.list()
+                let boxes = try await store.catalog().boxes
                 return {
                     #if os(macOS)
                     model.stopSockets()

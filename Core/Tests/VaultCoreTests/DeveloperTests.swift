@@ -391,6 +391,37 @@ final class DeveloperTests: XCTestCase {
         XCTAssertEqual(try SSHIdentity(original).publicBlob, imported.publicBlob)
     }
 
+    func testClosingScopedEndpointDisconnectsOnlyItsAcceptedClients() async throws {
+        let root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try VaultStore(directory: root.appendingPathComponent("data"), directoryKey: .init(size: .bits256))
+        let session = try await store.createAndUnlock(name: "Fixture", password: "Synthetic scoped agent passphrase")
+        let sockets = try DeveloperSockets(directory: root.appendingPathComponent("s"), store: store, session: session)
+        defer { sockets.stop() }
+        func pair() throws -> [Int32] {
+            var fds = [Int32](repeating: -1, count: 2)
+            guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else { throw VaultError.io }
+            return fds
+        }
+        let owner = try pair()
+        defer { owner.forEach { close($0) } }
+        let (endpoint, listener) = try sockets.scopedSocket(allowed: [], owner: owner[0])
+        let first = try pair(), second = try pair(), other = try pair()
+        defer {
+            for fds in [first, second, other] { sockets.closeClient(fds[0]); close(fds[1]) }
+        }
+        XCTAssertTrue(sockets.trackClient(first[0], at: endpoint))
+        XCTAssertTrue(sockets.trackClient(second[0], at: endpoint))
+        XCTAssertTrue(sockets.trackClient(other[0], at: sockets.agentURL))
+        sockets.removeScopedSocket(endpoint, listener)
+        XCTAssertFalse(sockets.trackClient(owner[0], at: endpoint))
+        var byte: UInt8 = 1
+        XCTAssertEqual(recv(first[1], &byte, 1, MSG_DONTWAIT), 0)
+        XCTAssertEqual(recv(second[1], &byte, 1, MSG_DONTWAIT), 0)
+        XCTAssertEqual(send(other[0], &byte, 1, 0), 1)
+        XCTAssertEqual(recv(other[1], &byte, 1, MSG_DONTWAIT), 1)
+    }
+
     func testSystemSSHAddListsOnlySessionKeysAndLockRevokesAccess() async throws {
         let root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -410,10 +441,10 @@ final class DeveloperTests: XCTestCase {
 
         let sockets = try DeveloperSockets(directory: root.appendingPathComponent("s"), store: store, session: session)
         defer { sockets.stop() }
-        func list() throws -> (Int32, String) {
+        func list(at socket: URL? = nil) throws -> (Int32, String) {
             let p = Process(), output = Pipe()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-add")
-            p.arguments = ["-L"]; p.environment = ["SSH_AUTH_SOCK": sockets.agentURL.path]
+            p.arguments = ["-L"]; p.environment = ["SSH_AUTH_SOCK": (socket ?? sockets.agentURL).path]
             p.standardOutput = output; p.standardError = output
             try p.run()
             let data = output.fileHandleForReading.readDataToEndOfFile()
@@ -423,6 +454,14 @@ final class DeveloperTests: XCTestCase {
         let (status, output) = try list()
         XCTAssertEqual(status, 0, output)
         XCTAssertEqual(output, try SSHIdentity(key).authorizedKey(comment: entry.sshComment) + "\n")
+        // Exercise the signed system client's policy on both listeners.
+        var owner = [Int32](repeating: -1, count: 2)
+        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &owner) == 0 else { throw VaultError.io }
+        defer { owner.forEach { close($0) } }
+        let (limited, listener) = try sockets.scopedSocket(allowed: [try SSHIdentity(key).publicBlob], owner: owner[0])
+        XCTAssertNotEqual(try list(at: limited).0, 0)
+        sockets.removeScopedSocket(limited, listener)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: limited.path))
         let composite = try Entry(kind: .ssh, title: "Composite fixture", secret: SSHIdentity.generate(.mldsa44Ed25519))
         try await store.save(composite, item: UUID(), parents: [], session: session)
         let mixed = try list()

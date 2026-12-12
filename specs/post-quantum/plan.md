@@ -12,6 +12,8 @@ Alpha 为四种设备授权提供独立的 SEP ML-KEM-768 信封。保险箱继�
 | [通行密钥](../../Core/Sources/VaultCore/PasskeyCrypto.swift) | 注册按网站偏好选择本机可用算法，断言使用凭据记录的算法。支持 ES256 和 ML-DSA-65。ML-DSA 软件凭据保存种子，SEP 凭据保存原始公钥和本机密封引用。 |
 | [SSH](../../Core/Sources/VaultCore/SSHSigning.swift) | 密钥格式接入 `SSHKeyFormat`，签名接入 `SSHSigningKey`。复合身份由 libcrux ML-DSA-44 和 CryptoKit Ed25519 签名。密钥交换由 SSH 客户端和服务器协商。 |
 
+硬件通行密钥协商 ML-DSA-65 前，先以禁止交互的临时上下文生成并重开一把该算法的 SEP 密钥，核对公钥。探测失败时继续检查网站列出的后续算法，软件凭据独立按网站偏好协商。
+
 新 V1 记录显式写入算法。同步和备份传递加密修订，快捷解锁授权留在本机。两台设备是否支持同一算法、是否持有凭据绑定的 SEP、用户是否批准本次操作，分别判断。[恢复和同步场景](../../docs/vault-format.md#sep-在恢复和同步后的行为)
 
 [算法选型依据](research.md) · [实施任务和发布验收](tasks.md)

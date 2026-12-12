@@ -34,7 +34,8 @@ private struct ProviderEntry: Codable {
 }
 private struct ProviderBox: Codable {
     let box: Box
-    let device: DeviceEnvelope
+    // A revoked box can retain pending registrations under the host wrap only.
+    var device: DeviceEnvelope?
     let hostWrap: Data
     var generation = UUID()
     var entries: [ProviderEntry]
@@ -136,9 +137,9 @@ public final class ProviderStore: Sendable {
         try Database(file).revisions { id, bytes in rows.append(try decode(bytes, id: id)) }
         return rows.sorted { $0.box.name < $1.box.name }
     }
-    public func boxes() throws -> [Box] { try all().filter { supportsEnvelope($0.device) }.map(\.box) }
+    public func boxes() throws -> [Box] { try all().filter { $0.device.map(supportsEnvelope) == true }.map(\.box) }
     public func identities() throws -> [ProviderIdentity] {
-        let personal = try all().filter { supportsEnvelope($0.device) }.flatMap { $0.entries.map(\.identity).filter(\.hasSupportedAlgorithm) }
+        let personal = try all().filter { $0.device.map(supportsEnvelope) == true }.flatMap { $0.entries.map(\.identity).filter(\.hasSupportedAlgorithm) }
         return try personal + sharedBoxes().flatMap { $0.rows.map(\.identity) }
     }
 
@@ -148,7 +149,8 @@ public final class ProviderStore: Sendable {
 
     func enrollmentMaterial(for box: Box, vek: SymmetricKey, algorithm: DeviceEnvelopeAlgorithm?) throws -> (key: SymmetricKey, replacing: DeviceEnvelope?)? {
         guard let old = try load(box, db: Database(file)) else { return (.init(size: .bits256), nil) }
-        guard algorithm != nil || !supportsEnvelope(old.device) else { return nil }
+        guard let device = old.device else { return (.init(size: .bits256), nil) }
+        guard algorithm != nil || !supportsEnvelope(device) else { return nil }
         return (try hostKey(old, vek: vek), old.device)
     }
     private func candidate(_ r: Revision, box: Box) throws -> (identity: ProviderIdentity, entry: Entry)? {
@@ -210,8 +212,8 @@ public final class ProviderStore: Sendable {
                   hardwareContext: LAContext? = nil, algorithm: PasskeyAlgorithm = .es256,
                   unlock: (DeviceEnvelope) throws -> SymmetricKey) throws -> VaultPasskey {
         let db = try Database(file)
-        guard let snapshot = try load(box, db: db) else { throw VaultError.changed }
-        let key = try unlock(snapshot.device)
+        guard let snapshot = try load(box, db: db), let device = snapshot.device else { throw VaultError.changed }
+        let key = try unlock(device)
         let hardware = hardwareContext.map { (context: $0, deviceName: SigningDeviceStatus.localName(catalogKey: catalogKey)) }
         let passkey = try VaultPasskey(rp: rp, userHandle: handle, algorithm: algorithm, hardware: hardware)
         try db.transaction {
@@ -220,6 +222,7 @@ public final class ProviderStore: Sendable {
             var excluded = false
             try db.revisions { id, bytes in
                 let row = try decode(bytes, id: id)
+                guard row.device != nil else { return }
                 excluded = excluded || row.entries.contains { e in
                     e.identity.domain == passkey.rp && e.identity.credentialID.map(excluding.contains) == true
                 }
@@ -240,11 +243,19 @@ public final class ProviderStore: Sendable {
         let device: DeviceEnvelope
         if let fresh {
             guard fresh.device.boxID == box.id, old?.device == fresh.replacing else { throw VaultError.changed }
-            if let old, try hostKey(old, vek: vek) != fresh.key { throw VaultError.changed }
+            if let old, old.device != nil, try hostKey(old, vek: vek) != fresh.key { throw VaultError.changed }
             (key, device) = (fresh.key, fresh.device)
-        } else if let old {
+        } else if let old, let existing = old.device {
             key = try hostKey(old, vek: vek)
-            device = old.device
+            device = existing
+        } else if let old {
+            // Retire the recovery journal only after the host committed every registration.
+            try db.transaction {
+                guard try load(box, db: db)?.generation == old.generation,
+                      old.entries.allSatisfy({ imported.contains($0.identity.revision) }) else { throw VaultError.changed }
+                try db.remove(box.id.uuidString)
+            }
+            return
         } else {
             throw VaultError.changed
         }
@@ -262,6 +273,8 @@ public final class ProviderStore: Sendable {
             let current = try load(box, db: db)
             guard current?.generation == old?.generation else { throw VaultError.changed }
             let waiting = (current?.entries ?? []).filter { $0.pending && !imported.contains($0.identity.revision) }
+            // Retained registrations use the revoked projection key, never the new key.
+            guard current?.device != nil || waiting.isEmpty else { throw VaultError.changed }
             try write(ProviderBox(box: box, device: device, hostWrap: wrap, entries: rows + waiting), db: db)
         }
     }
@@ -293,8 +306,15 @@ public final class ProviderStore: Sendable {
     func disable(_ box: Box) throws {
         let db = try Database(file)
         try db.transaction {
-            if let row = try load(box, db: db), row.entries.contains(where: \.pending) { throw VaultError.changed }
-            try db.remove(box.id.uuidString)
+            guard var row = try load(box, db: db), row.device != nil else { return }
+            row.entries.removeAll { !$0.pending }
+            if row.entries.isEmpty {
+                try db.remove(box.id.uuidString)
+            } else {
+                row.device = nil
+                row.generation = UUID()
+                try write(row, db: db)
+            }
         }
     }
     public func updateSystemIdentities() async throws {
@@ -329,7 +349,10 @@ extension VaultStore {
     public func setCredentials(_ session: Session, enabled: Bool, algorithm: DeviceEnvelopeAlgorithm? = nil, password: String? = nil) async throws -> Bool {
         guard let provider else { throw VaultError.keychain }
         let vek = try key(session)
-        if !enabled { invalidateAuthorization(for: session.box) }
+        if !enabled {
+            invalidateAuthorization(for: session.box)
+            try provider.disable(session.box)
+        }
         var fresh: ProviderEnrollment?
         var confirmedMaster: Envelope?
         if enabled, let material = try provider.enrollmentMaterial(for: session.box, vek: vek, algorithm: algorithm) {
@@ -344,8 +367,7 @@ extension VaultStore {
             }
             fresh = ProviderEnrollment(key: projectionKey, device: device, replacing: material.replacing)
         }
-        try refreshPublishedCredentials(session, fresh: fresh, confirmedMaster: confirmedMaster)
-        if !enabled { try provider.disable(session.box) }
+        if enabled { try refreshPublishedCredentials(session, fresh: fresh, confirmedMaster: confirmedMaster) }
         do { try await provider.updateSystemIdentities(); return true } catch { return false }
     }
     func refreshPublishedCredentials(_ s: Session, fresh: ProviderEnrollment? = nil, confirmedMaster: Envelope? = nil) throws {
