@@ -183,6 +183,11 @@ private struct DeviceAuthorization: Codable {
     var macUnlock: MacUnlockPolicy?
 }
 
+public struct LocalAuthorizationReset: Equatable, Sendable {
+    fileprivate let boxID: UUID
+    fileprivate let fingerprint: Data
+}
+
 extension VaultStore {
     private func localAuthorization(_ box: Box, in db: Database) throws -> DeviceAuthorization? {
         try decodeAuthorization(db.deviceAuthorization(), for: box)
@@ -198,6 +203,40 @@ extension VaultStore {
         let clear = try JSONEncoder().encode(record)
         let sealed = try Cipher.seal(clear, key: directoryKey, domain: "local-device-envelope/1/" + box.id.uuidString)
         try db.setDeviceAuthorization(sealed)
+    }
+
+    private func resetPreview(_ box: Box, in db: Database) throws -> LocalAuthorizationReset? {
+        guard let sealed = try db.deviceAuthorization() else { return nil }
+        do {
+            _ = try decodeAuthorization(sealed, for: box)
+            return nil
+        } catch VaultError.authentication {
+            return LocalAuthorizationReset(boxID: box.id, fingerprint: Data(SHA256.hash(data: sealed)))
+        }
+    }
+
+    public func localAuthorizationReset(_ session: Session) throws -> LocalAuthorizationReset? {
+        _ = try key(session)
+        let db = try Database(url(session.box.name))
+        return try db.transaction {
+            _ = try readHeader(db, box: session.box)
+            return try resetPreview(session.box, in: db)
+        }
+    }
+
+    public func resetLocalAuthorization(_ preview: LocalAuthorizationReset, session: Session, password: String) throws {
+        let box = session.box
+        let vek = try key(session)
+        let db = try Database(url(box.name))
+        try db.transaction {
+            let master = try readHeader(db, box: box).master
+            guard try masterKey(master, for: box, password: password) == vek else { throw VaultError.authentication }
+            guard try resetPreview(box, in: db) == preview else { throw VaultError.changed }
+            // A missing row would allow fallback to a legacy Keychain enrollment.
+            try writeAuthorization(DeviceAuthorization(), for: box, in: db)
+        }
+        invalidateAuthorization(for: box)
+        DeviceEnvelope.removeLegacy(box)
     }
 
     func readDeviceEnvelope(_ box: Box) throws -> DeviceEnvelope? {
@@ -280,7 +319,7 @@ extension VaultStore {
         guard try masterKey(master, for: box, password: password) == vek else { throw VaultError.authentication }
         let previous = try db.deviceAuthorization()
         let record = try decodeAuthorization(previous, for: box)
-        let context = context(for: box, reason: "验证「\(box.name)」的本机授权设置")
+        let context = context(for: box, reason: promptText("验证「%@」的本机授权设置", box.name))
         defer { finishContext(context, for: box) }
         let updated = try await withTaskCancellationHandler {
             try await edit(record, vek, master, context)
@@ -329,8 +368,11 @@ extension VaultStore {
             let addLogin = allowMacPassword && needsEnrollment(loginEnvelope, selected: loginAlgorithm)
             let addSSH = allowSSHPrivateKeyPassword && needsEnrollment(sshEnvelope, selected: sshAlgorithm)
             if addLogin || addSSH {
-                let permissions = [addLogin ? "解锁保险箱" : nil, addSSH ? "查看或复制软件 SSH 私钥" : nil].compactMap { $0 }
-                let reason = "允许这台 Mac 使用登录密码为「" + box.name + "」" + permissions.joined(separator: "、")
+                let action: String
+                if addLogin && addSSH { action = "使用 Mac 登录密码解锁「%@」并查看或复制其中的软件 SSH 私钥" }
+                else if addLogin { action = "使用 Mac 登录密码解锁「%@」" }
+                else { action = "使用 Mac 登录密码查看或复制「%@」中的软件 SSH 私钥" }
+                let reason = promptText(action, box.name)
                 context.localizedReason = reason
                 try await deviceUnlock.authenticate(context, policy: .deviceOwnerAuthentication, reason: reason)
                 if addLogin {

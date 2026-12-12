@@ -125,6 +125,14 @@ func L(_ key: String, _ args: CVarArg...) -> String {
     L10n.tr(key, arguments: args)
 }
 
+func L(_ error: Error) -> String {
+    if error as? VaultError == .weakPassword {
+        return L("请使用至少 %d 个字符，避开常见口令、简单重复和连续序列。", VaultPasswordPolicy.minimumLength)
+    }
+    guard let description = (error as? LocalizedError)?.errorDescription else { return error.localizedDescription }
+    return L(description)
+}
+
 extension Entry.Kind {
     var localizedLabel: String { L(label) }
 }

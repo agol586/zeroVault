@@ -50,7 +50,7 @@ final class CloudKitShareProbe: NSObject, ObservableObject, NSCloudSharingServic
     }
 
     nonisolated func sharingService(_ service: NSSharingService, didCompleteForItems items: [Any], error: (any Error)?) {
-        let message = error?.localizedDescription
+        let message = error.map { L($0) }
         Task { @MainActor in panelError = message }
     }
 }
@@ -96,6 +96,7 @@ struct CloudKitShareProbeView: View {
         }
         .padding(24)
         .frame(width: 515, height: 465)
+        .interactiveDismissDisabled(busy)
         .onChange(of: probe.panelChanged) { _, _ in
             guard !busy, let id = UUID(uuidString: savedID), let transport = model.cloud?.shareProbeTransport() else { return }
             verify(transport, id: id)
@@ -153,7 +154,7 @@ struct CloudKitShareProbeView: View {
                 Button(L("接受私有只读邀请")) {
                     run {
                         viewer = try await transport.accept(pending.metadata, accountGeneration: pending.generation)
-                        probe.pending = nil
+                        if probe.pending?.metadata === pending.metadata { probe.pending = nil }
                         return L("云端已确认参加者只读。")
                     }
                 }
@@ -210,7 +211,7 @@ struct CloudKitShareProbeView: View {
             } catch {
                 guard CloudVaultSync.accountGeneration() == generation else { viewer = nil; return }
                 failed = true
-                status = error.localizedDescription
+                status = L(error)
             }
         }
     }

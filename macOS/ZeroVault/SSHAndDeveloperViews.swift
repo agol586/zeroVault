@@ -64,7 +64,7 @@ struct CloudAccounts: View {
             do { try await change() }
             catch is CancellationError {}
             catch let error as ASWebAuthenticationSessionError where error.code == .canceledLogin {}
-            catch { problem = error.localizedDescription }
+            catch { problem = L(error) }
         }
     }
 }
@@ -82,13 +82,19 @@ struct VaultSyncSettings: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             if let session = model.session {
-                VaultHeading(title: L("当前箱同步"), subtitle: session.box.name, symbol: backend.symbol)
-                Picker(L("同步方式"), selection: $backend) {
-                    Text("iCloud").tag(SyncBackendKind.cloudKit)
-                    Text("Google Drive").tag(SyncBackendKind.googleDrive)
-                }.pickerStyle(.segmented).labelsHidden()
+                VaultHeading(title: L("当前箱同步"), subtitle: session.box.name,
+                             symbol: model.cloudSyncEnabled == nil ? "arrow.triangle.2.circlepath" : backend.symbol)
+                if model.cloudSyncEnabled != nil {
+                    Picker(L("同步方式"), selection: $backend) {
+                        Text("iCloud").tag(SyncBackendKind.cloudKit)
+                        Text("Google Drive").tag(SyncBackendKind.googleDrive)
+                    }.pickerStyle(.segmented).labelsHidden().disabled(model.cloudBusy)
+                }
                 Form {
-                    if model.vaultSyncSummary?.remoteMissing == true || model.syncState == .remoteMissing {
+                    if let error = model.vaultSyncSettingsError {
+                        Text(error).foregroundStyle(VaultPalette.danger)
+                        Button(L("重新检查")) { Task { await loadSettings(session) } }
+                    } else if model.vaultSyncSummary?.remoteMissing == true || model.syncState == .remoteMissing {
                         recovery
                     } else if let source = model.vaultSyncBackend, source != backend {
                         migration(from: source, session: session)
@@ -96,7 +102,7 @@ struct VaultSyncSettings: View {
                         syncControls(for: session)
                     }
                 }.formStyle(.grouped).disabled(model.cloudBusy)
-                if let status = problem ?? model.syncStatusText {
+                if model.vaultSyncSettingsError == nil, let status = problem ?? model.syncStatusText {
                     Text(status).font(.callout).foregroundStyle(problem != nil ? VaultPalette.danger : .secondary)
                 }
             }
@@ -110,8 +116,7 @@ struct VaultSyncSettings: View {
         .frame(width: 520, height: 480)
         #endif
         .task {
-            if let session = model.session { await model.refreshCloudDomain(session) }
-            backend = model.activeSyncBackend
+            if let session = model.session { await loadSettings(session) }
         }
         .onChange(of: backend) { _, _ in problem = nil }
         .confirmationDialog(L("两端改过主密码。此选择会更新另一端的主密码信封。"), isPresented: $choosePassword) {
@@ -121,6 +126,12 @@ struct VaultSyncSettings: View {
             }
             Button(L("取消"), role: .cancel) {}
         }
+    }
+
+    private func loadSettings(_ session: Session) async {
+        await model.refreshCloudDomain(session)
+        guard model.session == session else { return }
+        backend = model.activeSyncBackend
     }
 
     @ViewBuilder private func syncControls(for session: Session) -> some View {
@@ -133,15 +144,15 @@ struct VaultSyncSettings: View {
                 Button(enabled ? L("立即同步") : L("为本箱开启同步")) {
                     sync(session, backend: backend, enable: !enabled)
                 }
-                if enabled {
-                    Button(L("暂停本箱同步")) { pauseSync(session) }
-                }
                 if model.syncState == .passwordConflict {
                     Button(L("选择要保留的主密码…")) { choosePassword = true }
                 }
             }
         } else {
             ProgressView()
+        }
+        if model.vaultSyncBackend == backend, model.cloudSyncEnabled == true {
+            Button(L("暂停本箱同步")) { pauseSync(session) }
         }
     }
 
@@ -185,7 +196,7 @@ struct VaultSyncSettings: View {
                 model.syncState = .paused
             } catch {
                 guard model.session == session else { return }
-                problem = error.localizedDescription
+                problem = L(error)
             }
         }
     }
@@ -236,9 +247,8 @@ struct CloudVaultImport: View {
                     ProgressView()
                 } else {
                     cloudVaults
-                }
-                if resultQuery == request, let problem {
-                    Text(problem).font(.callout).foregroundStyle(VaultPalette.danger)
+                    if let problem { Text(problem).font(.callout).foregroundStyle(VaultPalette.danger) }
+                    Button(L("重新检查")) { retry = UUID() }
                 }
             }.formStyle(.grouped).disabled(transfer != nil)
             HStack {
@@ -259,10 +269,7 @@ struct CloudVaultImport: View {
         let localBoxes = Dictionary(uniqueKeysWithValues: model.boxes.map { ($0.id, $0) })
         let local = ids.compactMap { localBoxes[$0] }
         let pending = ids.filter { localBoxes[$0] == nil }
-        if ids.isEmpty {
-            if problem == nil { Text(L("云端暂无保险箱。")) }
-            Button(L("重新检查")) { retry = UUID() }
-        }
+        if ids.isEmpty, problem == nil { Text(L("云端暂无保险箱。")) }
         if !local.isEmpty {
             Section(L("本机已有")) {
                 ForEach(local) { box in
@@ -324,17 +331,20 @@ struct CloudVaultImport: View {
         do {
             let remote = try await remoteIDs(for: origin.backend)
             var stats: [UUID: VaultSyncSummary] = [:]
+            var summaryProblem: String?
             let remoteSet = Set(remote)
             for box in model.boxes where remoteSet.contains(box.id) {
-                stats[box.id] = try await store.syncSummary(box)
+                do { stats[box.id] = try await store.syncSummary(box) }
+                catch { summaryProblem = L("部分本机保险箱的同步摘要无法读取。") }
             }
             guard isCurrent(origin) else { return }
             ids = remote
             summaries = stats
+            problem = summaryProblem
             resultQuery = origin
         } catch {
             guard isCurrent(origin) else { return }
-            problem = error.localizedDescription
+            problem = L(error)
             resultQuery = origin
         }
     }
@@ -369,9 +379,16 @@ struct CloudVaultImport: View {
                 guard let drive = model.googleDrive else { throw VaultSyncError.configuration }
                 box = try await drive.download(vaultID: id, password: password)
             }
-            let summary = try await model.finishCloudImport(box, from: store)
-            guard isCurrent(origin) else { return }
-            summaries[id] = summary
+            do {
+                let summary = try await model.finishCloudImport(box, from: store)
+                guard isCurrent(origin) else { return }
+                summaries[id] = summary
+            } catch {
+                guard isCurrent(origin) else { return }
+                self.password = ""
+                problem = L("已添加「%@」，但无法读取同步摘要：%@", box.name, L(error))
+                return
+            }
             self.password = ""
             model.notify(L("已添加「%@」。", box.name), severity: .success, autoDismissAfter: .seconds(5))
         }
@@ -389,13 +406,14 @@ struct CloudVaultImport: View {
     }
 
     private func perform(_ operation: @escaping @MainActor (Query) async throws -> Void) {
+        guard transfer == nil else { return }
         let origin = query
         problem = nil
         transfer = Task {
             do { try await operation(origin) }
             catch {
                 guard isCurrent(origin) else { return }
-                problem = error.localizedDescription
+                problem = L(error)
             }
             if isCurrent(origin) { transfer = nil }
         }
@@ -518,9 +536,9 @@ struct CLIPromptView: View {
     private func details(vault: String, set: String, argv0: String, cwd: String) -> some View {
         Group {
             LabeledContent(L("保险箱"), value: vault)
-            LabeledContent(L("变量集"), value: set).lineLimit(1)
-            LabeledContent(L("命令"), value: argv0).lineLimit(1).truncationMode(.middle)
-            LabeledContent(L("工作目录"), value: cwd).lineLimit(1).truncationMode(.middle)
+            if !set.isEmpty { LabeledContent(L("变量集"), value: set) }
+            if !argv0.isEmpty { LabeledContent(L("命令"), value: argv0) }
+            if !cwd.isEmpty { LabeledContent(L("工作目录"), value: cwd) }
         }
     }
 
@@ -566,15 +584,30 @@ struct CLIPromptView: View {
 
     private func approve(_ request: CLIApprovalRequest) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            Label(L("允许 zv 注入环境变量？"), systemImage: "terminal").font(.headline)
-            details(vault: request.box.name, set: request.set, argv0: request.argv.first ?? "", cwd: request.cwd)
-            LabeledContent(L("来源"), value: request.source.hasPrefix("mcp") ? "MCP" : "zv")
-            if let http = request.http { LabeledContent(L("HTTP 请求")) { Text(http).font(.caption.monospaced()).lineLimit(3).truncationMode(.middle) } }
-            if request.argv.count > 1 {
-                LabeledContent(L("完整参数")) { Text(request.argv.joined(separator: " ")).font(.caption.monospaced()).lineLimit(4).truncationMode(.middle) }
+            Label(request.http == nil ? L("允许 zv 注入环境变量？") : L("允许 MCP 发送 HTTP 请求？"),
+                  systemImage: request.http == nil ? "terminal" : "network").font(.headline)
+                .accessibilityAddTraits(.isHeader)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    LabeledContent(L("来源"), value: request.source.hasPrefix("mcp") ? "MCP" : "zv")
+                    if let http = request.http {
+                        LabeledContent(L("保险箱"), value: request.box.name)
+                        LabeledContent(L("服务"), value: request.set)
+                        LabeledContent(L("HTTP 请求"), value: http)
+                        LabeledContent(L("匹配规则"), value: request.variables.joined(separator: ", "))
+                    } else {
+                        details(vault: request.box.name, set: request.set, argv0: request.argv.first ?? "", cwd: request.cwd)
+                        if request.argv.count > 1 {
+                            LabeledContent(L("完整参数"), value: request.argv.debugDescription)
+                        }
+                        if let sshKey = request.sshKey { LabeledContent(L("SSH 密钥"), value: sshKey) }
+                        LabeledContent(L("变量"), value: request.variables.joined(separator: ", "))
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .textSelection(.enabled)
             }
-            if let sshKey = request.sshKey { LabeledContent(L("SSH 密钥"), value: sshKey) }
-            LabeledContent(L("变量")) { Text(request.variables.joined(separator: ", ")).font(.caption.monospaced()) }
+            .frame(height: 190)
             if request.highRisk {
                 Label(L("此条目带有生产或高风险标签，不能设为始终允许。"), systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.orange).font(.caption)
@@ -583,8 +616,16 @@ struct CLIPromptView: View {
                 Label(L("命令是解释器或启动器，授权后它运行的任意脚本都能读取这些变量。"), systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.orange).font(.caption)
             }
-            Text(L("本次会话：10 分钟内仅限相同目录与变量，锁定即失效。始终允许：仅限相同目录、条目与变量，可在设置中撤销。"))
-                .font(.caption).foregroundStyle(.secondary)
+            if request.source.hasPrefix("mcp") {
+                Text(L("本次会话授权最长 8 小时，MCP 断开或保险箱锁定时失效。"))
+                    .font(.caption).foregroundStyle(.secondary)
+                Text(request.http == nil ? L("授权限于当前条目修订、工作目录和所选变量。始终允许可在设置中撤销。")
+                     : L("授权限于当前服务、来源地址和匹配规则。始终允许可在设置中撤销。"))
+                    .font(.caption).foregroundStyle(.secondary)
+            } else {
+                Text(L("本次会话：10 分钟内仅限相同目录与变量，锁定即失效。始终允许：仅限相同目录、条目与变量，可在设置中撤销。"))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             HStack {
                 Button(L("拒绝")) { model.answerCLI(prompt, .deny) }.keyboardShortcut(.cancelAction)
                 Spacer()
@@ -747,53 +788,91 @@ struct SSHSigningAudit: View {
     let session: Session
     let item: UUID?
     @ObservedObject var model: VaultWorkspace
-    @State private var events: [SSHSigningEvent] = []
-    @State private var auditUnavailable = false
+    @State private var history: SSHSigningHistory?
+    @State private var repair: DamagedSSHAudit?
+    @State private var loadError: String?
 
     var body: some View {
         VaultDetailSection {
             HStack {
                 Label(L("SSH 签名历史"), systemImage: "checklist").font(.headline)
                 Spacer()
-                Text(L("共 %d 条记录", events.count)).font(.footnote).foregroundStyle(.secondary)
-            }
-            if auditUnavailable {
-                Label(L("暂时无法读取签名历史"), systemImage: "exclamationmark.circle").foregroundStyle(.secondary)
-            } else if events.isEmpty {
-                Label(L("暂无签名记录"), systemImage: "clock")
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(12).vaultInsetPanel()
-            } else {
-                LazyVStack(alignment: .leading, spacing: 8) {
-                    ForEach(events) { event in
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack {
-                                Text(resultLabel(event.result)).fontWeight(.medium)
-                                Spacer()
-                                Text(event.time.formatted(date: .abbreviated, time: .standard)).monospacedDigit()
-                            }
-                            Text(event.process + " · " + event.keyAlgorithm + (event.usedCertificate ? " · " + L("SSH 证书") : ""))
-                            let policy = event.enclavePolicy.map { "SEP · " + $0.localizedLabel } ?? L("软件密钥 · 生物识别")
-                            Text(L("%@ · 请求 %@", policy, event.requestID))
-                            Text(event.fingerprint).font(.footnote.monospaced()).textSelection(.enabled)
-                        }
-                        .font(.footnote)
-                        if event.id != events.last?.id { Divider() }
-                    }
+                if case let .available(events, _) = history {
+                    Text(L("共 %d 条记录", events.count)).font(.footnote).foregroundStyle(.secondary)
                 }
-                .padding(12).vaultInsetPanel()
+            }
+            switch history {
+            case let .damaged(preview):
+                Label(L("签名历史未通过验证，当前箱的 SSH 签名已暂停。"), systemImage: "exclamationmark.circle")
+                Button(L("修复签名历史…")) { repair = preview }
+            case let .available(events, archived):
+                if archived {
+                    Label(L("较早的签名历史已损坏，原始记录已单独保留。"), systemImage: "clock.badge.exclamationmark")
+                        .font(.callout)
+                }
+                eventList(events)
+            case nil:
+                if let loadError {
+                    Label(L("暂时无法读取签名历史"), systemImage: "exclamationmark.circle")
+                    Text(loadError).font(.callout)
+                } else {
+                    ProgressView()
+                }
             }
         }
+        .sheet(item: $repair) { preview in
+            VaultRecoveryConfirmation(model: model, title: L("修复「%@」的签名历史", session.box.name),
+                                      explanation: L("现有历史无法验证。修复会保留损坏的原始记录，并开始记录新的签名请求。"),
+                                      guidance: L("此操作适用于当前箱的所有 SSH 密钥。输入本箱主密码以确认。"),
+                                      actionLabel: L("修复签名历史"), perform: { store, password in
+                try await store.recoverSSHSigningHistory(preview, session: session, password: password)
+            }, onSuccess: { repair = nil }).modifier(SheetPrivacy())
+        }
         .task(id: session) {
+            history = nil
+            loadError = nil
             while !Task.isCancelled {
                 guard let store = model.store else { return }
-                let latest = try? await store.sshAudit(session, item: item)
-                guard !Task.isCancelled, model.session == session else { return }
-                if auditUnavailable != (latest == nil) { auditUnavailable = latest == nil }
-                if let latest, latest != events { events = latest }
+                do {
+                    let latest = try await store.sshSigningHistory(session, item: item)
+                    guard !Task.isCancelled, model.session == session else { return }
+                    if latest != history { history = latest }
+                    if loadError != nil { loadError = nil }
+                } catch {
+                    guard !Task.isCancelled, model.session == session else { return }
+                    history = nil
+                    loadError = L(error)
+                }
                 do { try await Task.sleep(for: .seconds(1)) } catch { return }
             }
+        }
+    }
+
+    @ViewBuilder private func eventList(_ events: [SSHSigningEvent]) -> some View {
+        if events.isEmpty {
+            Label(L("暂无签名记录"), systemImage: "clock")
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(12).vaultInsetPanel()
+        } else {
+            LazyVStack(alignment: .leading, spacing: 8) {
+                ForEach(events) { event in
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack {
+                            Text(resultLabel(event.result)).fontWeight(.medium)
+                            Spacer()
+                            Text(event.time.formatted(date: .abbreviated, time: .standard)).monospacedDigit()
+                        }
+                        Text(event.process + " · " + event.keyAlgorithm + (event.usedCertificate ? " · " + L("SSH 证书") : ""))
+                        let policy = event.enclavePolicy.map { "SEP · " + $0.localizedLabel } ?? L("软件密钥 · 生物识别")
+                        Text(L("%@ · 请求 %@", policy, event.requestID))
+                        Text(event.fingerprint).font(.footnote.monospaced()).textSelection(.enabled)
+                    }
+                    .font(.footnote)
+                    if event.id != events.last?.id { Divider() }
+                }
+            }
+            .padding(12).vaultInsetPanel()
         }
     }
 
@@ -822,50 +901,17 @@ struct DeveloperSettings: View {
         VStack(alignment: .leading, spacing: 14) {
             VaultHeading(title: L("本机 SSH 与 CLI"), subtitle: model.selected?.name ?? "", symbol: "terminal", color: VaultPalette.steel)
             Divider()
-            if let sockets = model.sockets {
-                Text("SSH_AUTH_SOCK").font(.headline)
-                Text(sockets.agentURL.path).monospaced().textSelection(.enabled)
-                Text(L("zv 命令")).font(.headline)
-                Text(Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/zv").path).monospaced().textSelection(.enabled)
-                Text("ZV_SOCKET").font(.headline)
-                Text(sockets.cliURL.path).monospaced().textSelection(.enabled)
-                Button(model.sshIdentityFiles == nil ? L("生成 OpenSSH 选钥文件") : L("清除 OpenSSH 选钥文件")) {
-                    model.setSSHIdentityFilesEnabled(model.sshIdentityFiles == nil)
-                }.disabled(model.session == nil)
-                if model.sshIdentityFiles != nil {
-                    HStack(spacing: 2) {
-                        Text(L("选钥文件已生成")).font(.footnote).foregroundStyle(.secondary)
-                        VaultInfoTip(L("在 SSH 私钥详情中复制公钥和证书路径。"))
-                    }
-                }
-                if let error = model.sshIdentityFilesError {
-                    Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.secondary)
-                }
-                HStack {
-                    Button(model.hasSSHKnownHosts ? L("更换 known_hosts…") : L("载入 known_hosts…")) { choosingKnownHosts = true }
-                    if model.hasSSHKnownHosts {
-                        Button(L("清除")) { try? model.setSSHKnownHosts(nil); knownHostsError = nil }
-                    }
-                }
-                if let knownHostsError {
-                    Label(knownHostsError, systemImage: "exclamationmark.circle").foregroundStyle(.secondary)
-                }
-                Button(L("停止并锁定")) { model.stopSockets(); model.lock(); dismiss() }
-            } else {
-                Text(L("仅当前箱可用。SSH 签名按密钥的签名策略验证，变量注入需要本机生物识别。每次请求单独授权。"))
-                Button(L("启动本机代理")) { model.startSockets() }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) { settings }
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
-            if let session = model.session {
-                Button(L("查看 SSH 签名历史")) { showingAudit = true }
-                CLIAuthorizationSection(session: session, model: model)
-            }
-            if let error = model.error { Text(error).foregroundStyle(.red) }
             HStack { Spacer(); Button(L("完成")) { dismiss() }.keyboardShortcut(.cancelAction) }
-        }.padding(24).frame(width: 480)
+        }.padding(24).frame(width: 480, height: 500)
         .fileImporter(isPresented: $choosingKnownHosts, allowedContentTypes: [.data]) { result in
             do {
                 try model.setSSHKnownHosts(result.get())
                 knownHostsError = nil
+            } catch let error as CocoaError where error.code == .userCancelled {
             } catch { knownHostsError = L("无法读取 known_hosts。") }
         }
         .sheet(isPresented: $showingAudit) {
@@ -880,6 +926,47 @@ struct DeveloperSettings: View {
             }
         }
         .onChange(of: model.session) { _, _ in showingAudit = false }
+    }
+
+    @ViewBuilder private var settings: some View {
+        if let sockets = model.sockets {
+            Text("SSH_AUTH_SOCK").font(.headline)
+            Text(sockets.agentURL.path).monospaced().textSelection(.enabled)
+            Text(L("zv 命令")).font(.headline)
+            Text(Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/zv").path).monospaced().textSelection(.enabled)
+            Text("ZV_SOCKET").font(.headline)
+            Text(sockets.cliURL.path).monospaced().textSelection(.enabled)
+            Button(model.sshIdentityFiles == nil ? L("生成 OpenSSH 选钥文件") : L("清除 OpenSSH 选钥文件")) {
+                model.setSSHIdentityFilesEnabled(model.sshIdentityFiles == nil)
+            }.disabled(model.session == nil)
+            if model.sshIdentityFiles != nil {
+                HStack(spacing: 2) {
+                    Text(L("选钥文件已生成")).font(.footnote).foregroundStyle(.secondary)
+                    VaultInfoTip(L("在 SSH 私钥详情中复制公钥和证书路径。"))
+                }
+            }
+            if let error = model.sshIdentityFilesError {
+                Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.secondary)
+            }
+            HStack {
+                Button(model.hasSSHKnownHosts ? L("更换 known_hosts…") : L("载入 known_hosts…")) { choosingKnownHosts = true }
+                if model.hasSSHKnownHosts {
+                    Button(L("清除")) { try? model.setSSHKnownHosts(nil); knownHostsError = nil }
+                }
+            }
+            if let knownHostsError {
+                Label(knownHostsError, systemImage: "exclamationmark.circle").foregroundStyle(.secondary)
+            }
+            Button(L("停止并锁定")) { model.stopSockets(); model.lock(); dismiss() }
+        } else {
+            Text(L("仅当前箱可用。SSH 签名按密钥的签名策略验证，变量注入需要本机生物识别。每次请求单独授权。"))
+            Button(L("启动本机代理")) { model.startSockets() }
+        }
+        if let session = model.session {
+            Button(L("查看 SSH 签名历史")) { showingAudit = true }
+            CLIAuthorizationSection(session: session, model: model)
+        }
+        if let error = model.error { Text(error).foregroundStyle(.red) }
     }
 }
 #endif

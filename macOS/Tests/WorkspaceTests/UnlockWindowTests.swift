@@ -6,6 +6,24 @@ import os
 @testable import VaultCore
 @testable import ZeroVaultWorkspace
 
+private final class PausedBackupCoordinator: NSFileCoordinator {
+    let started = XCTestExpectation(description: "Reader requested coordinated access")
+    let hasAccess = XCTestExpectation(description: "File provider has granted read access")
+    let finished = XCTestExpectation(description: "Cancelled accessor exited")
+    let resume = DispatchSemaphore(value: 0)
+
+    override func coordinate(readingItemAt url: URL, options: ReadingOptions,
+                             error outError: NSErrorPointer, byAccessor reader: (URL) -> Void) {
+        started.fulfill()
+        super.coordinate(readingItemAt: url, options: options, error: outError) { file in
+            hasAccess.fulfill()
+            XCTAssertEqual(resume.wait(timeout: .now() + 10), .success)
+            reader(file)
+        }
+        finished.fulfill()
+    }
+}
+
 final class GoogleDriveBuildConfigurationTests: XCTestCase {
     func testRequiresMatchingClientIDAndRegisteredCallback() throws {
         let clientID = "1234-synthetic.apps.googleusercontent.com"
@@ -50,18 +68,18 @@ final class UnlockPageTests: XCTestCase {
         gate.allowsMacPassword = true
         gate.usingPassword = false
         XCTAssertEqual(gate.page(for: box, deviceEnabled: false), .shortcut)
-        XCTAssertEqual(gate.shortcut(deviceEnabled: false, biometric: biometric)?.title, "Mac 登录密码")
+        XCTAssertEqual(gate.shortcut(deviceEnabled: false, biometric: biometric)?.title, L("Mac 登录密码"))
         gate.activate(hasTypedPassword: true, biometricsAvailable: true)
         XCTAssertEqual(gate.page(for: box, deviceEnabled: true), .password)
-        XCTAssertEqual(gate.shortcut(deviceEnabled: true, biometric: biometric)?.title, "Touch ID 或 Mac 登录密码")
+        XCTAssertEqual(gate.shortcut(deviceEnabled: true, biometric: biometric)?.title, L("Touch ID 或 Mac 登录密码"))
     }
 
     func testCancelKeepsRetryOtherErrorsShowReasonAndExpiryRequiresPassword() throws {
         var gate = UnlockGate(checkedBoxID: box, biometricsAvailable: true, allowsMacPassword: true)
         XCTAssertNil(gate.handle(LAError(.userCancel), biometricsAvailable: false))
         XCTAssertEqual(gate.page(for: box, deviceEnabled: true), .shortcut)
-        XCTAssertEqual(gate.handle(VaultError.changed, biometricsAvailable: true), VaultError.changed.localizedDescription)
-        XCTAssertEqual(gate.handle(VaultError.unsupportedAlgorithm, biometricsAvailable: true), VaultError.unsupportedAlgorithm.localizedDescription)
+        XCTAssertEqual(gate.handle(VaultError.changed, biometricsAvailable: true), L(VaultError.changed))
+        XCTAssertEqual(gate.handle(VaultError.unsupportedAlgorithm, biometricsAvailable: true), L(VaultError.unsupportedAlgorithm))
         XCTAssertEqual(gate.page(for: box, deviceEnabled: true), .password)
         gate.usingPassword = false
         XCTAssertNil(gate.handle(VaultError.masterConfirmationRequired, biometricsAvailable: true))
@@ -111,7 +129,8 @@ final class WorkspaceIntegrationTests: XCTestCase {
         XCTAssertTrue(model.ready)
         XCTAssertEqual(model.boxes, [session.box])
         XCTAssertEqual(model.selected, session.box)
-        XCTAssertTrue(model.error?.contains(file.lastPathComponent) == true)
+        XCTAssertNil(model.error)
+        XCTAssertEqual(model.unreadableVaultFiles, [file.lastPathComponent])
         let opened = try await store.unlock(session.box, password: password)
         XCTAssertEqual(opened.box, session.box)
         XCTAssertEqual(try Database(file).read("name"), invalid)
@@ -119,6 +138,198 @@ final class WorkspaceIntegrationTests: XCTestCase {
             _ = try await store.list()
             XCTFail("A complete inventory is required for identity collision checks")
         } catch VaultError.authentication {}
+    }
+
+    func testRescanKeepsHealthySessionAndRecoversAnEntirelyUnreadableCatalog() async throws {
+        let (model, store, session) = try await fixture()
+        let file = await store.url(session.box.name)
+        let name = try Database(file).read("name")
+        model.rescanDirectory()
+        XCTAssertEqual(model.activity, .readingDirectory)
+        try await waitForOperation(model)
+        XCTAssertEqual(model.session, session)
+        try Database(file).put("name", Data([0xff]))
+        model.rescanDirectory()
+        try await waitForOperation(model)
+        XCTAssertTrue(model.boxes.isEmpty)
+        XCTAssertNil(model.selected)
+        XCTAssertNil(model.session)
+        XCTAssertNil(model.error)
+        XCTAssertEqual(model.unreadableVaultFiles, [file.lastPathComponent])
+        XCTAssertEqual(try Database(file).read("name"), Data([0xff]))
+
+        try Database(file).put("name", name)
+        model.rescanDirectory()
+        try await waitForOperation(model)
+        XCTAssertEqual(model.selected, session.box)
+        XCTAssertTrue(model.unreadableVaultFiles.isEmpty)
+        XCTAssertNil(model.session)
+        do {
+            _ = try await store.heads(session)
+            XCTFail("Removing the active vault from the readable catalog must revoke the session")
+        } catch VaultError.locked {}
+    }
+
+    func testUnavailableDirectoryKeepsLastInventoryUntilRetrySucceeds() async throws {
+        let (model, store, session) = try await fixture()
+        let directory = await store.url(session.box.name).deletingLastPathComponent()
+        let moved = directory.appendingPathExtension("temporarily-unavailable")
+        try FileManager.default.moveItem(at: directory, to: moved)
+        defer {
+            if FileManager.default.fileExists(atPath: moved.path) {
+                try? FileManager.default.moveItem(at: moved, to: directory)
+            }
+        }
+        model.rescanDirectory()
+        try await waitForOperation(model)
+        XCTAssertNotNil(model.directoryError)
+        XCTAssertNil(model.error)
+        XCTAssertEqual(model.boxes, [session.box])
+        XCTAssertEqual(model.session, session)
+        try FileManager.default.moveItem(at: moved, to: directory)
+        model.rescanDirectory()
+        try await waitForOperation(model)
+        XCTAssertFalse(model.directoryNeedsAttention)
+        XCTAssertEqual(model.session, session)
+    }
+
+    func testCreationFailurePreservesSessionAndSuccessClearsPreviousWorkspace() async throws {
+        let (model, store, original) = try await fixture()
+        let item = UUID()
+        let entry = Entry(kind: .note, title: "Synthetic original", secret: "Synthetic note")
+        try await store.save(entry, item: item, parents: [], session: original)
+        model.show(try await store.contents(original), session: original)
+        model.itemID = item
+        model.document = BackupDocument((Data([1, 2, 3]), "synthetic.zvault"))
+        let epoch = model.epoch
+        model.createVault(name: original.box.name, password: password)
+        try await waitForOperation(model)
+        XCTAssertNotNil(model.error)
+        XCTAssertEqual(model.epoch, epoch)
+        XCTAssertEqual(model.session, original)
+        XCTAssertEqual(model.groups.map(\.item), [item])
+        let preserved = try await store.heads(original)
+        XCTAssertEqual(preserved.first?.item, item)
+
+        model.exporting = true
+        model.createVault(name: "Another fixture", password: password)
+        try await waitForOperation(model)
+        let opened = try XCTUnwrap(model.session)
+        XCTAssertEqual(model.selected, opened.box)
+        XCTAssertEqual(model.boxes, [opened.box, original.box])
+        XCTAssertNotEqual(model.epoch, epoch)
+        XCTAssertNil(model.error)
+        XCTAssertNil(model.itemID)
+        XCTAssertFalse(model.exporting)
+        XCTAssertNil(model.document)
+        XCTAssertTrue(model.groups.isEmpty)
+        let newHeads = try await store.heads(opened)
+        XCTAssertTrue(newHeads.isEmpty)
+        do {
+            _ = try await store.heads(original)
+            XCTFail("The old session must be revoked")
+        } catch VaultError.locked {}
+    }
+
+    func testUnreadableRevisionsSurviveDismissalAndReloadAfterFileRecovery() async throws {
+        let (model, store, session) = try await fixture()
+        let item = UUID()
+        try await store.save(Entry(kind: .note, title: "Synthetic note", secret: "Sample"), item: item, parents: [], session: session)
+        let revisions = try await store.heads(session)
+        let id = try XCTUnwrap(revisions.first).id.uuidString
+        let file = await store.url(session.box.name)
+        let ciphertext = try Database(file).read(id)
+        try Database(file).put(id, Data([0xff]))
+        model.reloadEntries()
+        try await waitForOperation(model)
+        model.dismissToast()
+        XCTAssertTrue(model.heads.isEmpty)
+        XCTAssertEqual(model.unreadableRevisions, 1)
+        XCTAssertEqual(try Database(file).read(id), Data([0xff]))
+        try Database(file).put(id, ciphertext)
+        model.reloadEntries()
+        try await waitForOperation(model)
+        XCTAssertEqual(model.unreadableRevisions, 0)
+        XCTAssertEqual(model.groups.map(\.item), [item])
+        XCTAssertEqual(model.session, session)
+    }
+
+    func testRestoreAsCopyWithNoReadableVaultPreservesTheOriginalFile() async throws {
+        let (_, store, source) = try await fixture()
+        let item = UUID()
+        try await store.save(Entry(kind: .note, title: "Recovery fixture", secret: "Synthetic note"),
+                             item: item, parents: [], session: source)
+        let backup = try await store.export(source, password: password, authorization: .masterPassword(password))
+        await store.lockAll()
+        let file = await store.url(source.box.name)
+        try Database(file).put("name", Data([255]))
+        let original = try Data(contentsOf: file)
+        let model = VaultWorkspace()
+        try await model.loadDirectory(store, cloudContainerID: nil)
+        XCTAssertTrue(model.boxes.isEmpty)
+        let preview = try await store.inspect(backup, password: password, asCopy: true)
+        XCTAssertEqual(preview.route, .independent)
+        model.restoreBackup(preview, alias: "Recovered fixture", password: password)
+        try await waitForOperation(model)
+        XCTAssertNil(model.error)
+        let restored = try XCTUnwrap(model.selected)
+        XCTAssertNotEqual(restored.id, source.box.id)
+        XCTAssertNil(model.session)
+        model.unlock(password: password)
+        try await waitForOperation(model)
+        XCTAssertEqual(model.groups.map(\.item), [item])
+        XCTAssertEqual(model.unreadableVaultFiles, [file.lastPathComponent])
+        XCTAssertEqual(try Data(contentsOf: file), original)
+    }
+
+    func testSyncSettingsReportUnreadableStateAndRecoverOnRetryWhileSignedOut() async throws {
+        let (model, store, session) = try await fixture()
+        try await store.enableSync(session, account: "synthetic-drive", backend: .googleDrive)
+        let url = await store.url(session.box.name)
+        let db = try Database(url)
+        let intact = try XCTUnwrap(db.cloudState())
+        model.syncState = .remoteMissing
+        try db.setCloudState(Data([0xff]))
+        await model.refreshCloudDomain(session)
+        XCTAssertEqual(model.syncState, .error(message: try XCTUnwrap(model.vaultSyncSettingsError)))
+        XCTAssertNil(model.cloudSyncEnabled)
+        XCTAssertEqual(try db.cloudState(), Data([0xff]))
+
+        try db.setCloudState(intact)
+        await model.refreshCloudDomain(session)
+        XCTAssertNil(model.vaultSyncSettingsError)
+        XCTAssertEqual(model.syncState, .idle)
+        XCTAssertEqual(model.cloudSyncEnabled, true)
+        XCTAssertEqual(model.vaultSyncBackend, .googleDrive)
+        XCTAssertNotNil(model.syncAvailabilityIssue(for: .googleDrive))
+        try await store.pauseSync(session.box)
+        await model.refreshCloudDomain(session)
+        XCTAssertEqual(model.cloudSyncEnabled, false)
+        XCTAssertEqual(model.vaultSyncBackend, .googleDrive)
+    }
+
+    func testFirstCloudImportSelectsTheNewLockedVault() async throws {
+        let (_, store, original) = try await fixture()
+        let model = VaultWorkspace()
+        model.store = store
+        _ = try await model.finishCloudImport(original.box, from: store)
+        XCTAssertEqual(model.boxes, [original.box])
+        XCTAssertEqual(model.selected, original.box)
+        XCTAssertNil(model.session)
+    }
+
+    func testCloudSummaryFailureDoesNotLoseCommittedVault() async throws {
+        let (model, store, original) = try await fixture()
+        let box = try await store.create(name: "Cloud stats fixture", password: password)
+        let db = try Database(await store.url(box.name))
+        _ = try db.cloudState()
+        try db.setCloudState(Data([0xff]))
+        do {
+            _ = try await model.finishCloudImport(box, from: store)
+            XCTFail("Unreadable sync metadata must be reported")
+        } catch is DecodingError {}
+        XCTAssertTrue(model.boxes.contains(box))
+        XCTAssertEqual(model.session, original)
     }
 
     func testFinishingCloudImportAddsVaultWithoutChangingTheUnlockedSession() async throws {
@@ -179,6 +390,53 @@ final class WorkspaceIntegrationTests: XCTestCase {
         XCTAssertNil(model.error)
     }
 
+    private func firstSecureField(_ view: NSView) -> NSSecureTextField? {
+        if let field = view as? NSSecureTextField { return field }
+        for subview in view.subviews {
+            if let match = firstSecureField(subview) { return match }
+        }
+        return nil
+    }
+
+    func testDeveloperSheetsFitOffscreenAndOnlyUnlockPromptsMountPasswordFields() async throws {
+        _ = NSApplication.shared
+        let (model, _, session) = try await fixture()
+        func mount<V: View>(_ view: V, passwordField: Bool = false, file: StaticString = #filePath, line: UInt = #line) {
+            let host = NSHostingController(rootView: view)
+            let window = NSWindow(contentViewController: host)
+            defer { window.contentViewController = nil }
+            window.layoutIfNeeded()
+            host.view.layoutSubtreeIfNeeded()
+            let size = host.view.fittingSize
+            XCTAssertGreaterThan(size.width, 0, file: file, line: line)
+            XCTAssertLessThanOrEqual(size.width, 600, file: file, line: line)
+            XCTAssertLessThanOrEqual(size.height, 650, file: file, line: line)
+            XCTAssertEqual(firstSecureField(host.view) != nil, passwordField, file: file, line: line)
+            XCTAssertFalse(window.isVisible, file: file, line: line)
+        }
+        mount(DeveloperSettings(model: model))
+        mount(SystemEnvironmentSheet(model: model, environmentConfigured: false, enrolledAlgorithmID: nil,
+                                     availableAlgorithms: [], onEnrollAutoFill: { _ in }, onDisableAutoFill: {}))
+        mount(ScrollView { SSHSigningAudit(session: session, item: nil, model: model) }.frame(width: 480, height: 420))
+        let ssh = SSHAgentRequest(id: UUID(), box: session.box, process: "ssh", applicationName: "Fixture",
+                                  purpose: .signature(namespace: "git"), fingerprint: "SHA256:fixture", requestID: "fixture")
+        mount(SSHApprovalView(model: model, request: ssh))
+        let longValue = String(repeating: "fixture-segment/", count: 80)
+        for http in [false, true] {
+            let request = CLIApprovalRequest(id: UUID(), box: session.box, set: "Fixture", item: UUID(),
+                                             variables: http ? ["GET /fixture/*"] : ["MODE"],
+                                             argv: http ? [] : ["/usr/bin/true", longValue], cwd: "/tmp/fixture",
+                                             highRisk: false, interpreter: false, source: http ? "mcp_http" : "zv",
+                                             sshKey: nil, http: http ? "GET https://example.test/" + longValue : nil,
+                                             afterUnlock: false)
+            mount(CLIPromptView(model: model, prompt: .approve(request)))
+        }
+        model.lock()
+        mount(SSHApprovalView(model: model, request: ssh), passwordField: true)
+        let unlock = CLIUnlockRequest(vault: session.box.name, set: "Fixture", argv0: "/usr/bin/true", cwd: "/tmp/fixture")
+        mount(CLIPromptView(model: model, prompt: .unlock(unlock, UUID())), passwordField: true)
+    }
+
     func testPasswordFieldMountsAfterLockedVaultSettingsLoad() async throws {
         _ = NSApplication.shared
         let (model, _, session) = try await fixture()
@@ -187,13 +445,6 @@ final class WorkspaceIntegrationTests: XCTestCase {
         let window = NSWindow(contentViewController: root)
         window.setContentSize(NSSize(width: 1050, height: 640))
         defer { window.contentViewController = nil }
-        func firstSecureField(_ view: NSView) -> NSSecureTextField? {
-            if let field = view as? NSSecureTextField { return field }
-            for subview in view.subviews {
-                if let match = firstSecureField(subview) { return match }
-            }
-            return nil
-        }
         let deadline = ContinuousClock.now.advanced(by: .seconds(5))
         while firstSecureField(root.view) == nil, ContinuousClock.now < deadline {
             root.view.layoutSubtreeIfNeeded()
@@ -208,10 +459,141 @@ final class WorkspaceIntegrationTests: XCTestCase {
             "Locked vault master password field must opt out of macOS system Password AutoFill"
         )
         let toolbar = try XCTUnwrap(window.toolbar)
-        XCTAssertEqual(toolbar.items.filter { $0.label == "保险箱操作" }.count, 1)
-        let appearance = try XCTUnwrap(toolbar.items.first { $0.label == "切换外观" })
+        XCTAssertEqual(toolbar.items.filter { $0.label == L("保险箱操作") }.count, 1)
+        let appearance = try XCTUnwrap(toolbar.items.first { $0.label == L("切换外观") })
         XCTAssertTrue(appearance.isEnabled)
         XCTAssertFalse(window.isVisible)
+    }
+
+    func testRepairSheetUsesSecureMasterPasswordFieldAndKeepsDamageUntilConfirmation() async throws {
+        _ = NSApplication.shared
+        let (model, store, session) = try await fixture()
+        let db = try Database(await store.url(session.box.name))
+        let damaged = Data([0, 1, 2])
+        try db.setDeviceAuthorization(damaged)
+        let candidate = try await store.localAuthorizationReset(session)
+        let preview = try XCTUnwrap(candidate)
+        let sheet = LocalAuthorizationRepairView(model: model, session: session, preview: preview) {
+            XCTFail("Opening the repair sheet must not submit a reset")
+        }
+        let root = NSHostingController(rootView: sheet)
+        let window = NSWindow(contentViewController: root)
+        window.setContentSize(NSSize(width: 440, height: 300))
+        defer { window.contentViewController = nil }
+        root.view.layoutSubtreeIfNeeded()
+        let field = try XCTUnwrap(firstSecureField(root.view))
+        XCTAssertEqual(field.contentType, VaultTextContentType.plainText)
+        XCTAssertEqual(field.stringValue, "")
+        XCTAssertEqual(try db.deviceAuthorization(), damaged)
+    }
+
+    func testBackupFileReaderPreservesChunksAndRejectsEmptyAndOversizedFiles() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let data = Data(repeating: 0xAA, count: 256 * 1024) + Data([0x01])
+        try data.write(to: url)
+        let restored = try await BackupFileRead().read(at: url)
+        XCTAssertEqual(restored, data)
+        try Data().write(to: url)
+        do {
+            _ = try await BackupFileRead().read(at: url)
+            XCTFail("An empty file must not open the restore form")
+        } catch VaultError.invalid {}
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.truncate(atOffset: UInt64(VaultStore.archiveLimit + 1))
+        try handle.close()
+        do {
+            _ = try await BackupFileRead().read(at: url)
+            XCTFail("Oversized backup must be rejected")
+        } catch VaultError.backupSizeLimit {}
+    }
+
+    func testChangingVaultWhileOpeningABackupDiscardsTheOldRestoreDestination() async throws {
+        let (model, store, _) = try await fixture()
+        let other = try await store.create(name: "Other restore fixture", password: password)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let bytes = Data("Synthetic encrypted-file selection".utf8)
+        try bytes.write(to: url)
+        model.importBackup(at: url, independent: false)
+        model.select(other)
+        XCTAssertNil(model.panel)
+        model.importBackup(at: url, independent: true)
+        try await waitForOperation(model)
+        guard case let .restore(data, independent) = model.panel else { return XCTFail("Expected the new selection") }
+        XCTAssertEqual(model.selected, other)
+        XCTAssertEqual(data, bytes)
+        XCTAssertTrue(independent)
+    }
+
+    func testCancellingAWaitingFileProviderReadLeavesRestoreAvailableForRetry() async throws {
+        let (model, _, _) = try await fixture()
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data([1, 2, 3]).write(to: url)
+        let writerOwnsFile = expectation(description: "File provider holds the selected file")
+        let releaseFile = DispatchSemaphore(value: 0)
+        let writer = Task.detached {
+            var error: NSError?
+            NSFileCoordinator().coordinate(writingItemAt: url, options: .forReplacing, error: &error) { _ in
+                writerOwnsFile.fulfill()
+                XCTAssertEqual(releaseFile.wait(timeout: .now() + 10), .success)
+            }
+            if let error { throw error }
+        }
+        await fulfillment(of: [writerOwnsFile], timeout: 5)
+        let provider = PausedBackupCoordinator()
+        provider.resume.signal() // Only the existing writer should hold up this read.
+        model.importBackup(at: url, independent: false, reader: BackupFileRead(coordinator: provider))
+        await fulfillment(of: [provider.started], timeout: 5)
+        XCTAssertTrue(model.readingBackup)
+        model.cancelBackupImport()
+        XCTAssertFalse(model.busy)
+        XCTAssertNil(model.panel)
+        XCTAssertNil(model.error)
+        let retryURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: retryURL) }
+        let retryBytes = Data([4, 5, 6])
+        try retryBytes.write(to: retryURL)
+        model.importBackup(at: retryURL, independent: true)
+        XCTAssertTrue(model.readingBackup)
+        try await waitForOperation(model)
+        releaseFile.signal()
+        try await writer.value
+        guard case let .restore(data, independent) = model.panel else { return XCTFail("Expected retry to open the restore form") }
+        XCTAssertEqual(data, retryBytes)
+        XCTAssertTrue(independent)
+        XCTAssertNil(model.error)
+    }
+
+    func testCancelAfterFileAccessIsGrantedCanRetryBeforeOldReadReturns() async throws {
+        let (model, _, _) = try await fixture()
+        let first = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let retry = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer {
+            try? FileManager.default.removeItem(at: first)
+            try? FileManager.default.removeItem(at: retry)
+        }
+        try Data([1]).write(to: first)
+        try Data([2]).write(to: retry)
+        let oldProvider = PausedBackupCoordinator()
+        let newProvider = PausedBackupCoordinator()
+        model.importBackup(at: first, independent: false, reader: BackupFileRead(coordinator: oldProvider))
+        await fulfillment(of: [oldProvider.hasAccess], timeout: 5)
+        model.cancelBackupImport()
+        XCTAssertFalse(model.busy)
+        model.importBackup(at: retry, independent: true, reader: BackupFileRead(coordinator: newProvider))
+        await fulfillment(of: [newProvider.hasAccess], timeout: 5)
+        oldProvider.resume.signal()
+        await fulfillment(of: [oldProvider.finished], timeout: 5)
+        XCTAssertTrue(model.readingBackup)
+        XCTAssertNil(model.panel)
+        XCTAssertNil(model.error)
+        newProvider.resume.signal()
+        try await waitForOperation(model)
+        guard case let .restore(data, independent) = model.panel else { return XCTFail("Expected the second backup") }
+        XCTAssertEqual(data, Data([2]))
+        XCTAssertTrue(independent)
     }
 
     func testMasterPasswordErrorThenRetryShowsActualContents() async throws {
@@ -230,6 +612,8 @@ final class WorkspaceIntegrationTests: XCTestCase {
     }
 
     func testFailedShortcutShowsMasterPasswordAndPermitsUnlock() async throws {
+        L10n.setOverride(.en)
+        defer { L10n.setOverride(nil) }
         let operations = DeviceUnlockOperations(evaluate: { _, _, _ in true }, unwrap: { _, _, _, _ in
             throw VaultError.authentication
         })
@@ -243,7 +627,7 @@ final class WorkspaceIntegrationTests: XCTestCase {
         model.unlockDevice(box, gate: gate, biometricsAvailable: { true }) { gate = $0 }
         try await waitForOperation(model)
         XCTAssertNil(model.session)
-        XCTAssertEqual(model.error, VaultError.authentication.localizedDescription)
+        XCTAssertEqual(model.error, "The password is incorrect or the data failed verification.")
         XCTAssertEqual(gate.page(for: box.id, deviceEnabled: true), .password)
 
         model.unlock(password: password)
@@ -330,14 +714,14 @@ final class WorkspaceIntegrationTests: XCTestCase {
         model.show(try await store.contents(session), session: session)
         XCTAssertEqual(model.availableTags, ["Engineering"])
         let first = try XCTUnwrap(model.heads.first)
-        XCTAssertNotNil(model.passwordWarnings[first.id])
+        XCTAssertNotNil(model.passwordFindings[first.id])
         model.toggleFavorite(first)
         try await waitForOperation(model)
         XCTAssertEqual(model.heads.first?.value?.isFavorite, true)
         model.syncState = .error(message: "Prior session")
         model.lock()
         XCTAssertTrue(model.availableTags.isEmpty)
-        XCTAssertTrue(model.passwordWarnings.isEmpty)
+        XCTAssertTrue(model.passwordFindings.isEmpty)
         XCTAssertEqual(model.syncState, .idle)
         XCTAssertFalse(model.cloudDomainEnabled)
         model.unlock(password: password)

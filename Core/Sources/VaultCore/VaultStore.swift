@@ -60,6 +60,7 @@ public actor VaultStore {
     public nonisolated let signingDeviceName: String
     let directoryKey: SymmetricKey
     let deviceUnlock: DeviceUnlockOperations
+    let localizePrompt: @Sendable (String) -> String
     let now: @Sendable () -> Date
     private var sessions: [UUID: (Session, SessionKey)] = [:]
     private var authentication: [UUID: LAContext] = [:]
@@ -70,14 +71,16 @@ public actor VaultStore {
     private var restoreAuthorization: Session?
     public static let archiveLimit = 64 * 1024 * 1024
 
-    public init(directory: URL) throws {
+    public init(directory: URL, localizePrompt: @escaping @Sendable (String) -> String = { NSLocalizedString($0, comment: "") }) throws {
         let identifier = Bundle.main.bundleIdentifier ?? "ZeroVault"
         let key = try DirectoryKey.load(service: identifier + ".catalog.v1")
-        try self.init(directory: directory, directoryKey: key, provider: ProviderStore.configured())
+        try self.init(directory: directory, directoryKey: key, provider: ProviderStore.configured(), localizePrompt: localizePrompt)
     }
     init(directory: URL, directoryKey: SymmetricKey, provider: ProviderStore? = nil,
-         deviceUnlock: DeviceUnlockOperations = .init(), now: @escaping @Sendable () -> Date = { Date() }) throws {
+         deviceUnlock: DeviceUnlockOperations = .init(), now: @escaping @Sendable () -> Date = { Date() },
+         localizePrompt: @escaping @Sendable (String) -> String = { $0 }) throws {
         self.deviceUnlock = deviceUnlock
+        self.localizePrompt = localizePrompt
         self.now = now
         self.provider = provider
         self.directory = directory
@@ -85,6 +88,9 @@ public actor VaultStore {
         signingDeviceName = SigningDeviceStatus.localName(catalogKey: provider?.catalogKey ?? directoryKey)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
+    }
+    func promptText(_ key: String, _ values: String...) -> String {
+        String(format: localizePrompt(key), arguments: values)
     }
     func url(_ name: String) -> URL {
         let hash = HMAC<SHA256>.authenticationCode(for: Data(VaultName.key(name).utf8), using: directoryKey)
@@ -327,7 +333,7 @@ public actor VaultStore {
         policy = .deviceOwnerAuthenticationWithBiometrics
         #endif
         guard let device = try currentUnlockEnvelope(box, allowMacPassword: allowMacPassword) else { throw VaultError.deviceRequired }
-        let reason = "验证身份以解锁「\(box.name)」"
+        let reason = promptText("验证身份以解锁「%@」", box.name)
         let context = context(for: box, reason: reason)
         defer { finishContext(context, for: box) }
         let vek = try await withTaskCancellationHandler {
@@ -474,7 +480,7 @@ public actor VaultStore {
             let header = try readHeader(Database(url(s.box.name)), box: s.box)
             guard try masterKey(header.master, for: s.box, password: current) == sessionKey else { throw VaultError.authentication }
         case .biometrics:
-            try await approveSensitiveUse(s, reason: "导出「" + s.box.name + "」的完整加密备份")
+            try await approveSensitiveUse(s, reason: promptText("导出「%@」的完整加密备份", s.box.name))
         }
         try Task.checkCancellation()
         let vek = try key(s)

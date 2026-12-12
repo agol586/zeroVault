@@ -13,7 +13,7 @@ public enum SharedPairing {
         let device: SharedDevicePublicKeys?
     }
 
-    /// Ten hex groups of four characters, easy to read aloud.
+    /// Five hex groups of four characters, easy to read aloud.
     public static func checkCode(_ fingerprint: Data) -> String {
         let hex = digest(Data("zerovault.shared.code/1".utf8), fingerprint).hexString.prefix(20)
         return stride(from: 0, to: 20, by: 4).map { String(hex.dropFirst($0).prefix(4)) }.joined(separator: " ")
@@ -27,6 +27,7 @@ public enum SharedPairing {
         return prefix + body.base64EncodedString() + "." + check
     }
     private static func decode(_ text: String) throws -> Payload {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard text.hasPrefix(prefix), let dot = text.lastIndex(of: "."),
               let body = Data(base64Encoded: String(text[text.index(text.startIndex, offsetBy: prefix.count)..<dot])),
               digest(body).prefix(4).hexString == text[text.index(after: dot)...],

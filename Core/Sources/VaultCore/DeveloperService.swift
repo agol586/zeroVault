@@ -105,21 +105,45 @@ private struct SSHAuditLog: Codable {
     var events: [SSHSigningEvent] = []
 }
 
+public struct DamagedSSHAudit: Identifiable, Equatable, Sendable {
+    fileprivate let box: UUID
+    fileprivate let fingerprint: Data
+    public var id: UUID { box }
+}
+
+public enum SSHSigningHistory: Equatable, Sendable {
+    case available(events: [SSHSigningEvent], hasArchivedHistory: Bool)
+    case damaged(DamagedSSHAudit)
+}
+
 extension VaultStore {
     public func generateHardwareSSHKey(_ session: Session, title: String,
                                        algorithm: HardwareSSHAlgorithm = .p256,
                                        policy: SSHSigningPolicy = .biometrics) async throws -> String {
-        try await withSensitiveContext(session, reason: "生成 SEP 密钥「\(title)」") { context in
+        try await withSensitiveContext(session, reason: promptText("生成 SEP 密钥「%@」", title)) { context in
             try algorithm.format.generate(deviceName: self.signingDeviceName, policy: policy, context: context)
         }
     }
 
     public func sshAudit(_ session: Session, item: UUID? = nil) throws -> [SSHSigningEvent] {
+        guard case let .available(events, _) = try sshSigningHistory(session, item: item) else {
+            throw VaultError.authentication
+        }
+        return events
+    }
+
+    public func sshSigningHistory(_ session: Session, item: UUID? = nil) throws -> SSHSigningHistory {
         _ = try key(session)
         let db = try Database(url(session.box.name))
-        let events = try readSSHAudit(db, box: session.box).events
-        guard let item else { return events }
-        return events.filter { $0.item == item }
+        let data = try db.sshAudit()
+        do {
+            let events = try decodeSSHAudit(data, box: session.box).events
+            return .available(events: item.map { id in events.filter { $0.item == id } } ?? events,
+                              hasArchivedHistory: try db.hasArchivedSSHAudit())
+        } catch VaultError.authentication {
+            guard let data else { throw VaultError.authentication }
+            return .damaged(DamagedSSHAudit(box: session.box.id, fingerprint: Data(SHA256.hash(data: data))))
+        }
     }
 
     private func sshAuditKey(_ box: Box) -> (SymmetricKey, String) {
@@ -127,29 +151,53 @@ extension VaultStore {
         return (HKDF<SHA256>.deriveKey(inputKeyMaterial: directoryKey, info: Data(domain.utf8), outputByteCount: 32), domain)
     }
 
-    private func readSSHAudit(_ db: Database, box: Box) throws -> SSHAuditLog {
-        guard let sealed = try db.sshAudit() else { return SSHAuditLog() }
+    private func decodeSSHAudit(_ sealed: Data?, box: Box) throws -> SSHAuditLog {
+        guard let sealed else { return SSHAuditLog() }
         let (key, domain) = sshAuditKey(box)
         let log = try JSONDecoder().decode(SSHAuditLog.self, from: Cipher.open(sealed, key: key, domain: domain))
         guard log.version == 1 else { throw VaultError.version }
         return log
     }
 
+    public func recoverSSHSigningHistory(_ preview: DamagedSSHAudit, session: Session, password: String) throws {
+        let box = session.box
+        let vek = try key(session)
+        let db = try Database(url(box.name))
+        try db.transaction {
+            let master = try readHeader(db, box: box).master
+            guard try masterKey(master, for: box, password: password) == vek else { throw VaultError.authentication }
+            guard preview.box == box.id, let current = try db.sshAudit(),
+                  Data(SHA256.hash(data: current)) == preview.fingerprint else { throw VaultError.changed }
+            do {
+                _ = try decodeSSHAudit(current, box: box)
+                throw VaultError.changed
+            } catch VaultError.authentication {
+                try db.preserveDamagedSSHAudit()
+                try writeSSHAudit(SSHAuditLog(), box: box, in: db)
+            }
+        }
+    }
+
+    private func writeSSHAudit(_ log: SSHAuditLog, box: Box, in db: Database) throws {
+        let (key, domain) = sshAuditKey(box)
+        try db.setSSHAudit(Cipher.seal(JSONEncoder().encode(log), key: key, domain: domain))
+    }
+
     private func recordSSHSigning(_ event: SSHSigningEvent, box: Box) throws {
         let db = try Database(url(box.name))
         _ = try readHeader(db, box: box)
         try db.transaction {
-            var log = try readSSHAudit(db, box: box)
+            var log = try decodeSSHAudit(db.sshAudit(), box: box)
             log.events = [event] + log.events.prefix(99)
-            let (key, domain) = sshAuditKey(box)
-            try db.setSSHAudit(Cipher.seal(JSONEncoder().encode(log), key: key, domain: domain))
+            try writeSSHAudit(log, box: box, in: db)
         }
     }
 
-    static func sshSigningReason(peer: String, box: String, title: String, fingerprint: String, requestID: String) -> String {
+    static func sshSigningReason(peer: String, box: String, title: String, fingerprint: String, requestID: String,
+                                 localize: (String) -> String = { $0 }) -> String {
         let process = peer.hasPrefix("com.apple.") ? String(peer.dropFirst("com.apple.".count)) : peer
         let keyID = fingerprint.dropFirst("SHA256:".count).prefix(12)
-        return "允许 \(process) 用「\(box) / \(title)」签名一次？\n指纹 \(keyID) · 请求 \(requestID)"
+        return String(format: localize("允许 %@ 用「%@ / %@」签名一次？\n指纹 %@ · 请求 %@"), process, box, title, String(keyID), requestID)
     }
 
     func usable(_ kind: Entry.Kind, _ session: Session) throws -> [Revision] {
@@ -238,7 +286,7 @@ extension VaultStore {
               let entry = selected.value else { throw VaultError.changed }
         let identity = try SSHIdentity(entry.secret)
         let reason = Self.sshSigningReason(peer: request.process, box: session.box.name, title: entry.title,
-                                           fingerprint: identity.fingerprint, requestID: request.requestID)
+                                           fingerprint: identity.fingerprint, requestID: request.requestID, localize: localizePrompt)
         let signature: Data
         if let policy = identity.enclaveSigningPolicy {
             signature = try await withSensitiveContext(session, reason: reason) { [deviceUnlock] context in
@@ -256,8 +304,8 @@ extension VaultStore {
 
     public func revealProtected(_ revision: Revision, session: Session) async throws -> Entry {
         guard let entry = revision.value, [.hardware, .seed].contains(entry.kind) else { throw VaultError.invalid }
-        let fields = entry.kind == .seed ? "助记词" : "恢复信息"
-        try await approveSensitiveUse(session, reason: "查看「\(session.box.name) / \(entry.title)」的\(fields)",
+        let template = entry.kind == .seed ? "查看「%@ / %@」的助记词" : "查看「%@ / %@」的恢复信息"
+        try await approveSensitiveUse(session, reason: promptText(template, session.box.name, entry.title),
                                       promptForBiometrics: entry.kind == .seed)
         guard try heads(session).contains(revision) else { throw VaultError.changed }
         return entry
@@ -270,7 +318,7 @@ extension VaultStore {
         guard try usable(.ssh, session).contains(revision) else { throw VaultError.changed }
         let identity = try SSHIdentity(entry.secret)
         guard !identity.isDeviceBound else { throw VaultError.invalid }
-        let reason = "访问「\(session.box.name) / \(entry.title)」的 SSH 私钥？"
+        let reason = promptText("访问「%@ / %@」的 SSH 私钥？", session.box.name, entry.title)
         try await approveSSHPrivateKeyAccess(session, reason: reason)
         guard try usable(.ssh, session).contains(revision) else { throw VaultError.changed }
         return try identity.exportPrivateKey(source: entry.secret, comment: entry.sshComment)

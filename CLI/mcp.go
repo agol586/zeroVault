@@ -310,7 +310,7 @@ func (s *mcpServer) runWithSecrets(arguments json.RawMessage) toolResult {
 	plan.setMappings(cfg.Map, mapped)
 	switch {
 	case args.SSHKey != "":
-		if len(cfg.SSHKeys) > 0 && !containsString(cfg.SSHKeys, args.SSHKey) {
+		if cfg.SSHKeys != nil && !containsString(cfg.SSHKeys, args.SSHKey) {
 			return textResult("ssh_key 不在 .zv.toml 声明的 ssh_key 中", true)
 		}
 		plan.SSHKey = args.SSHKey
@@ -368,7 +368,7 @@ func (s *mcpServer) httpRequest(arguments json.RawMessage) toolResult {
 	if cfg == nil {
 		cfg = &projectConfig{}
 	}
-	if len(cfg.Services) > 0 && !containsString(cfg.Services, args.Service) {
+	if cfg.Services != nil && !containsString(cfg.Services, args.Service) {
 		return textResult("service 不在 .zv.toml 声明的 services 中", true)
 	}
 	vault := resolveText(false, "", cfg.Vault, os.Getenv("ZV_VAULT"))

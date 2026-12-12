@@ -208,14 +208,33 @@ public final class ProviderStore: Sendable {
             try device.unwrap(for: box, context: context, purpose: .autoFill)
         }
     }
+
+    public func registrationResponse(box: Box, rp: String, user: String, handle: Data, excluding: Set<Data>,
+                                     context: LAContext, hardwareBound: Bool, algorithm: PasskeyAlgorithm) throws
+        -> (credentialID: Data, attestation: Data) {
+        try register(box: box, rp: rp, user: user, handle: handle, excluding: excluding,
+                     hardwareContext: hardwareBound ? context : nil, algorithm: algorithm,
+                     response: { ($0.credentialID, try $0.attestation()) },
+                     unlock: { try $0.unwrap(for: box, context: context, purpose: .autoFill) })
+    }
+
     func register(box: Box, rp: String, user: String, handle: Data, excluding: Set<Data>,
                   hardwareContext: LAContext? = nil, algorithm: PasskeyAlgorithm = .es256,
                   unlock: (DeviceEnvelope) throws -> SymmetricKey) throws -> VaultPasskey {
+        try register(box: box, rp: rp, user: user, handle: handle, excluding: excluding,
+                     hardwareContext: hardwareContext, algorithm: algorithm, response: { $0 }, unlock: unlock)
+    }
+
+    func register<Response>(box: Box, rp: String, user: String, handle: Data, excluding: Set<Data>,
+                            hardwareContext: LAContext? = nil, algorithm: PasskeyAlgorithm = .es256,
+                            response: (VaultPasskey) throws -> Response,
+                            unlock: (DeviceEnvelope) throws -> SymmetricKey) throws -> Response {
         let db = try Database(file)
         guard let snapshot = try load(box, db: db), let device = snapshot.device else { throw VaultError.changed }
         let key = try unlock(device)
         let hardware = hardwareContext.map { (context: $0, deviceName: SigningDeviceStatus.localName(catalogKey: catalogKey)) }
         let passkey = try VaultPasskey(rp: rp, userHandle: handle, algorithm: algorithm, hardware: hardware)
+        let result = try response(passkey)
         try db.transaction {
             guard var current = try load(box, db: db), current.generation == snapshot.generation else { throw VaultError.changed }
             // Check exclusions across all enabled boxes in the same index transaction.
@@ -234,7 +253,7 @@ public final class ProviderStore: Sendable {
             current.generation = UUID()
             try write(current, db: db)
         }
-        return passkey
+        return result
     }
     func enable(_ box: Box, vek: SymmetricKey, heads: [Revision], imported: Set<UUID>, fresh: ProviderEnrollment?) throws {
         let db = try Database(file)
@@ -361,7 +380,7 @@ extension VaultStore {
             guard try masterKey(master, for: session.box, password: password) == vek else { throw VaultError.authentication }
             confirmedMaster = master
             let projectionKey = material.key
-            let reason = "允许系统凭据扩展使用「" + session.box.name + "」中匹配服务的凭据？"
+            let reason = promptText("允许系统凭据扩展使用「%@」中匹配服务的凭据？", session.box.name)
             let device = try await withSensitiveContext(session, reason: reason) { context in
                 try await self.verifiedEnvelope(session.box, material: projectionKey, context: context, purpose: .autoFill, algorithm: algorithm ?? .p256)
             }

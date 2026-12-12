@@ -37,6 +37,57 @@ struct BackupDocument: FileDocument {
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper { FileWrapper(regularFileWithContents: data) }
 }
 
+// One worker coordinates and reads. Cancellation may arrive on any thread.
+final class BackupFileRead: @unchecked Sendable {
+    private let coordinator: NSFileCoordinator
+    private let cancellation = Progress(parent: nil)
+
+    init(coordinator: NSFileCoordinator = NSFileCoordinator()) {
+        self.coordinator = coordinator
+    }
+
+    func read(at url: URL) async throws -> Data {
+        try await withTaskCancellationHandler {
+            try await Task.detached(priority: .userInitiated) { try self.readCoordinated(at: url) }.value
+        } onCancel: {
+            self.cancellation.cancel()
+            DispatchQueue.global(qos: .userInitiated).async { self.coordinator.cancel() }
+        }
+    }
+
+    private func readCoordinated(at url: URL) throws -> Data {
+        guard !cancellation.isCancelled else { throw CancellationError() }
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        var coordinationError: NSError?
+        var result: Result<Data, Error>?
+        coordinator.coordinate(readingItemAt: url, options: .withoutChanges, error: &coordinationError) { fileURL in
+            result = Result {
+                guard !cancellation.isCancelled else { throw CancellationError() }
+                let values = try fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+                guard values.isRegularFile == true else { throw VaultError.invalid }
+                if let size = values.fileSize, size > VaultStore.archiveLimit { throw VaultError.backupSizeLimit }
+                let file = try FileHandle(forReadingFrom: fileURL)
+                defer { try? file.close() }
+                var bytes = Data()
+                while true {
+                    guard !cancellation.isCancelled else { throw CancellationError() }
+                    let limit = min(256 * 1024, VaultStore.archiveLimit + 1 - bytes.count)
+                    guard let chunk = try file.read(upToCount: limit), !chunk.isEmpty else { break }
+                    guard bytes.count + chunk.count <= VaultStore.archiveLimit else { throw VaultError.backupSizeLimit }
+                    bytes.append(chunk)
+                }
+                guard !bytes.isEmpty else { throw VaultError.invalid }
+                return bytes
+            }
+        }
+        guard !cancellation.isCancelled else { throw CancellationError() }
+        if let coordinationError { throw coordinationError }
+        guard let result else { throw VaultError.io }
+        return try result.get()
+    }
+}
+
 extension SyncBackendKind {
     var displayName: String { self == .googleDrive ? "Google Drive" : "iCloud" }
     var shortE2EETitle: String { self == .googleDrive ? "Drive E2EE" : "CloudKit E2EE" }
@@ -107,6 +158,10 @@ struct WorkspaceToast: Identifiable, Equatable {
 
 @MainActor final class VaultWorkspace: ObservableObject {
     @Published var boxes: [Box] = []
+    @Published private(set) var unreadableVaultFiles: [String] = []
+    @Published private(set) var directoryError: String?
+    var directoryNeedsAttention: Bool { directoryError != nil || !unreadableVaultFiles.isEmpty }
+    @Published private(set) var unreadableRevisions = 0
     @Published var selected: Box?
     @Published var session: Session? {
         didSet {
@@ -116,18 +171,19 @@ struct WorkspaceToast: Identifiable, Equatable {
             cloudSyncEnabled = nil
             vaultSyncBackend = nil
             vaultSyncSummary = nil
+            vaultSyncSettingsError = nil
             syncState = .idle
             dismissedSyncAlert = nil
         }
     }
     @Published var heads: [Revision] = [] {
         didSet {
+            allGroups = Self.grouped(heads)
+            groups = allGroups.filter { $0.versions.count > 1 || $0.versions.first?.value != nil }
+            availableTags = Entry.uniqueTags(heads.flatMap { $0.value?.tags ?? [] })
+                .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
             updateWalletAddressIndex(previous: oldValue)
-            passwordWarnings = Dictionary(uniqueKeysWithValues: PasswordAudit.findings(heads).map { finding in
-                let reasons = [finding.reused ? L("重复使用") : nil, finding.short ? L("长度不足") : nil,
-                               finding.pattern != nil ? L("可预测的排列") : nil].compactMap { $0 }
-                return (finding.id, reasons.joined(separator: " · "))
-            })
+            passwordFindings = Dictionary(uniqueKeysWithValues: PasswordAudit.findings(heads).map { ($0.id, $0) })
         }
     }
     @Published private(set) var verifiedWalletAddresses: [UUID: WalletAddresses] = [:]
@@ -154,12 +210,14 @@ struct WorkspaceToast: Identifiable, Equatable {
         }
     }
 
-    private(set) var passwordWarnings: [UUID: String] = [:]
+    private(set) var passwordFindings: [UUID: PasswordFinding] = [:]
     @Published var deletedTitles: [UUID:String] = [:]
     @Published var itemID: UUID?
     @Published var panel: VaultPanel?
     @Published var error: String?
-    @Published var busy = false
+    enum Activity { case working, unlocking, readingDirectory }
+    @Published var activity: Activity?
+    var busy: Bool { activity != nil || readingBackup }
     @Published var cloudBusy = false
     private var pendingEditSync: Session?
     @Published var syncState: VaultSyncState = .idle {
@@ -172,6 +230,7 @@ struct WorkspaceToast: Identifiable, Equatable {
     @Published private(set) var cloudSyncEnabled: Bool?
     @Published private(set) var vaultSyncBackend: SyncBackendKind?
     @Published private(set) var vaultSyncSummary: VaultSyncSummary?
+    @Published private(set) var vaultSyncSettingsError: String?
     @Published var selectedSyncBackend: SyncBackendKind = {
         let raw = UserDefaults.standard.string(forKey: "SyncBackendPreference") ?? ""
         return SyncBackendKind(rawValue: raw) ?? .cloudKit
@@ -208,7 +267,7 @@ struct WorkspaceToast: Identifiable, Equatable {
         case .syncing(let name): L("正在同步「%@」", name)
         case .synced(let name): L("已同步「%@」", name)
         case .paused: L("本箱已暂停同步")
-        case .passwordConflict: VaultSyncError.passwords.localizedDescription
+        case .passwordConflict: L(VaultSyncError.passwords)
         case .remoteMissing: L("云端副本已丢失，本箱同步已暂停。")
         case .error(let message): message
         }
@@ -274,7 +333,7 @@ struct WorkspaceToast: Identifiable, Equatable {
             }, cli: cliHost(socketID: id, box: box))
             sshSocketID = id
             sshIdentities = identities
-        } catch { self.error = L(error.localizedDescription) }
+        } catch { self.error = L(error) }
     }
 
     func stopSockets() {
@@ -424,7 +483,7 @@ struct WorkspaceToast: Identifiable, Equatable {
                 } else if self.sshPresentedID == request.id {
                     self.approvingSSH = false
                     self.sshApprovalTask = nil
-                    self.sshApprovalError = error.localizedDescription
+                    self.sshApprovalError = L(error)
                 }
             }
         }
@@ -523,7 +582,7 @@ struct WorkspaceToast: Identifiable, Equatable {
                 } else if self.cliPrompt?.id == prompt.id {
                     self.cliBusy = false
                     self.cliUnlockTask = nil
-                    self.cliPromptError = error.localizedDescription
+                    self.cliPromptError = L(error)
                 }
             }
         }
@@ -550,7 +609,7 @@ struct WorkspaceToast: Identifiable, Equatable {
         for request in sshRequests { finishSSHRequest(request.id, result: .failure(CancellationError())) }
     }
     #endif
-    @Published private(set) var loadingDirectory = false
+    private var loadingDirectory = false
     @Published var ready = false
     @Published var document: BackupDocument?
     @Published var exporting = false
@@ -560,6 +619,8 @@ struct WorkspaceToast: Identifiable, Equatable {
     var store: VaultStore?
     var lastActivity = Date()
     private var pendingLock: Task<Void, Never>?
+    @Published private var backupReader: Task<Void, Never>?
+    var readingBackup: Bool { backupReader != nil }
 
     private var clipboardTask: Task<Void, Never>?
     private var clipboardChange: Int?
@@ -669,7 +730,7 @@ struct WorkspaceToast: Identifiable, Equatable {
     func start() async {
         guard !ready, !loadingDirectory else { return }
         loadingDirectory = true
-        error = nil
+        directoryError = nil
         defer { loadingDirectory = false }
         do {
             #if DEBUG && os(macOS)
@@ -689,18 +750,17 @@ struct WorkspaceToast: Identifiable, Equatable {
             #endif
             let root = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                                    appropriateFor: nil, create: true)
-            let db = try VaultStore(directory: root.appendingPathComponent("ZeroVault/Vaults"))
+            let db = try VaultStore(directory: root.appendingPathComponent("ZeroVault/Vaults"), localizePrompt: { L($0) })
             let container = Bundle.main.object(forInfoDictionaryKey: "ZeroVaultCloudContainer") as? String
             try await loadDirectory(db, cloudContainerID: container)
-        } catch { self.error = error.localizedDescription }
+        } catch { directoryError = L(error) }
     }
 
     func loadDirectory(_ db: VaultStore, cloudContainerID: String?) async throws {
         let catalog = try await db.catalog()
         boxes = catalog.boxes
-        if !catalog.unreadableFiles.isEmpty {
-            error = L("以下保险箱文件无法读取：%@", catalog.unreadableFiles.joined(separator: ", "))
-        }
+        unreadableVaultFiles = catalog.unreadableFiles
+        directoryError = nil
         selected = boxes.first
         store = db
         if let cloudContainerID, !cloudContainerID.isEmpty {
@@ -725,6 +785,35 @@ struct WorkspaceToast: Identifiable, Equatable {
             if service.accountGeneration() == generation { googleDriveSignedIn = signedIn }
         }
         ready = true
+    }
+
+    func rescanDirectory() {
+        run(activity: .readingDirectory) { store in
+            do {
+                let catalog = try await store.catalog()
+                return {
+                    self.boxes = catalog.boxes
+                    self.unreadableVaultFiles = catalog.unreadableFiles
+                    self.directoryError = nil
+                    if let selected = self.selected, catalog.boxes.contains(selected) { return }
+                    if self.selected != nil {
+                        #if os(macOS)
+                        self.stopSockets()
+                        #endif
+                        self.lock()
+                    }
+                    self.selected = catalog.boxes.first
+                }
+            } catch { return { self.directoryError = L(error) } }
+        }
+    }
+
+    private func recordCommittedBox(_ box: Box) {
+        if !boxes.contains(box) {
+            boxes.append(box)
+            boxes.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        }
+        if selected == nil { selected = box }
     }
 
     func accountGeneration(for backend: SyncBackendKind) -> UUID {
@@ -780,7 +869,7 @@ struct WorkspaceToast: Identifiable, Equatable {
         } catch {
             guard !Task.isCancelled, accountGeneration(for: .cloudKit) == generation else { return }
             iCloudAccountSummary = nil
-            iCloudAccountError = error.localizedDescription
+            iCloudAccountError = L(error)
         }
     }
 
@@ -829,7 +918,7 @@ struct WorkspaceToast: Identifiable, Equatable {
         switch error {
         case VaultSyncError.passwords: syncState = .passwordConflict
         case VaultSyncError.remoteDataLost: syncState = .remoteMissing
-        default: syncState = .error(message: error.localizedDescription)
+        default: syncState = .error(message: L(error))
         }
         if case VaultSyncError.authRequired = error, backend == .googleDrive {
             googleDriveSignedIn = false
@@ -838,7 +927,7 @@ struct WorkspaceToast: Identifiable, Equatable {
     }
 
     // Apply UI changes only if the originating window session is still current.
-    func run(_ operation: @escaping (VaultStore) async throws -> (@MainActor () -> Void)) {
+    func run(activity: Activity = .working, _ operation: @escaping (VaultStore) async throws -> (@MainActor () -> Void)) {
         guard let store, !busy else { return }
         #if os(macOS)
         guard !approvingSSH else { return }
@@ -846,23 +935,23 @@ struct WorkspaceToast: Identifiable, Equatable {
         let started = epoch
         let barrier = pendingLock
         lastActivity = Date()
-        busy = true
+        self.activity = activity
         error = nil
         Task {
-            defer { if epoch == started { busy = false } }
+            defer { if epoch == started { self.activity = nil } }
             await barrier?.value
             guard epoch == started else { return }
             do {
                 let apply = try await operation(store)
                 if epoch == started { apply() }
             } catch {
-                if epoch == started { self.error = error.localizedDescription }
+                if epoch == started { self.error = L(error) }
             }
         }
     }
 
     #if os(macOS)
-    static let mnemonicTouchIDUnavailable = L("查看助记词需要 Touch ID。请打开 Mac 上盖或使用已配对的 Touch ID 键盘，然后重试。")
+    static var mnemonicTouchIDUnavailable: String { L("查看助记词需要 Touch ID。请打开 Mac 上盖或使用已配对的 Touch ID 键盘，然后重试。") }
     #endif
 
     static func mnemonicBiometricsGuidance(for status: DeviceBiometricsStatus) -> String? {
@@ -901,10 +990,15 @@ struct WorkspaceToast: Identifiable, Equatable {
     }
 
     func lock() {
-        clearClipboard()
         let previous = pendingLock
         let core = store
         pendingLock = Task { await previous?.value; await core?.lockAll() }
+        clearSessionPresentation()
+    }
+
+    private func clearSessionPresentation() {
+        cancelBackupImport()
+        clearClipboard()
         #if os(macOS)
         sockets?.disconnectClients()
         cancelSSHRequests()
@@ -913,12 +1007,13 @@ struct WorkspaceToast: Identifiable, Equatable {
         epoch = UUID()
         panel = nil
         heads = []; deletedTitles = [:]
+        unreadableRevisions = 0
         itemID = nil
         session = nil
         pendingEditSync = nil
         document = nil
         exporting = false
-        busy = false
+        activity = nil
         error = nil
         dismissToast()
     }
@@ -929,6 +1024,27 @@ struct WorkspaceToast: Identifiable, Equatable {
         #endif
         lock()
         selected = box
+    }
+
+    func createVault(name: String, password: String) {
+        let origin = epoch
+        run { store in
+            let session = try await store.createAndUnlock(name: name, password: password)
+            self.recordCommittedBox(session.box)
+            guard self.epoch == origin else {
+                await store.endSession(session)
+                return {}
+            }
+            return {
+                #if os(macOS)
+                self.stopSockets()
+                #endif
+                // createAndUnlock already revoked the previous core session.
+                self.clearSessionPresentation()
+                self.selected = session.box
+                self.session = session
+            }
+        }
     }
     #if DEBUG
     func generateDebugSamples() {
@@ -951,10 +1067,37 @@ struct WorkspaceToast: Identifiable, Equatable {
     }
     #endif
 
+    func importBackup(at url: URL, independent: Bool, reader: BackupFileRead = BackupFileRead()) {
+        guard store != nil, !busy else { return }
+        #if os(macOS)
+        guard !approvingSSH else { return }
+        #endif
+        let barrier = pendingLock
+        lastActivity = Date()
+        error = nil
+        backupReader = Task {
+            defer { if !Task.isCancelled { backupReader = nil } }
+            await barrier?.value
+            guard !Task.isCancelled else { return }
+            do {
+                let data = try await reader.read(at: url)
+                guard !Task.isCancelled else { return }
+                panel = .restore(data, independent: independent)
+            } catch {
+                if !Task.isCancelled { self.error = L(error) }
+            }
+        }
+    }
+
+    func cancelBackupImport() {
+        backupReader?.cancel()
+        backupReader = nil
+    }
+
     func restoreBackup(_ preview: RestorePreview, alias: String, password: String) {
         run { store in
             let box = try await store.restore(preview, alias: alias, newPassword: password)
-            let boxes = try await store.catalog().boxes
+            self.recordCommittedBox(box)
             return {
                 if case .merge = preview.route, !preview.hasChanges {
                     self.select(box)
@@ -969,7 +1112,6 @@ struct WorkspaceToast: Identifiable, Equatable {
                     #endif
                     self.lock()
                 } else { self.select(box) }
-                self.boxes = boxes
                 self.notify(preview.conflicts > 0
                     ? L("已恢复「%@」。解锁后可在条目列表查看冲突。", box.name)
                     : L("已恢复「%@」，解锁后可查看条目。", box.name),
@@ -994,10 +1136,10 @@ struct WorkspaceToast: Identifiable, Equatable {
         }
         #endif
         deletedTitles = contents.deletedTitles
-        var notices: [String] = []
-        if contents.unreadableRevisions > 0 { notices.append(L("有修订未通过验证。可查看完整条目，原库已保留。")) }
-        if contents.credentialRefreshFailed { notices.append(L("系统填充索引更新失败，可继续使用本机保险箱。")) }
-        if notices.isEmpty { dismissToast() } else { notify(notices.joined(separator: " "), severity: .warning) }
+        unreadableRevisions = contents.unreadableRevisions
+        if contents.credentialRefreshFailed {
+            notify(L("系统填充索引更新失败，可继续使用本机保险箱。"), severity: .warning)
+        } else { dismissToast() }
         if !usesSampleStore, let provider = try? ProviderStore.configured() {
             Task { try? await provider.updateSystemIdentities() }
         }
@@ -1008,7 +1150,7 @@ struct WorkspaceToast: Identifiable, Equatable {
     func unlockDevice(_ box: Box, gate: UnlockGate,
                       biometricsAvailable: @escaping () -> Bool = { VaultStore.biometricsAvailable },
                       updateGate: @escaping (UnlockGate) -> Void) {
-        run { core in
+        run(activity: .unlocking) { core in
             let session: Session
             do {
                 session = try await core.unlockDevice(box, allowMacPassword: gate.allowsMacPassword)
@@ -1020,35 +1162,63 @@ struct WorkspaceToast: Identifiable, Equatable {
                     self.error = notice
                 }
             }
-            let contents = try await core.contents(session)
-            return { self.show(contents, session: session) }
+            return try await self.finishUnlock(session, in: core)
         }
     }
     func unlock(password: String) {
         guard let box = selected else { return }
-        run { core in
+        run(activity: .unlocking) { core in
             let session = try await core.unlock(box, password: password)
+            return try await self.finishUnlock(session, in: core)
+        }
+    }
+
+    private func finishUnlock(_ session: Session, in core: VaultStore) async throws -> @MainActor () -> Void {
+        do {
+            let contents = try await core.contents(session)
+            return { self.show(contents, session: session) }
+        } catch {
+            await core.endSession(session)
+            throw error
+        }
+    }
+
+    func reloadEntries() {
+        guard let session else { return }
+        run { core in
             let contents = try await core.contents(session)
             return { self.show(contents, session: session) }
         }
     }
     func refreshCloudDomain(_ active: Session) async {
         guard let store else { return }
-        let enabled = try? await store.syncEnabled(active.box)
-        let backend = try? await store.syncBackend(active.box)
-        let summary = try? await store.syncSummary(active.box)
-        if session == active {
-            cloudSyncEnabled = enabled
-            vaultSyncBackend = backend
+        do {
+            let summary = try await store.syncSummary(active.box)
+            guard session == active else { return }
+            cloudSyncEnabled = summary?.enabled ?? false
+            vaultSyncBackend = summary?.backend
             vaultSyncSummary = summary
-            if summary?.remoteMissing == true { syncState = .remoteMissing }
+            let hadSettingsError = vaultSyncSettingsError.map { syncState == .error(message: $0) } ?? false
+            vaultSyncSettingsError = nil
+            if summary?.remoteMissing == true {
+                syncState = .remoteMissing
+            } else if syncState == .remoteMissing || hadSettingsError {
+                syncState = summary?.enabled == false ? .paused : .idle
+            }
+        } catch {
+            guard session == active else { return }
+            cloudSyncEnabled = nil
+            vaultSyncBackend = nil
+            vaultSyncSummary = nil
+            let message = L("无法读取本箱的同步设置：%@", L(error))
+            vaultSyncSettingsError = message
+            syncState = .error(message: message)
         }
     }
 
     func finishCloudImport(_ box: Box, from source: VaultStore) async throws -> VaultSyncSummary? {
-        let updated = try await source.list()
         guard store === source else { return nil }
-        boxes = updated
+        recordCommittedBox(box)
         return try await source.syncSummary(box)
     }
 
@@ -1134,14 +1304,11 @@ struct WorkspaceToast: Identifiable, Equatable {
     func tick() {
         if (session != nil || panel != nil || busy), Date().timeIntervalSince(lastActivity) >= Double(autoLockMinutes * 60) { lock() }
     }
-    var groups: [(item: UUID, versions: [Revision])] {
-        allGroups.filter { $0.versions.count > 1 || $0.versions.first?.value != nil }
-    }
-    var availableTags: [String] {
-        Entry.uniqueTags(heads.flatMap { $0.value?.tags ?? [] })
-            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
-    }
-    var allGroups: [(item: UUID, versions: [Revision])] {
+    private(set) var groups: [(item: UUID, versions: [Revision])] = []
+    private(set) var availableTags: [String] = []
+    private(set) var allGroups: [(item: UUID, versions: [Revision])] = []
+
+    private static func grouped(_ heads: [Revision]) -> [(item: UUID, versions: [Revision])] {
         Dictionary(grouping: heads, by: \.item)
             .map { (item: $0.key, versions: $0.value) }
             .sorted { lhs, rhs in

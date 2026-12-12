@@ -151,6 +151,39 @@ func TestVarsNamesOnlyFiltersByDeclarationAndNeverHoldsValues(t *testing.T) {
 	}
 }
 
+func TestEmptyProjectSelectionsDoNotRequestUndeclaredCapabilities(t *testing.T) {
+	root := t.TempDir()
+	config := "vault = \"fixture\"\nset = \"dev\"\nvars = []\nssh_key = []\nservices = []\n"
+	if err := os.WriteFile(filepath.Join(root, ".zv.toml"), []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b := newFake()
+	view, err := describeFor(b, root, "", "")
+	if err != nil || len(view.Variables) != 1 || len(view.Variables[0].Variables) != 0 || len(view.Services) != 0 || len(view.SSHKeys) != 0 {
+		t.Fatalf("empty project declarations: %+v, %v", view, err)
+	}
+	server := &mcpServer{b: b}
+	for _, args := range []map[string]any{
+		{"argv": []string{"/usr/bin/true"}, "cwd": root},
+		{"argv": []string{"/usr/bin/true"}, "cwd": root, "ssh_key": "deploy"},
+	} {
+		payload, err := json.Marshal(args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result := server.runWithSecrets(payload); !result.IsError {
+			t.Fatal("empty declaration allowed a command")
+		}
+	}
+	payload, err := json.Marshal(map[string]string{"service": "github", "method": "GET", "path": "/repos/a", "cwd": root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result := server.httpRequest(payload); !result.IsError || len(b.requests) != 1 {
+		t.Fatal("empty declaration reached the broker")
+	}
+}
+
 func TestFileVarUsesPipeAndLeavesNoFiles(t *testing.T) {
 	tmp := t.TempDir()
 	t.Setenv("TMPDIR", tmp)

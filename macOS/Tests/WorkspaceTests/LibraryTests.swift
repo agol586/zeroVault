@@ -191,6 +191,9 @@ final class LibraryTests: XCTestCase {
         XCTAssertNil(PasswordStrengthAssessment.evaluate(""))
         XCTAssertEqual(PasswordStrengthAssessment.evaluate("short1!")?.level, .weak)
         XCTAssertEqual(PasswordStrengthAssessment.evaluate("aaaaaaaaaaaaaaaa")?.level, .weak)
+        XCTAssertEqual(PasswordStrengthAssessment.evaluate(String(repeating: "Aa1!", count: 4)),
+                       PasswordStrengthAssessment(level: .weak, summary: L("字符片段重复")))
+        XCTAssertEqual(PasswordStrengthAssessment.evaluate("abcdefghijklmnop")?.summary, L("连续字母或数字"))
         XCTAssertEqual(PasswordStrengthAssessment.evaluate("synthetic1234")?.level, .fair)
         XCTAssertEqual(PasswordStrengthAssessment.evaluate("Synthetic-Pass-9876!")?.level, .strong)
     }

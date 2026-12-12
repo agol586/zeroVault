@@ -225,7 +225,7 @@ struct VaultForm: View {
                         if text.isEmpty {
                             Button(L("生成新密钥")) {
                                 do { text = try SSHIdentity.generate(sshAlgorithm) }
-                                catch { model.error = error.localizedDescription }
+                                catch { model.error = L(error) }
                             }
                             .buttonStyle(.borderless)
                         } else {
@@ -303,7 +303,7 @@ struct VaultForm: View {
             try walletDraftState.updateBiometrics(ready: ready, wordCount: walletWordCount)
             if needsDraft, walletDraftState.draft != nil { model.error = nil }
         } catch {
-            model.error = error.localizedDescription
+            model.error = L(error)
         }
     }
 
@@ -727,7 +727,7 @@ struct VaultForm: View {
                     Text(restoreAsCopy ? L("为备份中的条目和历史设置新的箱名与主密码。") : L("本机保险箱与备份的身份或名称不匹配。请为独立副本命名并设置主密码。"))
                     VaultFormField(L("副本名称"), text: $name, prompt: L("输入新的副本名称"))
                         .focused($focusedField, equals: .name)
-                    if usesSourceName { Text(VaultError.copyName.localizedDescription).font(.footnote) }
+                    if usesSourceName { Text(L(VaultError.copyName)).font(.footnote) }
                     else if duplicateName { Text(L("这个名称已被使用。")).font(.footnote) }
                 case .unlock(let box):
                     VaultFormField(L("「%@」的主密码", box.name), text: $pass, prompt: L("输入主密码"), kind: .password)
@@ -791,7 +791,7 @@ struct VaultForm: View {
         } header: {
             Text(passwordLabel)
         } footer: {
-            Text(VaultPasswordPolicy.requirements)
+            Text(L(VaultError.weakPassword))
             if case .backup = panel { Text(L("请单独保管备份口令。换机恢复时需要使用它。")) }
         }
     }
@@ -852,7 +852,7 @@ struct VaultForm: View {
                 text = contents
             }
             model.error = nil
-        } catch { if (error as NSError).code != NSUserCancelledError { model.error = error.localizedDescription } }
+        } catch { if (error as NSError).code != NSUserCancelledError { model.error = L(error) } }
     }
 
     private func loadInitialState() {
@@ -905,28 +905,11 @@ struct VaultForm: View {
         let password = pass
         switch panel {
         case .create:
-            let label = name
-            model.run { store in
-                let session = try await store.createAndUnlock(name: label, password: password)
-                let boxes = try await store.catalog().boxes
-                return {
-                    #if os(macOS)
-                    model.stopSockets()
-                    #endif
-                    model.clearClipboard()
-                    model.selected = session.box
-                    model.session = session
-                    model.heads = []; model.deletedTitles = [:]
-                    model.itemID = nil
-                    model.dismissToast()
-                    model.boxes = boxes
-                    model.panel = nil
-                }
-            }
+            model.createVault(name: name, password: password)
         case .edit(let item, let revisions):
             let comment = SSHIdentity.normalizedComment(sshComment)
             if kind == .ssh, sshComment != nil, comment == nil {
-                model.error = AssetError.sshComment.localizedDescription
+                model.error = L(AssetError.sshComment)
                 return
             }
             if let existingSeed {
@@ -935,7 +918,7 @@ struct VaultForm: View {
                 entry.tags = editedTags
                 if existingSeed.walletAddresses == nil, !text.isEmpty {
                     do { entry.secret = try Mnemonic.validate(text).joined(separator: " ") }
-                    catch { model.error = error.localizedDescription; return }
+                    catch { model.error = L(error); return }
                 }
                 save(entry)
                 return
@@ -994,7 +977,7 @@ struct VaultForm: View {
                 }
                 if kind == .hardware { entry.hardware = hardware }
                 save(entry)
-            } catch { model.error = error.localizedDescription }
+            } catch { model.error = L(error) }
         case .biometrics:
             enableBiometrics(closePanel: true)
         case .password:

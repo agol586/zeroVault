@@ -454,6 +454,13 @@ final class ProviderTests: XCTestCase {
         let a = try await vault.createAndUnlock(name: "First", password: "Synthetic fixture fixture passphrase")
         try await publish(a)
         let rp = "fixture.example", user = "secret-fixture-account", handle = Data([1])
+        let before = try Data(contentsOf: file)
+        XCTAssertThrowsError(try index.register(box: a.box, rp: rp, user: user, handle: handle, excluding: [],
+                                                response: { _ -> Data in throw VaultError.invalid },
+                                                unlock: { _ in projection })) {
+            XCTAssertEqual($0 as? VaultError, .invalid)
+        }
+        XCTAssertEqual(try Data(contentsOf: file), before)
         let key = try index.register(box: a.box, rp: rp, user: user, handle: handle, excluding: []) { _ in projection }
         let b = try await vault.createAndUnlock(name: "Second", password: "Synthetic fixture fixture passphrase")
         try await publish(b)

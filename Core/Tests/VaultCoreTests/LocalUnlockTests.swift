@@ -71,6 +71,7 @@ final class LocalUnlockIntegrationTests: XCTestCase {
 
     private func store(at url: URL, access expectedAccess: SecAccessControlCreateFlags = .userPresence,
                        supportedAlgorithms: Set<DeviceEnvelopeAlgorithm> = [.p256],
+                       localizePrompt: @escaping @Sendable (String) -> String = { $0 },
                        beforeWrap: @escaping @Sendable () async throws -> Void = {},
                        beforeUnwrap: @escaping @Sendable (LAContext) async throws -> Void = { _ in }) throws -> VaultStore {
         let operations = DeviceUnlockOperations(
@@ -96,7 +97,7 @@ final class LocalUnlockIntegrationTests: XCTestCase {
             enrollmentState: { nil }
         )
         return try VaultStore(directory: url, directoryKey: directoryKey, deviceUnlock: operations,
-                                now: { [clock] in clock.withLock { $0 } })
+                                now: { [clock] in clock.withLock { $0 } }, localizePrompt: localizePrompt)
     }
 
     private func fixture(_ store: VaultStore, name: String = "Fixture") async throws -> Session {
@@ -467,6 +468,18 @@ final class LocalUnlockIntegrationTests: XCTestCase {
         _ = try await store.contents(fresh)
     }
 
+    func testDeviceUnlockUsesLocalizedPromptAndPreservesLiteralVaultName() async throws {
+        let store = try store(at: directory(), localizePrompt: { key in
+            key == "验证身份以解锁「%@」" ? "Unlock %@" : key
+        })
+        let session = try await fixture(store, name: "Example %@")
+        try await store.configureLocalUnlock(session, password: password, allowMacPassword: true, interval: .never)
+        await store.lockAll()
+        _ = try await store.unlockDevice(session.box, allowMacPassword: true)
+        let reasons = await prompt.reasons
+        XCTAssertEqual(reasons.last, "Unlock Example %@")
+    }
+
     func testExistingBiometricEnvelopeSurvivesMacPasswordSetupCancellationAndOptOut() async throws {
         let store = try store(at: directory())
         let session = try await fixture(store)
@@ -517,6 +530,48 @@ final class LocalUnlockIntegrationTests: XCTestCase {
         await expect(.authentication) { _ = try await source.unlockDevice(box, allowMacPassword: true) }
         let recovered = try await source.unlock(box, password: password)
         _ = try await source.contents(recovered)
+    }
+
+    func testResetRequiresCurrentDamageSessionAndMasterPassword() async throws {
+        let store = try store(at: directory())
+        let first = try await fixture(store)
+        let box = first.box
+        try await store.save(Entry(kind: .note, title: "Recovery fixture", secret: "Synthetic note"),
+                             item: UUID(), parents: [], session: first)
+        let before = try await store.contents(first).heads
+        let database = try Database(await store.url(box.name))
+        let healthy = try XCTUnwrap(database.deviceAuthorization())
+        let noDamage = try await store.localAuthorizationReset(first)
+        XCTAssertNil(noDamage)
+        let damaged = Data([0, 1])
+        try database.setDeviceAuthorization(damaged)
+        let candidate = try await store.localAuthorizationReset(first)
+        let preview = try XCTUnwrap(candidate)
+        await store.lock(box)
+        await expect(.locked) { try await store.resetLocalAuthorization(preview, session: first, password: password) }
+        let active = try await store.unlock(box, password: password)
+        await expect(.authentication) { try await store.resetLocalAuthorization(preview, session: active, password: "wrong") }
+        XCTAssertEqual(try database.deviceAuthorization(), damaged)
+
+        for replacement in [Data([2]), healthy] {
+            try database.setDeviceAuthorization(replacement)
+            await expect(.changed) { try await store.resetLocalAuthorization(preview, session: active, password: password) }
+            XCTAssertEqual(try database.deviceAuthorization(), replacement)
+        }
+
+        try database.setDeviceAuthorization(damaged)
+        try await store.resetLocalAuthorization(preview, session: active, password: password)
+        let emptyRecord = try XCTUnwrap(database.deviceAuthorization())
+        await expect(.changed) { try await store.resetLocalAuthorization(preview, session: active, password: password) }
+        XCTAssertEqual(try database.deviceAuthorization(), emptyRecord)
+        let after = try await store.contents(active).heads
+        XCTAssertEqual(after, before)
+        let status = try await store.localUnlockStatus(box)
+        XCTAssertFalse(status.allowsMacPassword)
+        XCTAssertFalse(status.allowsSSHPrivateKeyPassword)
+        await expect(.deviceRequired) { _ = try await store.biometricUnlock(box) }
+        try await store.configureLocalUnlock(active, password: password, allowMacPassword: true, interval: .twoWeeks)
+        _ = try await store.unlockDevice(box, allowMacPassword: true)
     }
 
     func testDisablingMacUnlockDuringAnOutstandingRequestRevokesThatRequest() async throws {
@@ -720,6 +775,71 @@ final class LocalUnlockIntegrationTests: XCTestCase {
             _ = try await vault.agentReply(packet, session: session, peer: "synthetic.ssh")
         }
         XCTAssertEqual(try Data(contentsOf: path), original)
+        guard case .damaged = try await vault.sshSigningHistory(session) else {
+            return XCTFail("An empty existing row must be repairable")
+        }
+    }
+
+    func testDamagedSSHAuditIsArchivedAtomicallyAndSigningResumesWithFreshHistory() async throws {
+        let url = directory()
+        let vault = try store(at: url, access: .biometryCurrentSet)
+        let first = try await fixture(vault)
+        let box = first.box
+        let secret = try SSHIdentity.generate(.ed25519)
+        let item = UUID()
+        try await vault.save(Entry(kind: .ssh, title: "Audit fixture", secret: secret), item: item, parents: [], session: first)
+        try await vault.enableBiometrics(first, password: password)
+        let identity = try SSHIdentity(secret)
+        let packet = Data([13]) + SSHWire.field(identity.publicBlob) + SSHWire.field(Data([1])) + SSHWire.word(0)
+        let path = await vault.url(box.name)
+        let db = try Database(path)
+        let damaged = Data([0xAB, 0xCD])
+        try db.setSSHAudit(damaged)
+        guard case let .damaged(preview) = try await vault.sshSigningHistory(first) else { return XCTFail("Expected damage") }
+        await vault.lock(box)
+        await expect(.locked) { try await vault.recoverSSHSigningHistory(preview, session: first, password: password) }
+        let active = try await vault.unlock(box, password: password)
+        await expect(.authentication) { try await vault.recoverSSHSigningHistory(preview, session: active, password: "wrong") }
+        XCTAssertEqual(try db.sshAudit(), damaged)
+        try db.setSSHAudit(Data([1]))
+        await expect(.changed) { try await vault.recoverSSHSigningHistory(preview, session: active, password: password) }
+        XCTAssertFalse(try db.hasArchivedSSHAudit())
+
+        let domain = "ssh-audit/1/" + box.id.uuidString
+        let logKey = HKDF<SHA256>.deriveKey(inputKeyMaterial: directoryKey, info: Data(domain.utf8), outputByteCount: 32)
+        let newer = try Cipher.seal(Data(#"{"version":2,"events":[]}"#.utf8), key: logKey, domain: domain)
+        try db.setSSHAudit(newer)
+        await expect(.version) { _ = try await vault.sshSigningHistory(active) }
+        await expect(.changed) { try await vault.recoverSSHSigningHistory(preview, session: active, password: password) }
+        XCTAssertEqual(try db.sshAudit(), newer)
+
+        try db.setSSHAudit(damaged)
+        func sql(_ statement: String) throws -> String {
+            let process = Process(), output = Pipe()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
+            process.arguments = [path.path, statement]
+            process.standardOutput = output
+            try process.run()
+            let bytes = output.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            XCTAssertEqual(process.terminationStatus, 0)
+            return String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        _ = try sql("CREATE TRIGGER fail_audit BEFORE INSERT ON ssh_audit BEGIN SELECT RAISE(ABORT,'fixture'); END;")
+        await expect(.io) { try await vault.recoverSSHSigningHistory(preview, session: active, password: password) }
+        XCTAssertEqual(try db.sshAudit(), damaged)
+        XCTAssertFalse(try db.hasArchivedSSHAudit())
+        _ = try sql("DROP TRIGGER fail_audit")
+        try await vault.recoverSSHSigningHistory(preview, session: active, password: password)
+        await expect(.changed) { try await vault.recoverSSHSigningHistory(preview, session: active, password: password) }
+        XCTAssertEqual(try sql("SELECT hex(data) FROM ssh_audit_archive"), "ABCD")
+        _ = try await vault.agentReply(packet, session: active, peer: "synthetic.ssh")
+        let reopened = try store(at: url)
+        let session = try await reopened.unlock(box, password: password)
+        let history = try await reopened.sshSigningHistory(session, item: item)
+        guard case let .available(events, archived) = history else { return XCTFail("Expected readable history") }
+        XCTAssertTrue(archived)
+        XCTAssertEqual(events.map(\.result), [.signed])
     }
 
     func testRevokingSSHViewPreservesUnavailableMacLoginEnvelope() async throws {

@@ -13,7 +13,7 @@ public struct VaultPasskey: Codable, Equatable, Sendable {
     public var algorithm: PasskeyAlgorithm? { PasskeyAlgorithm(rawValue: algorithmIdentifier) }
     public var isDeviceBound: Bool { enclave != nil }
     var boundDeviceName: String? { enclave?.boundDeviceName }
-    var isAvailableOnThisDevice: Bool {
+    public var isAvailableOnThisDevice: Bool {
         guard let algorithm, let key = try? key() else { return false }
         return algorithm.signing.isAvailableOnThisDevice(key)
     }

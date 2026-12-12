@@ -187,6 +187,7 @@ extension VaultWindow {
                 ForEach(model.boxes) { box in
                     NavigationLink(value: box.id) { sidebarBoxLabel(box) }
                 }
+                if model.directoryNeedsAttention { directoryDiagnostics }
             }
             if model.session != nil {
                 Section(L("安全域")) {
@@ -318,6 +319,7 @@ extension VaultWindow {
             sidebarBoxMenu.padding(.horizontal, 12).padding(.bottom, 6)
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 15) {
+                    if model.directoryNeedsAttention { directoryDiagnostics }
                     if model.session != nil {
                         workspaceSidebarSections
                         sidebarGroup(L("安全工具")) {

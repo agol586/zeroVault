@@ -12,6 +12,22 @@ final class MenuTests: XCTestCase {
         return NSHostingMenu(rootView: view)
     }
 
+    func testConflictedRowOffersHistoryWithoutPickingASecretFromOneBranch() throws {
+        guard #available(macOS 14.4, *) else { throw XCTSkip("NSHostingMenu requires macOS 14.4") }
+        let model = VaultWorkspace()
+        let item = UUID()
+        let versions = ["fixture-a", "fixture-b"].map {
+            Revision(id: UUID(), item: item, parents: [], value: Entry(kind: .token, title: "Fixture", secret: $0))
+        }
+        let window = VaultWindow(model: model)
+        let single = menu(window.entryContextMenu(group: (item, [versions[0]])))
+        XCTAssertNotNil(single.item(withTitle: L("复制 API Token")))
+        let conflict = menu(window.entryContextMenu(group: (item, versions)))
+        XCTAssertEqual(conflict.items.map(\.title), [L("版本历史…")])
+        conflict.performActionForItem(at: 0)
+        XCTAssertEqual(model.itemID, item)
+    }
+
     func testSSHStoragePickerOffersBothChoicesBeforeCheckingAuthorization() throws {
         guard #available(macOS 14.4, *) else { throw XCTSkip("NSHostingMenu requires macOS 14.4") }
         var hardware = false
@@ -45,6 +61,7 @@ final class MenuTests: XCTestCase {
             XCTAssertEqual(backup.last?.isEnabled, true)
             XCTAssertEqual(entries.item(withTitle: "本机解锁设置…")?.isEnabled, unlocked)
             XCTAssertEqual(entries.item(withTitle: "新建保险箱…")?.isEnabled, true)
+            XCTAssertEqual(entries.item(withTitle: "重新载入保险箱目录")?.isEnabled, true)
             if unlocked {
                 entries.performActionForItem(at: entries.indexOfItem(withTitle: "导出当前箱备份…"))
                 guard case .backup = model.panel else { return XCTFail("Export must open the backup form") }
@@ -98,7 +115,7 @@ final class MenuTests: XCTestCase {
     func testQuitIsAvailableWithNoOpenVaultEvenWhenBusy() throws {
         guard #available(macOS 14.4, *) else { throw XCTSkip("NSHostingMenu requires macOS 14.4") }
         let model = VaultWorkspace()
-        model.busy = true
+        model.activity = .working
         var calls = 0
         let root = menu(VaultMenu(model: model, quit: { calls += 1 }))
         let item = try XCTUnwrap(root.item(withTitle: "退出 ZeroVault"))

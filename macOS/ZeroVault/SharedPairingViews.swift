@@ -12,6 +12,12 @@ struct SharedPairingCodeView: View {
         VStack(spacing: 12) {
             if let data = SharedPairing.qrPNG(payload), let image = NSImage(data: data) {
                 Image(nsImage: image).interpolation(.none).resizable().scaledToFit().frame(width: 220, height: 220)
+                    .accessibilityHidden(true)
+            }
+            DisclosureGroup(L("二维码内容")) {
+                ScrollView {
+                    Text(verbatim: payload).font(.caption.monospaced()).textSelection(.enabled)
+                }.frame(maxHeight: 80)
             }
             Text(L("核对码")).font(.caption).foregroundStyle(.secondary)
             Text(checkCode).font(.system(.title3, design: .monospaced)).textSelection(.enabled)
@@ -38,7 +44,7 @@ struct SharedPairingEntryView: View {
                 if let failure { Text(failure).foregroundStyle(.red) }
                 Button(L("核验并继续")) {
                     do { try onSubmit(payload, code); failure = nil }
-                    catch { failure = error.localizedDescription }
+                    catch { failure = L(error) }
                 }
                 .disabled(payload.isEmpty || code.isEmpty)
             }

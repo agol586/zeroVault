@@ -421,12 +421,14 @@ final class CLIAuthorizationTests: XCTestCase {
         let wire = Wire()
         wire.body = "echo synthetic-http-token"
         let script = Script([.once], current: f.session)
-        let reply = try await f.store.performHTTP(call(), host: script.host, transport: wire.transport)
+        let path = "/repos/" + String(repeating: "a", count: 520) + "/fixture"
+        let reply = try await f.store.performHTTP(call("GET", path), host: script.host, transport: wire.transport)
         XCTAssertEqual(wire.requests[0].value(forHTTPHeaderField: "Authorization"), "Bearer synthetic-http-token")
         XCTAssertEqual(wire.requests[0].url?.host, "api.example.com")
         XCTAssertEqual(reply.body, "echo [REDACTED:TOKEN]")
         XCTAssertNil(reply.headers["Set-Cookie"])
         XCTAssertEqual(script.approvals[0].source, "mcp_http")
+        XCTAssertEqual(script.approvals[0].http, "GET https://api.example.com" + path)
         let json = String(decoding: try JSONEncoder().encode(try await f.store.cliAudit(f.session)), as: UTF8.self)
         XCTAssertFalse(json.contains("synthetic-http-token") || json.contains("synthetic-query") || json.contains("Bearer"))
     }

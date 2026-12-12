@@ -14,18 +14,49 @@ extension VaultWindow {
             Button { showingCloudImport = true } label: {
                 Label(L("从云端添加保险箱"), systemImage: "icloud.and.arrow.down").frame(maxWidth: .infinity)
             }.vaultAction()
+        }.disabled(model.busy)
+    }
+
+    var directoryDiagnostics: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !model.unreadableVaultFiles.isEmpty {
+                DisclosureGroup(L("无法读取的文件（%d）", model.unreadableVaultFiles.count)) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(model.unreadableVaultFiles, id: \.self) { file in
+                            Text(file).font(.caption.monospaced()).textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+            }
+            if let error = model.directoryError {
+                Text(error).font(.callout).foregroundStyle(.secondary)
+            }
+            Button(action: model.rescanDirectory) {
+                Label(L("重新载入保险箱目录"), systemImage: "arrow.clockwise").frame(maxWidth: .infinity)
+            }.buttonStyle(.borderedProminent).disabled(model.busy)
         }
     }
 
-    static let biometricLabel: (title: String, symbol: String) = {
+    private var restoreSeparateVault: some View {
+        Button { openBackup(independent: true) } label: {
+            Label(L("从备份恢复独立副本…"), systemImage: "arrow.counterclockwise").frame(maxWidth: .infinity)
+        }.buttonStyle(.bordered).disabled(model.busy)
+    }
+
+    private static let biometricType: LABiometryType = {
         let context = LAContext()
         _ = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
-        switch context.biometryType {
+        return context.biometryType
+    }()
+
+    static var biometricLabel: (title: String, symbol: String) {
+        switch biometricType {
         case .touchID: return ("Touch ID", "touchid")
         case .faceID: return ("Face ID", "faceid")
         default: return (L("生物识别"), "person.badge.key")
         }
-    }()
+    }
 
     func lockedVault(_ box: Box) -> some View {
         let shortcut = unlockGate.shortcut(deviceEnabled: deviceEnabled, biometric: Self.biometricLabel)
@@ -61,7 +92,7 @@ extension VaultWindow {
                         #endif
                     }
                 Button(action: unlock) {
-                    if model.busy {
+                    if model.activity == .unlocking {
                         HStack(spacing: 8) {
                             ProgressView().controlSize(.small)
                             Text(L("正在解锁…"))
@@ -73,7 +104,7 @@ extension VaultWindow {
                 .vaultAction(prominent: true).disabled(password.isEmpty)
                 if let shortcut, !unlockGate.needsMasterConfirmation { Button(L("使用 %@", shortcut.title)) { model.error = nil; unlockGate.usingPassword = false; password = "" } }
             }
-            if model.busy && page == .shortcut {
+            if model.activity == .unlocking && page == .shortcut {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
                     Text(L("正在验证身份…")).font(.callout).foregroundStyle(.secondary)
@@ -96,10 +127,24 @@ extension VaultWindow {
 
     @ViewBuilder var navigation: some View {
         if !model.ready {
-            VStack(spacing: 12) {
-                if model.loadingDirectory { ProgressView(L("正在打开保险箱目录")) }
-                else { Button(L("重新载入保险箱目录")) { Task { await model.start() } } }
-            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            if let reason = model.directoryError {
+                VaultEntryGate(title: L("无法打开保险箱目录"), subtitle: reason, statusSymbol: "exclamationmark.triangle") {
+                    Button(L("重新载入保险箱目录")) { Task { await model.start() } }.buttonStyle(.borderedProminent)
+                }
+            } else {
+                ProgressView(L("正在打开保险箱目录")).frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        } else if model.boxes.isEmpty && model.directoryNeedsAttention {
+            NavigationStack {
+                VaultEntryGate(title: L("暂时无法读取保险箱"), subtitle: model.unreadableVaultFiles.isEmpty
+                               ? L("无法打开保险箱目录") : L("目录中已有保险箱文件。检查文件是否可用后，重新载入目录。"),
+                               statusSymbol: "exclamationmark.triangle") {
+                    directoryDiagnostics
+                    if model.directoryError == nil {
+                        restoreSeparateVault
+                    }
+                }.navigationTitle("ZeroVault")
+            }
         } else if model.boxes.isEmpty {
             NavigationStack { welcome.navigationTitle("ZeroVault") }
         } else if let active = model.session {
@@ -134,12 +179,22 @@ extension VaultWindow {
             NavigationSplitView(preferredCompactColumn: $lockedColumn) {
                 sidebar
             } detail: {
-                VaultEntryGate(title: active.box.name, subtitle: L("保险箱已解锁，可以保存第一个条目。"), statusSymbol: "lock.open.fill") {
-                    Button(action: newEntry) {
-                        Label(L("创建第一个条目"), systemImage: "plus").frame(maxWidth: .infinity)
-                    }.vaultAction(prominent: true)
-                    Button(L("从备份恢复…")) { openBackup() }
-                }.navigationTitle(active.box.name)
+                if model.unreadableRevisions > 0 {
+                    VaultEntryGate(title: active.box.name, subtitle: L("当前没有可验证的条目。原保险箱已保留。"),
+                                   statusSymbol: "exclamationmark.triangle") {
+                        Button(action: model.reloadEntries) {
+                            Label(L("重新读取条目"), systemImage: "arrow.clockwise").frame(maxWidth: .infinity)
+                        }.buttonStyle(.borderedProminent)
+                        restoreSeparateVault
+                    }.disabled(model.busy).navigationTitle(active.box.name)
+                } else {
+                    VaultEntryGate(title: active.box.name, subtitle: L("保险箱已解锁，可以保存第一个条目。"), statusSymbol: "lock.open.fill") {
+                        Button(action: newEntry) {
+                            Label(L("创建第一个条目"), systemImage: "plus").frame(maxWidth: .infinity)
+                        }.vaultAction(prominent: true)
+                        Button(L("从备份恢复…")) { openBackup() }
+                    }.disabled(model.busy).navigationTitle(active.box.name)
+                }
             }
         } else {
             NavigationSplitView(preferredCompactColumn: $libraryColumn) {
@@ -299,7 +354,7 @@ extension VaultWindow {
         } label: {
             VStack(alignment: .leading, spacing: 3) {
                 Text(L("登录密码"))
-                if let warning = model.passwordWarnings[revision.id] {
+                if let warning = model.passwordFindings[revision.id]?.reasons {
                     Label(warning, systemImage: "exclamationmark.triangle").font(.footnote).foregroundStyle(.orange)
                 } else {
                     Text(L("%d 位 · 已通过本地密码检查", entry.secret.count)).font(.footnote).foregroundStyle(.secondary)

@@ -48,9 +48,6 @@ func (m *mappings) Set(value string) error {
 }
 
 func parseVars(value string) ([]string, error) {
-	if value == "" {
-		return nil, nil
-	}
 	seen := map[string]bool{}
 	var names []string
 	for _, name := range strings.Split(value, ",") {
@@ -200,6 +197,9 @@ func prepare(b broker, p runPlan) (*prepared, error) {
 	if p.Set == "" && p.SSHKey == "" {
 		return nil, errors.New("请指定保险箱、变量集与命令")
 	}
+	if p.Vars != nil && len(p.Vars) == 0 && len(p.FileVars) == 0 {
+		return nil, errors.New("未选择要注入的变量")
+	}
 	argv := append([]string(nil), p.Argv...)
 	path, target, err := resolveCommand(argv[0])
 	if err != nil {
@@ -281,6 +281,12 @@ func run(args []string, output io.Writer) error {
 		return runVars(args[1:], output, &socketBroker{})
 	}
 	if len(args) >= 1 && args[0] == "mcp" {
+		if len(args) == 2 && (args[1] == "--help" || args[1] == "-h") {
+			return printUsage(output)
+		}
+		if len(args) != 1 {
+			return errors.New("用法：zv mcp")
+		}
 		return runMCP(os.Stdin, output, &socketBroker{})
 	}
 	if len(args) < 1 || args[0] != "run" {
@@ -335,7 +341,7 @@ func run(args []string, output io.Writer) error {
 	}
 	switch {
 	case explicit["ssh-key"]:
-		if *sshKey == "" || (len(cfg.SSHKeys) > 0 && !containsString(cfg.SSHKeys, *sshKey)) {
+		if *sshKey == "" || (cfg.SSHKeys != nil && !containsString(cfg.SSHKeys, *sshKey)) {
 			return errors.New("--ssh-key 不在 .zv.toml 声明的 ssh_key 中")
 		}
 		plan.SSHKey = *sshKey
@@ -392,6 +398,9 @@ func runVars(args []string, output io.Writer, b broker) error {
 	vault := flags.String("vault", "", "目标保险箱")
 	set := flags.String("set", "", "环境变量集")
 	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return printUsage(output)
+		}
 		return err
 	}
 	if !*namesOnly || flags.NArg() != 0 {
@@ -460,12 +469,12 @@ func describeFor(b broker, cwd, vault, set string) (*capabilityView, error) {
 		view.Variables = append(view.Variables, item)
 	}
 	for _, s := range caps.Services {
-		if len(cfg.Services) == 0 || containsString(cfg.Services, s.Name) {
+		if cfg.Services == nil || containsString(cfg.Services, s.Name) {
 			view.Services = append(view.Services, s)
 		}
 	}
 	for _, k := range caps.SSHKeys {
-		if len(cfg.SSHKeys) == 0 || containsString(cfg.SSHKeys, k.Name) {
+		if cfg.SSHKeys == nil || containsString(cfg.SSHKeys, k.Name) {
 			view.SSHKeys = append(view.SSHKeys, sshKeyView{Name: k.Name, Description: k.Description})
 		}
 	}

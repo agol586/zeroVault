@@ -7,7 +7,7 @@ import UniformTypeIdentifiers
 import VaultCore
 
 enum SecurityTool: String, Identifiable {
-    case command, generator, audit
+    case command, generator, audit, repairLocalAuthorization
     #if os(macOS)
     case localUnlock
     #endif
@@ -105,11 +105,12 @@ struct VaultWindow: View {
     #endif
     @State var showingCloudImport = false
     @State var biometricEnrollment: BiometricEnrollment?
+    @State private var authorizationReset: LocalAuthorizationReset?
     var deviceEnabled: Bool { biometricEnrollment?.isAvailableOnThisDevice == true }
     @State var allowsSSHPrivateKeyPassword = false
     @State var unlockGate = UnlockGate()
     @State var opening = false
-    @State private var openingIndependentCopy = false
+    @State private var backupSelection: (epoch: UUID, independent: Bool)?
     @State var revealedLogin: UUID?
     @State var query = ""
     @State var searching = false
@@ -141,6 +142,8 @@ struct VaultWindow: View {
     #endif
 
     var visibleGroups: [(item: UUID, versions: [Revision])] {
+        if !hasActiveFilters { return model.groups }
+        let query = self.query.trimmingCharacters(in: .whitespacesAndNewlines)
         let groups = model.allGroups.filter { group in
             let deleted = group.versions.count == 1 && group.versions.first?.value == nil
             if deletedOnly { return deleted && (query.isEmpty || model.deletedTitles[group.item]?.localizedCaseInsensitiveContains(query) == true) }
@@ -325,6 +328,7 @@ struct VaultWindow: View {
         let _ = L10n.setOverride(activeLanguage)
         return Menu {
             Button(L("新建保险箱…")) { model.panel = .create }.keyboardShortcut("n", modifiers: [.command,.shift])
+            Button(L("重新载入保险箱目录"), action: model.rescanDirectory)
             Button(L("搜索当前保险箱"), action: findEntries).keyboardShortcut("f").disabled(model.session == nil || model.heads.isEmpty)
             Divider()
             if let session = model.session {
@@ -344,7 +348,9 @@ struct VaultWindow: View {
             #endif
             Button(L("当前箱同步…")) { showingCloud = true }.disabled(model.session == nil)
             Button(L("从云端添加保险箱…")) { showingCloudImport = true }.disabled(!model.ready)
-            if let session = model.session, VaultStore.biometricsAvailable {
+            if model.session != nil, authorizationReset != nil {
+                Button(L("修复本机解锁设置…")) { openTool(.repairLocalAuthorization) }
+            } else if let session = model.session, VaultStore.biometricsAvailable {
                 if biometricEnrollment != nil {
                     Button(L("重新设置本箱生物识别…")) { model.panel = .biometrics }
                     Button(L("关闭本箱生物识别")) {
@@ -360,7 +366,9 @@ struct VaultWindow: View {
             Button(L("修改主密码…")) { model.panel = .password }.disabled(model.session == nil)
             #if os(macOS)
             Divider()
-            Button(L("本机解锁设置…")) { openTool(.localUnlock) }.disabled(model.session == nil)
+            if authorizationReset == nil {
+                Button(L("本机解锁设置…")) { openTool(.localUnlock) }.disabled(model.session == nil)
+            }
             Button(L("本机 SSH 与 CLI…")) { showingDeveloper = true }.disabled(model.session == nil)
             #endif
             Section(L("备份与恢复")) {
@@ -414,7 +422,7 @@ struct VaultWindow: View {
     }
 
     var feedbackVisible: Bool {
-        model.busy || model.clipboardSeconds > 0 || model.toast != nil || visibleSyncAlert != nil
+        (model.busy && model.activity != .unlocking) || model.clipboardSeconds > 0 || model.toast != nil || visibleSyncAlert != nil
     }
 
     /// Bottom inset so the floating bar never permanently covers the last row.
@@ -441,11 +449,18 @@ struct VaultWindow: View {
     }
 
     @ViewBuilder var feedbackBar: some View {
-        if model.busy {
+        if model.busy && model.activity != .unlocking {
             workspaceFeedback {
                 HStack(spacing: 8) {
-                    ProgressView().controlSize(.small).accessibilityLabel(L("正在处理"))
-                    Text(L("正在处理…")).foregroundStyle(.secondary)
+                    ProgressView().controlSize(.small).accessibilityHidden(true)
+                    if model.readingBackup {
+                        Text(L("正在读取加密备份…")).foregroundStyle(.secondary)
+                        Button(L("取消")) { model.cancelBackupImport() }.touchTarget()
+                    } else if model.activity == .readingDirectory {
+                        Text(L("正在打开保险箱目录")).foregroundStyle(.secondary)
+                    } else {
+                        Text(L("正在处理…")).foregroundStyle(.secondary)
+                    }
                 }
             }
         } else if model.clipboardSeconds > 0 {
@@ -580,8 +595,19 @@ struct VaultWindow: View {
             unlockGate.checkedBoxID = nil
             allowsSSHPrivateKeyPassword = false
             biometricEnrollment = nil
+            authorizationReset = nil
             guard let box = model.selected else { return }
-            let enrollment = try? await model.store?.biometricEnrollment(box)
+            let enrollment: BiometricEnrollment?
+            do {
+                enrollment = try await model.store?.biometricEnrollment(box)
+            } catch {
+                enrollment = nil
+                if let session = model.session, session.box == box {
+                    let preview = try? await model.store?.localAuthorizationReset(session)
+                    guard !Task.isCancelled, model.session == session else { return }
+                    authorizationReset = preview
+                }
+            }
             guard !Task.isCancelled, box.id == model.selected?.id else { return }
             #if os(macOS)
             let status = try? await model.store?.localUnlockStatus(box)
@@ -594,7 +620,27 @@ struct VaultWindow: View {
             unlockGate.checkedBoxID = box.id
         }
         .onChange(of: password) { _, _ in model.lastActivity = Date() }
-        .onChange(of: model.epoch) { _, _ in libraryColumn = .content; lockedColumn = .detail; unlockGate.usingPassword = false; showingVersions = false; showingCloud = false; showingEnvironmentCheck = false; pendingAutoFillAlgorithm = nil; securityTool = nil; nextToolAction = nil; mfaEditor = nil; showingDeveloper = false; password = ""; resetFilters(); searching = false; revealedLogin = nil }
+        .onChange(of: model.epoch) { _, _ in
+            libraryColumn = .content
+            lockedColumn = .detail
+            unlockGate.usingPassword = false
+            showingVersions = false
+            showingCloud = false
+            showingCloudAccounts = false
+            showingCloudImport = false
+            showingEnvironmentCheck = false
+            pendingAutoFillAlgorithm = nil
+            securityTool = nil
+            nextToolAction = nil
+            mfaEditor = nil
+            showingDeveloper = false
+            backupSelection = nil
+            opening = false
+            password = ""
+            resetFilters()
+            searching = false
+            revealedLogin = nil
+        }
         .onChange(of: model.selected?.id) { _, _ in password = ""; resetFilters(); searching = false; revealedLogin = nil }
         .onChange(of: model.itemID, initial: true) { _, item in
             revealedLogin = nil
@@ -714,6 +760,16 @@ struct VaultWindow: View {
 
     @ViewBuilder private func securityToolSheet(_ tool: SecurityTool) -> some View {
         switch tool {
+        case .repairLocalAuthorization:
+            if let session = model.session, let preview = authorizationReset {
+                LocalAuthorizationRepairView(model: model, session: session, preview: preview) {
+                    authorizationReset = nil
+                    biometricEnrollment = nil
+                    allowsSSHPrivateKeyPassword = false
+                    securityTool = nil
+                    model.notify(L("本机授权已重置。可在保险箱操作中重新启用。"), severity: .success)
+                }.modifier(SheetPrivacy())
+            }
         case .audit:
             passwordReview(embedded: false).modifier(SheetPrivacy())
         case .generator:
@@ -779,25 +835,20 @@ struct VaultWindow: View {
             })
         }
         .fileImporter(isPresented: $opening, allowedContentTypes: [.vaultBackup, .data]) { result in
-            let independent = openingIndependentCopy
-            openingIndependentCopy = false
+            let selection = backupSelection
+            backupSelection = nil
+            guard let selection, selection.epoch == model.epoch else { return }
             do {
                 let url = try result.get()
-                let scoped = url.startAccessingSecurityScopedResource()
-                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                let file = try FileHandle(forReadingFrom: url)
-                defer { try? file.close() }
-                guard let data = try file.read(upToCount: VaultStore.archiveLimit + 1), !data.isEmpty else { throw VaultError.invalid }
-                guard data.count <= VaultStore.archiveLimit else { throw VaultError.backupSizeLimit }
-                model.panel = .restore(data, independent: independent)
-            } catch { if (error as NSError).code != NSUserCancelledError { model.error = error.localizedDescription } }
+                model.importBackup(at: url, independent: selection.independent)
+            } catch { if (error as NSError).code != NSUserCancelledError { model.error = L(error) } }
         }
         .fileExporter(isPresented: $model.exporting, document: model.document, contentType: .vaultBackup,
                       defaultFilename: model.document?.filename) { result in
             model.document = nil
             switch result {
             case .success(let url): model.notify(L("已保存 %@ · %@", url.lastPathComponent, Date().formatted(date: .abbreviated, time: .shortened)), severity: .success, autoDismissAfter: .seconds(5))
-            case .failure(let e): if (e as NSError).code != NSUserCancelledError { model.error = e.localizedDescription }
+            case .failure(let e): if (e as NSError).code != NSUserCancelledError { model.error = L(e) }
             }
         }
     }
@@ -810,7 +861,7 @@ struct VaultWindow: View {
     }
 
     func openBackup(independent: Bool = false) {
-        openingIndependentCopy = independent
+        backupSelection = (model.epoch, independent)
         opening = true
     }
 

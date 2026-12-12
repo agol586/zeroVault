@@ -209,7 +209,8 @@ public enum PasswordAudit {
         }.sorted { ($0.value?.title ?? "").localizedStandardCompare($1.value?.title ?? "") == .orderedAscending }
     }
 
-    static func pattern(in password: String, length: Int) -> PasswordFinding.Pattern? {
+    public static func pattern(in password: String) -> PasswordFinding.Pattern? {
+        let length = password.count
         guard length >= 6 else { return nil }
         let prefix = Array(password.prefix(4))
         for width in 1...4 where length >= 3 * width && length.isMultiple(of: width) {
@@ -245,7 +246,7 @@ public enum PasswordAudit {
         return entries.compactMap { r, e, digest in
             let reused = groups[digest, default: 0] > 1
             let length = e.secret.count
-            let pattern = pattern(in: e.secret, length: length)
+            let pattern = pattern(in: e.secret)
             guard length < 12 || reused || pattern != nil else { return nil }
             return PasswordFinding(id: r.id, title: e.title, short: length < 12, reused: reused, pattern: pattern)
         }.sorted { $0.title < $1.title }

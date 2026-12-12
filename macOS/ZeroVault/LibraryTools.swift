@@ -17,13 +17,23 @@ struct VersionHistory: View {
     let didRestore: () -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var rows: [RevisionSummary] = []
+    @State private var loading = true
+    @State private var loadError: String?
     @State private var selected: RevisionSummary?
     @State private var problem: String?
     @State private var confirming = false
     @State private var working = false
     private func reload() async {
-        do { rows = try await model.store?.versions(of: item, session: session) ?? [] }
-        catch { problem = error.localizedDescription }
+        loading = true
+        loadError = nil
+        defer { loading = false }
+        do {
+            guard let store = model.store else { throw VaultError.locked }
+            rows = try await store.versions(of: item, session: session)
+        } catch {
+            rows = []
+            loadError = L(error)
+        }
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -44,6 +54,19 @@ struct VersionHistory: View {
                     }
                 }
             }
+            .overlay {
+                if loading {
+                    ProgressView(L("正在读取版本历史"))
+                } else if let loadError {
+                    ContentUnavailableView {
+                        Label(L("无法读取版本历史"), systemImage: "exclamationmark.triangle")
+                    } description: { Text(loadError) } actions: {
+                        Button(L("重试")) { Task { await reload() } }
+                    }
+                } else if rows.isEmpty {
+                    ContentUnavailableView(L("没有版本记录"), systemImage: "clock")
+                }
+            }
             if let problem { Text(problem).foregroundStyle(.red) }
             HStack { Spacer(); Button(L("完成")) { dismiss() }.keyboardShortcut(.cancelAction) }
         }
@@ -60,10 +83,20 @@ struct VersionHistory: View {
                     do {
                         if selected.isDeleted { try await store.save(nil, item: item, parents: parents, session: session) }
                         else { try await store.restoreVersion(selected.id, of: item, currentHeads: parents, session: session) }
+                    } catch {
+                        problem = L(error)
+                        await reload()
+                        return
+                    }
+                    do {
                         let contents = try await store.contents(session)
                         guard model.session == session else { return }
                         model.show(contents, session: session, afterEdit: true); didRestore(); dismiss()
-                    } catch { problem = error.localizedDescription; await reload() }
+                    } catch {
+                        guard model.session == session else { return }
+                        model.lock()
+                        model.notify(L("版本已保存。请重新解锁以读取最新条目。"), severity: .warning)
+                    }
                 }
             }
             Button(L("取消"), role: .cancel) {}
@@ -98,6 +131,9 @@ struct PasswordStrengthAssessment: Equatable {
     static func evaluate(_ password: String) -> Self? {
         guard !password.isEmpty else { return nil }
         let length = password.count
+        if let pattern = PasswordAudit.pattern(in: password) {
+            return Self(level: .weak, summary: pattern.localizedReason)
+        }
         var classes = 0
         if password.rangeOfCharacter(from: .lowercaseLetters) != nil { classes += 1 }
         if password.rangeOfCharacter(from: .uppercaseLetters) != nil { classes += 1 }
@@ -164,15 +200,20 @@ struct LoginPasswordField: View {
     }
 }
 
-private extension PasswordFinding {
+private extension PasswordFinding.Pattern {
+    var localizedReason: String {
+        switch self {
+        case .repetition: L("字符片段重复")
+        case .sequence: L("连续字母或数字")
+        }
+    }
+}
+
+extension PasswordFinding {
     var reasons: String {
         var labels: [String] = []
         if short { labels.append(L("少于 12 个字符")) }
-        switch pattern {
-        case .repetition: labels.append(L("字符片段重复"))
-        case .sequence: labels.append(L("连续字母或数字"))
-        case nil: break
-        }
+        if let pattern { labels.append(pattern.localizedReason) }
         if reused { labels.append(L("跨条目复用")) }
         return labels.joined(separator: " · ")
     }
@@ -211,7 +252,7 @@ struct PasswordReview: View {
                     ? L("%@未收录此密码。", source)
                     : L("%@记录此密码出现 %d 次。", source, count)
             } catch {
-                if !Task.isCancelled, requestID == token { result = error.localizedDescription }
+                if !Task.isCancelled, requestID == token { result = L(error) }
             }
             if requestID == token { job = nil }
         }
@@ -331,7 +372,7 @@ struct PasswordReview: View {
         }
         .fileImporter(isPresented: $pickingDirectory, allowedContentTypes: [.folder]) { response in
             do { lookup(directory: try response.get()) }
-            catch { if (error as NSError).code != NSUserCancelledError { result = error.localizedDescription } }
+            catch { if (error as NSError).code != NSUserCancelledError { result = L(error) } }
         }
         .onDisappear { cancelQuery() }
     }
@@ -396,7 +437,7 @@ struct VaultSecretGenerator: View {
             error = nil
         } catch {
             output = ""
-            self.error = error.localizedDescription
+            self.error = L(error)
         }
     }
 

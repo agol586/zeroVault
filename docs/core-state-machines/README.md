@@ -1,8 +1,10 @@
 # ZeroVault 核心状态机与闭环审计
 
-以 `main` 的 `3117c57` 为基线。核心流程有明确的成功、拒绝与回收路径，仍有四处恢复缺口，分别涉及 iCloud 硬删除、通行密钥注册回执中断、本机授权配置损坏和 SSH 审计损坏。
+以下七张图和审计结果记录 `3117c57` 的行为。当时发现四处恢复缺口。此后，本机快捷授权和 SSH 签名历史密文未通过认证时都可在当前设备上修复。[本机授权恢复](../vault-format.md#设备信封) · [签名历史恢复流程](../developer-assets.md#签名历史损坏时)
 
 ## 状态机
+
+当前工作区从首次启动到解锁的用户路径见[首次打开与目录恢复](../design.md#首次打开与目录恢复)，其中包含目录重试、切换到新箱和条目校验失败后的操作。
 
 | 状态图 | 核验的状态与边界 | Archify 图源 |
 | --- | --- | --- |
@@ -14,14 +16,14 @@
 | [zv 命令环境授权](cli.svg) | 双向对端校验、单条命令范围、当前修订复核、终止和执行。 | [JSON](cli.json) |
 | [系统填充与通行密钥注册](autofill.svg) | 投影授权与撤销、系统填充、注册持久化、宿主导入和系统回执。 | [JSON](autofill.json) |
 
-## 仍有缺口的分支
+## 审计基线中有缺口的分支
 
 | 分支 | 当前行为与恢复边界 |
 | --- | --- |
 | **已同步的云端记录被外部硬删除** | 找不到已确认的清单，或收到本区修订及区域被硬删除的事件时，本轮拒绝提交并保留本机库。暂停会清除暂存批次并更换同步代次，但保留清单指纹、已确认修订和可信游标。临时合成测试验证，暂停再启用仍保留已确认状态与游标，即使选择保留本机密码也会拒绝缺失的清单。同一个箱缺少重建云端副本的状态转换。条目内的正常删除写墓碑，仍可同步和恢复历史。[云端事件处理](../../Core/Sources/VaultCore/CloudVaultSync.swift#L256) · [暂停与清单校验](../../Core/Sources/VaultCore/SyncStore.swift#L98) |
 | **通行密钥已落盘，系统未收到注册回执** | 扩展先写入加密的待导入修订。取消或视图离开会推进请求代次，阻止过期完成回调；宿主仍会导入待导入修订。持久化状态缺少区分系统已收到成功与系统未完成注册的字段或补偿转换。现有回归验证了待导入记录在没有系统回执参与时仍可重放。系统端取消后的结果需在签名扩展上复验。[扩展注册回调](../../macOS/CredentialProvider/CredentialProviderController.swift#L216) · [注册写入](../../Core/Sources/VaultCore/ProviderStore.swift#L156) · [宿主导入](../../Core/Sources/VaultCore/ProviderStore.swift#L298) · [重放测试](../../Core/Tests/VaultCoreTests/ProviderTests.swift#L345) |
-| **本机授权配置损坏** | 主密码解锁仍可访问条目，现有快捷授权配置读取和更新都依赖旧记录成功解码。临时合成测试验证，主密码解锁成功后，现有设置仍会拒绝更新并保留损坏记录。设置界面缺少就地重置入口。[本机授权设置](../../Core/Sources/VaultCore/DeviceEnvelope.swift#L187) · [主密码回退测试](../../Core/Tests/VaultCoreTests/LocalUnlockTests.swift#L498) · [项目验收记录](../implementation-roadmap.md#本机授权审计) |
-| **SSH 审计损坏后无法恢复签名** | 回包前必须成功追加审计记录。审计记录为空或认证失败时，原密文保留，该箱的签名请求持续失败，历史界面只提示暂时无法读取。现有回归以合成数据确认拒绝及原库字节不变。应用缺少同箱恢复入口。[签名回包前的审计写入](../../Core/Sources/VaultCore/DeveloperService.swift#L185) · [历史界面](../../macOS/ZeroVault/VaultWindow.swift#L3895) · [损坏审计回归](../../Core/Tests/VaultCoreTests/LocalUnlockTests.swift#L704) |
+| **本机授权配置损坏** | 用户可以用主密码解锁，在「保险箱操作」确认重置当前设备的授权，然后重新登记。重置时核心复核会话、主密码和损坏记录。记录变化时需要重新确认。[恢复规格](../../specs/local-authorization-recovery/spec.md) · [回归范围](../implementation-roadmap.md#本机授权审计) |
+| **SSH 审计损坏后签名中断** | 签名回包前需要成功追加历史。历史密文未通过验证时，可从该箱的 SSH 历史页用主密码确认修复。核心归档原始字节并建立新历史，用户可重新发起签名。[恢复流程](../developer-assets.md#签名历史损坏时) · [事务和失败恢复](../../specs/ssh-audit-recovery/spec.md) |
 
 ## 已核实的回路与终点
 

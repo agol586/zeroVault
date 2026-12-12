@@ -409,7 +409,11 @@ extension VaultStore {
         let lease = request.lease.flatMap(UUID.init(uuidString:))
         let cwd = request.cwd, item = selected.item, executableIsInterpreter = Self.isInterpreter(executable)
         let args = String(decoding: try JSONEncoder().encode(request.argv), as: UTF8.self)
-        let prompt = "允许 zv 运行 " + args + "？\n目录：" + cwd + "\n保险箱：" + session.box.name + "\n来源：" + (source == "mcp" ? "MCP" : "zv") + (sshKey.map { "\nSSH 密钥：" + $0 } ?? "") + "\n变量集：" + entry.title + "\n变量：" + names.joined(separator: ", ")
+        let prompt = [
+            promptText("允许 zv 运行 %@？", args), promptText("目录：%@", cwd), promptText("保险箱：%@", session.box.name),
+            promptText("来源：%@", source == "mcp" ? "MCP" : "zv"), sshKey.map { promptText("SSH 密钥：%@", $0) },
+            promptText("变量集：%@", entry.title), promptText("变量：%@", names.joined(separator: ", "))
+        ].compactMap { $0 }.joined(separator: "\n")
         let scope = CLIScope(item: item, names: names, cwd: cwd, source: source, sshKey: sshKey, lease: lease)
         let approval = CLIApprovalRequest(id: UUID(), box: session.box, set: entry.title, item: item, variables: names,
                                           argv: request.argv, cwd: cwd, highRisk: entry.isHighRisk,
@@ -548,10 +552,10 @@ extension VaultStore {
         let lease = request.lease.flatMap(UUID.init(uuidString:))
         let scope = CLIScope(item: selected.item, names: [rule.text], cwd: service.origin, source: "mcp_http", sshKey: nil, lease: lease)
         let line = call.method + " " + service.origin + service.basePath + call.path
-        let prompt = "允许 MCP 调用「" + entry.title + "」？\n请求：" + line + "\n规则：" + rule.text + "\n保险箱：" + session.box.name
+        let prompt = promptText("允许 MCP 调用「%@」？\n请求：%@\n规则：%@\n保险箱：%@", entry.title, line, rule.text, session.box.name)
         let approval = CLIApprovalRequest(id: UUID(), box: session.box, set: entry.title, item: selected.item, variables: [rule.text],
                                           argv: [], cwd: service.origin, highRisk: entry.isHighRisk, interpreter: false,
-                                          source: "mcp_http", sshKey: nil, http: Self.displayable(line, limit: 512),
+                                          source: "mcp_http", sshKey: nil, http: line,
                                           afterUnlock: attempt.afterUnlock)
         let (tier, ruleID) = try await authorize(session, selected: selected, scope: scope, approval: approval, prompt: prompt,
                                                  argv0: attempt.argv0, host: host)

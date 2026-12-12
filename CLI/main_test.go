@@ -19,7 +19,7 @@ func TestHelpPrintsUsageWithoutConnectingOrReadingScopeIntoOutput(t *testing.T) 
 	t.Setenv("ZV_SOCKET", "/missing/zerovault.sock")
 	t.Setenv("ZV_VAULT", "synthetic-vault-name")
 	t.Setenv("ZV_SET", "synthetic-set-name")
-	for _, args := range [][]string{{"--help"}, {"-h"}, {"run", "--help"}, {"run", "-h"}} {
+	for _, args := range [][]string{{"--help"}, {"-h"}, {"run", "--help"}, {"run", "-h"}, {"vars", "--help"}, {"vars", "-h"}, {"mcp", "--help"}, {"mcp", "-h"}} {
 		var output bytes.Buffer
 		if err := run(args, &output); err != nil {
 			t.Fatalf("%v: %v", args, err)
@@ -113,6 +113,9 @@ func TestRedactorHandlesEncodingsAndSplitChunks(t *testing.T) {
 }
 
 func TestParseVarsAndMap(t *testing.T) {
+	if _, err := parseVars(""); err == nil {
+		t.Fatal("accepted an empty explicit variable selection")
+	}
 	vars, err := parseVars("A,B,A")
 	if err != nil || !reflect.DeepEqual(vars, []string{"A", "B"}) {
 		t.Fatalf("%v %v", vars, err)

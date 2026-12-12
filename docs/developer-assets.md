@@ -59,6 +59,8 @@ API_TOKEN = "TOKEN"
 
 命令行选项优先于 `.zv.toml`，后者优先于 `ZV_VAULT`、`ZV_SET`。
 
+显式传入空的 `--vars` 会报错。`vars = []` 表示项目默认选取零个普通变量。只需要文件变量时可用 `--file-var` 指定。`services = []` 和 `ssh_key = []` 分别关闭项目内的 HTTP 服务调用和按名称选取 SSH 密钥。
+
 | 命令或选项 | 作用 |
 |---|---|
 | `zv vars --names-only` | 只返回可用变量名、服务名、SSH 密钥名和说明。无需批准，不返回值。 |
@@ -77,7 +79,23 @@ API_TOKEN = "TOKEN"
 | `run_with_secrets(argv, cwd, vars?, ssh_key?, map?, file_vars?, clean_env?)` | `argv` 必须是数组，不经过 shell。始终脱敏输出，`clean_env` 默认为 true。输出约 1 MiB 截断，10 分钟超时。 |
 | `http_request(service, method, path, query?, headers?, body?, cwd?)` | 由 ZeroVault 注入认证头并向固定的上游 HTTPS 地址发请求，凭证不离开保险库核心。响应已脱敏，最多 1 MiB。 |
 
-确认窗口显示来源 `MCP`、完整 `argv` 和 `cwd`。「本次会话」绑定长驻的 `zv mcp` 进程：Agent 退出、连接断开或锁箱，授权立即失效，最长 8 小时、最多 50 次。「始终允许」规则按来源区分，`zv` 的规则不适用于 MCP。
+命令确认窗口显示来源、完整参数及工作目录。HTTP 确认窗口列出服务、方法、请求路径和命中的规则。「本次会话」绑定长驻的 `zv mcp` 进程。Agent 退出、连接断开或锁箱即失效，最长 8 小时、最多 50 次。「始终允许」规则按来源区分。
+
+```mermaid
+flowchart TD
+    C[执行命令] --> V{解析普通变量与文件变量}
+    V -->|显式请求的范围为空| D[拒绝请求]
+    V -->|范围有效| A[核对命令、目录及变量名]
+    H[发送 HTTP 请求] --> R{服务、目标与规则允许}
+    R -->|否| D
+    R -->|是| B[核对服务、方法、路径及规则]
+    A --> P{已有有效授权或用户批准}
+    B --> P
+    P -->|否| D
+    P -->|是| F{复查会话与条目并写入审计}
+    F -->|失败| D
+    F -->|成功| S[按范围交付变量或代发请求]
+```
 
 #### HTTP 代理服务
 
@@ -111,6 +129,23 @@ ZV_HTTP_RATE=30
 - VS Code / Copilot：写入 `.vscode/mcp.json`，顶层键为 `servers`，并加 `"type": "stdio"`。
 - Codex：`~/.codex/config.toml` 中 `[mcp_servers.zerovault]`，`command = "zv"`，`args = ["mcp"]`。
 
+### 签名历史损坏时
+
+Mac 上打开「保险箱操作 → 本机 SSH 与 CLI → 查看 SSH 签名历史」。如果当前箱的历史密文未通过验证，Agent 会拒绝返回签名。选择「修复签名历史」并输入当前主密码，应用会将损坏的原始字节单独保存在本机箱内，并建立新的加密历史。修复后重新发起原来的 SSH 操作，每次签名仍须获批。全箱和单条密钥的历史都会提示此前存在中断。
+
+```mermaid
+flowchart TD
+    A[签名历史未通过验证] --> B[暂停返回签名]
+    B --> C[从条目或全箱历史确认修复范围]
+    C --> D{会话、主密码和原始记录核对通过}
+    D -->|否| E[保留当前记录，重新核对]
+    D -->|是| F[同一事务保留原件并建立新历史]
+    F -->|写入失败| B
+    F -->|提交成功| G[重新发起 SSH 请求并逐次授权]
+```
+
+此入口处理的是本机历史密文的认证失败。文件读取失败或历史版本超出当前应用支持范围时，会显示读取错误。[存储与恢复规格](../specs/ssh-audit-recovery/spec.md)
+
 ## 密码与其他资产
 
 - **密码审计**会标出短于 12 字符、重复使用，或整串由重复片段或连续序列组成的密码。离线泄露检查按 SHA-1 的前五位找本地文件，单文件最多 4 MiB。选联网检查时，应用只把哈希前缀发给查询服务，在本机匹配后缀。[Pwned Passwords API](https://haveibeenpwned.com/API/v3#PwnedPasswords)
@@ -128,7 +163,7 @@ ZV_HTTP_RATE=30
 | `DEVELOPMENT_TEAM`、`ZV_MAC_IDENTITY` | 开发团队和 macOS 签名身份 |
 | `ZV_APP_IDENTIFIER` | 宿主 Bundle ID，扩展在其后追加 `.credentials` |
 | `ZV_APP_GROUP`、`ZV_KEYCHAIN_GROUP` | App Group 和含团队前缀的 Keychain Group |
-| `ZV_HOST_ENTITLEMENTS` | 仅配置填充时，使用 `Signing/Host.entitlements`（macOS）或 `Signing/Host-iOS.entitlements`（iOS） |
+| `ZV_HOST_ENTITLEMENTS` | 只启用系统填充时，宿主和扩展均使用 `Signing/CredentialProvider.entitlements`。同时启用 CloudKit 时，宿主使用 `Signing/Host.entitlements`（macOS）或 `Signing/Host-iOS.entitlements`（iOS），并配置云容器及推送环境。 |
 | `ZV_PROVIDER_ENTITLEMENTS` | `Signing/CredentialProvider.entitlements` |
 
 先在系统设置里启用 ZeroVault 自动填充，再在解锁的箱里打开「本箱系统填充」，选择设备信封算法并输入当前保险箱主密码。给登录和 TOTP 条目填上对应的域名。系统只能看到匹配且没有冲突的条目，扩展里的秘密副本受本箱设备授权保护。通行密钥支持 ES256。在 macOS 26 或 iOS 26 及以上，扩展也能处理网站提供的 ML-DSA-65（`-49`），浏览器端支持情况见[后量子验收记录](../specs/post-quantum/tasks.md#0310-实施与验收状态)。系统验证码填充需要 macOS 15 或 iOS/iPadOS 18 及以上。[真机验收](implementation-roadmap.md#待验收)

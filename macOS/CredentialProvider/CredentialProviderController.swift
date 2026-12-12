@@ -135,7 +135,10 @@ private struct ProviderPicker: View {
                 return row.kind == kind && (services.isEmpty || hosts.contains(row.domain))
             }
             show(rows.isEmpty ? L("没有已授权的匹配凭据") : L("选择要使用的凭据"), rows.map { row in
-                Selection(title: row.domain + " · " + row.user + " · " + row.box.name) {
+                let parts = [row.domain, row.user, row.box.name].filter { !$0.isEmpty }
+                let kind = row.kind == .passkey ? L("通行密钥") : L("密码")
+                let title = (parameters == nil ? parts : [kind] + parts).joined(separator: " · ")
+                return Selection(title: title) {
                     self.provide(row, store: store, hash: parameters?.clientDataHash)
                 }
             })
@@ -215,19 +218,17 @@ private struct ProviderPicker: View {
                     let kindLabel = hardwareBound ? L("SEP 本机通行密钥") : L("软件通行密钥")
                     return Selection(title: L("%@ · %@ · %@", box.name, kindLabel, algorithm.displayName)) {
                         self.perform(reason: L("为 %@ 的 %@ 创建通行密钥", rp, user), operation: { context in
-                            try store.register(box: box, rp: rp, user: user, handle: handle, excluding: excludedIDs,
-                                               context: context, hardwareBound: hardwareBound, algorithm: algorithm)
-                        }) { passkey in
-                            do {
-                                let credential = try ASPasskeyRegistrationCredential(relyingParty: rp, clientDataHash: request.clientDataHash,
-                                                                                     credentialID: passkey.credentialID, attestationObject: passkey.attestation())
-                                let generation = self.generation
-                                Task {
-                                    try? await store.updateSystemIdentities()
-                                    guard self.generation == generation else { return }
-                                    self.extensionContext.completeRegistrationRequest(using: credential, completionHandler: nil)
-                                }
-                            } catch { self.cancel(.failed) }
+                            try store.registrationResponse(box: box, rp: rp, user: user, handle: handle, excluding: excludedIDs,
+                                                           context: context, hardwareBound: hardwareBound, algorithm: algorithm)
+                        }) { response in
+                            let credential = ASPasskeyRegistrationCredential(relyingParty: rp, clientDataHash: request.clientDataHash,
+                                                                             credentialID: response.credentialID, attestationObject: response.attestation)
+                            let generation = self.generation
+                            Task {
+                                try? await store.updateSystemIdentities()
+                                guard self.generation == generation else { return }
+                                self.extensionContext.completeRegistrationRequest(using: credential, completionHandler: nil)
+                            }
                         }
                     }
                 }

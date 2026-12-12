@@ -303,6 +303,7 @@ final class SharedVaultTests: XCTestCase {
         XCTAssertNotNil(SharedPairing.qrPNG(text))
         let code = SharedPairing.checkCode(admin.invite)
         XCTAssertEqual(try SharedPairing.acceptInvite(text, code: code.uppercased()), admin.invite)
+        XCTAssertEqual(try SharedPairing.acceptInvite(" " + text + "\n", code: code), admin.invite)
         XCTAssertThrowsError(try SharedPairing.acceptInvite(text, code: "0000 0000 0000 0000 0000")) { XCTAssertEqual($0 as? SharedVaultError, .codeMismatch) }
         var bytes = Array(text.utf8)
         bytes[12] = bytes[12] == UInt8(ascii: "A") ? UInt8(ascii: "B") : UInt8(ascii: "A")

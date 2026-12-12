@@ -80,13 +80,13 @@ extension Entry {
 extension VaultStore {
     public func authorizeWalletDraft(_ session: Session, title: String = "") async throws {
         let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let name = title.isEmpty ? "钱包草稿" : title
-        let reason = "查看「\(session.box.name) / \(name)」的助记词"
+        let name = title.isEmpty ? localizePrompt("钱包草稿") : title
+        let reason = promptText("查看「%@ / %@」的助记词", session.box.name, name)
         try await approveSensitiveUse(session, reason: reason, promptForBiometrics: true)
     }
 
     public func saveWallet(_ draft: WalletDraft, item: UUID, title: String, tags: [String], session: Session) async throws {
-        try await approveSensitiveUse(session, reason: "验证此设备可以查看「" + title + "」的助记词并保存钱包")
+        try await approveSensitiveUse(session, reason: promptText("验证此设备可以查看「%@」的助记词并保存钱包", title))
         try save(draft.verifiedEntry(title: title, tags: tags), item: item, parents: [], session: session)
     }
 

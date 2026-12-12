@@ -124,7 +124,8 @@ final class Database {
         case SQLITE_DONE: return nil
         case SQLITE_ROW:
             let count = Int(sqlite3_column_bytes(stmt, 0))
-            guard count > 0, let bytes = sqlite3_column_blob(stmt, 0) else { throw VaultError.authentication }
+            if count == 0 { return Data() }
+            guard let bytes = sqlite3_column_blob(stmt, 0) else { throw VaultError.io }
             return Data(bytes: bytes, count: count)
         default: throw VaultError.io
         }
@@ -137,6 +138,23 @@ final class Database {
             sqlite3_bind_blob(stmt, 1, $0.baseAddress, Int32($0.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
         }
         guard status == SQLITE_OK, sqlite3_step(stmt) == SQLITE_DONE else { throw VaultError.io }
+    }
+
+    func preserveDamagedSSHAudit() throws {
+        try execute("CREATE TABLE IF NOT EXISTS ssh_audit_archive (id INTEGER PRIMARY KEY, data BLOB NOT NULL)")
+        try execute("INSERT INTO ssh_audit_archive(data) SELECT data FROM ssh_audit WHERE singleton=1")
+        guard sqlite3_changes(handle) == 1 else { throw VaultError.changed }
+    }
+
+    func hasArchivedSSHAudit() throws -> Bool {
+        // Created atomically with the first archived record, and retained across client upgrades.
+        let stmt = try statement("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ssh_audit_archive'")
+        defer { sqlite3_finalize(stmt) }
+        switch sqlite3_step(stmt) {
+        case SQLITE_ROW: return true
+        case SQLITE_DONE: return false
+        default: throw VaultError.io
+        }
     }
     /// Single-row sealed blobs for local CLI state. `table` is always a compile-time constant.
     func localBlob(_ table: String) throws -> Data? {

@@ -183,10 +183,9 @@ struct EntryAutoFillBanner: View {
             #else
             .padding(.vertical, 4)
             #endif
-            .task {
+            .task(id: entry) {
                 guard entry.kind == .passkey else { return }
-                let checked = await entry.signingDeviceStatus()
-                if !Task.isCancelled, let checked { passkeyAvailable = checked.isAvailableOnThisDevice }
+                passkeyAvailable = (try? VaultPasskey(entry: entry).isAvailableOnThisDevice) == true
             }
         }
     }
@@ -452,28 +451,33 @@ struct SystemEnvironmentSheet: View {
                 systemAutoFillEnabled = false
                 return
             }
-            systemAutoFillEnabled = await ASCredentialIdentityStore.shared.state().isEnabled
+            let enabled = await ASCredentialIdentityStore.shared.state().isEnabled
+            guard !Task.isCancelled else { return }
+            systemAutoFillEnabled = enabled
         }
     }
 
     @ViewBuilder private var autoFillControl: some View {
-        if !availableAlgorithms.isEmpty {
-            HStack(spacing: 6) {
-                Menu(enrolledAlgorithmID == nil ? L("启用…") : L("切换…")) {
-                    ForEach(availableAlgorithms, id: \.self) { algorithm in
-                        Button(enrolledAlgorithmID == algorithm.rawValue
-                            ? L("重新登记 %@", algorithm.displayName)
-                            : L("使用 %@", algorithm.displayName)) {
-                            onEnrollAutoFill(algorithm)
-                        }
-                    }
-                    if enrolledAlgorithmID != nil {
-                        Divider()
-                        Button(L("停用"), role: .destructive, action: onDisableAutoFill)
+        if availableAlgorithms.isEmpty {
+            if enrolledAlgorithmID != nil {
+                Button(L("停用"), role: .destructive, action: onDisableAutoFill)
+                    .disabled(model.busy)
+            }
+        } else {
+            Menu(enrolledAlgorithmID == nil ? L("启用…") : L("切换…")) {
+                ForEach(availableAlgorithms, id: \.self) { algorithm in
+                    Button(enrolledAlgorithmID == algorithm.rawValue
+                        ? L("重新登记 %@", algorithm.displayName)
+                        : L("使用 %@", algorithm.displayName)) {
+                        onEnrollAutoFill(algorithm)
                     }
                 }
-                .disabled(model.busy)
+                if enrolledAlgorithmID != nil {
+                    Divider()
+                    Button(L("停用"), role: .destructive, action: onDisableAutoFill)
+                }
             }
+            .disabled(model.busy)
         }
     }
 }

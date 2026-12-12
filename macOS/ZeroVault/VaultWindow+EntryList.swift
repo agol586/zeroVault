@@ -12,10 +12,9 @@ extension VaultWindow {
     }
 
     #if os(macOS)
-    @ViewBuilder private func entryContextMenu(group: (item: UUID, versions: [Revision])) -> some View {
-        let revision = group.versions.first { $0.value != nil }
+    @ViewBuilder func entryContextMenu(group: (item: UUID, versions: [Revision])) -> some View {
+        let revision = group.versions.count == 1 ? group.versions.first : nil
         if let revision, let entry = revision.value {
-            let single = group.versions.count == 1
             switch entry.kind {
             case .login:
                 if !entry.username.isEmpty {
@@ -80,37 +79,28 @@ extension VaultWindow {
                 EmptyView()
             }
             Divider()
-            if single {
-                Button { model.toggleFavorite(revision) } label: {
-                    Label(entry.isFavorite ? L("取消收藏") : L("收藏"),
-                          systemImage: entry.isFavorite ? "star.slash" : "star")
-                }
-                .disabled(model.busy)
-                Button { edit(revision, among: group.versions) } label: {
-                    Label(L("编辑条目…"), systemImage: "pencil")
-                }
-                .disabled(model.busy)
-            }
-            Button {
-                model.itemID = group.item
-                showingVersions = true
-            } label: {
-                Label(L("版本历史…"), systemImage: "clock.arrow.circlepath")
+            Button { model.toggleFavorite(revision) } label: {
+                Label(entry.isFavorite ? L("取消收藏") : L("收藏"),
+                      systemImage: entry.isFavorite ? "star.slash" : "star")
             }
             .disabled(model.busy)
-            if single {
-                Divider()
-                Button(role: .destructive) { deletingEntry = revision } label: {
-                    Label(L("删除条目…"), systemImage: "trash")
-                }
-                .disabled(model.busy)
+            Button { edit(revision, among: group.versions) } label: {
+                Label(L("编辑条目…"), systemImage: "pencil")
             }
-        } else {
-            Button {
-                model.itemID = group.item
-                showingVersions = true
-            } label: {
-                Label(L("查看历史并恢复…"), systemImage: "clock.arrow.circlepath")
+            .disabled(model.busy)
+        }
+        Button {
+            model.itemID = group.item
+            showingVersions = true
+        } label: {
+            Label(group.versions.contains { $0.value != nil } ? L("版本历史…") : L("查看历史并恢复…"),
+                  systemImage: "clock.arrow.circlepath")
+        }
+        .disabled(model.busy)
+        if let revision, revision.value != nil {
+            Divider()
+            Button(role: .destructive) { deletingEntry = revision } label: {
+                Label(L("删除条目…"), systemImage: "trash")
             }
             .disabled(model.busy)
         }
@@ -217,9 +207,9 @@ extension VaultWindow {
                 if model.groups.isEmpty && !hasActiveFilters {
                     let hasDeleted = model.allGroups.contains { $0.versions.count == 1 && $0.versions.first?.value == nil }
                     ContentUnavailableView {
-                        Label(L("保险箱还是空的"), systemImage: "tray")
+                        Label(hasDeleted ? L("所有可见条目均已删除") : L("保险箱还是空的"), systemImage: hasDeleted ? "trash" : "tray")
                     } description: {
-                        Text(L("添加登录凭证、SSH 密钥、验证码或安全笔记，所有内容均在本机加密保存。"))
+                        Text(hasDeleted ? L("删除的条目会保留在这里，方便随时从版本历史中恢复。") : L("添加登录凭证、SSH 密钥、验证码或安全笔记，所有内容均在本机加密保存。"))
                     } actions: {
                         Button(action: newEntry) {
                             Label(L("新建条目"), systemImage: "plus")
@@ -252,6 +242,11 @@ extension VaultWindow {
         }
         .safeAreaInset(edge: .top, spacing: 0) {
             VStack(alignment: .leading, spacing: 6) {
+                if model.unreadableRevisions > 0 {
+                    Label(L("有修订未通过验证。可查看完整条目，原库已保留。"), systemImage: "exclamationmark.triangle")
+                        .font(.callout)
+                    Button(L("重新读取条目"), action: model.reloadEntries).disabled(model.busy)
+                }
                 #if os(macOS)
                 librarySearchBar
                 #endif
@@ -410,7 +405,7 @@ extension VaultWindow {
                 if entry.isDeviceBound {
                     SigningDeviceLabel(entry: entry, compact: true).id(revision.id)
                 }
-                if let warning = model.passwordWarnings[revision.id] {
+                if let warning = model.passwordFindings[revision.id]?.reasons {
                     VaultStatusIcon(title: L("密码告警：%@", warning), symbol: "exclamationmark.triangle")
                 }
             }

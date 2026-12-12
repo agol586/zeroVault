@@ -56,7 +56,7 @@ public enum VaultPasswordPolicy {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         let candidate = trimmed.lowercased()
         return trimmed.unicodeScalars.count >= minimumLength && !common.contains(candidate) &&
-            PasswordAudit.pattern(in: candidate, length: candidate.count) == nil
+            PasswordAudit.pattern(in: candidate) == nil
     }
 
     static func validate(_ value: String) throws {

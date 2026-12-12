@@ -33,7 +33,7 @@ struct UnlockGate {
             usingPassword = true
         } else if (error as? LAError)?.code != .userCancel {
             usingPassword = true
-            return error.localizedDescription
+            return L(error)
         }
         return nil
     }
@@ -43,6 +43,86 @@ struct UnlockSelection: Equatable {
     let box: UUID?
     let epoch: UUID
     let session: Session?
+}
+
+struct LocalAuthorizationRepairView: View {
+    @ObservedObject var model: VaultWorkspace
+    let session: Session
+    let preview: LocalAuthorizationReset
+    let onReset: () -> Void
+    var body: some View {
+        VaultRecoveryConfirmation(model: model, title: L("修复「%@」的本机解锁", session.box.name),
+                                  explanation: effect, guidance: L("输入当前主密码以重置授权。保险箱中的条目会保留。"),
+                                  actionLabel: L("重置本机授权"), perform: { core, password in
+            try await core.resetLocalAuthorization(preview, session: session, password: password)
+        }, onSuccess: onReset)
+    }
+
+    private var effect: String {
+        #if os(macOS)
+        L("此设备的授权记录未通过验证。重置会关闭本箱的生物识别、Mac 登录密码解锁和软件 SSH 私钥快捷查看。")
+        #else
+        L("此设备的授权记录未通过验证。重置会关闭本箱在此设备上的生物识别解锁。")
+        #endif
+    }
+}
+
+struct VaultRecoveryConfirmation: View {
+    @ObservedObject var model: VaultWorkspace
+    let title: String
+    let explanation: String
+    let guidance: String
+    let actionLabel: String
+    let perform: (VaultStore, String) async throws -> Void
+    let onSuccess: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var password = ""
+    @State private var failure: String?
+
+    var body: some View {
+        ViewThatFits(in: .vertical) {
+            fields
+            ScrollView { fields }
+        }
+        #if os(macOS)
+        .frame(width: 440)
+        #endif
+        .disabled(model.busy)
+        .interactiveDismissDisabled(model.busy)
+    }
+
+    private var fields: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text(title).font(.title2.bold()).accessibilityAddTraits(.isHeader)
+            Text(explanation)
+            Text(guidance)
+            SecureField(L("当前保险箱主密码"), text: $password)
+                .vaultPlainTextInput().onSubmit(submit)
+            if let failure { Text(failure).foregroundStyle(.red) }
+            HStack {
+                Spacer()
+                Button(L("取消")) { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(actionLabel, action: submit)
+                    .disabled(password.isEmpty).keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(24)
+    }
+
+    private func submit() {
+        guard !password.isEmpty, !model.busy else { return }
+        let submitted = password
+        password = ""
+        failure = nil
+        model.run { core in
+            do {
+                try await perform(core, submitted)
+                return onSuccess
+            } catch {
+                return { failure = L(error) }
+            }
+        }
+    }
 }
 
 #if os(macOS)
@@ -67,7 +147,7 @@ final class MacUnlockForm {
             sshAlgorithm = status.allowsSSHPrivateKeyPassword ? status.sshAlgorithm : .p256
             interval = status.interval
             loaded = true
-        } catch { failure = error.localizedDescription }
+        } catch { failure = L(error) }
     }
 
     func canSave(busy: Bool) -> Bool { loaded && !masterPassword.isEmpty && !busy }
@@ -86,7 +166,7 @@ final class MacUnlockForm {
                 try await core.configureLocalUnlock(session, password: password, allowMacPassword: allow, interval: period, allowSSHPrivateKeyPassword: allowPrivateKey, loginAlgorithm: login, sshAlgorithm: ssh)
                 return onSaved
             } catch {
-                return { self.failure = error.localizedDescription }
+                return { self.failure = L(error) }
             }
         }
     }

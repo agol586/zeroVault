@@ -17,5 +17,7 @@ ZeroVault 是一个还在开发中的本地加密保险箱，可以存密码、S
 ## 文档
 
 - 用法和配置。[SSH、CLI 与系统填充](docs/developer-assets.md) · [云同步](docs/cloud-sync.md) · [界面与快捷键](docs/design.md)
-- 实现和测试。[架构](docs/architecture.md) · [术语](GLOSSARY.md) · [验证与待办](docs/implementation-roadmap.md)
+- 故障恢复。[本机快捷解锁失效](docs/vault-format.md#设备信封) · [SSH 签名历史损坏](docs/developer-assets.md#签名历史损坏时) · [从加密备份恢复](docs/vault-format.md#备份与恢复)
+- 实现和测试。[架构](docs/architecture.md) · [术语](GLOSSARY.md) · [验证与待办](docs/implementation-roadmap.md) · [功能与界面审核](docs/product-audit.md)
+- 发布验收。[本机候选版本与分发流程图](docs/release/README.md)
 - 开发约定。[项目章程](docs/constitution.md) · [Codex 开发环境](docs/agents/setup.md)

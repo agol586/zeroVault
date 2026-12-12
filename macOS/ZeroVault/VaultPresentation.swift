@@ -135,8 +135,8 @@ struct EntryTypeAppearance {
     let symbol: String
     let color: Color
 
-    static let enclaveSSH = Self(title: L("硬件 SSH"), symbol: "cpu", color: VaultPalette.brass)
-    static let deleted = Self(title: L("已删除"), symbol: "trash", color: .secondary)
+    static var enclaveSSH: Self { Self(title: L("硬件 SSH"), symbol: "cpu", color: VaultPalette.brass) }
+    static var deleted: Self { Self(title: L("已删除"), symbol: "trash", color: .secondary) }
 }
 
 extension Entry.Kind {

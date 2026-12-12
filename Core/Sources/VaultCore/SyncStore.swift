@@ -38,6 +38,8 @@ public enum VaultSyncError: LocalizedError {
 public enum PasswordChoice { case automatic, local, cloud }
 
 public struct VaultSyncSummary: Equatable, Sendable {
+    public let backend: SyncBackendKind
+    public let enabled: Bool
     public let itemCount: Int?
     public let lastModifiedAt: Date?
     public let lastSyncedAt: Date?
@@ -214,7 +216,8 @@ extension VaultStore {
     public func syncBackend(_ box: Box) throws -> SyncBackendKind? { try syncState(box).map { $0.backend ?? .cloudKit } }
     public func syncSummary(_ box: Box) throws -> VaultSyncSummary? {
         try syncState(box).map { state in
-            VaultSyncSummary(itemCount: state.itemCount, lastModifiedAt: state.lastModifiedAt,
+            VaultSyncSummary(backend: state.backend ?? .cloudKit, enabled: state.enabled,
+                             itemCount: state.itemCount, lastModifiedAt: state.lastModifiedAt,
                              lastSyncedAt: state.lastSyncedAt, remoteMissing: state.remoteMissing == true)
         }
     }
