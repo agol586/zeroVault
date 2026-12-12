@@ -1,5 +1,8 @@
 /* Generated localization table for ZeroVault. */
 
+"在 DefaultVault 生成各类型示例条目" = "Generate Sample Items in DefaultVault";
+"已在 DefaultVault 生成 %d 条示例记录。示例箱初始口令：%@" = "Created %d sample items in DefaultVault. Initial sample vault password: %@";
+
 "%@ · %@ · %@" = "%@ · %@ · %@";
 "%@ · 更新于 %@" = "%@ · Updated %@";
 "%@ · 未记录绑定设备名称" = "%@ · Bound device name not recorded";

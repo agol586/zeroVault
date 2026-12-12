@@ -12,6 +12,8 @@ ZeroVault 是一个还在开发中的本地加密保险箱，可以存密码、S
 
 在 Mac 上试界面时，可给 Debug 版加 `--tag-sample` 或 `--pro-sample`。这两个示例箱的密码分别是 `tag-demo-passphrase` 和 `pro-demo-passphrase`，示例钱包使用占位地址。
 
+在 Debug 版打开「保险箱操作 → 在 DefaultVault 生成各类型示例条目」。首次点击会创建独立的 `DefaultVault`，示例箱初始口令为 `default-vault-demo-passphrase`。每次点击都会追加一批带批次编号的合成条目，每种类型 2–5 条。
+
 ## 文档
 
 - 用法和配置。[SSH、CLI 与系统填充](docs/developer-assets.md) · [云同步](docs/cloud-sync.md) · [界面与快捷键](docs/design.md)

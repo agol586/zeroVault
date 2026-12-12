@@ -930,6 +930,27 @@ struct WorkspaceToast: Identifiable, Equatable {
         lock()
         selected = box
     }
+    #if DEBUG
+    func generateDebugSamples() {
+        let active = session
+        run { core in
+            let (box, count) = try await core.generateDebugSamples(activeSession: active)
+            let boxes = try await core.catalog().boxes
+            let contents: VaultContents? = if let active, active.box == box { try await core.contents(active) } else { nil }
+            return {
+                self.boxes = boxes
+                if let active, let contents {
+                    self.show(contents, session: active, afterEdit: true)
+                    if self.toast != nil { return }
+                }
+                if self.selected == nil { self.select(box) }
+                self.notify(L("已在 DefaultVault 生成 %d 条示例记录。示例箱初始口令：%@", count, VaultStore.debugSamplePassword),
+                            severity: .success)
+            }
+        }
+    }
+    #endif
+
     func restoreBackup(_ preview: RestorePreview, alias: String, password: String) {
         run { store in
             let box = try await store.restore(preview, alias: alias, newPassword: password)

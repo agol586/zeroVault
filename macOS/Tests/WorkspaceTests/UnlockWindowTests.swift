@@ -134,6 +134,28 @@ final class WorkspaceIntegrationTests: XCTestCase {
         XCTAssertEqual(model.epoch, originalEpoch)
     }
 
+    #if DEBUG
+    func testGeneratingDebugSamplesPublishesDefaultVaultWithoutSwitchingVaults() async throws {
+        let (model, _, personal) = try await fixture()
+        model.generateDebugSamples()
+        try await waitForOperation(model)
+        XCTAssertNil(model.error)
+        XCTAssertEqual(model.selected, personal.box)
+        XCTAssertEqual(model.session, personal)
+        XCTAssertTrue(model.heads.isEmpty)
+        let sample = try XCTUnwrap(model.boxes.first { $0.name == "DefaultVault" })
+        model.select(sample)
+        model.unlock(password: VaultStore.debugSamplePassword)
+        try await waitForOperation(model)
+        let firstCount = model.heads.count
+        XCTAssertGreaterThan(firstCount, 0)
+        model.generateDebugSamples()
+        try await waitForOperation(model)
+        XCTAssertNil(model.error)
+        XCTAssertEqual(model.heads.count, 2 * firstCount)
+    }
+    #endif
+
     private func waitForOperation(_ model: VaultWorkspace) async throws {
         let deadline = ContinuousClock.now.advanced(by: .seconds(10))
         while model.busy && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }

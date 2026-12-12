@@ -336,6 +336,9 @@ struct VaultWindow: View {
             Button(L("系统环境检测…")) { showingEnvironmentCheck = true }
             Button(L("安全健康度…")) { openTool(.audit) }.disabled(model.session == nil)
             Button(L("云账号…")) { showingCloudAccounts = true }.disabled(!model.ready)
+            #if DEBUG
+            Button(L("在 DefaultVault 生成各类型示例条目"), action: model.generateDebugSamples)
+            #endif
             #if DEBUG && os(macOS)
             Button(L("CloudKit 共享验收…")) { cloudKitShareProbe.presented = true }.disabled(model.cloud == nil)
             #endif

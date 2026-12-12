@@ -4,6 +4,56 @@ import LocalAuthentication
 @testable import VaultCore
 
 final class VaultStoreTests: XCTestCase {
+    #if DEBUG
+    func testDebugSamplesCoverAllKindsAndAppendOnlyToDefaultVault() async throws {
+        let store = try VaultStore(directory: directory(), directoryKey: .init(size: .bits256))
+        let personal = try await store.createAndUnlock(name: "Personal", password: "synthetic-personal-passphrase")
+        try await store.save(note, item: UUID(), parents: [], session: personal)
+        let original = try await store.heads(personal)
+
+        let first = try await store.generateDebugSamples()
+        XCTAssertEqual(first.box.name, "DefaultVault")
+        let sample = try await store.unlock(first.box, password: VaultStore.debugSamplePassword)
+        let firstHeads = try await store.heads(sample)
+        let entries = firstHeads.compactMap(\.value)
+        XCTAssertEqual(entries.count, first.count)
+        let groups = Dictionary(grouping: entries, by: \.kind)
+        for kind in Entry.Kind.allCases {
+            XCTAssertTrue((2...5).contains(groups[kind]?.count ?? 0), kind.rawValue)
+        }
+        for entry in entries {
+            switch entry.kind {
+            case .ssh: _ = try SSHIdentity(entry.secret)
+            case .sshPublic: _ = try SSHPublicIdentity(entry.secret)
+            case .passkey: _ = try VaultPasskey(entry: entry)
+            case .environment: _ = try EnvironmentSet.parse(entry.secret)
+            case .totp: _ = try TimeCode(entry.secret)
+            case .seed:
+                _ = try Mnemonic.validate(entry.secret)
+                XCTAssertFalse(entry.hasWalletRecoveryVerification)
+                if entry.walletAddresses != nil { _ = try entry.checkedWalletAddresses() }
+            default: break
+            }
+        }
+
+        let second = try await store.generateDebugSamples()
+        XCTAssertEqual(first.box, second.box)
+        let updated = try await store.heads(sample)
+        XCTAssertEqual(updated.count, first.count + second.count)
+        XCTAssertTrue(Set(firstHeads.map(\.id)).isSubset(of: Set(updated.map(\.id))))
+        let personalHeads = try await store.heads(personal)
+        XCTAssertEqual(personalHeads, original)
+    }
+
+    func testDebugSamplesPreserveUnrelatedVaultWithReservedName() async throws {
+        let store = try VaultStore(directory: directory(), directoryKey: .init(size: .bits256))
+        let session = try await store.createAndUnlock(name: "defaultvault", password: VaultStore.debugSamplePassword)
+        await expect(.duplicate) { _ = try await store.generateDebugSamples() }
+        let heads = try await store.heads(session)
+        XCTAssertTrue(heads.isEmpty)
+    }
+    #endif
+
     func testV1DeviceEnvelopeWritesAlgorithmAndPreservesUnsupportedIdentifier() throws {
         let original = DeviceEnvelope(version: 1, boxID: UUID(), protectedKey: Data([1]), peer: Data([2]), wrapped: Data([3]))
         let encoded = try JSONEncoder().encode(original)
