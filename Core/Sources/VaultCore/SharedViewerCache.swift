@@ -70,7 +70,7 @@ struct SharedViewerCache: Sendable {
         try Task.checkCancellation()
         try validateAccount()
         let db = try Database(url, create: true)
-        return try db.transaction {
+        return try db.transaction(account: validateAccount) {
             var state = try load(db)
             guard expected == cursor(for: state) else { throw VaultSyncError.interrupted }
             guard pull.manifests.isEmpty else { throw VaultSyncError.record }
@@ -133,7 +133,6 @@ struct SharedViewerCache: Sendable {
             }
             try save(&state, in: db)
             try Task.checkCancellation()
-            try validateAccount()
             return access
         }
     }

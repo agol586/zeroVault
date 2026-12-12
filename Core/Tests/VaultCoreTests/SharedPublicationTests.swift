@@ -46,7 +46,7 @@ final class SharedPublicationTests: XCTestCase {
     private let key = SymmetricKey(size: .bits256)
     private let location = "synthetic-zone"
     private let account = "synthetic-account"
-    private let checkAccount: SyncAccountValidation = {}
+    private let checkAccount = SyncAccountValidation.unrestricted
 
     private func withDatabase(_ run: (URL) async throws -> Void) async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -95,8 +95,11 @@ final class SharedPublicationTests: XCTestCase {
 
             let accountCurrent = OSAllocatedUnfairLock(initialState: true)
             do {
-                _ = try await journal(file).flush(using: shared, validateAccount: {
-                    guard accountCurrent.withLock({ $0 }) else { throw VaultSyncError.account }
+                _ = try await journal(file).flush(using: shared, validateAccount: SyncAccountValidation { publish in
+                    try accountCurrent.withLockUnchecked { current in
+                        guard current else { throw VaultSyncError.account }
+                        try publish()
+                    }
                 }) { db, pending in
                     try db.put("progress", pending.ciphertext)
                     accountCurrent.withLock { $0 = false }

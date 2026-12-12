@@ -18,11 +18,11 @@ final class Database {
     private func execute(_ sql: String) throws {
         guard sqlite3_exec(handle, sql, nil, nil, nil) == SQLITE_OK else { throw VaultError.io }
     }
-    func transaction<T>(_ action: () throws -> T) throws -> T {
+    func transaction<T>(account: SyncAccountValidation = .unrestricted, _ action: () throws -> T) throws -> T {
         try execute("BEGIN IMMEDIATE")
         do {
             let result = try action()
-            try execute("COMMIT")
+            try account { try execute("COMMIT") }
             return result
         } catch {
             try? execute("ROLLBACK")

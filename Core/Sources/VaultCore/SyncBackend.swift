@@ -113,7 +113,19 @@ struct SyncExchangeResult {
 
 /// Confirms a discovered manifest belongs to the requested vault; throws `VaultError.authentication` for a mismatch.
 typealias VaultManifestOpener = @Sendable (UUID, CloudManifest) async throws -> Void
-typealias SyncAccountValidation = @Sendable () throws -> Void
+/// Keeps a synchronous publication step inside the same gate as account invalidation.
+struct SyncAccountValidation: Sendable {
+    static let unrestricted = Self { try $0() }
+    private let gate: @Sendable (() throws -> Void) throws -> Void
+
+    init(_ gate: @escaping @Sendable (() throws -> Void) throws -> Void) {
+        self.gate = gate
+    }
+
+    func callAsFunction(_ publish: () throws -> Void = {}) throws {
+        try gate(publish)
+    }
+}
 
 /// One backend serves one vault namespace. Orchestration, key handling and the single-transaction commit stay in `VaultStore`.
 protocol SyncBackend: Sendable {
@@ -127,7 +139,7 @@ protocol SyncBackend: Sendable {
     func fetchVault(id: UUID, manifest: CloudManifest) async throws -> DiscoveredVault
     /// Fetches ciphertext only, for staging while the vault is locked. Nothing is committed.
     func stageBackground(box: Box, state: SyncState, validate: @escaping @Sendable () async throws -> Void) async throws -> SyncDelta
-    /// One round: read manifests, apply `resolve`, publish a manifest if required, then exchange revisions.
+    /// One round: resolve the manifest, check remote history, then perform any required uploads.
     func exchange(offer: SyncOffer, batchLimit: SyncBatchLimit,
                   validate: @escaping @Sendable () async throws -> Void,
                   resolve: @Sendable ([CloudManifest]) async throws -> ManifestResolution) async throws -> SyncExchangeResult
@@ -142,7 +154,7 @@ protocol SyncBackend: Sendable {
 }
 
 extension SyncBackend {
-    func accountValidator() -> SyncAccountValidation { {} }
+    func accountValidator() -> SyncAccountValidation { .unrestricted }
     func remoteManifests() async throws -> [(id: UUID, manifests: [CloudManifest])] { throw VaultSyncError.unsupported }
     func fetchVault(id: UUID, manifest: CloudManifest) async throws -> DiscoveredVault { throw VaultSyncError.unsupported }
     func sharedVaults() async throws -> [SharedVaultRef] { throw VaultSyncError.unsupported }
@@ -245,8 +257,9 @@ actor SyncCoordinator {
         if try await store.syncState(session.box)?.backend ?? .cloudKit != targetKind {
             // A conflicting master password aborts here, before anything is rebound.
             try await synchronize(session, enable: false, passwordChoice: .automatic)
+            let validateAccount = target.backend.accountValidator()
             let destination = try await target.namespace()
-            try await store.switchBackend(session, to: targetKind, account: destination)
+            try await store.switchBackend(session, to: targetKind, account: destination, validateAccount: validateAccount)
         }
         try await target.synchronize(session, enable: false, passwordChoice: .automatic)
     }

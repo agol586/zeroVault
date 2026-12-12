@@ -154,7 +154,7 @@ public actor VaultStore {
         return try sealRevision(revision, box: box, key: key)
     }
     func publish(_ box: Box, password: String, key: SymmetricKey, revisions: [Revision], importedMaster: Envelope? = nil,
-                 sync: SyncState? = nil, validateAccount: SyncAccountValidation = {}) throws {
+                 sync: SyncState? = nil, validateAccount: SyncAccountValidation = .unrestricted) throws {
         let final = url(box.name)
         guard !FileManager.default.fileExists(atPath: final.path) else { throw VaultError.duplicate }
         if importedMaster == nil { try VaultPasswordPolicy.validate(password) }
@@ -173,11 +173,12 @@ public actor VaultStore {
         }
         // Link publishes only the committed file and fails atomically if the name was taken.
         try Task.checkCancellation()
-        try validateAccount()
-        do { try FileManager.default.linkItem(at: temp, to: final) }
-        catch {
-            if FileManager.default.fileExists(atPath: final.path) { throw VaultError.duplicate }
-            throw error
+        try validateAccount {
+            do { try FileManager.default.linkItem(at: temp, to: final) }
+            catch {
+                if FileManager.default.fileExists(atPath: final.path) { throw VaultError.duplicate }
+                throw error
+            }
         }
     }
     public func create(name: String, password: String) throws -> Box {

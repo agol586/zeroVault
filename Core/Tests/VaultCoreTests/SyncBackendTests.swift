@@ -1,5 +1,7 @@
 import XCTest
 import CryptoKit
+import CloudKit
+import os
 @testable import VaultCore
 
 private let pw = "Synthetic fixture pw passphrase"
@@ -17,10 +19,11 @@ private final class FakeBackend: SyncBackend, @unchecked Sendable {
     var changeAccountAfterExchange = false
 
     func probeNamespace() async throws -> SyncNamespace { SyncNamespace(kind: kind, id: namespace) }
-    func accountValidator() -> @Sendable () throws -> Void {
+    func accountValidator() -> SyncAccountValidation {
         let generation = accountGeneration
-        return { [self] in
+        return SyncAccountValidation { [self] publish in
             guard accountGeneration == generation else { throw VaultSyncError.account }
+            try publish()
         }
     }
     func discover(name: String, credential: VaultDiscoveryCredential, open: VaultManifestOpener) async throws -> DiscoveredVault {
@@ -230,6 +233,56 @@ final class SyncBackendTests: XCTestCase {
         let state = try await store.syncState(session.box)
         XCTAssertNil(state?.checkpoint)
         XCTAssertTrue(state?.confirmed.isEmpty == true)
+    }
+
+    func testAccountGateEnclosesSQLiteCommitAndCloudImportPublication() async throws {
+        let source = try device(), destination = try device()
+        let session = try await source.createAndUnlock(name: "Synthetic publication gate", password: pw)
+        try await source.enableSync(session, account: "synthetic")
+        let offer = try await source.offer(session, account: "synthetic")
+        let sourceFile = await source.url(session.box.name)
+        let destinationFile = await destination.url(session.box.name)
+        let cursor = Data([7])
+        let delta = SyncDelta(checkpoint: cursor)
+        let commitChecks = OSAllocatedUnfairLock(initialState: [Data?]())
+        let commitGate = SyncAccountValidation { publish in
+            try publish()
+            let bytes = try XCTUnwrap(Database(sourceFile).cloudState())
+            let state = try JSONDecoder().decode(SyncState.self, from: bytes)
+            commitChecks.withLock { $0.append(state.checkpoint) }
+        }
+        try await source.commit(delta, manifest: offer.manifest, offer: offer, session: session, validateAccount: commitGate)
+        XCTAssertEqual(commitChecks.withLock { $0 }, [nil, Optional(cursor)])
+
+        let importChecks = OSAllocatedUnfairLock(initialState: [Bool]())
+        let importGate = SyncAccountValidation { publish in
+            try publish()
+            importChecks.withLock { $0.append(FileManager.default.fileExists(atPath: destinationFile.path)) }
+        }
+        _ = try await destination.importCloudBox(id: session.box.id, name: session.box.name, password: pw,
+                                                 manifest: offer.manifest, delta: delta, account: "synthetic",
+                                                 validateAccount: importGate)
+        XCTAssertEqual(importChecks.withLock { $0 }, [false, false, true])
+    }
+
+    func testCloudKitSkipsManifestPublicationWhenConfirmedRevisionIsMissing() async throws {
+        let zone = CKRecordZone.ID(zoneName: "synthetic-zone")
+        let revisionID = UUID()
+        var state = SyncState(account: "synthetic")
+        state.confirmed = [revisionID]
+        let sends = OSAllocatedUnfairLock(initialState: 0)
+        let publish: @Sendable () async throws -> Void = { sends.withLock { $0 += 1 } }
+        let missing = try RevisionExchange(zone: zone, outgoing: [:], state: state, limit: .standard, validate: {})
+        do {
+            try await missing.prepareToSend(fullSnapshot: true, beforeSending: publish)
+            XCTFail("Published a manifest over incomplete remote history")
+        } catch VaultSyncError.remoteDataLost {}
+        XCTAssertEqual(sends.withLock { $0 }, 0)
+
+        let complete = try RevisionExchange(zone: zone, outgoing: [:], initialRecords: [revisionID: Data([1])],
+                                            state: state, limit: .standard, validate: {})
+        try await complete.prepareToSend(fullSnapshot: true, beforeSending: publish)
+        XCTAssertEqual(sends.withLock { $0 }, 1)
     }
 
     func testConfirmedRemoteLossPausesWithoutDiscardingLocalHistoryOrCursor() async throws {

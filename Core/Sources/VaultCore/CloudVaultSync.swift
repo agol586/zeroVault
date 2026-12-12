@@ -33,8 +33,12 @@ actor CloudKitBackend: SyncBackend {
     }
     nonisolated func accountValidator() -> SyncAccountValidation {
         let generation = CloudVaultSync.accountGeneration()
-        return {
-            guard CloudVaultSync.accountGeneration() == generation else { throw VaultSyncError.account }
+        return SyncAccountValidation { publish in
+            try CloudKitAccountGeneration.value.withLockUnchecked { current in
+                try Task.checkCancellation()
+                guard current == generation else { throw VaultSyncError.account }
+                try publish()
+            }
         }
     }
     private var database: CKDatabase { container.privateCloudDatabase }
@@ -107,7 +111,8 @@ actor CloudKitBackend: SyncBackend {
         let zone = CKRecordZone(zoneName: prefix + offer.box.id.uuidString)
         let remote = try await manifest(in: zone.zoneID)
         let resolution = try await resolve(remote.map { [$0.1] } ?? [])
-        if resolution.action == .upload {
+        let publishManifest: @Sendable () async throws -> Void = { [self] in
+            guard resolution.action == .upload else { return }
             try await check(identity)
             try await validate()
             if remote == nil { _ = try await database.save(zone) }
@@ -119,12 +124,15 @@ actor CloudKitBackend: SyncBackend {
             guard let saved = result.saveResults[record.recordID] else { throw VaultSyncError.interrupted }
             _ = try saved.get()
         }
+        if remote == nil { try await publishManifest() }
         let round = try RevisionExchange(zone: zone.zoneID, outgoing: offer.pending, initialRecords: offer.inbox?.records ?? [:],
                                          state: offer.state, limit: batchLimit) { [self] in
             try await check(identity)
             try await validate()
         }
-        let delta = try await round.exchange(database: database, checkpoint: offer.inbox?.checkpoint ?? offer.state.checkpoint)
+        let delta = try await round.exchange(database: database, checkpoint: offer.inbox?.checkpoint ?? offer.state.checkpoint) {
+            if remote != nil { try await publishManifest() }
+        }
         return SyncExchangeResult(delta: delta, manifest: resolution.selected)
     }
     func remoteManifests() async throws -> [(id: UUID, manifests: [CloudManifest])] {
@@ -211,7 +219,7 @@ public actor CloudVaultSync {
     }
 }
 
-private actor RevisionExchange: CKSyncEngineDelegate {
+actor RevisionExchange: CKSyncEngineDelegate {
     let zone: CKRecordZone.ID
     let outgoing: [UUID: Data]
     private let syncState: SyncState?
@@ -229,7 +237,8 @@ private actor RevisionExchange: CKSyncEngineDelegate {
         self.validate = validate
         received = try CloudRevisionBuffer(records: initialRecords, limit: limit)
     }
-    func exchange(database: CKDatabase, checkpoint: Data?) async throws -> SyncDelta {
+    func exchange(database: CKDatabase, checkpoint: Data?,
+                  beforeSending: @Sendable () async throws -> Void = {}) async throws -> SyncDelta {
         defer { for file in assets { try? FileManager.default.removeItem(at: file) } }
         let previous = try checkpoint.map { try JSONDecoder().decode(CKSyncEngine.State.Serialization.self, from: $0) }
         var config = CKSyncEngine.Configuration(database: database, stateSerialization: previous, delegate: self)
@@ -238,10 +247,7 @@ private actor RevisionExchange: CKSyncEngineDelegate {
         delta.checkpoint = checkpoint
         try await validate()
         try await engine.fetchChanges(.init(scope: .zoneIDs([zone])))
-        if let failure { throw failure }
-        if checkpoint == nil, let confirmed = syncState?.confirmed, !confirmed.isSubset(of: received.records.keys) {
-            throw VaultSyncError.remoteDataLost
-        }
+        try await prepareToSend(fullSnapshot: checkpoint == nil, beforeSending: beforeSending)
         try await validate()
         let saves = outgoing.keys.filter { received.records[$0] == nil }.map {
             CKSyncEngine.PendingRecordZoneChange.saveRecord(.init(recordName: $0.uuidString, zoneID: zone))
@@ -257,6 +263,15 @@ private actor RevisionExchange: CKSyncEngineDelegate {
         guard Set(outgoing.keys).isSubset(of: Set(delta.records.keys).union(delta.acknowledged)) else { throw VaultSyncError.interrupted }
         return delta
     }
+
+    func prepareToSend(fullSnapshot: Bool, beforeSending: @Sendable () async throws -> Void) async throws {
+        if let failure { throw failure }
+        if fullSnapshot, let confirmed = syncState?.confirmed, !confirmed.isSubset(of: received.records.keys) {
+            throw VaultSyncError.remoteDataLost
+        }
+        try await beforeSending()
+    }
+
     func nextRecordZoneChangeBatch(_ context: CKSyncEngine.SendChangesContext, syncEngine: CKSyncEngine) async -> CKSyncEngine.RecordZoneChangeBatch? {
         do {
             if let failure { throw failure }

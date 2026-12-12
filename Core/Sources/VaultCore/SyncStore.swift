@@ -196,16 +196,15 @@ extension VaultStore {
     private func inboxDomain(_ box: Box, _ state: SyncState) -> String {
         "cloud-inbox/1/" + box.id.uuidString + "/" + state.generation.uuidString + "/" + state.account
     }
-    func stageIncoming(_ delta: SyncDelta, box: Box, state: SyncState, validateAccount: SyncAccountValidation = {}) throws {
+    func stageIncoming(_ delta: SyncDelta, box: Box, state: SyncState, validateAccount: SyncAccountValidation = .unrestricted) throws {
         try validateAccount()
         let db = try Database(url(box.name))
-        try db.transaction {
+        try db.transaction(account: validateAccount) {
             guard let bytes = try db.cloudState(), try JSONDecoder().decode(SyncState.self, from: bytes).matchesProgress(state), state.enabled else { throw VaultSyncError.disabled }
             guard delta.acknowledged.isEmpty, delta.checkpoint != nil else { throw VaultSyncError.record }
             _ = try CloudRevisionBuffer(records: delta.records)
             let payload = try JSONEncoder().encode(delta)
             try db.put("cloud-inbox", Cipher.seal(payload, key: directoryKey, domain: inboxDomain(box, state)))
-            try validateAccount()
         }
     }
     func syncState(_ box: Box) throws -> SyncState? {
@@ -229,7 +228,7 @@ extension VaultStore {
 
     func recordRemoteLoss(_ box: Box, state: SyncState, validateAccount: SyncAccountValidation) throws {
         let db = try Database(url(box.name))
-        try db.transaction {
+        try db.transaction(account: validateAccount) {
             try validateAccount()
             guard let data = try db.cloudState() else { throw VaultSyncError.disabled }
             var current = try JSONDecoder().decode(SyncState.self, from: data)
@@ -239,7 +238,6 @@ extension VaultStore {
             current.generation = UUID()
             try db.remove("cloud-inbox")
             try db.setCloudState(JSONEncoder().encode(current))
-            try validateAccount()
         }
     }
 
@@ -254,11 +252,11 @@ extension VaultStore {
             try db.setCloudState(JSONEncoder().encode(state))
         }
     }
-    func enableSync(_ session: Session, account: String, backend: SyncBackendKind = .cloudKit, validateAccount: SyncAccountValidation = {}) throws {
+    func enableSync(_ session: Session, account: String, backend: SyncBackendKind = .cloudKit, validateAccount: SyncAccountValidation = .unrestricted) throws {
         try validateAccount()
         let vek = try key(session)
         let db = try Database(url(session.box.name))
-        try db.transaction {
+        try db.transaction(account: validateAccount) {
             let old = try db.cloudState().map { try JSONDecoder().decode(SyncState.self, from: $0) }
             guard old == nil || (old?.account == account && (old?.backend ?? .cloudKit) == backend) else { throw VaultSyncError.account }
             var state = old ?? SyncState(account: account, backend: backend == .cloudKit ? nil : backend)
@@ -267,16 +265,17 @@ extension VaultStore {
             state.enabled = true
             if state.itemCount == nil { state.updateSummary(try history(db, session.box, vek)) }
             try db.setCloudState(JSONEncoder().encode(state))
-            try validateAccount()
         }
     }
 
     /// Atomically rebinds the vault to another backend. Progress restarts from nothing confirmed, so the
     /// next passes upload in bounded batches and resume from whatever already landed.
-    func switchBackend(_ session: Session, to backend: SyncBackendKind, account: String) throws {
+    func switchBackend(_ session: Session, to backend: SyncBackendKind, account: String,
+                       validateAccount: SyncAccountValidation = .unrestricted) throws {
+        try validateAccount()
         _ = try key(session)
         let db = try Database(url(session.box.name))
-        try db.transaction {
+        try db.transaction(account: validateAccount) {
             guard let data = try db.cloudState() else { throw VaultSyncError.migration }
             let old = try JSONDecoder().decode(SyncState.self, from: data)
             guard old.enabled, (old.backend ?? .cloudKit) != backend else { throw VaultSyncError.migration }
@@ -377,14 +376,14 @@ extension VaultStore {
             return try download(other.digest)
         }
     }
-    func commit(_ delta: SyncDelta, manifest: CloudManifest, offer: SyncOffer, session: Session, validateAccount: SyncAccountValidation = {}) throws {
+    func commit(_ delta: SyncDelta, manifest: CloudManifest, offer: SyncOffer, session: Session, validateAccount: SyncAccountValidation = .unrestricted) throws {
         try validateAccount()
         let key = try key(session)
         _ = try CloudRevisionBuffer(records: delta.records)
         let box = session.box
         guard try manifest.verify(id: box.id, key: key) == box else { throw VaultError.authentication }
         let db = try Database(url(box.name))
-        try db.transaction {
+        try db.transaction(account: validateAccount) {
             guard let data = try db.cloudState() else { throw VaultError.changed }
             var state = try JSONDecoder().decode(SyncState.self, from: data)
             guard state.matchesProgress(offer.state) else { throw VaultError.changed }
@@ -413,7 +412,6 @@ extension VaultStore {
             state.lastSyncedAt = Date()
             state.updateSummary(graph)
             try db.setCloudState(JSONEncoder().encode(state))
-            try validateAccount()
         }
     }
 
@@ -434,7 +432,7 @@ extension VaultStore {
         return SymmetricKey(data: bytes)
     }
     func importCloudBox(id: UUID, name: String, password: String, manifest: CloudManifest, delta: SyncDelta, account: String,
-                        backend: SyncBackendKind = .cloudKit, validateAccount: SyncAccountValidation = {}) throws -> Box {
+                        backend: SyncBackendKind = .cloudKit, validateAccount: SyncAccountValidation = .unrestricted) throws -> Box {
         try Task.checkCancellation()
         try validateAccount()
         _ = try CloudRevisionBuffer(records: delta.records)

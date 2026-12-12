@@ -220,7 +220,7 @@ struct SharedPublicationJournal: Sendable {
             _ = try await channel.checkCapacity(path, size: ciphertext.count, forRemoval: purpose == .removal,
                                                 validateAccount: validateAccount)
         }
-        try db.transaction {
+        try db.transaction(account: validateAccount) {
             try Task.checkCancellation()
             try validateAccount()
             if let existing = try load(db) {
@@ -243,7 +243,7 @@ struct SharedPublicationJournal: Sendable {
         try await channel.publishConfirmed(path, pending.ciphertext, forRemoval: pending.purpose == .removal,
                                            validateAccount: validateAccount)
         let db = try Database(databaseURL, create: true)
-        return try db.transaction {
+        return try db.transaction(account: validateAccount) {
             try Task.checkCancellation()
             try validateAccount()
             guard let current = try load(db) else { return false }
@@ -251,7 +251,6 @@ struct SharedPublicationJournal: Sendable {
             try commit(db, pending)
             try db.remove(Self.row)
             try Task.checkCancellation()
-            try validateAccount()
             return true
         }
     }

@@ -43,16 +43,18 @@ actor GoogleDriveSyncBackend: SyncBackend {
     nonisolated func accountGeneration() -> UUID { account.withLock { $0.generation } }
 
     private nonisolated func withGeneration<T>(_ generation: UUID, _ body: (inout GoogleDriveAccountState) throws -> T) throws -> T {
-        try Task.checkCancellation()
-        return try account.withLockUnchecked { state in
+        try account.withLockUnchecked { state in
+            try Task.checkCancellation()
             guard state.generation == generation else { throw VaultSyncError.account }
             return try body(&state)
         }
     }
 
-    nonisolated func accountValidator() -> @Sendable () throws -> Void {
+    nonisolated func accountValidator() -> SyncAccountValidation {
         let generation = generation
-        return { try self.withGeneration(generation) { _ in } }
+        return SyncAccountValidation { publish in
+            try self.withGeneration(generation) { _ in try publish() }
+        }
     }
 
     nonisolated func withAccount<T: Sendable>(_ operation: @Sendable () async throws -> T) async throws -> T {
