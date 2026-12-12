@@ -872,47 +872,49 @@ struct HoldToRevealSecret: View {
     @State private var pressing = false
     @FocusState private var focused: Bool
     @Environment(\.scenePhase) private var phase
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let activeReveal = pressing && phase == .active
+        let releaseTitle = L("正在显示明文（松开隐藏）")
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
-                Label(activeReveal ? L("正在显示明文（松开隐藏）") : title,
-                      systemImage: activeReveal ? "eye.fill" : "eye")
-                    .font(.callout.weight(.medium))
-                    .foregroundStyle(activeReveal ? Color.white : Color.primary)
-                    .frame(minHeight: 36)
-                    .padding(.horizontal, 12)
-                    .background(
-                        activeReveal ? AnyShapeStyle(VaultPalette.accent) : AnyShapeStyle(.quaternary),
-                        in: RoundedRectangle(cornerRadius: 8)
-                    )
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 8)
-                            .strokeBorder(focused ? Color.accentColor : .clear, lineWidth: 1.5)
-                    }
-                    .contentShape(Rectangle())
-                    .focusable()
-                    .focused($focused)
-                    .accessibilityHint(L("按住按钮或聚焦后按住空格键显示，松开即刻隐藏"))
-                    .onKeyPress(.space, phases: [.down, .up]) { press in
-                        withAnimation(VaultMotion.gentle(reduceMotion: reduceMotion)) {
-                            pressing = press.phase == .down && phase == .active
-                        }
-                        return .handled
-                    }
-                    .onLongPressGesture(minimumDuration: 60, maximumDistance: 14, perform: {}) { started in
-                        withAnimation(VaultMotion.gentle(reduceMotion: reduceMotion)) {
-                            pressing = started && phase == .active
-                        }
-                    }
-                #if os(macOS)
-                if !activeReveal {
-                    Text(L("按住按钮或聚焦后按住空格键"))
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+                ZStack {
+                    Label(title, systemImage: "eye").opacity(activeReveal ? 0 : 1)
+                    Label(releaseTitle, systemImage: "eye.fill").opacity(activeReveal ? 1 : 0)
                 }
+                .font(.callout.weight(.medium))
+                .fixedSize(horizontal: false, vertical: true)
+                .foregroundStyle(activeReveal ? Color.white : Color.primary)
+                .frame(minHeight: 36)
+                .padding(.horizontal, 12)
+                .background(
+                    activeReveal ? AnyShapeStyle(VaultPalette.accent) : AnyShapeStyle(.quaternary),
+                    in: RoundedRectangle(cornerRadius: 8)
+                )
+                .overlay {
+                    RoundedRectangle(cornerRadius: 8)
+                        .strokeBorder(focused ? Color.accentColor : .clear, lineWidth: 1.5)
+                }
+                .contentShape(Rectangle())
+                .focusable()
+                .focused($focused)
+                .focusEffectDisabled()
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(activeReveal ? releaseTitle : title)
+                .accessibilityHint(L("按住按钮或聚焦后按住空格键显示，松开即刻隐藏"))
+                .onKeyPress(.space, phases: [.down, .up]) { press in
+                    pressing = press.phase == .down && phase == .active
+                    return .handled
+                }
+                .onLongPressGesture(minimumDuration: 60, maximumDistance: 14, perform: {}) { started in
+                    pressing = started && phase == .active
+                }
+                #if os(macOS)
+                Text(L("按住按钮或聚焦后按住空格键"))
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .opacity(activeReveal ? 0 : 1)
+                    .accessibilityHidden(activeReveal)
                 #endif
             }
             if let wordCount {

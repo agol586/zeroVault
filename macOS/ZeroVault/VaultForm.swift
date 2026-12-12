@@ -610,6 +610,12 @@ struct VaultForm: View {
             }
             .disabled(!revisions.isEmpty || model.busy)
             .accessibilityIdentifier("entry.kind")
+            VaultFormField(L("标题"), text: $name, prompt: L("输入标题"), fieldIdentifier: "entry.title")
+                .focused($focusedField, equals: .name)
+            VaultFormField(L("标签"), text: $tagText, prompt: L("用逗号分隔多个标签"), fieldIdentifier: "entry.tags")
+            existingTagChoices
+        }
+        Section(kind.localizedLabel) {
             if selectedCategory == .textAsset {
                 Picker(L("子类型"), selection: Binding(get: { kind }, set: selectKind)) {
                     ForEach(EntryCategory.textAssetSubtypes, id: \.self) { subtype in
@@ -620,12 +626,8 @@ struct VaultForm: View {
                 .disabled(!revisions.isEmpty || model.busy)
                 .accessibilityIdentifier("entry.subtype")
             }
-            VaultFormField(L("标题"), text: $name, prompt: L("输入标题"), fieldIdentifier: "entry.title")
-                .focused($focusedField, equals: .name)
-            VaultFormField(L("标签"), text: $tagText, prompt: L("用逗号分隔多个标签"), fieldIdentifier: "entry.tags")
-            existingTagChoices
+            entryKindFields
         }
-        Section(kind.localizedLabel) { entryKindFields }
         if !revisions.isEmpty {
             Button(L("删除条目…"), role: .destructive) { deleting = true }
         }

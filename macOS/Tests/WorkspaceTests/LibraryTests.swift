@@ -92,13 +92,26 @@ final class LibraryTests: XCTestCase {
         XCTAssertEqual(model.clipboardSeconds, 0)
     }
 
+    func testMnemonicPanelLooksIdenticalBeforeAuthorizationForBothLengths() throws {
+        let model = VaultWorkspace()
+        func render(wordCount: Int) throws -> Data {
+            let phrase = Array(repeating: "fixture", count: wordCount).joined(separator: " ")
+            let entry = Entry(kind: .seed, title: "Wallet", secret: phrase)
+            let panel = AssetSummary(entry: entry, revision: revision(entry), model: model,
+                                     deviceEnabled: true, allowsSSHPrivateKeyPassword: false, singleVersion: true)
+                .environment(\.scenePhase, .active)
+                .frame(width: 560)
+                .fixedSize(horizontal: false, vertical: true)
+            let image = try XCTUnwrap(ImageRenderer(content: panel).cgImage)
+            return try XCTUnwrap(NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]))
+        }
+        XCTAssertEqual(try render(wordCount: 12), try render(wordCount: 24))
+    }
+
     func testMnemonicGridsOnlyReceiveWordsWhileHeldInAnActiveScene() {
         for count in [12, 24] {
             let words = (1...count).map { "fixture" + String($0) }
             let phrase = words.joined(separator: " ")
-            let locked = MnemonicGrid(count: count)
-            XCTAssertEqual(locked.count, count)
-            XCTAssertTrue(locked.words.isEmpty)
             let holding = MnemonicGrid(count: count, secret: phrase, pressing: true, phase: .active)
             XCTAssertEqual(holding.words.map(String.init), words)
             for phase in [ScenePhase.active, .inactive, .background] {

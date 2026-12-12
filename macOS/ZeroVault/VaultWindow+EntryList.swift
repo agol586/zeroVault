@@ -387,9 +387,7 @@ extension VaultWindow {
         case .hardware:
             guard let inventory = entry.hardware else { return "" }
             return inventory.serial.isEmpty ? inventory.services : "#" + inventory.serial
-        case .seed:
-            let count = entry.secret.split(whereSeparator: \.isWhitespace).count
-            return L("%d 词", count)
+        case .seed: return ""
         case .environment:
             guard let variables = try? EnvironmentSet.parse(entry.secret) else { return "" }
             return L("%d 个变量", variables.count)

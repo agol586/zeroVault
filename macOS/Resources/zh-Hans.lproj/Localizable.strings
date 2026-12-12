@@ -21,7 +21,6 @@
 "%d 分钟" = "%d 分钟";
 "%d 字符" = "%d 字符";
 "%d 秒后刷新" = "%d 秒后刷新";
-"%d 词" = "%d 词";
 "%d 项" = "%d 项";
 ".env 与 API 密钥" = ".env 与 API 密钥";
 "12 词 · 128 bit" = "12 词 · 128 bit";
@@ -33,6 +32,7 @@
 "API Token 已隐藏" = "API Token 已隐藏";
 "API 密钥" = "API 密钥";
 "App Group 与 Keychain Group" = "App Group 与 Keychain Group";
+"BIP-39 助记词冷存储" = "BIP-39 助记词冷存储";
 "BIP-39 助记词冷存储 · %d 词" = "BIP-39 助记词冷存储 · %d 词";
 "Base32 密钥或 otpauth 地址" = "Base32 密钥或 otpauth 地址";
 "CertificateFile 路径" = "CertificateFile 路径";

@@ -266,9 +266,11 @@ struct AssetSummary: View {
     }
 
     private var mnemonicPanel: some View {
-        let count = entry.secret.split(whereSeparator: \.isWhitespace).count
+        let authorizedPhrase = deviceEnabled && !model.usesSampleStore && phase == .active ? revealed?.secret : nil
+        let count = authorizedPhrase.map { $0.split(whereSeparator: \.isWhitespace).count }
+        let title = count.map { L("BIP-39 助记词冷存储 · %d 词", $0) } ?? L("BIP-39 助记词冷存储")
         let heading = VStack(alignment: .leading, spacing: 4) {
-            Label(L("BIP-39 助记词冷存储 · %d 词", count), systemImage: "eye.slash.fill")
+            Label(title, systemImage: "eye.slash.fill")
                 .font(.headline).foregroundStyle(VaultPalette.steel)
             Text(model.usesSampleStore ? L("示例助记词已遮蔽") : L("通过生物识别后，按住查看，松开隐藏。"))
                 .font(.footnote).foregroundStyle(.secondary)
@@ -278,10 +280,8 @@ struct AssetSummary: View {
                 HStack { heading.fixedSize(); Spacer(); mnemonicAccess.fixedSize() }
                 VStack(alignment: .leading, spacing: 6) { heading; mnemonicAccess }
             }
-            if let value = revealed, deviceEnabled, !model.usesSampleStore {
-                HoldToRevealSecret(secret: value.secret, wordCount: count)
-            } else {
-                MnemonicGrid(count: count)
+            if let authorizedPhrase, let count {
+                HoldToRevealSecret(secret: authorizedPhrase, wordCount: count)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading).padding(14)
