@@ -134,11 +134,13 @@ private struct ProviderPicker: View {
                 }
                 return row.kind == kind && (services.isEmpty || hosts.contains(row.domain))
             }
+            let token = generation
             show(rows.isEmpty ? L("没有已授权的匹配凭据") : L("选择要使用的凭据"), rows.map { row in
                 let parts = [row.domain, row.user, row.box.name].filter { !$0.isEmpty }
                 let kind = row.kind == .passkey ? L("通行密钥") : L("密码")
                 let title = (parameters == nil ? parts : [kind] + parts).joined(separator: " · ")
-                return Selection(title: title) {
+                return Selection(title: title) { [weak self] in
+                    guard let self, self.generation == token else { return }
                     self.provide(row, store: store, hash: parameters?.clientDataHash)
                 }
             })
@@ -213,10 +215,12 @@ private struct ProviderPicker: View {
             var excluded = Set<Data>()
             if #available(macOS 15, iOS 18, *) { excluded = Set((request.excludedCredentials ?? []).map(\.credentialID)) }
             let excludedIDs = excluded, rp = identity.relyingPartyIdentifier, user = identity.userName, handle = identity.userHandle
+            let token = generation
             show(boxes.isEmpty ? L("请先在 ZeroVault 为保险箱启用系统填充") : L("为 %@ 选择保险箱", rp), boxes.flatMap { box in
                 options.map { hardwareBound, algorithm in
                     let kindLabel = hardwareBound ? L("SEP 本机通行密钥") : L("软件通行密钥")
-                    return Selection(title: L("%@ · %@ · %@", box.name, kindLabel, algorithm.displayName)) {
+                    return Selection(title: L("%@ · %@ · %@", box.name, kindLabel, algorithm.displayName)) { [weak self] in
+                        guard let self, self.generation == token else { return }
                         self.perform(reason: L("为 %@ 的 %@ 创建通行密钥", rp, user), operation: { context in
                             try store.registrationResponse(box: box, rp: rp, user: user, handle: handle, excluding: excludedIDs,
                                                            context: context, hardwareBound: hardwareBound, algorithm: algorithm)
