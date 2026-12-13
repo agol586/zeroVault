@@ -1,0 +1,152 @@
+{
+  "schema_version": 3,
+  "diagram_type": "lifecycle",
+  "meta": {
+    "title": "共享箱移出设备与账号撤权",
+    "locale": "zh-CN",
+    "output": ".archify/shared-vault/revoke.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/agol586/zeroVault.git",
+      "revision": "c3bf84e8622c52ea021410ff5ca95f7cbb9ff811",
+      "link_mode": "local-only"
+    }
+  },
+  "mainPath": [
+    "choose",
+    "rotate",
+    "confirm",
+    "account"
+  ],
+  "states": [
+    {
+      "id": "choose",
+      "type": "start",
+      "label": "选择 Viewer 设备",
+      "sublabel": "Owner 核对设备标识",
+      "sources": [
+        {
+          "path": "Core/Sources/VaultCore/SharedVault.swift",
+          "line": 474,
+          "end_line": 478,
+          "label": "校验成员与 Owner 身份"
+        }
+      ],
+      "explanation": "SharedVaultOwner.remove 核对所选设备是否都在当前成员目录里。若其中包含 Owner 设备，整次移出操作会被拒绝。"
+    },
+    {
+      "id": "rotate",
+      "type": "active",
+      "label": "轮换共享密钥",
+      "sublabel": "新目录只封装给留任设备",
+      "sources": [
+        {
+          "path": "Core/Sources/VaultCore/SharedVault.swift",
+          "line": 475,
+          "end_line": 481,
+          "label": "生成单份轮换目录"
+        }
+      ],
+      "explanation": "SharedVaultOwner.remove 从成员目录移除选定设备，并调用 change 生成下一代密钥和签名目录。留任设备可从新目录取得轮换后的密钥。"
+    },
+    {
+      "id": "confirm",
+      "type": "decision",
+      "label": "回读签名目录",
+      "sublabel": "确认远端与本机字节一致",
+      "sources": [
+        {
+          "path": "Core/Sources/VaultCore/SharedChannel.swift",
+          "line": 116,
+          "end_line": 132,
+          "label": "校验远端对象"
+        }
+      ],
+      "explanation": "SharedVaultChannel.publishConfirmed 通过 confirms 回读原路径上的签名目录。对象长度和全部字节与本机待发目录一致，才确认云端已收到这次轮换。"
+    },
+    {
+      "id": "account",
+      "type": "success",
+      "label": "处理 Apple ID 权限",
+      "sublabel": "账号不再使用时移除云端访问",
+      "sources": [
+        {
+          "path": "docs/proposals/05-google-drive-sync-and-shared-ui.md",
+          "line": 74,
+          "end_line": 74,
+          "label": "区分设备移出与云端权限"
+        }
+      ]
+    },
+    {
+      "id": "pending",
+      "type": "waiting",
+      "label": "保留待发目录",
+      "sublabel": "原账号恢复后重试",
+      "sources": [
+        {
+          "path": "Core/Sources/VaultCore/SharedChannel.swift",
+          "line": 236,
+          "end_line": 258,
+          "label": "确认成功才清除待办"
+        }
+      ],
+      "explanation": "SharedPublicationJournal.flush 只有在回读确认后才提交本机进度，并在同一事务内清除待办。回读中断时，原目录保留，供原账号重试。"
+    }
+  ],
+  "transitions": [
+    {
+      "id": "choose-rotate",
+      "from": "choose",
+      "to": "rotate",
+      "label": "确认移出"
+    },
+    {
+      "id": "rotate-confirm",
+      "from": "rotate",
+      "to": "confirm",
+      "label": "发送原始目录"
+    },
+    {
+      "id": "confirm-account",
+      "from": "confirm",
+      "to": "account",
+      "label": "回读确认"
+    },
+    {
+      "id": "confirm-pending",
+      "from": "confirm",
+      "to": "pending",
+      "label": "响应不明"
+    },
+    {
+      "id": "pending-confirm",
+      "from": "pending",
+      "to": "confirm",
+      "label": "重试同一目录"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "设备",
+      "items": [
+        "移出后产生新一代共享密钥。已查看或留存的旧内容仍可读取。"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "账号",
+      "items": [
+        "同一 Apple ID 可能还有其他批准设备。移除云端参与者前，先确认这些设备是否仍需访问。"
+      ]
+    },
+    {
+      "dot": "slate",
+      "title": "外部凭据",
+      "items": [
+        "旧笔记中若包含正在使用的密码或令牌，应在对应服务上轮换。"
+      ]
+    }
+  ]
+}

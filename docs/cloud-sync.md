@@ -1,6 +1,6 @@
 # 云同步运行说明
 
-本页区分仓库现有能力与[首版交付约定](proposals/05-google-drive-sync-and-shared-ui.md)。个人箱现有 iCloud、Google Drive 同步实现。macOS 只读共享的 Core 协议和 CloudKit 通道已存在，产品入口和签名真机验收由任务 03 至 06 交付。
+本页区分仓库现有能力与[首版交付约定](proposals/05-google-drive-sync-and-shared-ui.md)。个人箱现有 iCloud、Google Drive 同步实现。macOS 的「共享保险箱」从已解锁的个人箱进入，使用 iCloud 的私有只读邀请。双 Mac 系统邀请及云端权限仍待签名真机验收。
 
 macOS Debug 构建提供原生邀请验收入口，仅使用合成标记。[双 Mac 签名验收步骤](../.scratch/sync-architecture-and-shared-ui/issues/03-shared-vault-oauth-scope-and-channel-api.md#双-mac-真机验收)
 
@@ -35,7 +35,7 @@ ZV_GOOGLE_DRIVE_IOS_CALLBACK_SCHEME = com.googleusercontent.apps.1234-example-io
 
 在另一台设备连接同一命名空间，通过云端导入输入该箱主密码。导入先核对 UUID 和修订图。已在本机的箱可以显式切换，同名异源箱可用源设备备份另名恢复。暂停或换号后可继续本机使用，连回原账号和命名空间后恢复同步。
 
-两个设备同时改一条条目时保留冲突分支，删除使用墓碑。并发改主密码时在当前箱解决信封冲突。CloudKit 锁箱推送只暂存密文，Drive 使用变化游标和全量重验。两者均验证后把修订与游标一次提交。已确认远端内容缺失时保留本机数据和最后可信进度。[个人同步契约](proposals/02-pluggable-sync-backends.md)
+两个设备同时改一条条目时保留冲突分支，删除使用墓碑。并发改主密码时在当前箱解决信封冲突。CloudKit 锁箱推送只暂存密文，Drive 使用变化游标和全量重验。两者均验证后把修订与游标一次提交。Drive 在本机记录已确认的清单哈希。若该清单消失而旧版仍在，同步会暂停，保留本机当前密码、条目和最后可信进度。[个人同步契约](proposals/02-pluggable-sync-backends.md)
 
 ### 首版迁移与回退
 
@@ -51,11 +51,8 @@ ZV_GOOGLE_DRIVE_IOS_CALLBACK_SCHEME = com.googleusercontent.apps.1234-example-io
 
 ## macOS 只读共享首版约定
 
-以下是计划中的用户流程。工作区已具备配对组件和 Debug 共享验收页，创建、加入及成员管理的正式产品入口仍待接入。[功能与界面审核](product-audit.md)
+共享箱使用 CloudKit。Apple ID 获得只读邀请后，每台 Mac 仍需单独配对。Viewer 在线核验成员目录后才能读取已发布的安全笔记。共享内容不进入系统 AutoFill。
 
-1. Owner 在原指定 Mac 解锁个人箱并建箱，以系统面板发私有只读邀请。Viewer 点击系统邀请，再与 Owner 双向核对配对码，批准后才能在线只读打开。
-2. Owner 从个人箱复制允许共享的安全笔记，个人原件保留。Viewer 刷新可读取已发布的新条目。发布响应丢失时重试复用原签名密文。共享按全量历史设容量预算，到预算后仍可读和移除成员。
-3. 移出设备后，应用先确认签名目录与新 epoch，再提示处理不再需要的 Apple ID 分享权限。Viewer 若先失去云端访问会关闭会话并显示暂不可访问，已经取得的旧内容仍可能被保留。
-4. 停止分享时，Owner 暂停发布，在原生面板撤销 `CKShare`。回读确认后共享箱退役，个人原件和云端 Zone 保留。结果不明时继续暂停，恢复连接后复查。明确取消且确认云端分享仍在时可继续发布。Owner 设备永久丢失时，用个人原件另建并重新邀请。个人备份中的管理密钥本身不包含旧共享区的修订。
+Owner 发布的是独立副本。移出设备并轮换密钥后，旧设备仍可能保留已取得的内容。停止分享会保留个人原件和云端区域。个人备份中的管理密钥无法还原共享区历史。
 
-Viewer 可移除本机缓存而保留信任头，设备更换走重新配对。锁箱、睡眠、超时、换号和授权异常时回收会话。恢复连接后先在线重验。首版共享凭据不进入系统 AutoFill。[共享协议](proposals/03-team-shared-vaults.md) · [真机验收任务](proposals/05-google-drive-sync-and-shared-ui.md#四任务与验收)
+[创建、加入、撤权与重试](shared-vault/README.md) · [发布与撤权决策](adr/shared-vault-publication.md) · [共享协议](proposals/03-team-shared-vaults.md)

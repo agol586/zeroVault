@@ -24,7 +24,8 @@
 ## 同步与恢复
 
 - 个人箱可同步到 CloudKit 私有数据库或 Google Drive 应用数据目录，每个箱绑定一个后端。云端收到密文和同步元数据，可观察记录数量、大小、时间和访问活动。标题、类型、域名、账号和秘密都在密文里。发布范围按签名真机验收确认。[逐箱同步](cloud-sync.md)
+- macOS 只读共享将 CloudKit 账号权限与签名目录中的设备权限分别检查。个人箱保存管理资料，本机钥匙串保护设备身份。Owner 的密文待办在远端回读一致后才提交；Viewer 在线校验签名目录和修订后开放只读内容。[成员撤权与失败重试](shared-vault/README.md)
 - 备份有独立口令。恢复前验完整份备份和修订图。同源合并保留并发分支，恢复为独立副本会生成新身份和新 VEK。[备份与恢复](vault-format.md#备份与恢复)
 - 旧密码还可能通过旧信封打开同一把 VEK。怀疑密钥泄露时，要评估轮换 VEK 和重加密的需要。服务中断、密文删除、回滚和已解锁设备被控制都要单独考虑。
 
-[核心状态机与闭环审计](core-state-machines/README.md) · [领域术语](../GLOSSARY.md) · [架构决策](adr/pro-asset-storage.md) · [验证与待办](implementation-roadmap.md)
+[核心状态机与闭环审计](core-state-machines/README.md) · [领域术语](../GLOSSARY.md) · [设备密钥决策](adr/pro-asset-storage.md) · [共享箱发布与撤权决策](adr/shared-vault-publication.md) · [验证与待办](implementation-roadmap.md)

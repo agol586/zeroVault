@@ -1,0 +1,152 @@
+{
+  "schema_version": 3,
+  "diagram_type": "lifecycle",
+  "meta": {
+    "title": "共享箱写入失败后的重试",
+    "locale": "zh-CN",
+    "output": ".archify/shared-vault/retry.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/agol586/zeroVault.git",
+      "revision": "c3bf84e8622c52ea021410ff5ca95f7cbb9ff811",
+      "link_mode": "local-only"
+    }
+  },
+  "mainPath": [
+    "pending",
+    "inspect",
+    "commit"
+  ],
+  "states": [
+    {
+      "id": "pending",
+      "type": "start",
+      "label": "本机待发",
+      "sublabel": "保存固定路径和签名密文",
+      "sources": [
+        {
+          "path": "Core/Sources/VaultCore/SharedChannel.swift",
+          "line": 198,
+          "end_line": 233,
+          "label": "加密保存待办"
+        }
+      ],
+      "explanation": "SharedPublicationJournal 将对象路径、原始密文和用途一起加密保存到本机。若已有待办，只有三项完全一致时才能继续。"
+    },
+    {
+      "id": "inspect",
+      "type": "decision",
+      "label": "核对远端对象",
+      "sublabel": "校验当前账号、位置和字节",
+      "sources": [
+        {
+          "path": "Core/Sources/VaultCore/SharedChannel.swift",
+          "line": 88,
+          "end_line": 94,
+          "label": "读取并比较内容"
+        }
+      ],
+      "explanation": "SharedPublicationJournal.flush 先核对箱、云端位置和当前账号，再读取待办。SharedVaultChannel.confirms 按原路径检查远端对象，并核对长度和每个字节。"
+    },
+    {
+      "id": "commit",
+      "type": "success",
+      "label": "确认本机进度",
+      "sublabel": "同一事务清除待办",
+      "sources": [
+        {
+          "path": "Core/Sources/VaultCore/SharedChannel.swift",
+          "line": 236,
+          "end_line": 258,
+          "label": "回读后原子提交"
+        }
+      ],
+      "explanation": "SharedPublicationJournal.flush 在远端字节一致后，再核对当前待办。在同一笔本机事务里记录发布进度并删除这条待办。"
+    },
+    {
+      "id": "send",
+      "type": "active",
+      "label": "重发原字节",
+      "sublabel": "沿用原对象路径",
+      "sources": [
+        {
+          "path": "Core/Sources/VaultCore/SharedChannel.swift",
+          "line": 116,
+          "end_line": 132,
+          "label": "仅在对象缺失时创建"
+        }
+      ],
+      "explanation": "SharedVaultChannel.publishConfirmed 确认原路径缺少对象且容量足够后，用待办里的原始字节创建对象，随后回读核对。"
+    },
+    {
+      "id": "hold",
+      "type": "failure",
+      "label": "保留待办并停写",
+      "sublabel": "同名对象内容不同",
+      "sources": [
+        {
+          "path": "Core/Sources/VaultCore/SharedChannel.swift",
+          "line": 88,
+          "end_line": 94,
+          "label": "拒绝覆盖冲突对象"
+        }
+      ],
+      "explanation": "SharedVaultChannel.confirms 发现同名对象的长度或内容不同就报错。此次发布停在回读步骤，本机保留原待办，远端对象也保留。"
+    }
+  ],
+  "transitions": [
+    {
+      "id": "pending-inspect",
+      "from": "pending",
+      "to": "inspect",
+      "label": "原账号重试"
+    },
+    {
+      "id": "inspect-commit",
+      "from": "inspect",
+      "to": "commit",
+      "label": "字节一致"
+    },
+    {
+      "id": "inspect-send",
+      "from": "inspect",
+      "to": "send",
+      "label": "对象缺失"
+    },
+    {
+      "id": "send-inspect",
+      "from": "send",
+      "to": "inspect",
+      "label": "重新回读"
+    },
+    {
+      "id": "inspect-hold",
+      "from": "inspect",
+      "to": "hold",
+      "label": "内容冲突"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "可重试",
+      "items": [
+        "网络中断或没有收到写入结果时，先回读同一对象。账号或位置发生变化时保留原待办。"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "重复操作",
+      "items": [
+        "待办保留第一次生成的签名密文。重试不会生成第二份目录或新的共享条目。"
+      ]
+    },
+    {
+      "dot": "slate",
+      "title": "内容冲突",
+      "items": [
+        "字节不同会阻止提交。核查原账号与共享箱，保留双方数据；重复点重试不能消除冲突。"
+      ]
+    }
+  ]
+}

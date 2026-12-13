@@ -6,7 +6,7 @@
 
 **Blocked by:** [02](02-split-cloud-account-vault-sync-and-cloud-import.md) 和 [05](05-shared-vault-macos-ui-and-pairing-flow.md)
 
-**Status:** ready-for-agent
+**Status:** ready-for-human
 
 - [ ] 个人同步验收在 01、02 独立完成。核对各交付平台与后端的登录、双设备同步、冲突和改密、迁移失败回退、目标新增后回退、云端副本丢失恢复记录。
 - [ ] 共享用签名 Mac、Owner 和两名独立 Viewer。走建箱、私有只读邀请、双向核对、待批准、发布首条与后续普通条目。模拟响应丢失和重启，核对同一修订只出现一次、同 epoch 目录链可重放、接收游标只在验证后推进。
@@ -15,3 +15,11 @@
 - [ ] 自动化覆盖对应故障分支，真机记录系统、签名构建、容器或 OAuth 项目、合成数据和步骤结果。发布前按实测更新运行文档、架构索引和 ADR。任务 03 或共享真机门槛未通过时延后共享。
 
 ## Comments
+
+2026-12-13，合成回归覆盖认证等待期间被移出、取消读取或锁箱时的密钥回收、关闭共享窗口后错过停止回执，以及断网重试。签名 Mac 还需核对真实认证弹窗、系统面板和回到前台时的回执顺序。验收时记录共享箱 ID 和 Viewer 的设备 ID，避免混淆同一 Apple ID 的不同 Mac。[操作步骤](../../../docs/shared-vault/README.md#mac-真机验收)
+
+本机补验了在途发布遇到锁箱、剩余容量不足时移出成员、重新加入前的缓存核验，以及系统面板回执在继续发布后到达。配对 Return、同名笔记选择和参与者管理入口在原生窗口或菜单中验证。真机需补录 VoiceOver 焦点与读码、系统面板回调时序和跨账号服务端结果。[本机结果与真机操作表](../../../docs/shared-vault/README.md#本机验证)
+
+2026-12-13，本机使用三份独立的合成设备身份完成轮换回归：两名 Viewer 先读取同一条笔记，Owner 移出其中一台时丢失回执。Owner 重启后重试，云端写入次数保持不变。随后新发布的笔记对留任 Viewer 可读，被移出的设备刷新后取得已移出状态。另已覆盖管理记录分叉、单个共享区撤权、旧账号操作和本机缓存清理。[工作流回归](../../../Core/Tests/VaultCoreTests/SharedWorkflowTests.swift) · [共享箱发布与撤权决策](../../../docs/adr/shared-vault-publication.md)
+
+上方勾选项保留给真实系统服务验收。签名设备须分别记录 CloudKit 服务端结果、设备目录核验结果及可见的笔记。个人同步的双设备、双后端验收分别归入 01、02。[共享操作与验收表](../../../docs/shared-vault/README.md#mac-真机验收) · [本机回归](../../../docs/shared-vault/README.md#本机验证)
