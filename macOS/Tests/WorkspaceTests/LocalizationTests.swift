@@ -77,7 +77,7 @@ final class LocalizationTests: XCTestCase {
 
         store.set(AppLanguage.zhHans.rawValue, forKey: AppLanguage.storageKey)
         let zhView = VaultWindow(model: model, languageStore: store)
-        let zhMenu = NSHostingMenu(rootView: zhView.operationsMenu)
+        let zhMenu = zhView.hostedOperationsMenu()
         zhMenu.update()
         let zhRoot = zhMenu.items.first?.submenu
         let zhLanguageItem = zhRoot?.items.first { $0.title == "语言" }
@@ -87,7 +87,7 @@ final class LocalizationTests: XCTestCase {
 
         store.set(AppLanguage.en.rawValue, forKey: AppLanguage.storageKey)
         let enView = VaultWindow(model: model, languageStore: store)
-        let enMenu = NSHostingMenu(rootView: enView.operationsMenu)
+        let enMenu = enView.hostedOperationsMenu()
         enMenu.update()
         let enRoot = enMenu.items.first?.submenu
         let enTitles = enRoot?.items.map(\.title) ?? []

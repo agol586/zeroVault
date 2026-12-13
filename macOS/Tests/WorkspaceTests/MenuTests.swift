@@ -51,7 +51,7 @@ final class MenuTests: XCTestCase {
         let session = try await store.createAndUnlock(name: "Menu fixture", password: "Synthetic workspace menu passphrase")
         for unlocked in [false, true] {
             model.session = unlocked ? session : nil
-            let root = menu(VaultWindow(model: model).operationsMenu)
+            let root = VaultWindow(model: model).hostedOperationsMenu()
             XCTAssertEqual(root.items.count, 1)
             let entries = try XCTUnwrap(root.items.first?.submenu)
             let header = try XCTUnwrap(entries.items.firstIndex { $0.title == "备份与恢复" && $0.isSectionHeader })
@@ -62,6 +62,9 @@ final class MenuTests: XCTestCase {
             XCTAssertEqual(entries.item(withTitle: "本机解锁设置…")?.isEnabled, unlocked)
             XCTAssertEqual(entries.item(withTitle: "新建保险箱…")?.isEnabled, true)
             XCTAssertEqual(entries.item(withTitle: "重新载入保险箱目录")?.isEnabled, true)
+            XCTAssertEqual(entries.item(withTitle: "云账号…")?.isEnabled, true)
+            XCTAssertEqual(entries.item(withTitle: "从云端添加保险箱…")?.isEnabled, true)
+            XCTAssertEqual(entries.item(withTitle: "当前箱同步…")?.isEnabled, unlocked)
             if unlocked {
                 entries.performActionForItem(at: entries.indexOfItem(withTitle: "导出当前箱备份…"))
                 guard case .backup = model.panel else { return XCTFail("Export must open the backup form") }
@@ -96,7 +99,7 @@ final class MenuTests: XCTestCase {
             var currentChoice = "跟随系统"
             for (name, value, scheme) in [("深色", "dark", ColorScheme.dark as ColorScheme?), ("浅色", "light", .light), ("跟随系统", "system", nil)] {
                 let window = VaultWindow(model: model, appearanceStore: defaults)
-                let root = menu(window.appearanceMenu)
+                let root = window.hostedAppearanceMenu()
                 let choices = try XCTUnwrap(root.items.first?.submenu)
                 let items = choices.items.filter { !$0.isSeparatorItem }
                 XCTAssertEqual(items.map(\.title), ["跟随系统", "浅色", "深色"])
@@ -136,7 +139,7 @@ final class MenuTests: XCTestCase {
         for unlocked in [false, true] {
             model.session = unlocked ? session : nil
             let window = VaultWindow(model: model, autoFillEnvironmentConfigured: false, autoFillAlgorithms: [.p256, .mlkem768])
-            let root = menu(window.operationsMenu)
+            let root = window.hostedOperationsMenu()
             let entries = try XCTUnwrap(root.items.first?.submenu)
             XCTAssertNil(entries.item(withTitle: "本箱系统填充"))
             let envItem = try XCTUnwrap(entries.item(withTitle: "系统环境检测…"))

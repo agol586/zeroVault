@@ -318,6 +318,33 @@ final class WorkspaceIntegrationTests: XCTestCase {
         XCTAssertNil(model.session)
     }
 
+    func testPausedVaultRestoresItsStatusWithoutHidingConnectionFailure() async throws {
+        let (model, store, session) = try await fixture()
+        try await store.enableSync(session, account: "synthetic-account", backend: .googleDrive)
+        try await store.pauseSync(session.box)
+        await model.refreshCloudDomain(session)
+        XCTAssertEqual(model.syncState, .paused)
+        model.syncState = .error(message: "Synthetic connection failure")
+        await model.refreshCloudDomain(session)
+        XCTAssertEqual(model.syncState, .error(message: "Synthetic connection failure"))
+        model.syncState = .paused
+        try await store.enableSync(session, account: "synthetic-account", backend: .googleDrive)
+        await model.refreshCloudDomain(session)
+        XCTAssertEqual(model.syncState, .idle)
+    }
+
+    func testOfflineEditInvalidatesThePreviousSuccessfulMigrationSync() async throws {
+        let (model, store, session) = try await fixture()
+        model.syncState = .synced(vaultName: session.box.name)
+        try await store.save(Entry(kind: .note, title: "Synthetic offline edit", secret: "Fixture"),
+                             item: UUID(), parents: [], session: session)
+        model.show(try await store.contents(session), session: session, afterEdit: true)
+        XCTAssertEqual(model.syncState, .idle)
+        model.syncState = .passwordConflict
+        model.show(try await store.contents(session), session: session, afterEdit: true)
+        XCTAssertEqual(model.syncState, .passwordConflict)
+    }
+
     func testCloudSummaryFailureDoesNotLoseCommittedVault() async throws {
         let (model, store, original) = try await fixture()
         let box = try await store.create(name: "Cloud stats fixture", password: password)
@@ -778,6 +805,21 @@ final class WorkspaceIntegrationTests: XCTestCase {
         XCTAssertNil(model.sockets)
         XCTAssertFalse(FileManager.default.fileExists(atPath: sockets.agentURL.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: sockets.cliURL.path))
+    }
+
+    @MainActor
+    func testColdLaunchOpensRequestedWindowAfterSceneIsReady() async {
+        let delegate = VaultAppDelegate()
+        let opened = expectation(description: "Window opened after scene registration")
+        delegate.requestMainWindow()
+        delegate.requestMainWindow()
+        var opens = 0
+        delegate.openMainWindow = { opens += 1; opened.fulfill() }
+        await fulfillment(of: [opened], timeout: 2)
+        delegate.openMainWindow = { opens += 1 }
+        XCTAssertEqual(opens, 1)
+        delegate.requestMainWindow()
+        XCTAssertEqual(opens, 2)
     }
 
     func testSingleInstanceGuardBlocksSecondInstanceAndReleasesOnExit() throws {

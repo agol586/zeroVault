@@ -1,29 +1,84 @@
-#if DEBUG && os(macOS)
+#if os(macOS)
 import AppKit
 import CloudKit
 import SwiftUI
 import VaultCore
 
+protocol CloudKitInvitationRecipient: Sendable {
+    func acceptSharedInvitation(_ metadata: CKShare.Metadata, generation: UUID) async throws -> SharedVaultRef
+}
+
 @MainActor
-final class CloudKitShareProbe: NSObject, ObservableObject, NSCloudSharingServiceDelegate {
-    struct Pending {
-        let metadata: CKShare.Metadata
+final class CloudKitSharingPanel: NSObject, ObservableObject, NSCloudSharingServiceDelegate {
+    struct Pending: Identifiable {
+        let id = UUID()
+        let container: String
+        let recordID: CKRecord.ID
         let generation: UUID
+        let accept: @MainActor (any CloudKitInvitationRecipient) async throws -> SharedVaultRef
     }
 
-    static let shared = CloudKitShareProbe()
+    static let shared = CloudKitSharingPanel()
     @Published var presented = false
-    @Published var pending: Pending?
+    @Published private var invitations: [Pending] = []
+    var pending: Pending? {
+        guard let first = invitations.first, first.generation == CloudVaultSync.accountGeneration() else { return nil }
+        return first
+    }
+    var pendingCount: Int { pending == nil ? 0 : invitations.count }
     @Published private(set) var panelError: String?
-    @Published private(set) var panelChanged = UUID()
+    struct PanelChange: Equatable {
+        let id = UUID()
+        let vaultID: UUID?
+    }
+    @Published private(set) var panelChanged: PanelChange?
+    private(set) var managedVaultID: UUID?
     private var service: NSSharingService?
+    private var activeInvitation: CloudKitVaultInvitation?
+
+    func endSession() {
+        service?.delegate = nil
+        service = nil
+        activeInvitation = nil
+        managedVaultID = nil
+        panelChanged = nil
+        presented = false
+        panelError = nil
+    }
+
+    func accountDidChange() {
+        endSession()
+        let generation = CloudVaultSync.accountGeneration()
+        invitations.removeAll { $0.generation != generation }
+        presented = pending != nil
+    }
 
     func receive(_ metadata: CKShare.Metadata) {
-        pending = Pending(metadata: metadata, generation: CloudVaultSync.accountGeneration())
+        let generation = CloudVaultSync.accountGeneration()
+        receive(Pending(container: metadata.containerIdentifier, recordID: metadata.share.recordID, generation: generation) {
+            try await $0.acceptSharedInvitation(metadata, generation: generation)
+        })
+    }
+
+    func receive(_ invitation: Pending) {
+        guard invitation.generation == CloudVaultSync.accountGeneration() else { return }
+        invitations.removeAll { $0.generation != invitation.generation }
+        if let existing = invitations.firstIndex(where: {
+            $0.container == invitation.container && $0.recordID == invitation.recordID
+        }) {
+            invitations[existing] = invitation
+        } else {
+            invitations.append(invitation)
+        }
         presented = true
     }
 
-    func show(_ invitation: CloudKitShareProbeTransport.Invitation) throws {
+    func dismissInvitation(_ id: UUID) {
+        invitations.removeAll { $0.id == id }
+    }
+
+    func show(_ invitation: CloudKitVaultInvitation, vaultID: UUID? = nil) throws {
+        try invitation.validateForPresentation()
         let options = CKAllowedSharingOptions(allowedParticipantPermissionOptions: .readOnly,
                                               allowedParticipantAccessOptions: .specifiedRecipientsOnly)
         let provider = NSItemProvider()
@@ -32,9 +87,16 @@ final class CloudKitShareProbe: NSObject, ObservableObject, NSCloudSharingServic
             throw VaultSyncError.configuration
         }
         panelError = nil
+        self.service?.delegate = nil
         self.service = service
+        activeInvitation = invitation
+        managedVaultID = vaultID
         service.delegate = self
         service.perform(withItems: [provider])
+    }
+
+    func clearError(for vaultID: UUID) {
+        if managedVaultID == vaultID { panelError = nil }
     }
 
     nonisolated func options(for service: NSSharingService, share provider: NSItemProvider) -> NSSharingService.CloudKitOptions {
@@ -42,21 +104,52 @@ final class CloudKitShareProbe: NSObject, ObservableObject, NSCloudSharingServic
     }
 
     nonisolated func sharingService(_ service: NSSharingService, didSave share: CKShare) {
-        Task { @MainActor in panelChanged = UUID() }
+        changed(ObjectIdentifier(service), shareID: share.recordID)
     }
 
     nonisolated func sharingService(_ service: NSSharingService, didStopSharing share: CKShare) {
-        Task { @MainActor in panelChanged = UUID() }
+        changed(ObjectIdentifier(service), shareID: share.recordID)
+    }
+
+    private nonisolated func changed(_ serviceID: ObjectIdentifier, shareID: CKRecord.ID) {
+        Task { @MainActor in
+            guard let service, ObjectIdentifier(service) == serviceID, let invitation = activeInvitation,
+                  invitation.share.recordID == shareID, invitation.isCurrentAccount else { return }
+            let message: String?
+            do { try await invitation.verify(); message = nil }
+            catch { message = L(error) }
+            guard self.service === service, activeInvitation?.share.recordID == shareID,
+                  invitation.isCurrentAccount else { return }
+            panelError = message
+            panelChanged = PanelChange(vaultID: managedVaultID)
+        }
     }
 
     nonisolated func sharingService(_ service: NSSharingService, didCompleteForItems items: [Any], error: (any Error)?) {
-        let message = error.map { L($0) }
-        Task { @MainActor in panelError = message }
+        guard let error else { return }
+        let message = L(error)
+        let serviceID = ObjectIdentifier(service)
+        Task { @MainActor in
+            guard let service = self.service, ObjectIdentifier(service) == serviceID,
+                  activeInvitation?.isCurrentAccount == true else { return }
+            panelError = message
+        }
     }
 }
 
+#if DEBUG
+extension CloudKitShareProbeTransport: CloudKitInvitationRecipient {
+    func acceptSharedInvitation(_ metadata: CKShare.Metadata, generation: UUID) async throws -> SharedVaultRef {
+        try await accept(metadata, accountGeneration: generation)
+    }
+}
+
+@MainActor enum CloudKitShareProbe {
+    static let shared = CloudKitSharingPanel()
+}
+
 struct CloudKitShareProbeView: View {
-    @ObservedObject var probe: CloudKitShareProbe
+    @ObservedObject var probe: CloudKitSharingPanel
     @ObservedObject var model: VaultWorkspace
     @Environment(\.dismiss) private var dismiss
     @AppStorage("CloudKitShareProbeID") private var savedID = ""
@@ -97,12 +190,12 @@ struct CloudKitShareProbeView: View {
         .padding(24)
         .frame(width: 515, height: 465)
         .interactiveDismissDisabled(busy)
-        .onChange(of: probe.panelChanged) { _, _ in
-            guard !busy, let id = UUID(uuidString: savedID), let transport = model.cloud?.shareProbeTransport() else { return }
+        .onChange(of: probe.panelChanged) { _, change in
+            guard change != nil, !busy, let id = UUID(uuidString: savedID), let transport = model.cloud?.shareProbeTransport() else { return }
             verify(transport, id: id)
         }
         .onChange(of: model.iCloudAccountGeneration) { _, _ in
-            probe.pending = nil
+            probe.accountDidChange()
             viewer = nil
             status = L("iCloud 账号已更改，请重新打开邀请。")
         }
@@ -153,8 +246,10 @@ struct CloudKitShareProbeView: View {
             if let pending = probe.pending {
                 Button(L("接受私有只读邀请")) {
                     run {
-                        viewer = try await transport.accept(pending.metadata, accountGeneration: pending.generation)
-                        if probe.pending?.metadata === pending.metadata { probe.pending = nil }
+                        let ref = try await pending.accept(transport)
+                        guard probe.pending?.id == pending.id else { throw VaultSyncError.interrupted }
+                        viewer = ref
+                        probe.dismissInvitation(pending.id)
                         return L("云端已确认参加者只读。")
                     }
                 }
@@ -216,4 +311,5 @@ struct CloudKitShareProbeView: View {
         }
     }
 }
+#endif
 #endif

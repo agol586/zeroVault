@@ -148,7 +148,20 @@ final class SingleInstanceGuard {
     private let singleInstance = SingleInstanceGuard()
     private var activateObserver: NSObjectProtocol?
     private var isDuplicateInstance = false
-    var openMainWindow: (() -> Void)?
+    private var waitingForWindow = false
+    var openMainWindow: (() -> Void)? {
+        didSet {
+            guard waitingForWindow, let openMainWindow else { return }
+            waitingForWindow = false
+            // Finish installing the SwiftUI scene before opening it for a cold-launch invitation.
+            Task { @MainActor in openMainWindow() }
+        }
+    }
+
+    func requestMainWindow() {
+        if let openMainWindow { openMainWindow() }
+        else { waitingForWindow = true }
+    }
 
     func applicationWillFinishLaunching(_ notice: Notification) {
         if case .existing(let pid) = singleInstance.acquire() {
@@ -182,24 +195,25 @@ final class SingleInstanceGuard {
         Task { _ = try? await CloudPush.receive(userInfo) }
     }
 
-    #if DEBUG
     func application(_ application: NSApplication, userDidAcceptCloudKitShareWith metadata: CKShare.Metadata) {
-        guard !isDuplicateInstance else { return }
-        CloudKitShareProbe.shared.receive(metadata)
+        guard !isDuplicateInstance,
+              metadata.containerIdentifier == Bundle.main.object(forInfoDictionaryKey: "ZeroVaultCloudContainer") as? String else { return }
+        #if DEBUG
+        if CloudVaultSync.isProbeInvitation(metadata) {
+            CloudKitShareProbe.shared.receive(metadata)
+            bringMainWindowForward()
+            return
+        }
+        #endif
+        guard CloudVaultSync.isVaultInvitation(metadata) else { return }
+        CloudKitSharingPanel.shared.receive(metadata)
         bringMainWindowForward()
     }
-    #endif
 
     private func bringMainWindowForward() {
         NSApp.unhide(nil)
         NSApp.activate(ignoringOtherApps: true)
-        if let window = NSApp.windows.first(where: { $0.identifier?.rawValue == "vault" || $0.canBecomeMain }),
-           window.isVisible || window.isMiniaturized {
-            window.deminiaturize(nil)
-            window.makeKeyAndOrderFront(nil)
-        } else {
-            openMainWindow?()
-        }
+        requestMainWindow()
     }
 }
 #else

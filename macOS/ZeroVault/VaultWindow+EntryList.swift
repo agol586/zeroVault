@@ -2,6 +2,18 @@ import SwiftUI
 import VaultCore
 
 extension VaultWindow {
+    // Show the matching branch in the row while keeping every head for conflict resolution.
+    static func matchingVersions(_ versions: [Revision], matches: (Revision, Entry) -> Bool) -> [Revision]? {
+        guard let index = versions.firstIndex(where: { revision in
+            guard let entry = revision.value else { return false }
+            return matches(revision, entry)
+        }) else { return nil }
+        if index == 0 { return versions }
+        var ordered = versions
+        ordered.insert(ordered.remove(at: index), at: 0)
+        return ordered
+    }
+
     var hasActiveFilters: Bool {
         #if os(macOS)
         if collection != nil || recentOnly { return true }

@@ -73,9 +73,10 @@ struct VersionHistory: View {
         .padding().frame(minWidth: 300, minHeight: 320)
         .disabled(working).interactiveDismissDisabled(working)
         .task { await reload() }
-        .confirmationDialog(L("将所选版本保存为当前版本？"), isPresented: $confirming) {
-            Button(selected?.isDeleted == true ? L("确认删除") : L("恢复版本")) {
-                guard let selected, let store = model.store else { return }
+        .confirmationDialog(selected?.isDeleted == true ? L("移到已删除条目？") : L("将所选版本保存为当前版本？"),
+                            isPresented: $confirming, titleVisibility: .visible, presenting: selected) { selected in
+            Button(selected.isDeleted ? L("确认删除") : L("恢复版本"), role: selected.isDeleted ? .destructive : nil) {
+                guard let store = model.store else { return }
                 let parents = Set(rows.filter(\.isHead).map(\.id))
                 working = true
                 Task {
@@ -100,7 +101,9 @@ struct VersionHistory: View {
                 }
             }
             Button(L("取消"), role: .cancel) {}
-        } message: { Text(L("历史版本会保留。")) }
+        } message: { selected in
+            Text(selected.title + " · " + selected.id.uuidString.prefix(8) + "\n" + L("历史版本会保留。"))
+        }
     }
 }
 

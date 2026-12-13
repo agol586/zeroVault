@@ -26,6 +26,7 @@ extension UTType {
 
 struct BackupDocument: FileDocument {
     static var readableContentTypes: [UTType] { [.vaultBackup] }
+    let id = UUID()
     let data: Data
     let filename: String?
     init(_ export: (data: Data, filename: String)) { data = export.data; filename = export.filename }
@@ -163,11 +164,27 @@ struct WorkspaceToast: Identifiable, Equatable {
     var directoryNeedsAttention: Bool { directoryError != nil || !unreadableVaultFiles.isEmpty }
     @Published private(set) var unreadableRevisions = 0
     @Published var selected: Box?
+    #if os(macOS)
+    let sharedVaults = SharedVaultWorkspace()
+    var sharedCloud: (any SharedCloudAccess)?
+    @Published var showingSharedVaults = false {
+        didSet { if oldValue && !showingSharedVaults { sharedVaults.close() } }
+    }
+    #endif
     @Published var session: Session? {
         didSet {
             guard session != oldValue else { return }
+            #if os(macOS)
+            if oldValue != nil {
+                sharedVaults.close()
+                showingSharedVaults = false
+                CloudKitSharingPanel.shared.endSession()
+            }
+            #endif
             walletIndexTask?.cancel()
             verifiedWalletAddresses = [:]
+            runningSync = nil
+            pendingEditSync = nil
             cloudSyncEnabled = nil
             vaultSyncBackend = nil
             vaultSyncSummary = nil
@@ -218,7 +235,8 @@ struct WorkspaceToast: Identifiable, Equatable {
     enum Activity { case working, unlocking, readingDirectory }
     @Published var activity: Activity?
     var busy: Bool { activity != nil || readingBackup }
-    @Published var cloudBusy = false
+    @Published private var runningSync: (id: UUID, backend: SyncBackendKind)?
+    var cloudBusy: Bool { runningSync != nil }
     private var pendingEditSync: Session?
     @Published var syncState: VaultSyncState = .idle {
         didSet {
@@ -623,7 +641,7 @@ struct WorkspaceToast: Identifiable, Equatable {
     var readingBackup: Bool { backupReader != nil }
 
     private var clipboardTask: Task<Void, Never>?
-    private var clipboardChange: Int?
+    private(set) var clipboardChange: Int?
     @Published var clipboardSeconds = 0
     #if os(macOS)
     private let clipboard: NSPasteboard
@@ -766,6 +784,9 @@ struct WorkspaceToast: Identifiable, Equatable {
         if let cloudContainerID, !cloudContainerID.isEmpty {
             do {
                 cloud = try CloudVaultSync(containerID: cloudContainerID, store: db)
+                #if os(macOS)
+                sharedCloud = cloud
+                #endif
                 iCloudAccountObserver = NotificationCenter.default.publisher(for: CloudVaultSync.accountDidChangeNotification)
                     .receive(on: DispatchQueue.main)
                     .sink { [weak self] _ in self?.iCloudAccountDidChange() }
@@ -823,10 +844,16 @@ struct WorkspaceToast: Identifiable, Equatable {
         }
     }
 
-    private func iCloudAccountDidChange() {
+    func iCloudAccountDidChange() {
         let generation = CloudVaultSync.accountGeneration()
         guard iCloudAccountGeneration != generation else { return }
         iCloudAccountGeneration = generation
+        #if os(macOS)
+        sharedVaults.close()
+        CloudKitSharingPanel.shared.accountDidChange()
+        showingSharedVaults = session != nil && CloudKitSharingPanel.shared.pending != nil
+        clearClipboard()
+        #endif
         iCloudAccountSummary = nil
         iCloudAccountError = nil
         resetSyncStatus(afterAccountChange: .cloudKit)
@@ -907,9 +934,10 @@ struct WorkspaceToast: Identifiable, Equatable {
     }
 
     private func resetSyncStatus(afterAccountChange backend: SyncBackendKind) {
-        guard activeSyncBackend == backend else { return }
+        guard (runningSync?.backend ?? activeSyncBackend) == backend else { return }
+        runningSync = nil
         pendingEditSync = nil
-        syncState = vaultSyncSummary?.remoteMissing == true ? .remoteMissing : .idle
+        syncState = storedSyncStatus
         dismissedSyncAlert = nil
     }
 
@@ -1067,6 +1095,20 @@ struct WorkspaceToast: Identifiable, Equatable {
     }
     #endif
 
+    func finishBackupExport(_ id: UUID?, result: Result<URL, Error>? = nil) {
+        guard let id, document?.id == id else { return }
+        document = nil
+        exporting = false
+        switch result {
+        case .success(let url):
+            notify(L("已保存 %@ · %@", url.lastPathComponent, Date().formatted(date: .abbreviated, time: .shortened)),
+                   severity: .success, autoDismissAfter: .seconds(5))
+        case .failure(let failure):
+            if (failure as? CocoaError)?.code != .userCancelled { error = L(failure) }
+        case nil: break
+        }
+    }
+
     func importBackup(at url: URL, independent: Bool, reader: BackupFileRead = BackupFileRead()) {
         guard store != nil, !busy else { return }
         #if os(macOS)
@@ -1143,7 +1185,12 @@ struct WorkspaceToast: Identifiable, Equatable {
         if !usesSampleStore, let provider = try? ProviderStore.configured() {
             Task { try? await provider.updateSystemIdentities() }
         }
-        if afterEdit, activeSyncServiceReady {
+        if afterEdit { syncAfterPersonalEdit(session) }
+    }
+
+    func syncAfterPersonalEdit(_ session: Session) {
+        if case .synced = syncState { syncState = .idle }
+        if activeSyncServiceReady {
             Task { await synchronize(session, queueIfBusy: true) }
         }
     }
@@ -1190,6 +1237,11 @@ struct WorkspaceToast: Identifiable, Equatable {
             return { self.show(contents, session: session) }
         }
     }
+    private var storedSyncStatus: VaultSyncState {
+        if vaultSyncSummary?.remoteMissing == true { return .remoteMissing }
+        return vaultSyncSummary?.enabled == false ? .paused : .idle
+    }
+
     func refreshCloudDomain(_ active: Session) async {
         guard let store else { return }
         do {
@@ -1200,10 +1252,9 @@ struct WorkspaceToast: Identifiable, Equatable {
             vaultSyncSummary = summary
             let hadSettingsError = vaultSyncSettingsError.map { syncState == .error(message: $0) } ?? false
             vaultSyncSettingsError = nil
-            if summary?.remoteMissing == true {
-                syncState = .remoteMissing
-            } else if syncState == .remoteMissing || hadSettingsError {
-                syncState = summary?.enabled == false ? .paused : .idle
+            if (summary?.enabled == false && !syncState.needsAttention) || summary?.remoteMissing == true ||
+                syncState == .remoteMissing || syncState == .paused || hadSettingsError {
+                syncState = storedSyncStatus
             }
         } catch {
             guard session == active else { return }
@@ -1236,12 +1287,16 @@ struct WorkspaceToast: Identifiable, Equatable {
             if queueIfBusy { pendingEditSync = active }
             return
         }
-        cloudBusy = true
+        let requestID = UUID()
+        runningSync = (requestID, target)
         defer {
-            cloudBusy = false
-            if let next = pendingEditSync {
-                pendingEditSync = nil
-                Task { await synchronize(next, queueIfBusy: true) }
+            // A late completion must not release another session's operation or drain its edit queue.
+            if runningSync?.id == requestID {
+                runningSync = nil
+                if let next = pendingEditSync {
+                    pendingEditSync = nil
+                    Task { await synchronize(next, queueIfBusy: true) }
+                }
             }
         }
         do {
@@ -1269,7 +1324,7 @@ struct WorkspaceToast: Identifiable, Equatable {
             let contents = try await store.contents(active)
             guard isCurrent() else { return }
             show(contents, session: active)
-            syncState = .synced(vaultName: active.box.name)
+            syncState = pendingEditSync == active ? .idle : .synced(vaultName: active.box.name)
             if enable, selectedSyncBackend != target { selectedSyncBackend = target }
         } catch {
             guard isCurrent() else { return }

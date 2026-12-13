@@ -47,7 +47,7 @@ struct VaultForm: View {
     private var deviceEnabled: Bool { biometricEnrollment?.isAvailableOnThisDevice == true }
     let suggestedTag: String?
     let mfaContext: MFAEditorContext?
-    let onCreate: (UUID) -> Void
+    let onSave: (UUID) -> Void
     @State private var tagText = ""
     private var editedTags: [String] {
         Entry.uniqueTags(tagText.components(separatedBy: CharacterSet(charactersIn: ",，")))
@@ -543,9 +543,6 @@ struct VaultForm: View {
             Button(L("放弃更改"), role: .destructive) { model.error = nil; model.panel = nil }
             Button(L("继续编辑"), role: .cancel) {}
         }
-        .confirmationDialog(L("从「%@」删除「%@」？", model.selected?.name ?? "", name), isPresented: $deleting) {
-            Button(L("删除"), role: .destructive) { save(nil) }
-        }
         .modifier(SheetPrivacy())
     }
 
@@ -628,8 +625,14 @@ struct VaultForm: View {
             }
             entryKindFields
         }
-        if !revisions.isEmpty {
+        if let saved = revisions.first?.value {
             Button(L("删除条目…"), role: .destructive) { deleting = true }
+                .confirmationDialog(L("从「%@」删除「%@」？", model.selected?.name ?? "", saved.title),
+                                    isPresented: $deleting, titleVisibility: .visible) {
+                    Button(L("删除"), role: .destructive) { save(nil) }
+                } message: {
+                    Text(L("「%@」可以从已删除条目的版本历史中恢复。", saved.title))
+                }
         }
     }
 
@@ -894,9 +897,8 @@ struct VaultForm: View {
             let contents = try await store.contents(session)
             return {
                 model.show(contents, session: session, afterEdit: true)
-                model.itemID = entry == nil ? nil : item
                 model.panel = nil
-                if revisions.isEmpty, entry != nil { onCreate(item) }
+                if entry != nil { onSave(item) } else { model.itemID = nil }
             }
         }
     }
@@ -932,9 +934,8 @@ struct VaultForm: View {
                         let contents = try await store.contents(session)
                         return {
                             model.show(contents, session: session, afterEdit: true)
-                            model.itemID = item
                             model.panel = nil
-                            onCreate(item)
+                            onSave(item)
                         }
                     }
                     return
@@ -950,9 +951,8 @@ struct VaultForm: View {
                         let contents = try await store.contents(session)
                         return {
                             model.show(contents, session: session, afterEdit: true)
-                            model.itemID = item
                             model.panel = nil
-                            onCreate(item)
+                            onSave(item)
                         }
                     }
                     return

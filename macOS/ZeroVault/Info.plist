@@ -6,7 +6,7 @@
 <key>UIBackgroundModes</key><array><string>remote-notification</string></array>
 <key>ZeroVaultCloudContainer</key><string>$(ZV_CLOUD_CONTAINER)</string>
 <!--
-#if ZV_CLOUDKIT_SHARE_PROBE
+#if ZV_MACOS_CLOUD_SHARING
 -->
 <key>CKSharingSupported</key><true/>
 <!--

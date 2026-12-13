@@ -31,6 +31,22 @@ final class LibraryTests: XCTestCase {
         XCTAssertEqual(model.groups.compactMap { $0.versions.first?.value }, [enclave, software, token, env])
     }
 
+    func testConflictSearchLeadsWithMatchingBranchAndKeepsAllParents() throws {
+        let item = UUID()
+        let original = revision(Entry(kind: .note, title: "Original", secret: "private-fixture"), item: item)
+        let deletion = revision(nil, item: item)
+        let renamed = revision(Entry(kind: .note, title: "Renamed", secret: "fixture"), item: item)
+        let heads = [original, deletion, renamed]
+        let results = try XCTUnwrap(VaultWindow.matchingVersions(heads) { _, entry in
+            entry.matchesLibrarySearch("renamed", verifiedAddresses: nil)
+        })
+        XCTAssertEqual(results.map(\.id), [renamed.id, original.id, deletion.id])
+        XCTAssertEqual(VaultWindow.matchingVersions(heads) { _, _ in true }?.map(\.id), heads.map(\.id))
+        XCTAssertNil(VaultWindow.matchingVersions(heads) { _, entry in
+            entry.matchesLibrarySearch("private-fixture", verifiedAddresses: nil)
+        })
+    }
+
     func testSearchUsesPublicMetadataAndVerifiedWalletAddresses() {
         var login = Entry(kind: .login, title: "Fixture", username: "test@example.test", secret: "unique-hidden-password")
         login.service = "login.example.test"
@@ -241,7 +257,7 @@ final class LibraryTests: XCTestCase {
             biometricEnrollment: .constant(nil),
             suggestedTag: nil,
             mfaContext: nil,
-            onCreate: { _ in }
+            onSave: { _ in }
         )
         let host = NSHostingController(rootView: form)
         let window = NSWindow(contentViewController: host)
@@ -280,7 +296,7 @@ final class LibraryTests: XCTestCase {
             biometricEnrollment: .constant(nil),
             suggestedTag: nil,
             mfaContext: nil,
-            onCreate: { _ in }
+            onSave: { _ in }
         )
         let host = NSHostingController(rootView: form)
         let window = NSWindow(contentViewController: host)

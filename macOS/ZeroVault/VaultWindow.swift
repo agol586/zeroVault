@@ -103,6 +103,9 @@ struct VaultWindow: View {
     #if DEBUG && os(macOS)
     @ObservedObject private var cloudKitShareProbe = CloudKitShareProbe.shared
     #endif
+    #if os(macOS)
+    @ObservedObject private var sharingPanel = CloudKitSharingPanel.shared
+    #endif
     @State var showingCloudImport = false
     @State var biometricEnrollment: BiometricEnrollment?
     @State private var authorizationReset: LocalAuthorizationReset?
@@ -144,24 +147,29 @@ struct VaultWindow: View {
     var visibleGroups: [(item: UUID, versions: [Revision])] {
         if !hasActiveFilters { return model.groups }
         let query = self.query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let groups = model.allGroups.filter { group in
+        let groups = model.allGroups.compactMap { group -> (item: UUID, versions: [Revision])? in
             let deleted = group.versions.count == 1 && group.versions.first?.value == nil
-            if deletedOnly { return deleted && (query.isEmpty || model.deletedTitles[group.item]?.localizedCaseInsensitiveContains(query) == true) }
-            guard !deleted, !conflictsOnly || group.versions.count > 1 else { return false }
+            if deletedOnly {
+                guard deleted, query.isEmpty || model.deletedTitles[group.item]?.localizedCaseInsensitiveContains(query) == true else { return nil }
+                return group
+            }
+            guard !deleted, !conflictsOnly || group.versions.count > 1 else { return nil }
             if group.versions.allSatisfy({ $0.value == nil }) {
                 #if os(macOS)
-                if collection != nil { return false }
+                if collection != nil { return nil }
                 #endif
-                return category == nil && tagGroup == .all && domainFilter == nil && !favoritesOnly && query.isEmpty
+                guard category == nil, tagGroup == .all, domainFilter == nil, !favoritesOnly, query.isEmpty else { return nil }
+                return group
             }
-            return group.versions.contains { revision in
-                guard let entry = revision.value else { return false }
+            let versions = Self.matchingVersions(group.versions) { revision, entry in
                 #if os(macOS)
                 if let collection, !collection.contains(entry) { return false }
                 #endif
                 return tagGroup.includes(entry) && (domainFilter == nil || domain(for: entry) == domainFilter) && (!favoritesOnly || entry.isFavorite) && (category == nil || category == entry.kind) &&
                     entry.matchesLibrarySearch(query, verifiedAddresses: model.verifiedWalletAddresses[revision.id])
             }
+            guard let versions else { return nil }
+            return (group.item, versions)
         }
         #if os(macOS)
         if recentOnly && !deletedOnly {
@@ -189,6 +197,15 @@ struct VaultWindow: View {
     func openItem(_ id: UUID) {
         resetFilters()
         model.itemID = id
+        libraryColumn = .detail
+    }
+
+    private func showSavedItem(_ item: UUID) {
+        if !visibleGroups.contains(where: { $0.item == item }) {
+            resetFilters()
+            deletedOnly = !model.groups.contains { $0.item == item }
+        }
+        model.itemID = item
         libraryColumn = .detail
     }
 
@@ -271,7 +288,8 @@ struct VaultWindow: View {
     private var windowActions: VaultWindowActions? {
         guard model.ready, !model.busy, model.panel == nil, !model.exporting, !opening,
               !showingVersions, !showingCloud, !showingCloudAccounts, !showingCloudImport,
-              securityTool == nil, !showingDeveloper else { return nil }
+              securityTool == nil, !showingDeveloper, !showingEnvironmentCheck, !confirmingAutoFill,
+              !model.showingSharedVaults else { return nil }
         return VaultWindowActions(model: model, search: findEntries, restore: { openBackup() },
                                   create: newEntry, command: { securityTool = .command })
     }
@@ -345,6 +363,9 @@ struct VaultWindow: View {
             #endif
             #if DEBUG && os(macOS)
             Button(L("CloudKit 共享验收…")) { cloudKitShareProbe.presented = true }.disabled(model.cloud == nil)
+            #endif
+            #if os(macOS)
+            Button(L("共享保险箱…")) { model.showingSharedVaults = true }.disabled(model.session == nil)
             #endif
             Button(L("当前箱同步…")) { showingCloud = true }.disabled(model.session == nil)
             Button(L("从云端添加保险箱…")) { showingCloudImport = true }.disabled(!model.ready)
@@ -626,8 +647,6 @@ struct VaultWindow: View {
             unlockGate.usingPassword = false
             showingVersions = false
             showingCloud = false
-            showingCloudAccounts = false
-            showingCloudImport = false
             showingEnvironmentCheck = false
             pendingAutoFillAlgorithm = nil
             securityTool = nil
@@ -732,12 +751,25 @@ struct VaultWindow: View {
         .sheet(isPresented: $showingVersions) {
             if let session = model.session, let item = model.itemID {
                 VersionHistory(model: model, session: session, item: item) {
-                    resetFilters(); model.itemID = item
+                    showSavedItem(item)
                 }.modifier(SheetPrivacy())
             }
         }
         .sheet(item: $securityTool, onDismiss: runNextToolAction, content: securityToolSheet)
         #if os(macOS)
+        .onChange(of: sharingPanel.pending?.id, initial: true) { _, pending in
+            guard pending != nil else { return }
+            if model.session != nil { model.showingSharedVaults = true }
+            else { model.notify(L("请解锁个人箱以接受共享邀请。"), severity: .info) }
+        }
+        .onChange(of: model.session) { _, session in
+            if session != nil, sharingPanel.pending != nil { model.showingSharedVaults = true }
+        }
+        .sheet(isPresented: $model.showingSharedVaults) {
+            if model.session != nil {
+                SharedVaultViews(model: model, shared: model.sharedVaults).modifier(SheetPrivacy())
+            }
+        }
         .sheet(isPresented: $showingDeveloper) { DeveloperSettings(model: model).modifier(SheetPrivacy()) }
         #endif
         .sheet(isPresented: $showingCloud, onDismiss: runNextToolAction) {
@@ -829,10 +861,7 @@ struct VaultWindow: View {
             VaultForm(panel: panel, model: model, biometricEnrollment: $biometricEnrollment, suggestedTag: {
                 if case .named(let name) = tagGroup { return name }
                 return nil
-            }(), mfaContext: mfaEditor, onCreate: { item in
-                if !visibleGroups.contains(where: { $0.item == item }) { openItem(item) }
-                else { libraryColumn = .detail }
-            })
+            }(), mfaContext: mfaEditor, onSave: showSavedItem)
         }
         .fileImporter(isPresented: $opening, allowedContentTypes: [.vaultBackup, .data]) { result in
             let selection = backupSelection
@@ -843,13 +872,11 @@ struct VaultWindow: View {
                 model.importBackup(at: url, independent: selection.independent)
             } catch { if (error as NSError).code != NSUserCancelledError { model.error = L(error) } }
         }
-        .fileExporter(isPresented: $model.exporting, document: model.document, contentType: .vaultBackup,
-                      defaultFilename: model.document?.filename) { result in
-            model.document = nil
-            switch result {
-            case .success(let url): model.notify(L("已保存 %@ · %@", url.lastPathComponent, Date().formatted(date: .abbreviated, time: .shortened)), severity: .success, autoDismissAfter: .seconds(5))
-            case .failure(let e): if (e as NSError).code != NSUserCancelledError { model.error = L(e) }
-            }
+        .fileExporter(isPresented: $model.exporting, document: model.document, contentTypes: [.vaultBackup],
+                      defaultFilename: model.document?.filename) { [id = model.document?.id] result in
+            model.finishBackupExport(id, result: result)
+        } onCancellation: { [id = model.document?.id] in
+            model.finishBackupExport(id)
         }
     }
 

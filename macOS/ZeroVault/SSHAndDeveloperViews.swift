@@ -202,10 +202,20 @@ struct VaultSyncSettings: View {
     }
 }
 
+private protocol VaultImportSource: Actor {
+    func remoteVaultIDs() async throws -> [UUID]
+    func discoverVaults(password: String) async throws -> CloudVaultDiscovery
+    func download(vaultID: UUID, password: String) async throws -> Box
+}
+
+extension CloudVaultSync: VaultImportSource {}
+extension GoogleDriveVaultSync: VaultImportSource {}
+
 struct CloudVaultImport: View {
     private struct Query: Equatable {
         let backend: SyncBackendKind
         let account: UUID
+        let workspaceEpoch: UUID
         let available: Bool
         let retry: UUID
     }
@@ -218,6 +228,7 @@ struct CloudVaultImport: View {
     @State private var ids: [UUID] = []
     @State private var summaries: [UUID: VaultSyncSummary] = [:]
     @State private var proof: [UUID: CloudVaultDiscovery.Match]?
+    @State private var importConfirmation: String?
     @State private var password = ""
     @State private var problem: String?
     @State private var transfer: Task<Void, Never>?
@@ -228,7 +239,7 @@ struct CloudVaultImport: View {
     }
 
     private var query: Query {
-        Query(backend: backend, account: model.accountGeneration(for: backend),
+        Query(backend: backend, account: model.accountGeneration(for: backend), workspaceEpoch: model.epoch,
               available: model.syncAvailabilityIssue(for: backend) == nil, retry: retry)
     }
 
@@ -252,7 +263,12 @@ struct CloudVaultImport: View {
                 }
             }.formStyle(.grouped).disabled(transfer != nil)
             HStack {
-                if transfer != nil { ProgressView().controlSize(.small) }
+                if transfer != nil {
+                    ProgressView().controlSize(.small)
+                } else if request == resultQuery, let importConfirmation {
+                    Label(importConfirmation, systemImage: "checkmark.circle")
+                        .font(.callout).lineLimit(2)
+                }
                 Spacer()
                 Button(L("完成")) { dismiss() }.keyboardShortcut(.cancelAction)
             }
@@ -262,11 +278,15 @@ struct CloudVaultImport: View {
         #endif
         .task(id: request) { await listVaults(request) }
         .onChange(of: password) { _, _ in proof = nil }
-        .onDisappear { transfer?.cancel() }
+        .onDisappear {
+            transfer?.cancel()
+            password = ""
+            proof = nil
+        }
     }
 
     @ViewBuilder private var cloudVaults: some View {
-        let localBoxes = Dictionary(uniqueKeysWithValues: model.boxes.map { ($0.id, $0) })
+        let localBoxes = Dictionary(model.boxes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let local = ids.compactMap { localBoxes[$0] }
         let pending = ids.filter { localBoxes[$0] == nil }
         if ids.isEmpty, problem == nil { Text(L("云端暂无保险箱。")) }
@@ -322,6 +342,7 @@ struct CloudVaultImport: View {
         transfer?.cancel()
         transfer = nil
         resultQuery = nil
+        importConfirmation = nil
         password = ""
         proof = nil
         problem = nil
@@ -329,7 +350,7 @@ struct CloudVaultImport: View {
         summaries = [:]
         guard origin.available, let store = model.store else { return }
         do {
-            let remote = try await remoteIDs(for: origin.backend)
+            let remote = try await source(for: origin.backend).remoteVaultIDs()
             var stats: [UUID: VaultSyncSummary] = [:]
             var summaryProblem: String?
             let remoteSet = Set(remote)
@@ -338,7 +359,7 @@ struct CloudVaultImport: View {
                 catch { summaryProblem = L("部分本机保险箱的同步摘要无法读取。") }
             }
             guard isCurrent(origin) else { return }
-            ids = remote
+            ids = remoteSet.sorted { $0.uuidString < $1.uuidString }
             summaries = stats
             problem = summaryProblem
             resultQuery = origin
@@ -352,17 +373,9 @@ struct CloudVaultImport: View {
     private func verifyPassword() {
         let password = password
         perform { origin in
-            let result: CloudVaultDiscovery
-            switch origin.backend {
-            case .cloudKit:
-                guard let cloud = model.cloud else { throw VaultSyncError.configuration }
-                result = try await cloud.discoverVaults(password: password)
-            case .googleDrive:
-                guard let drive = model.googleDrive else { throw VaultSyncError.configuration }
-                result = try await drive.discoverVaults(password: password)
-            }
+            let result = try await source(for: origin.backend).discoverVaults(password: password)
             guard isCurrent(origin) else { return }
-            proof = Dictionary(uniqueKeysWithValues: result.matches.map { ($0.id, $0) })
+            proof = Dictionary(result.matches.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         }
     }
 
@@ -370,15 +383,7 @@ struct CloudVaultImport: View {
         let password = password
         perform { origin in
             guard let store = model.store else { return }
-            let box: Box
-            switch origin.backend {
-            case .cloudKit:
-                guard let cloud = model.cloud else { throw VaultSyncError.configuration }
-                box = try await cloud.download(vaultID: id, password: password)
-            case .googleDrive:
-                guard let drive = model.googleDrive else { throw VaultSyncError.configuration }
-                box = try await drive.download(vaultID: id, password: password)
-            }
+            let box = try await source(for: origin.backend).download(vaultID: id, password: password)
             do {
                 let summary = try await model.finishCloudImport(box, from: store)
                 guard isCurrent(origin) else { return }
@@ -390,26 +395,27 @@ struct CloudVaultImport: View {
                 return
             }
             self.password = ""
-            model.notify(L("已添加「%@」。", box.name), severity: .success, autoDismissAfter: .seconds(5))
+            importConfirmation = L("已添加「%@」。", box.name)
         }
     }
 
-    private func remoteIDs(for backend: SyncBackendKind) async throws -> [UUID] {
+    private func source(for backend: SyncBackendKind) throws -> any VaultImportSource {
+        let source: (any VaultImportSource)?
         switch backend {
-        case .cloudKit:
-            guard let cloud = model.cloud else { throw VaultSyncError.configuration }
-            return try await cloud.remoteVaultIDs()
-        case .googleDrive:
-            guard let drive = model.googleDrive else { throw VaultSyncError.configuration }
-            return try await drive.remoteVaultIDs()
+        case .cloudKit: source = model.cloud
+        case .googleDrive: source = model.googleDrive
         }
+        guard let source else { throw VaultSyncError.configuration }
+        return source
     }
 
     private func perform(_ operation: @escaping @MainActor (Query) async throws -> Void) {
-        guard transfer == nil else { return }
+        guard transfer == nil, resultQuery == query else { return }
         let origin = query
         problem = nil
+        importConfirmation = nil
         transfer = Task {
+            guard isCurrent(origin) else { return }
             do { try await operation(origin) }
             catch {
                 guard isCurrent(origin) else { return }

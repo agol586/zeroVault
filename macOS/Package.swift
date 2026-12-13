@@ -12,7 +12,7 @@ let package = Package(
                           path: ".", exclude: ["Tests", "CredentialProvider", "Signing", "ZeroVault.xcodeproj",
                                                "ZeroVault/Info.plist", "ZeroVault/ZeroVault.entitlements",
                                                "ZeroVault/Assets.xcassets"],
-                          sources: ["ZeroVault", "TestSupport/BundledCLIIdentity.swift"],
+                          sources: ["ZeroVault", "TestSupport/BundledCLIIdentity.swift", "TestSupport/HostedMenus.swift"],
                           resources: [.process("Resources")]),
         .testTarget(name: "WorkspaceTests", dependencies: ["ZeroVaultWorkspace", .product(name: "VaultCore", package: "Core")])
     ]

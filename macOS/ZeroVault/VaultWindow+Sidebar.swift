@@ -112,6 +112,9 @@ extension VaultWindow {
                     libraryColumn = .content
                 }
             }
+            sidebarFilter(L("共享保险箱"), symbol: "person.2", color: VaultPalette.steel, selected: false) {
+                model.showingSharedVaults = true
+            }.accessibilityIdentifier("sharing.open")
             ForEach(sections, id: \.0) { title, collections in
                 sidebarGroup(title) {
                     ForEach(collections, id: \.self) { item in collectionButton(item) }
