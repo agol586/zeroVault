@@ -76,8 +76,9 @@ struct SyncState: Codable, Equatable {
     }
 
     mutating func updateSummary(_ history: History) {
-        itemCount = Set(history.heads().filter { $0.value != nil }.map(\.item)).count
-        lastModifiedAt = history.byID.values.compactMap(\.createdAt).max()
+        let hidden = history.sharedAdministrationItems
+        itemCount = Set(history.heads().filter { $0.value != nil && !hidden.contains($0.item) }.map(\.item)).count
+        lastModifiedAt = history.byID.values.lazy.filter { !hidden.contains($0.item) }.compactMap(\.createdAt).max()
     }
 }
 

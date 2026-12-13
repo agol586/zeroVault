@@ -74,6 +74,62 @@ final class SharedViewerCacheTests: XCTestCase {
         XCTAssertEqual(try restarted.apply(all, since: cleared, device: fixture.viewer, validateAccount: .unrestricted), .removed)
     }
 
+    func testOfflineApprovalThenRemovalIsRecognizedBeforeFirstReadAndReapproval() throws {
+        let fixture = try Fixture()
+        defer { try? FileManager.default.removeItem(at: fixture.url.deletingLastPathComponent()) }
+        var (owner, genesis) = try SharedVaultOwner.create(admin: fixture.admin, device: SharedDeviceIdentity())
+        let cache = fixture.cache()
+        XCTAssertEqual(try cache.apply(pull([genesis], checkpoint: 1), since: cache.cursor(), device: fixture.viewer,
+                                       validateAccount: .unrestricted), .pendingApproval)
+        let approved = try owner.add(fixture.viewer.publicKeys)
+        let removed = try owner.remove([fixture.viewer.deviceID]).directory
+        let history = [genesis, approved, removed]
+        let revision = try owner.copyNote(Entry(kind: .note, title: "Synthetic after removal", secret: "Body"))
+        let sealed = try owner.seal(revision)
+        var offlineChanges = try pull(history, checkpoint: 2)
+        offlineChanges.revisions[SyncRevisionRef(epoch: sealed.epoch, id: revision.id)] = sealed.data
+        XCTAssertEqual(try cache.apply(offlineChanges, since: cache.cursor(), device: fixture.viewer,
+                                       validateAccount: .unrestricted), .removed)
+        try cache.clearCache()
+        let restarted = fixture.cache()
+        let reapproved = try owner.add(fixture.viewer.publicKeys)
+        var refreshed = try pull(history + [reapproved], checkpoint: 3)
+        refreshed.revisions = offlineChanges.revisions
+        XCTAssertEqual(try restarted.apply(refreshed, since: restarted.cursor(), device: fixture.viewer,
+                                           validateAccount: .unrestricted), .available([revision]))
+    }
+
+    func testCacheClearStillRequiresEveryPreviouslyVerifiedRevision() throws {
+        let fixture = try Fixture()
+        defer { try? FileManager.default.removeItem(at: fixture.url.deletingLastPathComponent()) }
+        var (owner, genesis) = try SharedVaultOwner.create(admin: fixture.admin, device: SharedDeviceIdentity())
+        let approved = try owner.add(fixture.viewer.publicKeys)
+        let revision = try owner.copyNote(Entry(kind: .note, title: "Synthetic", secret: "Body"))
+        let sealed = try owner.seal(revision)
+        let ref = SyncRevisionRef(epoch: sealed.epoch, id: revision.id)
+        let omitted = try pull([genesis, approved], checkpoint: 1)
+        var complete = omitted
+        complete.revisions[ref] = sealed.data
+        let cache = fixture.cache()
+        XCTAssertEqual(try cache.apply(complete, since: cache.cursor(), device: fixture.viewer,
+                                       validateAccount: .unrestricted), .available([revision]))
+        try cache.clearCache()
+        let restarted = fixture.cache()
+        try restarted.clearCache()
+        let cleared = try restarted.cursor()
+        var replaced = complete
+        replaced.revisions[ref] = try owner.seal(revision).data
+        for incomplete in [omitted, replaced] {
+            XCTAssertThrowsError(try restarted.apply(incomplete, since: cleared, device: fixture.viewer,
+                                                     validateAccount: .unrestricted)) {
+                XCTAssertEqual($0 as? VaultSyncError, .record)
+            }
+            XCTAssertEqual(try restarted.cursor(), cleared)
+        }
+        XCTAssertEqual(try restarted.apply(complete, since: cleared, device: fixture.viewer,
+                                           validateAccount: .unrestricted), .available([revision]))
+    }
+
     func testInvalidHistoryAndLatePullDoNotAdvanceProgress() throws {
         let fixture = try Fixture()
         defer { try? FileManager.default.removeItem(at: fixture.url.deletingLastPathComponent()) }

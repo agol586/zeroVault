@@ -3,17 +3,34 @@ import XCTest
 import os
 @testable import VaultCore
 
-private actor PublicationObjects: SharedObjectStore {
+actor PublicationObjects: SharedObjectStore {
     private var objects: [String: Data]
     private var loseResponse: Bool
     private(set) var writes = 0
+    private(set) var listings = 0
+    private var preparingWrite: AsyncStream<Void>.Continuation?
+    private var resumeWrite: CheckedContinuation<Void, Never>?
+
+    func pauseNextCreate() -> AsyncStream<Void> {
+        let (stream, continuation) = AsyncStream<Void>.makeStream()
+        preparingWrite = continuation
+        return stream
+    }
+
+    func releaseCreate() {
+        resumeWrite?.resume()
+        resumeWrite = nil
+    }
 
     init(objects: [String: Data] = [:], loseResponse: Bool = false) {
         self.objects = objects
         self.loseResponse = loseResponse
     }
 
+    func loseNextResponse() { loseResponse = true }
+
     func list(since checkpoint: Data?) async throws -> (entries: [SharedObjectEntry], checkpoint: Data, isFullSnapshot: Bool) {
+        listings += 1
         let entries = try objects.map { name, data in
             SharedObjectEntry(path: try XCTUnwrap(SyncObjectPath(path: name)), size: data.count, handle: name)
         }
@@ -30,7 +47,16 @@ private actor PublicationObjects: SharedObjectStore {
         objects[path.path].map { SharedObjectEntry(path: path, size: $0.count, handle: path.path) }
     }
 
-    func create(_ path: SyncObjectPath, data: Data) async throws {
+    func create(_ path: SyncObjectPath, data: Data, validating session: SyncAccountValidation) async throws {
+        if let signal = preparingWrite {
+            preparingWrite = nil
+            await withCheckedContinuation { continuation in
+                resumeWrite = continuation
+                signal.yield(())
+                signal.finish()
+            }
+        }
+        try session()
         guard objects[path.path] == nil else { throw VaultSyncError.record }
         objects[path.path] = data
         writes += 1
@@ -177,6 +203,32 @@ final class SharedPublicationTests: XCTestCase {
                 } catch VaultSyncError.sizeLimit {}
                 let writes = await store.writes
                 XCTAssertEqual(writes, 1)
+            }
+        }
+    }
+
+    func testOwnerUsesVerifiedInventoryOnceAndPreservesCapacityForRemoval() async throws {
+        let ciphertext = Data([2])
+        for limit in [2, 4] {
+            try await withDatabase { file in
+                let store = PublicationObjects(objects: [directory(1).path: Data([1])])
+                let channel = channel(store, limit: SyncBatchLimit(recordBytes: 8, batchBytes: 16, count: limit))
+                let publication = journal(file)
+                let pending = SharedPublicationJournal.Pending(path: directory(2).path, ciphertext: ciphertext, purpose: .ordinary)
+                let db = try Database(file, create: true)
+                try publication.stageLocal(pending, in: db)
+                let pull = try await channel.pull(since: nil)
+                do {
+                    _ = try await publication.flush(using: channel, fullInventory: pull.fullInventory, validateAccount: checkAccount) { _, _ in }
+                    XCTAssertEqual(limit, 4)
+                } catch VaultSyncError.sizeLimit {
+                    XCTAssertEqual(limit, 2)
+                    XCTAssertEqual(try publication.load(db), pending)
+                }
+                let listings = await store.listings
+                let writes = await store.writes
+                XCTAssertEqual(listings, 1)
+                XCTAssertEqual(writes, limit == 4 ? 1 : 0)
             }
         }
     }

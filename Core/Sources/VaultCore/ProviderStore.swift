@@ -407,7 +407,7 @@ extension VaultStore {
         try db.transaction {
             if let confirmedMaster, try readHeader(db, box: s.box).master != confirmedMaster { throw VaultError.changed }
             let graph = try history(db, s.box, vek)
-            try provider.enable(s.box, vek: vek, heads: graph.heads(), imported: Set(graph.byID.keys), fresh: fresh)
+            try provider.enable(s.box, vek: vek, heads: graph.visibleHeads(), imported: Set(graph.byID.keys), fresh: fresh)
         }
     }
 }

@@ -18,6 +18,8 @@ struct SharedViewerCache: Sendable {
         var trust: SharedTrust
         var approved = false
         var objects: [String: Data] = [:]
+        // Survives an explicit cache clear until the next verified download restores the ciphertext.
+        var clearedRevisionHashes: [String: Data]?
     }
 
     private static let row = "shared-viewer"
@@ -27,9 +29,11 @@ struct SharedViewerCache: Sendable {
     private let invite: SharedInvite
     private let identity: SharedDevicePublicKeys
     private let domain: String
+    private let registered: Bool
 
     init(databaseURL: URL, key: SymmetricKey, account: String, location: String,
-         invite: SharedInvite, identity: SharedDevicePublicKeys) {
+         invite: SharedInvite, identity: SharedDevicePublicKeys, registered: Bool = false) {
+        self.registered = registered
         url = databaseURL
         self.key = key
         self.location = location
@@ -38,14 +42,26 @@ struct SharedViewerCache: Sendable {
         domain = "shared-viewer/1/\(invite.vaultID)/\(identity.fingerprint)/\(account.utf8.count):\(account)\(location)"
     }
 
+    func initialize(in db: Database, trust: SharedTrust) throws {
+        guard try db.optional(Self.row) == nil else { throw VaultError.changed }
+        guard trust.invite == invite, trust.seq == 1 else { throw SharedVaultError.directoryChain }
+        var state = State(trust: trust)
+        try save(&state, in: db)
+    }
+
     func cursor() throws -> Cursor {
-        cursor(for: try load(Database(url, create: true)))
+        cursor(for: try load(Database(url, create: !registered)))
     }
 
     func clearCache() throws {
-        let db = try Database(url, create: true)
+        let db = try Database(url, create: !registered)
         try db.transaction {
             var state = try load(db)
+            var hashes = state.clearedRevisionHashes ?? [:]
+            for (path, data) in state.objects where !path.hasPrefix("ext/") {
+                hashes[path] = Data(SHA256.hash(data: data))
+            }
+            state.clearedRevisionHashes = hashes
             state.objects.removeAll()
             state.checkpoint = nil
             try save(&state, in: db)
@@ -69,7 +85,7 @@ struct SharedViewerCache: Sendable {
         guard device.publicKeys == identity else { throw VaultSyncError.account }
         try Task.checkCancellation()
         try validateAccount()
-        let db = try Database(url, create: true)
+        let db = try Database(url, create: !registered)
         return try db.transaction(account: validateAccount) {
             var state = try load(db)
             guard expected == cursor(for: state) else { throw VaultSyncError.interrupted }
@@ -111,6 +127,13 @@ struct SharedViewerCache: Sendable {
             let access: Access
             if snapshot.verified.member(identity.deviceID) != nil {
                 guard matchesIdentity(snapshot.verified) else { throw SharedVaultError.roleDenied }
+                if let hashes = state.clearedRevisionHashes {
+                    for (path, hash) in hashes {
+                        guard let data = objects[path], Data(SHA256.hash(data: data)) == hash else {
+                            throw VaultSyncError.record
+                        }
+                    }
+                }
                 var viewer = SharedVaultMember(invite: invite, device: device)
                 try viewer.accept(directories)
                 var history = History()
@@ -123,9 +146,11 @@ struct SharedViewerCache: Sendable {
                 }
                 try history.validate()
                 state.approved = true
+                state.clearedRevisionHashes = nil
                 state.objects = objects
                 state.checkpoint = pull.checkpoint
-                access = .available(history.heads())
+                // Verify the complete graph, then expose only the note bodies supported by the product.
+                access = .available(history.visibleHeads().filter { $0.value?.kind == .note })
             } else {
                 state.approved = state.approved || snapshot.all.contains(where: matchesIdentity)
                 state.objects.merge(directoryObjects) { _, new in new }
@@ -147,7 +172,10 @@ struct SharedViewerCache: Sendable {
     }
 
     private func load(_ db: Database) throws -> State {
-        guard let sealed = try db.optional(Self.row) else { return State(trust: SharedTrust(invite: invite)) }
+        guard let sealed = try db.optional(Self.row) else {
+            guard !registered else { throw VaultError.invalid }
+            return State(trust: SharedTrust(invite: invite))
+        }
         let state = try JSONDecoder().decode(State.self, from: Cipher.open(sealed, key: key, domain: domain))
         guard state.trust.invite == invite else { throw VaultSyncError.account }
         return state

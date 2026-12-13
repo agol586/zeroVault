@@ -55,6 +55,9 @@ private struct Archive: Codable {
 }
 
 public actor VaultStore {
+    var sharedWork = Set<UUID>()
+    var sharedSessionGates: [UUID: SharedSessionGate] = [:]
+    let sharedIdentityStore: SharedIdentityStore
     private let directory: URL
     let provider: ProviderStore?
     public nonisolated let signingDeviceName: String
@@ -77,8 +80,9 @@ public actor VaultStore {
         try self.init(directory: directory, directoryKey: key, provider: ProviderStore.configured(), localizePrompt: localizePrompt)
     }
     init(directory: URL, directoryKey: SymmetricKey, provider: ProviderStore? = nil,
-         deviceUnlock: DeviceUnlockOperations = .init(), now: @escaping @Sendable () -> Date = { Date() },
+         deviceUnlock: DeviceUnlockOperations = .init(), sharedIdentityStore: SharedIdentityStore = .keychain, now: @escaping @Sendable () -> Date = { Date() },
          localizePrompt: @escaping @Sendable (String) -> String = { $0 }) throws {
+        self.sharedIdentityStore = sharedIdentityStore
         self.deviceUnlock = deviceUnlock
         self.localizePrompt = localizePrompt
         self.now = now
@@ -227,6 +231,7 @@ public actor VaultStore {
     private func startSession(_ box: Box, key: SymmetricKey) throws -> Session {
         let protectedKey = try SessionKey(key)
         invalidateAuthorization(for: box)
+        sharedSessionGates.removeValue(forKey: box.id)?.invalidate()
         let session = Session(token: UUID(), box: box)
         sessions[box.id] = (session, protectedKey)
         return session
@@ -348,6 +353,7 @@ public actor VaultStore {
     }
     public func lock(_ box: Box) {
         invalidateAuthorization(for: box)
+        sharedSessionGates.removeValue(forKey: box.id)?.invalidate()
         sessions[box.id] = nil
         cliGrants = cliGrants.filter { $0.key.box != box }
         cancelRestore()
@@ -355,13 +361,15 @@ public actor VaultStore {
     public func lockAll() {
         for context in authentication.values { context.invalidate() }
         authentication.removeAll()
+        for gate in sharedSessionGates.values { gate.invalidate() }
+        sharedSessionGates.removeAll()
         sessions.removeAll()
         cliGrants.removeAll()
         cancelRestore()
     }
     public func heads(_ s: Session) throws -> [Revision] {
         let vek = try key(s)
-        return try history(Database(url(s.box.name)), s.box, vek).heads()
+        return try history(Database(url(s.box.name)), s.box, vek).visibleHeads()
     }
     @discardableResult
     private func readAuthenticatedRevisions(_ db: Database, box: Box, key: SymmetricKey,
@@ -389,6 +397,7 @@ public actor VaultStore {
         for history in items.values {
             do {
                 try history.validate()
+                guard history.sharedAdministrationItems.isEmpty else { continue }
                 let tips = history.heads()
                 heads += tips
                 if tips.count == 1, let tip = tips.first, tip.value == nil {
@@ -406,6 +415,7 @@ public actor VaultStore {
             if revision.item == item { try graph.insert(revision) }
         }
         try graph.validate()
+        guard graph.sharedAdministrationItems.isEmpty else { throw VaultError.invalid }
         let deletedTitles = graph.deletedTitles()
         let tips = Set(graph.heads().map(\.id))
         // Walk from tips toward roots. A shared parent appears only after all its children.
@@ -445,6 +455,7 @@ public actor VaultStore {
         let db = try Database(url(s.box.name))
         try db.transaction {
             var graph = try history(db, s.box, vek)
+            guard !SharedAdminKey.isReserved(value), !graph.sharedAdministrationItems.contains(item) else { throw VaultError.invalid }
             let heads = graph.heads().filter { $0.item == item }
             guard Set(heads.map(\.id)) == parents else { throw VaultError.changed }
             guard value != nil || !parents.isEmpty else { throw VaultError.invalid }
@@ -533,6 +544,7 @@ public actor VaultStore {
     }
     private func releaseRestoreSession() {
         if let token = restoreAuthorization, sessions[token.box.id]?.0 == token {
+            sharedSessionGates.removeValue(forKey: token.box.id)?.invalidate()
             sessions[token.box.id] = nil
         }
         restoreAuthorization = nil

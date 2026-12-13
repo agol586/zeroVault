@@ -32,14 +32,7 @@ actor CloudKitBackend: SyncBackend {
         _ = CloudKitAccountGeneration.observe
     }
     nonisolated func accountValidator() -> SyncAccountValidation {
-        let generation = CloudVaultSync.accountGeneration()
-        return SyncAccountValidation { publish in
-            try CloudKitAccountGeneration.value.withLockUnchecked { current in
-                try Task.checkCancellation()
-                guard current == generation else { throw VaultSyncError.account }
-                try publish()
-            }
-        }
+        CloudVaultSync.accountValidator()
     }
     private var database: CKDatabase { container.privateCloudDatabase }
     static func requireAvailableAccount(_ status: CKAccountStatus) throws {
@@ -177,6 +170,16 @@ public actor CloudVaultSync {
         _ = CloudKitAccountGeneration.observe
         return CloudKitAccountGeneration.value.withLock { $0 }
     }
+    nonisolated static func accountValidator() -> SyncAccountValidation {
+        let generation = CloudVaultSync.accountGeneration()
+        return SyncAccountValidation { publish in
+            try CloudKitAccountGeneration.value.withLockUnchecked { current in
+                try Task.checkCancellation()
+                guard current == generation else { throw VaultSyncError.account }
+                try publish()
+            }
+        }
+    }
     private let backend: CloudKitBackend
     private let coordinator: SyncCoordinator
     private let store: VaultStore
@@ -204,7 +207,43 @@ public actor CloudVaultSync {
     /// Shared vault zones visible to this account (own zones and zones shared through `CKShare`).
     public func sharedVaults() async throws -> [SharedVaultRef] { try await coordinator.sharedVaults() }
     public func createSharedVault(id: UUID) async throws -> SharedVaultRef { try await coordinator.createSharedVault(id: id) }
+    #if os(macOS)
+    public nonisolated static func isVaultInvitation(_ metadata: CKShare.Metadata) -> Bool {
+        metadata.participantRole == .privateUser && metadata.participantPermission == .readOnly &&
+            (try? CloudKitSharing.validateReadOnlyShare(metadata.share, type: CloudKitSharing.shareType)) != nil
+    }
+    public func createSharedVault(id: UUID, account: String) async throws -> SharedVaultRef {
+        try await backend.createSharedVault(id: id, expected: account)
+    }
+    public func sharedAccount(_ expected: String? = nil) async throws -> SharedVaultAccount {
+        try await backend.sharedAccount(expected)
+    }
+    public func sharedConnection(_ ref: SharedVaultRef) async throws -> SharedVaultConnection {
+        try await backend.sharedConnection(ref)
+    }
+    public func sharedInvitation(_ ref: SharedVaultRef, account: String) async throws -> CloudKitVaultInvitation {
+        try await backend.invitation(ref, account: account)
+    }
+    public func acceptSharedInvitation(_ metadata: CKShare.Metadata, generation: UUID) async throws -> SharedVaultRef {
+        try await backend.acceptShare(metadata, accountGeneration: generation, type: CloudKitSharing.shareType)
+    }
+    public func recoveredOwnerRef(_ invite: SharedInvite, account: String) async throws -> SharedVaultRef {
+        try await backend.recoveredOwnerRef(invite, account: account)
+    }
+    public func ownerShareExists(_ ref: SharedVaultRef, account: String) async throws -> Bool {
+        try await backend.ownerShareExists(ref, account: account)
+    }
+    public func stopSharedVault(_ ref: SharedVaultRef, account: String) async throws {
+        try await backend.stopShare(ref, account: account)
+    }
+    public func sharedVaultIsActive(_ ref: SharedVaultRef, account: String) async throws -> Bool {
+        try await backend.isActive(ref, account: account)
+    }
+    #endif
     #if DEBUG && os(macOS)
+    public nonisolated static func isProbeInvitation(_ metadata: CKShare.Metadata) -> Bool {
+        (try? CloudKitSharing.validateReadOnlyShare(metadata.share, type: CloudKitSharing.probeType)) != nil
+    }
     public nonisolated func shareProbeTransport() -> CloudKitShareProbeTransport { .init(backend: backend) }
     #endif
     public func remoteVaultIDs() async throws -> [UUID] { try await coordinator.remoteVaultIDs() }

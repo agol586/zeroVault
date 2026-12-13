@@ -18,7 +18,10 @@ public enum SharedPairing {
         let hex = digest(Data("zerovault.shared.code/1".utf8), fingerprint).hexString.prefix(20)
         return stride(from: 0, to: 20, by: 4).map { String(hex.dropFirst($0).prefix(4)) }.joined(separator: " ")
     }
-    public static func checkCode(_ invite: SharedInvite) -> String { checkCode(invite.ownerFingerprint) }
+    public static func checkCode(_ invite: SharedInvite) -> String {
+        guard let location = invite.pairingLocation else { return checkCode(invite.ownerFingerprint) }
+        return checkCode(digest(invite.ownerFingerprint, Data(invite.vaultID.uuidString.utf8), Data(location.utf8)))
+    }
     public static func checkCode(_ keys: SharedDevicePublicKeys) -> String { checkCode(Data(keys.fingerprint.utf8)) }
 
     private static func encode(_ payload: Payload) throws -> String {
@@ -32,7 +35,10 @@ public enum SharedPairing {
               let body = Data(base64Encoded: String(text[text.index(text.startIndex, offsetBy: prefix.count)..<dot])),
               digest(body).prefix(4).hexString == text[text.index(after: dot)...],
               let payload = try? JSONDecoder().decode(Payload.self, from: body) else { throw SharedVaultError.pairing }
-        return payload
+        switch (payload.kind, payload.invite, payload.device) {
+        case (.invite, .some, nil), (.device, nil, .some): return payload
+        default: throw SharedVaultError.pairing
+        }
     }
 
     public static func encode(_ invite: SharedInvite) throws -> String { try encode(Payload(kind: .invite, invite: invite, device: nil)) }
@@ -84,7 +90,7 @@ public actor SharedAutoFill {
     /// Replaces the set from verified, decrypted heads. A device no longer listed in the directory gets nothing.
     public func load(vault: UUID, name: String, heads: [Revision], member: SharedVaultMember) throws {
         guard member.role != nil else { clear(); throw SharedVaultError.notMember }
-        let box = try Box(id: vault, name: name)
+        let box = Box(id: vault, name: name)
         var next: [String: (ProviderIdentity, Entry)] = [:]
         for revision in heads {
             guard let entry = revision.value, [.login, .totp, .passkey].contains(entry.kind), !entry.isDeviceBound,

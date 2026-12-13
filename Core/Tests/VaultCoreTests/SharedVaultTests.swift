@@ -1,7 +1,6 @@
 import CryptoKit
 import XCTest
 import LocalAuthentication
-import CryptoKit
 @testable import VaultCore
 
 private actor Objects: SharedObjectStore {
@@ -18,7 +17,11 @@ private actor Objects: SharedObjectStore {
     func find(_ path: SyncObjectPath) async throws -> SharedObjectEntry? {
         objects[path.path].map { SharedObjectEntry(path: path, size: $0.count, handle: path.path) }
     }
-    func create(_ path: SyncObjectPath, data: Data) async throws { objects[path.path] = data; order.append(path.path) }
+    func create(_ path: SyncObjectPath, data: Data, validating session: SyncAccountValidation) async throws {
+        try session()
+        objects[path.path] = data
+        order.append(path.path)
+    }
 }
 
 final class SharedVaultTests: XCTestCase {
@@ -50,7 +53,11 @@ final class SharedVaultTests: XCTestCase {
                                     directoryKey: SymmetricKey(size: .bits256))
         let session = try await source.createAndUnlock(name: "Personal", password: password)
         let admin = SharedAdminKey(vaultID: vaultID)
-        try await source.save(admin.entry(vaultName: "Team"), item: UUID(), parents: [], session: session)
+        // A personal revision written by the previous shared-admin codec must still survive backup.
+        let legacy = Revision(id: UUID(), item: UUID(), parents: [], value: admin.entry(vaultName: "Team"))
+        let sourceKey = try await source.key(session)
+        let sourceURL = await source.url(session.box.name)
+        try await source.encodeRevision(legacy, in: Database(sourceURL), box: session.box, key: sourceKey)
         let originalDevice = SharedDeviceIdentity()
         var (originalOwner, first) = try SharedVaultOwner.create(admin: admin, device: originalDevice)
         let firstViewer = SharedDeviceIdentity()
@@ -63,7 +70,13 @@ final class SharedVaultTests: XCTestCase {
         let box = try await target.restore(preview, newPassword: password)
         let restored = try await target.unlock(box, password: password)
         let contents = try await target.contents(restored)
-        let recovered = try XCTUnwrap(SharedAdminKey.find(vaultID, in: contents.heads.compactMap(\.value)))
+        XCTAssertTrue(contents.heads.isEmpty)
+        let unbound = try await target.recoverableSharedOwnerIDs(restored)
+        XCTAssertTrue(unbound.isEmpty)
+        let targetKey = try await target.key(restored)
+        let targetURL = await target.url(box.name)
+        let recoveredHistory = try await target.history(Database(targetURL), box, targetKey)
+        let recovered = try XCTUnwrap(SharedAdminKey.find(vaultID, in: recoveredHistory.heads().compactMap(\.value)))
         XCTAssertEqual(recovered.ownerFingerprint, admin.ownerFingerprint)
 
         let chain = [first, approved]
@@ -83,6 +96,23 @@ final class SharedVaultTests: XCTestCase {
         var member = SharedVaultMember(invite: admin.invite, device: viewer)
         try member.accept(chain + [added])
         XCTAssertEqual(member.role, .viewer)
+    }
+
+    func testRecoveryRecipientIsReservedDuringDeviceRegistration() throws {
+        let admin = SharedAdminKey(vaultID: vaultID)
+        let reserved = SharedDeviceIdentity(deviceID: SharedDirectoryRules.nilDevice)
+        XCTAssertThrowsError(try SharedVaultOwner.create(admin: admin, device: reserved)) {
+            XCTAssertEqual($0 as? SharedVaultError, .directoryInvalid)
+        }
+        let device = SharedDeviceIdentity()
+        var (owner, first) = try SharedVaultOwner.create(admin: admin, device: device)
+        XCTAssertThrowsError(try owner.add(reserved.publicKeys)) {
+            XCTAssertEqual($0 as? SharedVaultError, .directoryInvalid)
+        }
+        XCTAssertEqual(owner.seq, 1)
+        let added = try owner.add(SharedDeviceIdentity().publicKeys)
+        let recovered = try SharedVaultOwner.recover(admin: admin, device: device, directories: [first, added])
+        XCTAssertEqual(recovered.memberIDs, owner.memberIDs)
     }
 
     func testViewerPinsFingerprintReadsAndCannotWrite() async throws {
@@ -295,6 +325,27 @@ final class SharedVaultTests: XCTestCase {
         _ = try history.insert(restored)
         XCTAssertEqual(history.heads().map(\.id), [restored.id])
         XCTAssertThrowsError(try SharedHistory.rollback(to: tombstone, heads: history.heads()))
+    }
+
+    func testPairingRejectsWrongPurposeOrAmbiguousPayloadWithValidChecksum() throws {
+        struct Fixture: Encodable {
+            let kind: String
+            let invite: SharedInvite?
+            let device: SharedDevicePublicKeys?
+
+            func text() throws -> String {
+                let body = try JSONEncoder().encode(self)
+                let check = Data(SHA256.hash(data: body).prefix(4)).hexString
+                return "zvshare1:" + body.base64EncodedString() + "." + check
+            }
+        }
+        let invite = SharedAdminKey(vaultID: vaultID).invite
+        let device = SharedDeviceIdentity().publicKeys
+        let wrongKind = try Fixture(kind: "device", invite: invite, device: nil).text()
+        let mixed = try Fixture(kind: "device", invite: invite, device: device).text()
+        XCTAssertThrowsError(try SharedPairing.acceptInvite(wrongKind, code: SharedPairing.checkCode(invite)))
+        XCTAssertThrowsError(try SharedPairing.acceptDevice(mixed, code: SharedPairing.checkCode(device)))
+        XCTAssertThrowsError(try SharedPairing.acceptInvite(mixed, code: SharedPairing.checkCode(invite)))
     }
 
     func testQRPairingEncodesVerifiesAndRejectsTamperingForInviteAndDevice() throws {

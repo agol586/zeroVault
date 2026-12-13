@@ -6,6 +6,12 @@ public struct SharedVaultRef: Equatable, Sendable {
     public let id: UUID
     public let location: String
     public let writable: Bool
+
+    public init(id: UUID, location: String, writable: Bool) {
+        self.id = id
+        self.location = location
+        self.writable = writable
+    }
 }
 
 struct SharedObjectEntry: Equatable, Sendable {
@@ -21,7 +27,8 @@ protocol SharedObjectStore: Sendable {
     func list(since checkpoint: Data?) async throws -> (entries: [SharedObjectEntry], checkpoint: Data, isFullSnapshot: Bool)
     func read(_ entry: SharedObjectEntry, limit: Int) async throws -> Data
     func find(_ path: SyncObjectPath) async throws -> SharedObjectEntry?
-    func create(_ path: SyncObjectPath, data: Data) async throws
+    /// Check the originating session after any asynchronous preparation, just before sending the write.
+    func create(_ path: SyncObjectPath, data: Data, validating session: SyncAccountValidation) async throws
 }
 
 struct SyncRevisionRef: Hashable, Sendable {
@@ -36,6 +43,7 @@ struct SharedPull {
     var external: [String: Data] = [:]
     var checkpoint = Data()
     var isFullSnapshot = false
+    var fullInventory: [SharedObjectEntry]?
 }
 
 /// Shared-vault transport contract on top of any `SharedObjectStore`: immutable objects, bounded sizes,
@@ -71,7 +79,7 @@ struct SharedVaultChannel: Sendable {
     func publish(_ path: SyncObjectPath, _ data: Data) async throws {
         try validatePublication(path, data)
         if try await confirms(path, data) { return }
-        try await store.create(path, data: data)
+        try await store.create(path, data: data, validating: .unrestricted)
     }
 
     fileprivate func validatePublication(_ path: SyncObjectPath, _ data: Data) throws {
@@ -94,10 +102,18 @@ struct SharedVaultChannel: Sendable {
 
     /// Returns true if already listed. Otherwise checks there is capacity for a new immutable object.
     fileprivate func checkCapacity(_ path: SyncObjectPath, size: Int, forRemoval: Bool,
+                                   fullInventory: [SharedObjectEntry]? = nil,
                                    validateAccount: SyncAccountValidation) async throws -> Bool {
         // As the only writer, the Owner can use a fresh full inventory for the cumulative limit.
         try validateAccount()
-        let inventory = try await store.list(since: nil).entries
+        let inventory: [SharedObjectEntry]
+        if let fullInventory {
+            inventory = fullInventory
+        } else {
+            let listing = try await store.list(since: nil)
+            guard listing.isFullSnapshot else { throw VaultSyncError.record }
+            inventory = listing.entries
+        }
         try Task.checkCancellation()
         try validateAccount()
         if inventory.contains(where: { $0.path == path }) { return true }
@@ -114,18 +130,20 @@ struct SharedVaultChannel: Sendable {
     }
 
     fileprivate func publishConfirmed(_ path: SyncObjectPath, _ data: Data, forRemoval: Bool,
+                                      fullInventory: [SharedObjectEntry]?,
                                       validateAccount: SyncAccountValidation) async throws {
         try validatePublication(path, data)
         try Task.checkCancellation()
         try validateAccount()
         if try await confirms(path, data) { return }
-        if try await checkCapacity(path, size: data.count, forRemoval: forRemoval, validateAccount: validateAccount) {
+        if try await checkCapacity(path, size: data.count, forRemoval: forRemoval, fullInventory: fullInventory,
+                                   validateAccount: validateAccount) {
             guard try await confirms(path, data) else { throw VaultSyncError.record }
             return
         }
         try Task.checkCancellation()
         try validateAccount()
-        try await store.create(path, data: data)
+        try await store.create(path, data: data, validating: validateAccount)
         try Task.checkCancellation()
         try validateAccount()
         guard try await confirms(path, data) else { throw VaultSyncError.interrupted }
@@ -148,7 +166,8 @@ struct SharedVaultChannel: Sendable {
         let listing = try await store.list(since: checkpoint)
         guard listing.entries.count <= limit.count else { throw VaultSyncError.sizeLimit }
         var remaining = limit.batchBytes
-        var result = SharedPull(checkpoint: listing.checkpoint, isFullSnapshot: listing.isFullSnapshot)
+        var result = SharedPull(checkpoint: listing.checkpoint, isFullSnapshot: listing.isFullSnapshot,
+                                fullInventory: listing.isFullSnapshot ? listing.entries : nil)
         for entry in listing.entries {
             guard entry.size > 0 else { throw VaultSyncError.record }
             guard entry.size <= remaining else { throw VaultSyncError.sizeLimit }
@@ -223,17 +242,13 @@ struct SharedPublicationJournal: Sendable {
         try db.transaction(account: validateAccount) {
             try Task.checkCancellation()
             try validateAccount()
-            if let existing = try load(db) {
-                guard existing == pending else { throw VaultSyncError.interrupted }
-            } else {
-                let sealed = try Cipher.seal(JSONEncoder().encode(pending), key: key, domain: domain)
-                try db.put(Self.row, sealed)
-            }
+            try stageLocal(pending, in: db)
         }
     }
 
     /// The local commit runs only after exact cloud readback and clears the journal in the same transaction.
-    func flush(using channel: SharedVaultChannel, validateAccount: SyncAccountValidation,
+    func flush(using channel: SharedVaultChannel, fullInventory: [SharedObjectEntry]? = nil,
+               validateAccount: SyncAccountValidation,
                commit: (Database, Pending) throws -> Void) async throws -> Bool {
         guard channel.vault == vault, channel.location == location else { throw VaultSyncError.account }
         try Task.checkCancellation()
@@ -241,7 +256,7 @@ struct SharedPublicationJournal: Sendable {
         guard let pending = try load(Database(databaseURL, create: true)) else { return false }
         guard let path = SyncObjectPath(path: pending.path) else { throw VaultSyncError.record }
         try await channel.publishConfirmed(path, pending.ciphertext, forRemoval: pending.purpose == .removal,
-                                           validateAccount: validateAccount)
+                                           fullInventory: fullInventory, validateAccount: validateAccount)
         let db = try Database(databaseURL, create: true)
         return try db.transaction(account: validateAccount) {
             try Task.checkCancellation()
@@ -255,7 +270,17 @@ struct SharedPublicationJournal: Sendable {
         }
     }
 
-    private func load(_ db: Database) throws -> Pending? {
+    /// Local preparation happens before the first network request. The product single-writer ledger
+    /// checks its confirmed history budget in the same transaction.
+    func stageLocal(_ pending: Pending, in db: Database) throws {
+        if let existing = try load(db) {
+            guard existing == pending else { throw VaultSyncError.interrupted }
+            return
+        }
+        try db.put(Self.row, Cipher.seal(JSONEncoder().encode(pending), key: key, domain: domain))
+    }
+
+    func load(_ db: Database) throws -> Pending? {
         guard let sealed = try db.optional(Self.row) else { return nil }
         return try JSONDecoder().decode(Pending.self, from: Cipher.open(sealed, key: key, domain: domain))
     }

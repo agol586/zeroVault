@@ -265,6 +265,31 @@ final class SyncBackendTests: XCTestCase {
         XCTAssertEqual(importChecks.withLock { $0 }, [false, false, true])
     }
 
+    func testCloudKitAccountNotificationBeforeSQLiteCommitRollsBackThenAllowsFreshRound() async throws {
+        let store = try device()
+        let session = try await store.createAndUnlock(name: "合成账号通知", password: pw)
+        try await store.enableSync(session, account: "fixture")
+        let offer = try await store.offer(session, account: "fixture")
+        let generation = CloudVaultSync.accountValidator()
+        let calls = OSAllocatedUnfairLock(initialState: 0)
+        let changeBeforeCommit = SyncAccountValidation { publish in
+            let committing = calls.withLock { $0 += 1; return $0 == 2 }
+            if committing { NotificationCenter.default.post(name: .CKAccountChanged, object: nil) }
+            try generation(publish)
+        }
+        let delta = SyncDelta(checkpoint: Data([1]))
+        do {
+            try await store.commit(delta, manifest: offer.manifest, offer: offer, session: session, validateAccount: changeBeforeCommit)
+            XCTFail("An old CloudKit generation advanced the cursor")
+        } catch VaultSyncError.account {}
+        let after = try await store.syncState(session.box)
+        XCTAssertEqual(after, offer.state)
+        let retry = try await store.offer(session, account: "fixture")
+        try await store.commit(delta, manifest: retry.manifest, offer: retry, session: session, validateAccount: CloudVaultSync.accountValidator())
+        let committed = try await store.syncState(session.box)
+        XCTAssertEqual(committed?.checkpoint, delta.checkpoint)
+    }
+
     func testCloudKitSkipsManifestPublicationWhenConfirmedRevisionIsMissing() async throws {
         let zone = CKRecordZone.ID(zoneName: "synthetic-zone")
         let revisionID = UUID()

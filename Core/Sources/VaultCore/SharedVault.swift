@@ -9,7 +9,7 @@ public enum SharedRole: String, Codable, Sendable { case owner, editor, viewer }
 public enum SharedVaultError: LocalizedError, Equatable {
     case untrustedOwner, badSignature, directoryRollback, directoryFork, directoryChain, directoryInvalid
     case pairing, codeMismatch, notMember, notOwner, roleDenied, roleUnavailable, keyUnavailable, hardwareKey, staleEpoch, lastOwner
-    case entryNotShareable
+    case entryNotShareable, removalCapacity
 
     public var errorDescription: String? {
         switch self {
@@ -19,7 +19,7 @@ public enum SharedVaultError: LocalizedError, Equatable {
         case .directoryFork: return "同一目录版本出现不同内容，已拒绝。"
         case .directoryChain: return "成员目录哈希链不连续，已拒绝。"
         case .directoryInvalid: return "成员目录内容无效。"
-        case .pairing: return "二维码内容无效或已被篡改。"
+        case .pairing: return "配对信息无效或与当前共享箱不匹配。请核对箱号和配对内容。"
         case .codeMismatch: return "核对码不一致，已拒绝。请当面重新核对。"
         case .notMember: return "此设备不在共享箱成员目录中。"
         case .notOwner: return "只有 Owner 可以执行此操作。"
@@ -30,6 +30,7 @@ public enum SharedVaultError: LocalizedError, Equatable {
         case .staleEpoch: return "该密钥代际已被轮换，不能再写入。"
         case .lastOwner: return "不能移出 Owner 本人。"
         case .entryNotShareable: return "目前仅支持将安全笔记复制到共享箱。"
+        case .removalCapacity: return "共享箱容量不足，尚未移出设备。可停止整个箱的 iCloud 分享。"
         }
     }
 }
@@ -104,7 +105,9 @@ public struct SharedDeviceIdentity: Sendable {
 public struct SharedInvite: Codable, Equatable, Sendable {
     public let vaultID: UUID
     public let ownerFingerprint: Data
-    public init(vaultID: UUID, ownerFingerprint: Data) {
+    public let pairingLocation: String?
+    public init(vaultID: UUID, ownerFingerprint: Data, pairingLocation: String? = nil) {
+        self.pairingLocation = pairingLocation
         self.vaultID = vaultID
         self.ownerFingerprint = ownerFingerprint
     }
@@ -116,31 +119,47 @@ public struct SharedAdminKey: Sendable {
     public let vaultID: UUID
     let signing: Curve25519.Signing.PrivateKey
     private static let prefix = "zvadmin1:"
-    private static func service(_ vault: UUID) -> String { "zerovault-shared-admin:" + vault.uuidString }
+    // This existing encrypted entry field also survives older personal backup encoders.
+    private static let locationPrefix = "zv-owner-location/1:"
+    private static let servicePrefix = "zerovault-shared-admin:"
+    private let pairingLocation: String?
 
-    public init(vaultID: UUID) {
+    public init(vaultID: UUID, pairingLocation: String? = nil) {
         self.vaultID = vaultID
+        self.pairingLocation = pairingLocation
         signing = Curve25519.Signing.PrivateKey()
     }
     /// Reads the key from a personal-vault entry; nil when the entry is something else.
     public init?(entry: Entry) {
-        guard entry.kind == .token, let service = entry.service, service.hasPrefix("zerovault-shared-admin:"),
-              let vault = UUID(uuidString: String(service.dropFirst("zerovault-shared-admin:".count))),
+        guard entry.kind == .token, let vault = Self.managedVault(entry),
               entry.secret.hasPrefix(Self.prefix), let raw = Data(base64Encoded: String(entry.secret.dropFirst(Self.prefix.count))),
               let key = try? Curve25519.Signing.PrivateKey(rawRepresentation: raw) else { return nil }
         vaultID = vault
+        let location = entry.username.dropFirst(Self.locationPrefix.count)
+        pairingLocation = entry.username.hasPrefix(Self.locationPrefix) && !location.isEmpty ? String(location) : nil
         signing = key
     }
+    /// The reserved service namespace identifies internal revisions even if the key bytes are damaged.
+    static func isReserved(_ entry: Entry?) -> Bool {
+        entry?.service?.hasPrefix(servicePrefix) == true
+    }
+
+    static func managedVault(_ entry: Entry?) -> UUID? {
+        guard let service = entry?.service, service.hasPrefix(servicePrefix) else { return nil }
+        return UUID(uuidString: String(service.dropFirst(servicePrefix.count)))
+    }
+
     public static func find(_ vault: UUID, in entries: [Entry]) -> SharedAdminKey? {
         entries.lazy.compactMap { SharedAdminKey(entry: $0) }.first { $0.vaultID == vault }
     }
     public func entry(vaultName: String) -> Entry {
         var entry = Entry(kind: .token, title: "共享箱管理密钥 · " + vaultName, secret: Self.prefix + signing.rawRepresentation.base64EncodedString())
-        entry.service = Self.service(vaultID)
+        if let pairingLocation { entry.username = Self.locationPrefix + pairingLocation }
+        entry.service = Self.servicePrefix + vaultID.uuidString
         return entry
     }
     public var ownerFingerprint: Data { SharedDirectoryRules.ownerFingerprint(vault: vaultID, signing: signing.publicKey.rawRepresentation) }
-    public var invite: SharedInvite { SharedInvite(vaultID: vaultID, ownerFingerprint: ownerFingerprint) }
+    public var invite: SharedInvite { SharedInvite(vaultID: vaultID, ownerFingerprint: ownerFingerprint, pairingLocation: pairingLocation) }
 
     /// Deterministic recipient so the Owner can recover the keyring on a new device without any old device key.
     var recovery: Curve25519.KeyAgreement.PrivateKey {
@@ -427,6 +446,7 @@ public struct SharedVaultOwner: Sendable {
 
     /// Creates epoch 0 with this device as the first Owner member.
     public static func create(admin: SharedAdminKey, device: SharedDeviceIdentity) throws -> (owner: SharedVaultOwner, directory: SharedDirectory) {
+        guard device.deviceID != SharedDirectoryRules.nilDevice else { throw SharedVaultError.directoryInvalid }
         let keyring = SharedKeyring(keys: [0: SymmetricKey(size: .bits256)])
         let trust = SharedTrust(invite: admin.invite)
         let owner = SharedMember(deviceID: device.deviceID, encryption: device.publicKeys.encryption, signing: device.publicKeys.signing, role: .owner)
@@ -444,7 +464,14 @@ public struct SharedVaultOwner: Sendable {
         let member = SharedMember(deviceID: keys.deviceID, encryption: keys.encryption, signing: keys.signing, role: .owner)
         guard snapshot.all.first?.member(device.deviceID) == member,
               latest.member(device.deviceID) == member else { throw SharedVaultError.notOwner }
-        let keyring = try SharedKeyring.open(latest, device: SharedDirectoryRules.nilDevice, privateKey: admin.recovery)
+        // Older directories could assign the recovery recipient's ID to a member. In that case
+        // the original Owner still has a separate device envelope and can remove the member.
+        let keyring: SharedKeyring
+        if latest.member(SharedDirectoryRules.nilDevice) != nil {
+            keyring = try SharedKeyring.open(latest, device: device.deviceID, privateKey: device.encryption)
+        } else {
+            keyring = try SharedKeyring.open(latest, device: SharedDirectoryRules.nilDevice, privateKey: admin.recovery)
+        }
         var owner = SharedVaultOwner(admin: admin, device: device, current: latest, keyring: keyring, trust: trust)
         owner.epochs.add(snapshot.all)
         return owner
@@ -467,7 +494,8 @@ public struct SharedVaultOwner: Sendable {
     /// Adds a device whose fingerprint the Owner has verified out of band.
     public mutating func add(_ keys: SharedDevicePublicKeys, role: SharedRole = .viewer) throws -> SharedDirectory {
         guard role != .owner else { throw SharedVaultError.roleUnavailable }
-        guard current.member(keys.deviceID) == nil, keys.encryption.count == 32, keys.signing.count == 32 else { throw SharedVaultError.directoryInvalid }
+        guard keys.deviceID != SharedDirectoryRules.nilDevice, current.member(keys.deviceID) == nil,
+              keys.encryption.count == 32, keys.signing.count == 32 else { throw SharedVaultError.directoryInvalid }
         return try change(members: current.payload.members + [member(keys, role: role)], rotate: false)
     }
 
@@ -484,7 +512,7 @@ public struct SharedVaultOwner: Sendable {
     /// Starts an independent shared history using only the personal note's title and body.
     public func copyNote(_ entry: Entry) throws -> Revision {
         try SharedVaultPolicy.requireShareable(entry)
-        guard entry.kind == .note else { throw SharedVaultError.entryNotShareable }
+        guard entry.kind == .note, !SharedAdminKey.isReserved(entry) else { throw SharedVaultError.entryNotShareable }
         let note = Entry(kind: .note, title: entry.title, secret: entry.secret)
         return Revision(id: UUID(), item: UUID(), parents: [], value: note)
     }

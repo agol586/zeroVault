@@ -315,6 +315,16 @@ struct History {
         }
         return titles
     }
+    /// Hide a managed item throughout its history, including tombstones from older clients.
+    var sharedAdministrationItems: Set<UUID> {
+        Set(byID.values.lazy.filter { SharedAdminKey.isReserved($0.value) }.map(\.item))
+    }
+
+    func visibleHeads() -> [Revision] {
+        let reserved = sharedAdministrationItems
+        return heads().filter { !reserved.contains($0.item) }
+    }
+
     func heads() -> [Revision] {
         let parents = Set(byID.values.flatMap(\.parents))
         return byID.values.filter { !parents.contains($0.id) }

@@ -400,11 +400,39 @@ actor GoogleDriveSyncBackend: SyncBackend {
 
     // MARK: Revisions
 
-    private struct Cursor: Codable { let drive: Int; let token: String }
-    private func cursor(_ data: Data?) -> String? {
-        data.flatMap { try? JSONDecoder().decode(Cursor.self, from: $0) }.flatMap { $0.drive == 1 && !$0.token.isEmpty ? $0.token : nil }
+    private struct Cursor: Codable {
+        let drive: Int
+        let token: String
+        let manifestHash: Data?
     }
-    private func encode(_ token: String) throws -> Data { try JSONEncoder().encode(Cursor(drive: 1, token: token)) }
+    private func cursor(_ data: Data?) -> Cursor? {
+        data.flatMap { try? JSONDecoder().decode(Cursor.self, from: $0) }.flatMap { $0.drive == 1 && !$0.token.isEmpty ? $0 : nil }
+    }
+    private func encode(_ token: String, manifestHash: Data?) throws -> Data {
+        try JSONEncoder().encode(Cursor(drive: 1, token: token, manifestHash: manifestHash))
+    }
+
+    /// A surviving older head must never reinstate a previous master password.
+    private func verifyConfirmedManifest(in graph: ManifestGraph, state: SyncState) throws {
+        guard let digest = state.masterDigest else { return }
+        let anchor: Data
+        if let hash = cursor(state.checkpoint)?.manifestHash {
+            anchor = hash
+        } else {
+            // Older checkpoints recorded only the digest of the accepted master envelope.
+            guard let match = try graph.nodes.first(where: { try CloudManifest.digest($0.value.master) == digest }) else {
+                throw VaultSyncError.remoteDataLost
+            }
+            anchor = match.key
+        }
+        var pending = [anchor]
+        var seen = Set<Data>()
+        while let hash = pending.popLast() {
+            guard seen.insert(hash).inserted else { continue }
+            guard let node = graph.nodes[hash] else { throw VaultSyncError.remoteDataLost }
+            pending.append(contentsOf: node.parents ?? [])
+        }
+    }
 
     private func startToken() async throws -> String {
         let (data, _) = try await get("changes/startPageToken", [:])
@@ -445,12 +473,12 @@ actor GoogleDriveSyncBackend: SyncBackend {
 
     /// Fetches revisions this vault has not confirmed. Returns the exact remote names seen and the next cursor.
     private func pull(vault: UUID, state: SyncState, checkpoint: Data?, into buffer: inout CloudRevisionBuffer,
-                      validate: @Sendable () async throws -> Void) async throws -> (seen: Set<UUID>, listed: Bool, checkpoint: Data) {
+                      validate: @Sendable () async throws -> Void) async throws -> (seen: Set<UUID>, listed: Bool, token: String) {
         try await validate()
         var names: [Remote]
         var next: String
         var listed = false
-        if let token = cursor(checkpoint), let incremental = try await changes(since: token, vault: vault, confirmed: state.confirmed) {
+        if let token = cursor(checkpoint)?.token, let incremental = try await changes(since: token, vault: vault, confirmed: state.confirmed) {
             (names, next) = (incremental.names, incremental.next)
         } else {
             next = try await startToken() // taken first so nothing written during the listing is missed
@@ -467,13 +495,14 @@ actor GoogleDriveSyncBackend: SyncBackend {
             try await buffer.insert(id) { capacity in try await self.download(file, limit: capacity) }
         }
         if listed, !state.confirmed.isSubset(of: seen) { throw VaultSyncError.remoteDataLost }
-        return (seen, listed, try encode(next))
+        return (seen, listed, next)
     }
 
     func stageBackground(box: Box, state: SyncState, validate: @escaping @Sendable () async throws -> Void) async throws -> SyncDelta {
         var buffer = try CloudRevisionBuffer(limit: capabilities.limit)
         let result = try await pull(vault: box.id, state: state, checkpoint: state.checkpoint, into: &buffer, validate: validate)
-        return SyncDelta(records: buffer.records, checkpoint: result.checkpoint)
+        let checkpoint = try encode(result.token, manifestHash: cursor(state.checkpoint)?.manifestHash)
+        return SyncDelta(records: buffer.records, checkpoint: checkpoint)
     }
 
     func exchange(offer: SyncOffer, batchLimit: SyncBatchLimit,
@@ -481,6 +510,7 @@ actor GoogleDriveSyncBackend: SyncBackend {
                   resolve: @Sendable ([CloudManifest]) async throws -> ManifestResolution) async throws -> SyncExchangeResult {
         let vault = offer.box.id
         let (graph, present) = try await manifests(vault)
+        try verifyConfirmedManifest(in: graph, state: offer.state)
         let resolution = try await resolve(graph.heads())
         var buffer = try CloudRevisionBuffer(records: offer.inbox?.records ?? [:], limit: batchLimit)
         let pulled = try await pull(vault: vault, state: offer.state, checkpoint: offer.inbox?.checkpoint ?? offer.state.checkpoint,
@@ -519,7 +549,9 @@ actor GoogleDriveSyncBackend: SyncBackend {
             try await store(name: name(vault, .revision(epoch: 0, id: id)), vault: vault, kind: "rev", bytes: offer.pending[id]!)
             acknowledged.insert(id)
         }
-        let delta = SyncDelta(records: buffer.records, acknowledged: acknowledged, checkpoint: pulled.checkpoint)
+        let confirmedManifest = resolution.publish ?? resolution.selected
+        let checkpoint = try encode(pulled.token, manifestHash: confirmedManifest.hash())
+        let delta = SyncDelta(records: buffer.records, acknowledged: acknowledged, checkpoint: checkpoint)
         return SyncExchangeResult(delta: delta, manifest: resolution.selected, more: more)
     }
 
@@ -542,7 +574,8 @@ actor GoogleDriveSyncBackend: SyncBackend {
         var buffer = try CloudRevisionBuffer(limit: capabilities.limit)
         let state = SyncState(account: "", backend: .googleDrive)
         let pulled = try await pull(vault: id, state: state, checkpoint: nil, into: &buffer, validate: {})
-        return DiscoveredVault(id: id, manifest: manifest, delta: SyncDelta(records: buffer.records, checkpoint: pulled.checkpoint))
+        let checkpoint = try encode(pulled.token, manifestHash: manifest.hash())
+        return DiscoveredVault(id: id, manifest: manifest, delta: SyncDelta(records: buffer.records, checkpoint: checkpoint))
     }
 
     func discover(name: String, credential: VaultDiscoveryCredential, open: VaultManifestOpener) async throws -> DiscoveredVault {
