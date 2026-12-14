@@ -19,7 +19,7 @@ import (
 
 var hostBundleIdentifier = "agol586.zerovault"
 
-const usage = "用法：zv run --vault 箱名 --set 变量集 [--vars A,B] [--map SRC=DST] [--file-var ENV=KEY] [--ssh-key 名称] [--clean-env] [--redact] -- 命令 [参数]\n      zv vars --names-only [--vault 箱名] [--set 变量集]\n      zv mcp"
+const usage = "用法：zv run --vault 箱名 --set 变量集 [--vars A,B] [--map SRC=DST] [--file-var ENV=KEY] [--ssh-key 名称] [--clean-env] [--redact] -- 命令 [参数]\n      zv vars --names-only [--vault 箱名] [--set 变量集]\n      zv ssh [--vault 箱名] --key 密钥名 [--] [SSH 选项] 目标 [命令]\n      zv doctor\n      zv mcp"
 
 var varName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
@@ -193,14 +193,18 @@ func resolveCommand(argv0, cwd string) (string, os.FileInfo, error) {
 
 // A child environment can carry only one value per destination.
 func (p runPlan) checkDestinations(plain map[string]string) error {
-	if p.SSHKey != "" {
-		if _, exists := plain["SSH_AUTH_SOCK"]; exists {
-			return errors.New("SSH_AUTH_SOCK 已用于指定的 SSH 代理")
+	reserved := func(name string) bool {
+		return p.SSHKey != "" && (name == "SSH_AUTH_SOCK" ||
+			(len(p.Argv) > 0 && filepath.Base(p.Argv[0]) == "git" && (name == "GIT_SSH_COMMAND" || name == "GIT_SSH_VARIANT")))
+	}
+	for name := range plain {
+		if reserved(name) {
+			return fmt.Errorf("%s 已用于指定的 SSH 代理", name)
 		}
 	}
 	for _, pair := range p.FileVars {
 		name := pair[0]
-		if _, exists := plain[name]; exists || (name == "SSH_AUTH_SOCK" && p.SSHKey != "") {
+		if _, exists := plain[name]; exists || reserved(name) {
 			return fmt.Errorf("--file-var 的目标变量 %s 已被占用", name)
 		}
 	}
@@ -240,6 +244,10 @@ func prepare(b broker, p runPlan) (*prepared, error) {
 		return nil, err
 	}
 	argv[0] = path
+	p.Argv = argv
+	if p.SSHKey != "" && path == systemSSH {
+		argv = append(append([]string{path}, agentOptions()...), argv[1:]...)
+	}
 	out := &prepared{path: path, argv: argv, secrets: map[string]string{}, release: func() {}}
 	plain := map[string]string{}
 	if p.Set != "" {
@@ -292,6 +300,10 @@ func prepare(b broker, p runPlan) (*prepared, error) {
 		}
 		out.release = release
 		out.env = setEnv(out.env, "SSH_AUTH_SOCK", socket)
+		if filepath.Base(path) == "git" {
+			out.env = setEnv(out.env, "GIT_SSH_COMMAND", systemSSH+" "+strings.Join(agentOptions(), " "))
+			out.env = setEnv(out.env, "GIT_SSH_VARIANT", "ssh")
+		}
 	}
 	if err = verifyExecutable(path, target); err != nil {
 		out.release()
@@ -313,6 +325,22 @@ func resolveText(explicit bool, flagValue, configValue, envValue string) string 
 func run(args []string, output io.Writer) error {
 	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
 		return printUsage(output)
+	}
+	if len(args) > 0 && (args[0] == "ssh" || args[0] == "doctor") {
+		if len(args) == 2 && (args[1] == "-h" || args[1] == "--help") {
+			return printUsage(output)
+		}
+		if args[0] == "doctor" {
+			if len(args) != 1 {
+				return errors.New("用法：zv doctor")
+			}
+			return doctor(output)
+		}
+		translated, err := sshRunArgs(args[1:])
+		if err != nil {
+			return err
+		}
+		args = translated
 	}
 	if len(args) >= 1 && args[0] == "vars" {
 		return runVars(args[1:], output, &socketBroker{})
@@ -378,7 +406,7 @@ func run(args []string, output io.Writer) error {
 	}
 	switch {
 	case explicit["ssh-key"]:
-		if *sshKey == "" || (cfg.SSHKeys != nil && !containsString(cfg.SSHKeys, *sshKey)) {
+		if strings.TrimSpace(*sshKey) == "" || (cfg.SSHKeys != nil && !containsString(cfg.SSHKeys, *sshKey)) {
 			return errors.New("--ssh-key 不在 .zv.toml 声明的 ssh_key 中")
 		}
 		plan.SSHKey = *sshKey
