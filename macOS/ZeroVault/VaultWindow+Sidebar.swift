@@ -361,16 +361,16 @@ extension VaultWindow {
             if model.session != nil || model.sockets != nil {
                 HStack(spacing: 4) {
                     Button { showingDeveloper = true } label: {
-                        connectionLabel(L("本机 SSH 与 CLI"), status: model.sockets == nil ? L("代理未启动") : L("代理运行中"),
+                        connectionLabel(L("本机 SSH、CLI 与 MCP"), status: model.sockets == nil ? L("代理未启动") : L("代理运行中"),
                                         symbol: "terminal", color: VaultPalette.teal)
                     }
-                    Toggle(L("本机 SSH 与 CLI 代理"), isOn: Binding(
+                    Toggle(L("本机 SSH、CLI 与 MCP 代理"), isOn: Binding(
                         get: { model.sockets != nil },
                         set: { enabled in
                             if enabled { model.startSockets() } else { confirmingAgentStop = true }
                         }))
                         .labelsHidden().toggleStyle(.switch).controlSize(.small).tint(.green)
-                        .help(model.sockets == nil ? L("启动本机 SSH 与 CLI 代理") : L("停止代理并锁定当前箱…"))
+                        .help(model.sockets == nil ? L("启动本机 SSH、CLI 与 MCP 代理") : L("停止代理并锁定当前箱…"))
                 }
                 .padding(8)
                 .background(.quaternary.opacity(0.65), in: RoundedRectangle(cornerRadius: 10))

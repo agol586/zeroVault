@@ -134,7 +134,7 @@ func (f *fileVars) Set(value string) error {
 	return nil
 }
 
-// runPlan 描述一次受控运行；zv run 与 zv mcp 共用同一条授权链路。
+// runPlan 描述一次受控运行；仅用于普通 CLI。
 type runPlan struct {
 	Vault, Set string
 	Vars       []string // nil：整组（无 file-var 时）或不注入普通变量（有 file-var 时）
@@ -144,7 +144,6 @@ type runPlan struct {
 	CleanEnv   bool
 	Argv       []string
 	Cwd        string
-	Source     string
 }
 
 type prepared struct {
@@ -211,6 +210,15 @@ func (p runPlan) checkDestinations(plain map[string]string) error {
 	return nil
 }
 
+func scopedEnv(env []string, path, socket string) []string {
+	env = setEnv(env, "SSH_AUTH_SOCK", socket)
+	if filepath.Base(path) == "git" {
+		env = setEnv(env, "GIT_SSH_COMMAND", systemSSH+" "+strings.Join(agentOptions(), " "))
+		env = setEnv(env, "GIT_SSH_VARIANT", "ssh")
+	}
+	return env
+}
+
 func prepare(b broker, p runPlan) (*prepared, error) {
 	if p.Vault == "" || len(p.Argv) == 0 {
 		return nil, errors.New("请指定保险箱、变量集与命令")
@@ -263,7 +271,7 @@ func prepare(b broker, p runPlan) (*prepared, error) {
 				}
 			}
 		}
-		released, err := b.values(request{Version: 1, Source: p.Source, Lease: b.lease(), SSHKey: p.SSHKey,
+		released, err := b.values(request{Version: localProtocol, Source: "zv", SSHKey: p.SSHKey,
 			Vault: p.Vault, Set: p.Set, Argv: argv, Cwd: p.Cwd, Vars: requested})
 		if err != nil {
 			return nil, err
@@ -293,17 +301,13 @@ func prepare(b broker, p runPlan) (*prepared, error) {
 	}
 	out.env = buildEnv(os.Environ(), plain, p.CleanEnv)
 	if p.SSHKey != "" {
-		socket, release, err := b.scope(request{Version: 1, Source: p.Source, Lease: b.lease(), SSHKey: p.SSHKey,
+		scope, err := b.scope(request{Version: localProtocol, Source: "zv", SSHKey: p.SSHKey,
 			Vault: p.Vault, Argv: argv, Cwd: p.Cwd})
 		if err != nil {
 			return nil, err
 		}
-		out.release = release
-		out.env = setEnv(out.env, "SSH_AUTH_SOCK", socket)
-		if filepath.Base(path) == "git" {
-			out.env = setEnv(out.env, "GIT_SSH_COMMAND", systemSSH+" "+strings.Join(agentOptions(), " "))
-			out.env = setEnv(out.env, "GIT_SSH_VARIANT", "ssh")
-		}
+		out.release = scope.release
+		out.env = scopedEnv(out.env, path, scope.socket)
 	}
 	if err = verifyExecutable(path, target); err != nil {
 		out.release()
@@ -343,7 +347,7 @@ func run(args []string, output io.Writer) error {
 		args = translated
 	}
 	if len(args) >= 1 && args[0] == "vars" {
-		return runVars(args[1:], output, &socketBroker{})
+		return runVars(args[1:], output, newSocketBroker())
 	}
 	if len(args) >= 1 && args[0] == "mcp" {
 		if len(args) == 2 && (args[1] == "--help" || args[1] == "-h") {
@@ -352,7 +356,7 @@ func run(args []string, output io.Writer) error {
 		if len(args) != 1 {
 			return errors.New("用法：zv mcp")
 		}
-		return runMCP(os.Stdin, output, &socketBroker{})
+		return runMCP(os.Stdin, output, newSocketBroker())
 	}
 	if len(args) < 1 || args[0] != "run" {
 		return errors.New(usage)
@@ -388,7 +392,7 @@ func run(args []string, output io.Writer) error {
 	if cfg == nil {
 		cfg = &projectConfig{}
 	}
-	plan := runPlan{Argv: flags.Args(), Cwd: cwd, Source: "zv", CleanEnv: *cleanEnv, FileVars: files.pairs}
+	plan := runPlan{Argv: flags.Args(), Cwd: cwd, CleanEnv: *cleanEnv, FileVars: files.pairs}
 	plan.Vault = resolveText(explicit["vault"], *vault, cfg.Vault, os.Getenv("ZV_VAULT"))
 	plan.Set = resolveText(explicit["set"], *set, cfg.Set, os.Getenv("ZV_SET"))
 	if explicit["vars"] {
@@ -417,7 +421,7 @@ func run(args []string, output io.Writer) error {
 	case len(cfg.SSHKeys) == 1:
 		plan.SSHKey = cfg.SSHKeys[0]
 	}
-	prep, err := prepare(&socketBroker{}, plan)
+	prep, err := prepare(newSocketBroker(), plan)
 	if err != nil {
 		return err
 	}
@@ -475,7 +479,7 @@ func runVars(args []string, output io.Writer, b broker) error {
 	if err != nil {
 		return err
 	}
-	result, err := describeFor(b, cwd, *vault, *set, "zv")
+	result, err := describeFor(b, cwd, *vault, *set)
 	if err != nil {
 		return err
 	}
@@ -502,7 +506,7 @@ type sshKeyView struct {
 }
 
 // describeFor 合并服务端的名称清单与 .zv.toml 的声明；声明存在时只显示其允许的变量与 SSH 密钥。
-func describeFor(b broker, cwd, vault, set, source string) (*capabilityView, error) {
+func describeFor(b broker, cwd, vault, set string) (*capabilityView, error) {
 	cfg, err := findProjectConfig(cwd)
 	if err != nil {
 		return nil, err
@@ -519,7 +523,7 @@ func describeFor(b broker, cwd, vault, set, source string) (*capabilityView, err
 	if vault == "" {
 		return nil, errors.New("请指定保险箱")
 	}
-	caps, err := b.describe(request{Version: 1, Vault: vault, Set: set, Argv: []string{}, Cwd: cwd, Source: source})
+	caps, err := b.describe(request{Version: localProtocol, Vault: vault, Set: set, Argv: []string{}, Cwd: cwd, Source: "zv"})
 	if err != nil {
 		return nil, err
 	}

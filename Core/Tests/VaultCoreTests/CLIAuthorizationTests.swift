@@ -170,33 +170,15 @@ final class CLIAuthorizationTests: XCTestCase {
         XCTAssertEqual(script.approvals.count, 5)
     }
 
-    func testLegacyStandingRuleRequiresApprovalAndCanBeReplaced() async throws {
-        let f = try await fixture()
-        defer { try? FileManager.default.removeItem(at: f.root) }
-        let script = Script([.always], current: f.session)
-        _ = try await f.store.releaseEnvironment(request(), host: script.host)
-
-        // Re-encode the persisted rule exactly as a client predating revision binding would.
-        let domain = "cli-rules/1/" + f.session.box.id.uuidString
-        let catalog = await f.store.directoryKey
-        let key = HKDF<SHA256>.deriveKey(inputKeyMaterial: catalog, info: Data(domain.utf8), outputByteCount: 32)
-        let db = try Database(await f.store.url(f.session.box.name))
-        let sealed = try XCTUnwrap(db.localBlob("cli_rules"))
-        let bytes = try Cipher.open(sealed, key: key, domain: domain)
-        var log = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
-        var rules = try XCTUnwrap(log["items"] as? [[String: Any]])
-        XCTAssertNotNil(rules[0].removeValue(forKey: "revision"))
-        log["items"] = rules
-        try db.setLocalBlob("cli_rules", Cipher.seal(JSONSerialization.data(withJSONObject: log), key: key, domain: domain))
-
-        do {
-            _ = try await f.store.releaseEnvironment(request(), host: script.host)
-            XCTFail("Legacy rule granted access")
-        } catch CLIError.refused {}
-        script.push(.always)
-        _ = try await f.store.releaseEnvironment(request(), host: script.host)
-        _ = try await f.store.releaseEnvironment(request(), host: script.host)
-        XCTAssertEqual(script.approvals.count, 3)
+    func testWireRequiresExplicitSourceAndOperation() throws {
+        let data = try JSONEncoder().encode(request())
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        for field in ["version", "source", "op"] {
+            var incomplete = object
+            incomplete.removeValue(forKey: field)
+            let bytes = try JSONSerialization.data(withJSONObject: incomplete)
+            XCTAssertThrowsError(try JSONDecoder().decode(RunRequest.self, from: bytes))
+        }
     }
 
     func testHighRiskEntriesNeverGetStandingAuthorization() async throws {
@@ -228,35 +210,35 @@ final class CLIAuthorizationTests: XCTestCase {
         XCTAssertEqual(script.approvals.count, 2)
     }
 
-    func testRotationRequiresFreshCLIStandingAndMCPSessionApproval() async throws {
+    func testRotationRequiresFreshCLIStandingApproval() async throws {
         let f = try await fixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let lease = UUID()
-        await f.store.beginCLILease(lease)
-        let script = Script([.always, .session], current: f.session)
-        for req in [request(), mcp(lease)] {
+        let script = Script([.always], current: f.session)
+        do {
+            let req = request()
             _ = try await f.store.releaseEnvironment(req, host: script.host)
             _ = try await f.store.releaseEnvironment(req, host: script.host)
         }
-        XCTAssertEqual(script.approvals.count, 2)
+        XCTAssertEqual(script.approvals.count, 1)
 
         let heads = try await f.store.heads(f.session)
         let old = try XCTUnwrap(heads.first)
         let rotated = Entry(kind: .environment, title: "dev", secret: "API_TOKEN=synthetic-rotated")
         try await f.store.save(rotated, item: f.item, parents: [old.id], session: f.session)
-        for req in [request(), mcp(lease)] {
+        do {
+            let req = request()
             do {
                 _ = try await f.store.releaseEnvironment(req, host: script.host)
                 XCTFail("Previous approval released a new revision")
             } catch CLIError.refused {}
         }
-        XCTAssertEqual(script.approvals.count, 4)
+        XCTAssertEqual(script.approvals.count, 2)
         script.push(.always)
         for _ in 0..<2 {
             let result = try await f.store.releaseEnvironment(request(), host: script.host)
             XCTAssertEqual(result, ["API_TOKEN": "synthetic-rotated"])
         }
-        XCTAssertEqual(script.approvals.count, 5)
+        XCTAssertEqual(script.approvals.count, 3)
     }
 
     func testRevisionChangedDuringApprovalIsRefusedAndAudited() async throws {
@@ -304,59 +286,107 @@ final class CLIAuthorizationTests: XCTestCase {
         XCTAssertEqual(v7.count, VaultStore.cliAuditLimit)
     }
 
-    private func mcp(_ lease: UUID?, vars: [String]? = ["API_TOKEN"], ssh: String? = nil) -> RunRequest {
-        RunRequest(vault: "合成箱", set: "dev", argv: ["/usr/bin/env"], cwd: "/private/tmp/project", vars: vars,
-                   source: "mcp", lease: lease?.uuidString, sshKey: ssh)
+    private let lease = UUID()
+    private let project = MCPProject(directoryID: "123", services: ["gh"], keys: ["deploy"])
+
+    private func describe(_ declaration: MCPProject? = nil, op: String = "describe") -> RunRequest {
+        RunRequest(vault: "合成箱", cwd: "/private/tmp/project", op: op,
+                   source: "mcp", lease: lease.uuidString, project: declaration ?? project)
     }
 
-    func testMCPSessionGrantLivesAndDiesWithLease() async throws {
+    func testFailedPairingLeavesNoLeaseAndAllowsImmediateRetry() async throws {
         let f = try await fixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let script = Script([.session], current: f.session)
-        let lease = UUID()
-        await f.store.beginCLILease(lease)
-        _ = try await f.store.releaseEnvironment(mcp(lease), host: script.host)
-        _ = try await f.store.releaseEnvironment(mcp(lease), host: script.host)
-        XCTAssertEqual(script.approvals.count, 1)
-        XCTAssertEqual(script.approvals[0].source, "mcp")
-        // A CLI request must not ride on the MCP grant.
-        script.push(.once)
-        _ = try await f.store.releaseEnvironment(request(), host: script.host)
-        XCTAssertEqual(script.approvals.count, 2)
-        // The agent exiting deactivates the grant.
-        await f.store.endCLILease(lease)
-        script.push(.once)
-        _ = try await f.store.releaseEnvironment(mcp(lease), host: script.host)
-        XCTAssertEqual(script.approvals.count, 3)
-        let events = try await f.store.cliAudit(f.session)
-        XCTAssertEqual(events.first?.tier, .once, "No live lease: Session degrades to Once")
-        XCTAssertEqual(events.first?.source, "mcp")
+        let script = Script([.deny, .pairStatus], current: f.session)
+        let req = describe(op: "lease")
+        let timeout = CLIHost(session: { f.session }, unlock: { _ in throw VaultError.locked },
+                              approve: { _ in throw CLIError.timedOut })
+        let wrongVault = RunRequest(vault: "其他箱", cwd: req.cwd, op: "lease", source: "mcp",
+                                    lease: lease.uuidString, project: project)
+        for (candidate, host) in [(req, script.host), (req, timeout), (wrongVault, script.host)] {
+            do { _ = try await f.store.pairMCP(candidate, pid: 42, host: host); XCTFail() }
+            catch CLIError.refused {} catch CLIError.timedOut {} catch AssetError.environment {}
+            let connections = try await f.store.activeMCPConnections(f.session)
+            XCTAssertTrue(connections.isEmpty)
+            do { _ = try await f.store.pairedMCP(describe(), pid: 42); XCTFail() } catch CLIError.refused {}
+        }
+        let approved = try await f.store.pairMCP(req, pid: 42, host: script.host)
+        let active = try await f.store.pairedMCP(describe(), pid: 42)
+        XCTAssertEqual(active.id, approved.id)
     }
 
-    func testMCPAlwaysRuleDoesNotApplyToCLI() async throws {
+    func testLockedProjectIdentifiesRequestBeforePairingAndLimitsMetadata() async throws {
         let f = try await fixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let script = Script([.always, .once], current: f.session)
-        _ = try await f.store.releaseEnvironment(mcp(nil), host: script.host)
-        _ = try await f.store.releaseEnvironment(mcp(nil), host: script.host)
-        XCTAssertEqual(script.approvals.count, 1)
-        _ = try await f.store.releaseEnvironment(request(), host: script.host)
-        XCTAssertEqual(script.approvals.count, 2)
-    }
-
-    func testLockedMCPDescriptionShowsSourceAndDirectoryBeforeUnlock() async throws {
-        let f = try await fixture()
-        defer { try? FileManager.default.removeItem(at: f.root) }
+        let req = describe(op: "lease")
         let host = CLIHost(session: { nil }, unlock: { request in
-            XCTAssertEqual(request.source, "mcp")
-            XCTAssertEqual(request.argv0, "list_capabilities")
-            XCTAssertEqual(request.cwd, "/fixture/project")
-            XCTAssertEqual(request.set, "dev")
+            XCTAssertEqual(request.source, "mcp_pair")
+            XCTAssertEqual(request.argv0, "pair")
+            XCTAssertEqual(request.cwd, req.cwd)
             return f.session
-        }, approve: { _ in XCTFail("A names-only query should not request values"); return .deny })
-        let result = try await f.store.describeCapabilities(vault: "合成箱", set: "dev", source: "mcp",
-                                                            cwd: "/fixture/project", host: host)
-        XCTAssertEqual(result.sets.map(\.name), ["dev"])
+        }, approve: { request in
+            XCTAssertTrue(request.afterUnlock)
+            XCTAssertEqual(request.bridgePID, 42)
+            XCTAssertEqual(request.project, req.project)
+            return .pairStatus
+        })
+        let pair = try await f.store.pairMCP(req, pid: 42, host: host)
+        let caps = try await f.store.describeCapabilities(vault: req.vault, set: nil, source: "mcp",
+            cwd: req.cwd, connection: pair, host: Script([], current: f.session).host)
+        XCTAssertTrue(caps.sets.isEmpty)
+        await f.store.lockAll()
+        let active = await f.store.isActiveMCP(pair)
+        XCTAssertFalse(active)
+    }
+
+    func testPairedSSHRequiresSingleUseAndChecksRevocation() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        try await f.store.save(Entry(kind: .ssh, title: "deploy", secret: try SSHIdentity.generate(.ed25519)),
+                               item: UUID(), parents: [], session: f.session)
+        let script = Script([.pairStatus, .session, .once, .once], current: f.session)
+        let pair = try await f.store.pairMCP(describe(op: "lease"), pid: 42, host: script.host)
+        let req = RunRequest(vault: "合成箱", argv: ["/usr/bin/git", "--version"], cwd: describe().cwd,
+                             op: "ssh", source: "mcp", lease: lease.uuidString, sshKey: "deploy", project: project)
+        do { _ = try await f.store.prepareSSHScope(req, host: script.host); XCTFail() } catch CLIError.refused {}
+        let blobs = try await f.store.prepareSSHScope(req, host: script.host)
+        XCTAssertEqual(blobs.count, 1)
+        script.onApprove = { try await f.store.revokeMCP(pair.id, session: f.session) }
+        do { _ = try await f.store.prepareSSHScope(req, host: script.host); XCTFail() } catch CLIError.refused {}
+        XCTAssertEqual(script.approvals.last?.connection, pair)
+    }
+
+    func testPairBindsBridgeAndDeclarationAndPauseEndsLease() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let script = Script([.pairStatus], current: f.session)
+        let pair = try await f.store.pairMCP(describe(op: "lease"), pid: 42, host: script.host)
+        XCTAssertFalse(pair.returnsOutput)
+        let changed = MCPProject(directoryID: "123", services: ["gh", "extra"], keys: [])
+        for (req, pid) in [(describe(), Int32(43)), (describe(changed), Int32(42))] {
+            do { _ = try await f.store.pairedMCP(req, pid: pid); XCTFail() } catch CLIError.refused {}
+        }
+        let plain = RunRequest(vault: "合成箱", set: "dev", argv: ["/usr/bin/env"], source: "mcp")
+        do { _ = try await f.store.releaseEnvironment(plain, host: script.host); XCTFail() } catch {}
+        try await f.store.setAgentsPaused(true, session: f.session)
+        do { _ = try await f.store.pairMCP(describe(op: "lease"), pid: 42, host: script.host); XCTFail() } catch CLIError.refused {}
+        try await f.store.setAgentsPaused(false, session: f.session)
+        do { _ = try await f.store.pairedMCP(describe(), pid: 42); XCTFail() } catch CLIError.refused {}
+        XCTAssertEqual(script.approvals.count, 1)
+    }
+
+    func testRevokeDuringApprovalStopsHTTP() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        try await service(f)
+        let pairs = try await f.store.activeMCPConnections(f.session)
+        let pair = try XCTUnwrap(pairs.first)
+        let script = Script([.once], current: f.session)
+        script.onApprove = { try await f.store.revokeMCP(pair.id, session: f.session) }
+        let wire = Wire()
+        do { _ = try await f.store.performHTTP(call(), host: script.host, transport: wire.transport); XCTFail() }
+        catch CLIError.refused {}
+        XCTAssertTrue(wire.requests.isEmpty)
     }
 
     func testDescribeReturnsNamesOnly() async throws {
@@ -384,9 +414,9 @@ final class CLIAuthorizationTests: XCTestCase {
             try await f.store.save(Entry(kind: .ssh, title: name, secret: try SSHIdentity.generate(.ed25519)),
                                    item: UUID(), parents: [], session: f.session)
         }
-        let blobs = try await f.store.prepareSSHScope(RunRequest(vault: "合成箱", sshKey: "deploy"), host: script.host)
+        let blobs = try await f.store.prepareSSHScope(RunRequest(vault: "合成箱", op: "ssh", sshKey: "deploy"), host: script.host)
         XCTAssertEqual(blobs.count, 1)
-        do { _ = try await f.store.prepareSSHScope(RunRequest(vault: "合成箱", sshKey: "missing"), host: script.host); XCTFail() }
+        do { _ = try await f.store.prepareSSHScope(RunRequest(vault: "合成箱", op: "ssh", sshKey: "missing"), host: script.host); XCTFail() }
         catch AssetError.environment {}
         let events = try await f.store.cliAudit(f.session)
         XCTAssertEqual(events.map(\.source), ["zv_ssh", "zv_ssh"].reversed())
@@ -411,22 +441,23 @@ final class CLIAuthorizationTests: XCTestCase {
         }
     }
 
-    private func service(_ f: Fixture, tags: [String] = []) async throws {
+    private func service(_ f: Fixture, tags: [String] = [], decision: CLIApprovalDecision = .pairOutput, rate: Int = 2) async throws {
         var entry = Entry(kind: .environment, title: "gh", secret: """
             TOKEN=synthetic-http-token
             ZV_HTTP_BASE=https://api.example.com
             ZV_HTTP_AUTH=Authorization: Bearer {TOKEN}
-            ZV_HTTP_ALLOW=GET /repos/*, POST /issues
-            ZV_HTTP_RATE=2
+            ZV_HTTP_ALLOW=GET /repos/a, GET /repos/*, POST /issues
+            ZV_HTTP_RATE=\(rate)
 
             """)
         entry.tags = tags
         try await f.store.save(entry, item: UUID(), parents: [], session: f.session)
+        _ = try await f.store.pairMCP(describe(op: "lease"), pid: 42, host: Script([decision], current: f.session).host)
     }
 
     private func call(_ method: String = "GET", _ path: String = "/repos/a", headers: [String:String]? = nil) -> RunRequest {
-        RunRequest(vault: "合成箱", set: "", argv: [], cwd: "/", op: "http", source: "mcp",
-                   http: HTTPCall(service: "gh", method: method, path: path, query: ["q": "synthetic-query"], headers: headers))
+        RunRequest(vault: "合成箱", cwd: "/private/tmp/project", op: "http", source: "mcp", lease: lease.uuidString,
+                   http: HTTPCall(service: "gh", method: method, path: path, query: path == "/repos/a" ? nil : ["q": "synthetic-query"], headers: headers), project: project)
     }
 
     func testHTTPInjectsCredentialRedactsAndAuditsWithoutSecrets() async throws {
@@ -511,16 +542,70 @@ final class CLIAuthorizationTests: XCTestCase {
         XCTAssertEqual(events.first?.result, .denied)
     }
 
+    func testStatusOnlyAndRepeatReadBoundaries() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        try await service(f, decision: .pairStatus, rate: 30)
+        let wire = Wire()
+        wire.body = "synthetic-business-data"
+        let script = Script([.session], current: f.session)
+        let reply = try await f.store.performHTTP(call(), host: script.host, transport: wire.transport)
+        XCTAssertEqual(reply.status, 200)
+        XCTAssertTrue(reply.headers.isEmpty && reply.body.isEmpty)
+        for _ in 1..<10 { _ = try await f.store.performHTTP(call(), host: script.host, transport: wire.transport) }
+        XCTAssertEqual(script.approvals.count, 1)
+        do { _ = try await f.store.performHTTP(call(), host: script.host, transport: wire.transport); XCTFail() }
+        catch CLIError.refused {}
+        XCTAssertEqual(wire.requests.count, 10)
+        XCTAssertEqual(script.approvals.count, 2)
+    }
+
+    func testRepeatReadDoesNotCoverParametersOrWrites() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        try await service(f, rate: 30)
+        let wire = Wire()
+        let script = Script([.session, .session, .session, .always], current: f.session)
+        _ = try await f.store.performHTTP(call(), host: script.host, transport: wire.transport)
+        let query = RunRequest(vault: "合成箱", cwd: describe().cwd, op: "http", source: "mcp",
+            lease: lease.uuidString, http: HTTPCall(service: "gh", method: "GET", path: "/repos/a", query: ["q": "test"]), project: project)
+        for req in [query, call("POST", "/issues"), call("GET", "/repos/b")] {
+            do { _ = try await f.store.performHTTP(req, host: script.host, transport: wire.transport); XCTFail() }
+            catch CLIError.refused {}
+        }
+        XCTAssertEqual(wire.requests.count, 1)
+        XCTAssertEqual(script.approvals.map(\.allowsSession), [true, false, false, false])
+    }
+
+    func testRevokeWhileHTTPInFlightDiscardsLateResponse() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        try await service(f)
+        let pairs = try await f.store.activeMCPConnections(f.session)
+        let pair = try XCTUnwrap(pairs.first)
+        let script = Script([.once], current: f.session)
+        let wire = Wire()
+        var transport = wire.transport
+        transport.send = { request, limit in
+            try await f.store.revokeMCP(pair.id, session: f.session)
+            try Task.checkCancellation()
+            XCTFail("Transfer was not cancelled")
+            return try await wire.transport.send(request, limit)
+        }
+        do { _ = try await f.store.performHTTP(call(), host: script.host, transport: transport); XCTFail() }
+        catch is CancellationError {}
+    }
+
     func testHTTPRateLimit() async throws {
         let f = try await fixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
         try await service(f)
         let wire = Wire()
-        let script = Script([.always], current: f.session)
+        let script = Script([.session], current: f.session)
         for _ in 0..<2 { _ = try await f.store.performHTTP(call(), host: script.host, transport: wire.transport) }
         do { _ = try await f.store.performHTTP(call(), host: script.host, transport: wire.transport); XCTFail() }
         catch CLIError.rateLimited {}
-        XCTAssertEqual(script.approvals.count, 1, "Always rule covers the repeat calls")
+        XCTAssertEqual(script.approvals.count, 1, "Session grant covers the repeat calls")
     }
 
     func testHTTPDoesNotSendRotatedCredentialUnderOldApproval() async throws {
@@ -528,7 +613,7 @@ final class CLIAuthorizationTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: f.root) }
         try await service(f)
         let wire = Wire()
-        let script = Script([.always], current: f.session)
+        let script = Script([.session], current: f.session)
         _ = try await f.store.performHTTP(call(), host: script.host, transport: wire.transport)
         let heads = try await f.store.heads(f.session)
         let old = try XCTUnwrap(heads.first { $0.value?.title == "gh" })

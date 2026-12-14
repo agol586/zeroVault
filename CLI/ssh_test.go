@@ -51,7 +51,7 @@ func TestScopedSSHOverridesHostAgentWithoutChangingConfig(t *testing.T) {
 		}
 		argv := []string{systemSSH, "-G", "-F", cfg, "fixture.invalid"}
 		b := newFake()
-		plan := runPlan{Vault: "fixture", SSHKey: "deploy", Argv: argv, Source: "zv", Cwd: t.TempDir()}
+		plan := runPlan{Vault: "fixture", SSHKey: "deploy", Argv: argv, Cwd: t.TempDir()}
 		p, err := prepare(b, plan)
 		if err != nil {
 			t.Fatal(err)
@@ -85,7 +85,7 @@ func TestScopedSSHOverridesHostAgentWithoutChangingConfig(t *testing.T) {
 
 func TestScopedGitUsesSystemSSHOnlyInChild(t *testing.T) {
 	t.Setenv("GIT_SSH_COMMAND", "fixture")
-	plan := runPlan{Vault: "fixture", SSHKey: "deploy", Argv: []string{"/usr/bin/git", "status"}, Source: "zv"}
+	plan := runPlan{Vault: "fixture", SSHKey: "deploy", Argv: []string{"/usr/bin/git", "status"}}
 	p, err := prepare(newFake(), plan)
 	if err != nil {
 		t.Fatal(err)

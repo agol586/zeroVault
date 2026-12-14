@@ -491,6 +491,13 @@ final class WorkspaceIntegrationTests: XCTestCase {
                                   purpose: .signature(namespace: "git"), fingerprint: "SHA256:fixture", requestID: "fixture")
         mount(SSHApprovalView(model: model, request: ssh))
         let longValue = String(repeating: "fixture-segment/", count: 80)
+        var pairing = CLIApprovalRequest(id: UUID(), box: session.box, set: "", item: UUID(), variables: [],
+                                         argv: [], cwd: longValue, highRisk: false, interpreter: false,
+                                         source: "mcp_pair", sshKey: nil, http: nil, afterUnlock: false)
+        pairing.project = MCPProject(directoryID: "1", services: ["fixture"], keys: ["deploy"])
+        pairing.bridgePID = 42
+        mount(CLIPromptView(model: model, prompt: .approve(pairing)))
+        mount(AgentSessionsView(session: session, model: model).frame(width: 460))
         for http in [false, true] {
             let request = CLIApprovalRequest(id: UUID(), box: session.box, set: "Fixture", item: UUID(),
                                              variables: http ? ["GET /fixture/*"] : ["MODE"],

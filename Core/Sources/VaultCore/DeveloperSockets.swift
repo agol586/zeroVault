@@ -203,12 +203,12 @@ public final class DeveloperSockets: @unchecked Sendable {
     }
 
     /// A per-request agent socket that exposes only the named key's blobs. It is removed with the CLI connection.
-    func scopedSocket(allowed: Set<Data>, owner: Int32) throws -> (URL, DispatchSourceRead) {
+    func scopedSocket(allowed: Set<Data>, owner: Int32, pair: MCPPairing? = nil) throws -> (URL, DispatchSourceRead) {
         let url = cliURL.deletingLastPathComponent().appendingPathComponent("s-" + UUID().uuidString.prefix(8).lowercased() + ".sock")
         guardLock.lock()
         defer { guardLock.unlock() }
         guard !stopped else { throw VaultError.locked }
-        return (url, try listen(on: url, agent: true, scope: SSHScope(keys: allowed, owner: owner)))
+        return (url, try listen(on: url, agent: true, scope: SSHScope(keys: allowed, owner: owner, pair: pair)))
     }
 
     func removeScopedSocket(_ url: URL, _ source: DispatchSourceRead) {
@@ -224,6 +224,7 @@ public final class DeveloperSockets: @unchecked Sendable {
     private struct SSHScope {
         let keys: Set<Data>
         let owner: Int32
+        let pair: MCPPairing?
     }
 
     private func scopeIsActive(_ scope: SSHScope, at url: URL) -> Bool {
@@ -282,7 +283,7 @@ public final class DeveloperSockets: @unchecked Sendable {
                     let done = DispatchSemaphore(value: 0)
                     let task = Task { [self] in
                         defer { done.signal() }
-                        let response: Data
+                        var response: Data
                         func finish(_ data: Data) async {
                             guard !Task.isCancelled else { return }
                             try? self.sendBytes(SSHWire.field(data), fd: fd)
@@ -291,33 +292,41 @@ public final class DeveloperSockets: @unchecked Sendable {
                             let peer = try self.verifyPeer(fd, agent: agent, scoped: scope != nil)
                             if agent {
                                 guard let scope else { response = try await self.sshReply(packet, peer); return await finish(response) }
+                                if let pair = scope.pair, !(await self.store.isActiveMCP(pair)) { return }
                                 guard self.scopeIsActive(scope, at: url) else { return }
                                 let allowed = scope.keys
                                 guard SSHAgentScope.permits(packet, allowed: allowed) else { response = Data([5]); return await finish(response) }
                                 var reply = try await self.sshReply(packet, peer)
                                 if packet.first == 11 { reply = SSHAgentScope.filter(reply, allowed: allowed) }
+                                if let pair = scope.pair, !(await self.store.isActiveMCP(pair)) { return }
                                 guard self.scopeIsActive(scope, at: url) else { return }
                                 response = reply
                             } else {
                                 let request = try JSONDecoder().decode(RunRequest.self, from: packet)
-                                switch request.op ?? "run" {
+                                if request.op == "lease" {
+                                    let pair = try await self.store.pairMCP(request, pid: peer.pid, host: self.cli)
+                                    let ack = Data("{\"ok\":true,\"version\":\(RunRequest.protocolVersion)}".utf8)
+                                    if (try? self.sendBytes(SSHWire.field(ack), fd: fd)) != nil {
+                                        while !Task.isCancelled, !self.isStopped, !self.peerDisconnected(fd) {
+                                            guard await self.store.isActiveMCP(pair) else { break }
+                                            try? await Task.sleep(for: .milliseconds(200))
+                                        }
+                                    }
+                                    await self.store.endCLILease(pair)
+                                    return
+                                }
+                                let pair = request.isCLI ? nil : try await self.store.pairedMCP(request, pid: peer.pid)
+                                switch request.op {
                                 case "describe":
                                     response = try JSONEncoder().encode(try await self.store.describeCapabilities(
-                                        vault: request.vault, set: request.set, source: request.source, cwd: request.cwd, host: self.cli))
-                                case "lease":
-                                    guard let id = request.lease.flatMap(UUID.init(uuidString:)) else { throw AssetError.environment }
-                                    await self.store.beginCLILease(id)
-                                    try? self.sendBytes(SSHWire.field(Data("{\"ok\":true}".utf8)), fd: fd)
-                                    while !Task.isCancelled, !self.isStopped, !self.peerDisconnected(fd) {
-                                        try? await Task.sleep(nanoseconds: 200_000_000)
-                                    }
-                                    await self.store.endCLILease(id)
-                                    return
+                                        vault: request.vault, set: request.set, source: request.source, cwd: request.cwd, connection: pair, host: self.cli))
                                 case "ssh":
                                     let blobs = try await self.store.prepareSSHScope(request, host: self.cli)
-                                    let (url, source) = try self.scopedSocket(allowed: blobs, owner: fd)
+                                    if let pair, !(await self.store.isActiveMCP(pair)) { throw CLIError.refused }
+                                    let (url, source) = try self.scopedSocket(allowed: blobs, owner: fd, pair: pair)
                                     try? self.sendBytes(SSHWire.field(JSONEncoder().encode(["socket": url.path])), fd: fd)
                                     while !Task.isCancelled, !self.isStopped, !self.peerDisconnected(fd) {
+                                        if let pair, !(await self.store.isActiveMCP(pair)) { break }
                                         try? await Task.sleep(nanoseconds: 200_000_000)
                                     }
                                     self.removeScopedSocket(url, source)
@@ -325,13 +334,18 @@ public final class DeveloperSockets: @unchecked Sendable {
                                 case "http":
                                     let reply = try await self.store.performHTTP(request, host: self.cli)
                                     _ = try self.verifyPeer(fd, agent: false)
-                                    response = try JSONEncoder().encode(reply)
+                                    if pair?.returnsOutput == true {
+                                        response = try JSONEncoder().encode(reply)
+                                    } else {
+                                        response = try JSONEncoder().encode(["status": reply.status])
+                                    }
                                 case "run":
                                     let values = try await self.store.releaseEnvironment(request, host: self.cli)
                                     _ = try self.verifyPeer(fd, agent: false)
                                     response = try JSONEncoder().encode(["values": values])
                                 default: throw AssetError.environment
                                 }
+                                if let pair, !(await self.store.isActiveMCP(pair)) { throw CLIError.refused }
                             }
                         } catch { response = agent ? Data([5]) : Data("{}".utf8) }
                         guard !Task.isCancelled else { return }

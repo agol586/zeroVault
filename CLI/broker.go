@@ -17,18 +17,27 @@ import (
 	"time"
 )
 
+const localProtocol = 2
+
+type mcpProject struct {
+	DirectoryID string   `json:"directoryID"`
+	Services    []string `json:"services"`
+	Keys        []string `json:"keys"`
+}
+
 type request struct {
-	Version int       `json:"version"`
-	Op      string    `json:"op,omitempty"`
-	Source  string    `json:"source,omitempty"`
-	Lease   string    `json:"lease,omitempty"`
-	SSHKey  string    `json:"ssh_key,omitempty"`
-	Vault   string    `json:"vault"`
-	Set     string    `json:"set"`
-	Argv    []string  `json:"argv"`
-	Cwd     string    `json:"cwd"`
-	Vars    []string  `json:"vars,omitempty"`
-	HTTP    *httpCall `json:"http,omitempty"`
+	Project *mcpProject `json:"project,omitempty"`
+	Version int         `json:"version"`
+	Op      string      `json:"op"`
+	Source  string      `json:"source"`
+	Lease   string      `json:"lease,omitempty"`
+	SSHKey  string      `json:"ssh_key,omitempty"`
+	Vault   string      `json:"vault"`
+	Set     string      `json:"set"`
+	Argv    []string    `json:"argv"`
+	Cwd     string      `json:"cwd"`
+	Vars    []string    `json:"vars,omitempty"`
+	HTTP    *httpCall   `json:"http,omitempty"`
 }
 
 // httpCall 是 http_request 的调用描述；认证头由服务端注入，这里没有任何凭证。
@@ -68,19 +77,28 @@ type capabilities struct {
 	Services []serviceView `json:"services"`
 }
 
-// broker 是与 ZeroVault 本机授权服务的唯一接口；密钥解密、授权与审计都在服务端。
-type broker interface {
+type localBroker interface {
 	describe(request) (*capabilities, error)
-	values(request) (map[string]string, error)
-	// http 让服务端注入凭证并转发一次受限的 HTTPS 请求，只返回已脱敏的响应。
-	http(request) (*httpReply, error)
-	// scope 请求一个只暴露指定 SSH 密钥的代理套接字；release 在子进程结束后撤销它。
-	scope(request) (socket string, release func(), err error)
-	// lease 返回与本进程生命周期绑定的租约标识；无法建立时为空。
-	lease() string
+	scope(request) (sshScope, error)
 }
 
+type broker interface {
+	localBroker
+	values(request) (map[string]string, error)
+}
+
+// MCP cannot retrieve environment values.
+type mcpBroker interface {
+	localBroker
+	http(request) (*httpReply, error)
+	lease(request) string
+	activeLease(string) bool
+}
+
+func newSocketBroker() *socketBroker { return &socketBroker{open: openSocket} }
+
 type socketBroker struct {
+	open    func(request, time.Duration) (net.Conn, error)
 	mu      sync.Mutex
 	leaseID string
 	leaseC  net.Conn
@@ -97,8 +115,8 @@ func hostEndpoint() (string, error) {
 	return filepath.Join(home, "Library", "Containers", hostBundleIdentifier, "Data", "zv", "cli.sock"), nil
 }
 
-// open 连接并校验服务端，随后发送一帧请求。
-func (*socketBroker) open(req request, deadline time.Duration) (*net.UnixConn, error) {
+// openSocket 连接并校验服务端，随后发送一帧请求。
+func openSocket(req request, deadline time.Duration) (net.Conn, error) {
 	payload, err := json.Marshal(req)
 	if err != nil {
 		return nil, err
@@ -114,7 +132,7 @@ func (*socketBroker) open(req request, deadline time.Duration) (*net.UnixConn, e
 	if err != nil {
 		return nil, errors.New("无法连接 ZeroVault，请解锁目标箱并启用本机代理")
 	}
-	fail := func(err error) (*net.UnixConn, error) { conn.Close(); return nil, err }
+	fail := func(err error) (net.Conn, error) { conn.Close(); return nil, err }
 	if err = verifyServer(conn); err != nil {
 		return fail(err)
 	}
@@ -137,11 +155,15 @@ func (*socketBroker) open(req request, deadline time.Duration) (*net.UnixConn, e
 }
 
 func readFrame(conn net.Conn) ([]byte, error) {
+	return readLimitedFrame(conn, 1<<20)
+}
+
+func readLimitedFrame(conn net.Conn, limit uint32) ([]byte, error) {
 	var size uint32
 	if err := binary.Read(conn, binary.BigEndian, &size); err != nil {
 		return nil, errors.New("请求未获授权")
 	}
-	if size == 0 || size > 1024*1024 {
+	if size == 0 || size > limit {
 		return nil, errors.New("响应无效")
 	}
 	data := make([]byte, size)
@@ -157,6 +179,10 @@ func (b *socketBroker) roundTrip(req request) ([]byte, error) {
 		return nil, err
 	}
 	defer conn.Close()
+	if req.Op == "http" {
+		// Swift bounds the raw body to 1 MiB. A JSON escape can occupy six bytes.
+		return readLimitedFrame(conn, 7<<20)
+	}
 	return readFrame(conn)
 }
 
@@ -206,30 +232,52 @@ func (b *socketBroker) values(req request) (map[string]string, error) {
 	return response.Values, nil
 }
 
-func (b *socketBroker) scope(req request) (string, func(), error) {
+type sshScope struct {
+	socket  string
+	release func()
+	revoked <-chan struct{}
+}
+
+func (b *socketBroker) scope(req request) (sshScope, error) {
 	req.Op = "ssh"
 	conn, err := b.open(req, 150*time.Second)
 	if err != nil {
-		return "", nil, err
+		return sshScope{}, err
 	}
 	data, err := readFrame(conn)
 	if err != nil {
 		conn.Close()
-		return "", nil, err
+		return sshScope{}, err
 	}
 	var response struct {
 		Socket string `json:"socket"`
 	}
 	if json.Unmarshal(data, &response) != nil || !filepath.IsAbs(response.Socket) {
 		conn.Close()
-		return "", nil, errors.New("请求未获授权")
+		return sshScope{}, errors.New("请求未获授权")
 	}
 	_ = conn.SetDeadline(time.Time{})
 	// 服务端在连接关闭时撤销该套接字。
-	return response.Socket, func() { conn.Close() }, nil
+	scope := sshScope{socket: response.Socket, release: func() { conn.Close() }}
+	if req.Source == "mcp" {
+		revoked := make(chan struct{})
+		scope.revoked = revoked
+		go func() {
+			defer close(revoked)
+			var buf [1]byte
+			_, _ = conn.Read(buf[:])
+		}()
+	}
+	return scope, nil
 }
 
-func (b *socketBroker) lease() string {
+func (b *socketBroker) activeLease(id string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.leaseC != nil && id == b.leaseID
+}
+
+func (b *socketBroker) lease(req request) string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.leaseC != nil {
@@ -243,11 +291,19 @@ func (b *socketBroker) lease() string {
 	raw[8] = raw[8]&0x3f | 0x80
 	h := hex.EncodeToString(raw[:])
 	id := h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:]
-	conn, err := b.open(request{Version: 1, Op: "lease", Source: "mcp", Lease: id, Argv: []string{}, Cwd: "/"}, 10*time.Second)
+	// Unlock and pairing each have a 45s prompt. Only cache an approved lease.
+	// The operation then starts on its own socket with a fresh deadline.
+	req.Lease = id
+	conn, err := b.open(req, 2*time.Minute)
 	if err != nil {
 		return ""
 	}
-	if _, err = readFrame(conn); err != nil {
+	data, err := readFrame(conn)
+	var ack struct {
+		OK      bool
+		Version int
+	}
+	if err != nil || json.Unmarshal(data, &ack) != nil || !ack.OK || ack.Version != localProtocol {
 		conn.Close()
 		return ""
 	}

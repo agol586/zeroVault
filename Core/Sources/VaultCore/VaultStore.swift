@@ -68,7 +68,10 @@ public actor VaultStore {
     private var sessions: [UUID: (Session, SessionKey)] = [:]
     private var authentication: [UUID: LAContext] = [:]
     var cliGrants: [Session: [CLISessionGrant]] = [:]
-    var cliLeases = Set<UUID>()
+    var mcpPairs: [UUID: MCPPairing] = [:]
+    var agentGeneration = UUID()
+    var agentTransfers: [UUID: [UUID: Task<(HTTPURLResponse, Data, Bool), Error>]] = [:]
+    public internal(set) var agentsPaused = false
     var httpCalls: [UUID: [Date]] = [:]
     private var pending: (id: UUID, archive: Archive, history: History, asCopy: Bool)?
     private var restoreAuthorization: Session?
@@ -356,6 +359,7 @@ public actor VaultStore {
         sharedSessionGates.removeValue(forKey: box.id)?.invalidate()
         sessions[box.id] = nil
         cliGrants = cliGrants.filter { $0.key.box != box }
+        endAgentSessions(for: box)
         cancelRestore()
     }
     public func lockAll() {
@@ -365,6 +369,7 @@ public actor VaultStore {
         sharedSessionGates.removeAll()
         sessions.removeAll()
         cliGrants.removeAll()
+        endAgentSessions()
         cancelRestore()
     }
     public func heads(_ s: Session) throws -> [Revision] {

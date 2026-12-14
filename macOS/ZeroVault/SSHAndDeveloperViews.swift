@@ -550,11 +550,14 @@ struct CLIPromptView: View {
         VStack(alignment: .leading, spacing: 12) {
             switch prompt {
             case .unlock(let request, _): unlock(request)
-            case .approve(let request): approve(request)
+            case .approve(let request):
+                if prompt.isMCP {
+                    AgentApprovalView(request: request) { model.answerCLI(prompt, $0) }.id(request.id)
+                } else { approve(request) }
             }
         }
         .padding(20)
-        .frame(width: 460)
+        .frame(width: prompt.isMCP ? 520 : 460)
     }
 
     private func details(vault: String, set: String, argv0: String, cwd: String) -> some View {
@@ -614,26 +617,17 @@ struct CLIPromptView: View {
 
     private func approve(_ request: CLIApprovalRequest) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            let title = prompt.isMCP ? L("允许 MCP 注入环境变量？") : L("允许 zv 注入环境变量？")
-            Label(request.http == nil ? title : L("允许 MCP 发送 HTTP 请求？"),
-                  systemImage: request.http == nil ? "terminal" : "network").font(.headline)
+            Label(L("允许 zv 注入环境变量？"), systemImage: "terminal").font(.headline)
                 .accessibilityAddTraits(.isHeader)
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
-                    LabeledContent(L("来源"), value: request.source.hasPrefix("mcp") ? "MCP" : "zv")
-                    if let http = request.http {
-                        LabeledContent(L("保险箱"), value: request.box.name)
-                        LabeledContent(L("服务"), value: request.set)
-                        LabeledContent(L("HTTP 请求"), value: http)
-                        LabeledContent(L("匹配规则"), value: request.variables.joined(separator: ", "))
-                    } else {
-                        details(vault: request.box.name, set: request.set, argv0: request.argv.first ?? "", cwd: request.cwd)
-                        if request.argv.count > 1 {
-                            LabeledContent(L("完整参数"), value: request.argv.debugDescription)
-                        }
-                        if let sshKey = request.sshKey { LabeledContent(L("SSH 密钥"), value: sshKey) }
-                        LabeledContent(L("变量"), value: request.variables.joined(separator: ", "))
+                    LabeledContent(L("来源"), value: "zv")
+                    details(vault: request.box.name, set: request.set, argv0: request.argv.first ?? "", cwd: request.cwd)
+                    if request.argv.count > 1 {
+                        LabeledContent(L("完整参数"), value: request.argv.debugDescription)
                     }
+                    if let sshKey = request.sshKey { LabeledContent(L("SSH 密钥"), value: sshKey) }
+                    LabeledContent(L("变量"), value: request.variables.joined(separator: ", "))
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .textSelection(.enabled)
@@ -647,16 +641,8 @@ struct CLIPromptView: View {
                 Label(L("命令是解释器或启动器，授权后它运行的任意脚本都能读取这些变量。"), systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.orange).font(.caption)
             }
-            if request.source.hasPrefix("mcp") {
-                Text(L("本次会话授权最长 8 小时，MCP 断开或保险箱锁定时失效。"))
-                    .font(.caption).foregroundStyle(.secondary)
-                Text(request.http == nil ? L("授权限于当前条目修订、工作目录和所选变量。始终允许可在设置中撤销。")
-                     : L("授权限于当前服务、来源地址和匹配规则。始终允许可在设置中撤销。"))
-                    .font(.caption).foregroundStyle(.secondary)
-            } else {
-                Text(L("本次会话：10 分钟内仅限相同目录与变量，锁定即失效。始终允许：仅限相同目录、条目与变量，可在设置中撤销。"))
-                    .font(.caption).foregroundStyle(.secondary)
-            }
+            Text(L("本次会话：10 分钟内仅限相同目录与变量，锁定即失效。始终允许：仅限相同目录、条目与变量，可在设置中撤销。"))
+                .font(.caption).foregroundStyle(.secondary)
             HStack {
                 Button(L("拒绝")) { model.answerCLI(prompt, .deny) }.keyboardShortcut(.cancelAction)
                 Spacer()
@@ -689,7 +675,6 @@ struct CLIAuthorizationSection: View {
                 HStack(alignment: .top) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(rule.title + " · " + rule.variables.joined(separator: ", ")).lineLimit(1)
-                        if rule.source?.hasPrefix("mcp") == true { Text("MCP").font(.caption) }
                         Text(rule.cwd).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle)
                         if rule.interpreter {
                             Label(L("解释器命令"), systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)
@@ -699,10 +684,9 @@ struct CLIAuthorizationSection: View {
                     Button(L("撤销")) { revoke(rule.id) }
                 }
             }
-            Text(L("zv 请求历史")).font(.headline)
-            ForEach(events.suffix(8).reversed()) { event in
-                Text(event.time.formatted(date: .abbreviated, time: .standard) + " · " + label(event.result) + " · "
-                     + event.variables.joined(separator: ", ")).font(.caption).lineLimit(1)
+            Text(L("CLI 与 MCP 活动")).font(.headline)
+            ForEach(events.prefix(8)) { event in
+                Text(event.time.formatted(date: .abbreviated, time: .standard) + " · " + activity(event)).font(.caption).lineLimit(1)
             }
         }
         .task(id: session) {
@@ -728,6 +712,23 @@ struct CLIAuthorizationSection: View {
                 rules = (try? await store.cliRules(session)) ?? rules
             } catch { failed = true }
         }
+    }
+
+    private func activity(_ event: CLIAuditEvent) -> String {
+        if event.source == "mcp_pair", event.result == .released {
+            let action: String
+            switch event.variables.first {
+            case "revoke": action = L("连接已撤销")
+            case "pause": action = L("已暂停")
+            case "pair-status": action = L("配对") + " · " + L("仅回传状态")
+            case "pair-output": action = L("配对") + " · " + L("允许回传脱敏 HTTP 响应")
+            case "capabilities": action = L("查看项目能力")
+            default: action = event.variables.first ?? ""
+            }
+            return "MCP · " + event.argv0 + " · " + action
+        }
+        let source = event.source.hasPrefix("mcp") ? "MCP" : "zv"
+        return ([source, label(event.result), event.argv0] + event.variables).joined(separator: " · ")
     }
 
     private func label(_ result: CLIAuditEvent.Result) -> String {
@@ -981,7 +982,7 @@ struct DeveloperSettings: View {
     @State private var knownHostsError: String?
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            VaultHeading(title: L("本机 SSH 与 CLI"), subtitle: model.selected?.name ?? "", symbol: "terminal", color: VaultPalette.steel)
+            VaultHeading(title: L("本机 SSH、CLI 与 MCP"), subtitle: model.selected?.name ?? "", symbol: "terminal", color: VaultPalette.steel)
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) { settings }
@@ -1018,6 +1019,7 @@ struct DeveloperSettings: View {
     }
 
     @ViewBuilder private var settings: some View {
+        if let session = model.session { AgentSessionsView(session: session, model: model).id(session) }
         SSHAgentGuide(agent: model.sockets?.agentURL)
         if let sockets = model.sockets {
             Text("SSH_AUTH_SOCK").font(.headline)

@@ -3,6 +3,7 @@ import Foundation
 import LocalAuthentication
 
 public struct RunRequest: Codable, Sendable {
+    static let protocolVersion = 2
     public let version: Int
     public let vault: String
     public let set: String
@@ -10,21 +11,26 @@ public struct RunRequest: Codable, Sendable {
     public let cwd: String
     /// Optional subset of variables to release. Omitted releases the whole set.
     public let vars: [String]?
-    /// `run` (default), `describe`, `lease` or `ssh`. Only `run` releases values.
-    public let op: String?
-    /// `zv` (default) or `mcp`.
-    public let source: String?
+    /// Only a CLI run can release values.
+    public let op: String
+    public let source: String
     /// Identifies the long-lived `zv mcp` connection that Session grants are bound to.
     public let lease: String?
     public let sshKey: String?
     /// Present for `op == "http"`.
     public let http: HTTPCall?
+    public let project: MCPProject?
 
-    enum CodingKeys: String, CodingKey { case version, vault, set, argv, cwd, vars, op, source, lease, sshKey = "ssh_key", http }
+    var isCLI: Bool {
+        version == Self.protocolVersion && source == "zv" && project == nil && lease == nil && http == nil
+    }
 
-    public init(version: Int = 1, vault: String, set: String = "", argv: [String] = [], cwd: String = "/", vars: [String]? = nil,
-                op: String? = nil, source: String? = nil, lease: String? = nil, sshKey: String? = nil, http: HTTPCall? = nil) {
-        self.version = version; self.vault = vault; self.set = set; self.argv = argv; self.cwd = cwd; self.vars = vars
+    enum CodingKeys: String, CodingKey { case version, vault, set, argv, cwd, vars, op, source, lease, sshKey = "ssh_key", http, project }
+
+    public init(vault: String, set: String = "", argv: [String] = [], cwd: String = "/", vars: [String]? = nil,
+                op: String = "run", source: String = "zv", lease: String? = nil, sshKey: String? = nil, http: HTTPCall? = nil, project: MCPProject? = nil) {
+        self.project = project
+        self.version = Self.protocolVersion; self.vault = vault; self.set = set; self.argv = argv; self.cwd = cwd; self.vars = vars
         self.op = op; self.source = source; self.lease = lease; self.sshKey = sshKey; self.http = http
     }
 }

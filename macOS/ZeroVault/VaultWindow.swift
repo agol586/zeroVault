@@ -390,7 +390,7 @@ struct VaultWindow: View {
             if authorizationReset == nil {
                 Button(L("本机解锁设置…")) { openTool(.localUnlock) }.disabled(model.session == nil)
             }
-            Button(L("本机 SSH 与 CLI…")) { showingDeveloper = true }.disabled(model.session == nil)
+            Button(L("本机 SSH、CLI 与 MCP…")) { showingDeveloper = true }.disabled(model.session == nil)
             #endif
             Section(L("备份与恢复")) {
                 Button { model.panel = .backup } label: { Label(L("导出当前箱备份…"), systemImage: "square.and.arrow.up") }

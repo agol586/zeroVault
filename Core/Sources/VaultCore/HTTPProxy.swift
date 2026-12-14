@@ -88,6 +88,29 @@ public struct HTTPTransport: Sendable {
         }
     }
 
+    // Cancellation may arrive before the delegate has installed its continuation.
+    private final class Transfer: @unchecked Sendable {
+        private let lock = NSLock()
+        private var task: URLSessionDataTask?
+        private var cancelled = false
+
+        func start(_ task: URLSessionDataTask) {
+            let stopped = lock.withLock {
+                self.task = task
+                return cancelled
+            }
+            if stopped { task.cancel() } else { task.resume() }
+        }
+
+        func cancel() {
+            let current = lock.withLock {
+                cancelled = true
+                return task
+            }
+            current?.cancel()
+        }
+    }
+
     /// System TLS validation, no cookies, no cache and no redirects.
     public static func live(protocolClasses: [AnyClass]? = nil) -> HTTPTransport {
         HTTPTransport(resolve: { host in await Task.detached { HTTPGuard.addresses(of: host) }.value }, send: { request, limit in
@@ -98,14 +121,18 @@ public struct HTTPTransport: Sendable {
             configuration.timeoutIntervalForRequest = 30
             configuration.timeoutIntervalForResource = 60
             if let protocolClasses { configuration.protocolClasses = protocolClasses }
-            return try await withCheckedThrowingContinuation { continuation in
-                let queue = OperationQueue()
-                queue.maxConcurrentOperationCount = 1
-                let delegate = BoundedDelegate(limit: limit, continuation: continuation)
-                let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: queue)
-                session.dataTask(with: request).resume()
-                session.finishTasksAndInvalidate()
-            }
+            let transfer = Transfer()
+            return try await withTaskCancellationHandler {
+                try Task.checkCancellation()
+                return try await withCheckedThrowingContinuation { continuation in
+                    let queue = OperationQueue()
+                    queue.maxConcurrentOperationCount = 1
+                    let delegate = BoundedDelegate(limit: limit, continuation: continuation)
+                    let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: queue)
+                    transfer.start(session.dataTask(with: request))
+                    session.finishTasksAndInvalidate()
+                }
+            } onCancel: { transfer.cancel() }
         })
     }
 }

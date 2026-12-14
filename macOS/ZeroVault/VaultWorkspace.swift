@@ -565,6 +565,7 @@ struct WorkspaceToast: Identifiable, Equatable {
                                      styleMask: [.titled], backing: .buffered, defer: false)
                 window.title = prompt.isMCP ? L("MCP 请求") : L("zv 请求")
                 window.contentViewController = NSHostingController(rootView: CLIPromptView(model: self, prompt: prompt))
+                if prompt.isMCP, let view = window.contentView { window.setContentSize(view.fittingSize) }
                 window.isReleasedWhenClosed = false
                 window.hidesOnDeactivate = false
                 window.center()

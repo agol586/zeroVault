@@ -3,7 +3,6 @@
 package main
 
 import (
-	"bytes"
 	"errors"
 	"io"
 	"os"
@@ -33,6 +32,7 @@ type childOptions struct {
 	Stderr io.Writer
 	// Timeout 大于 0 时到期强制结束子进程。
 	Timeout time.Duration
+	Revoked <-chan struct{}
 }
 
 // runChild 启动子进程并等待结束，返回被脱敏的次数；非零退出码以 exitError 返回。
@@ -77,6 +77,12 @@ func runChild(o childOptions) (int, error) {
 	} else {
 		cmd.Stdout, cmd.Stderr = o.Stdout, o.Stderr
 	}
+	select {
+	case <-o.Revoked:
+		closeAll(readers)
+		return 0, errors.New("授权已撤销")
+	default:
+	}
 	err := cmd.Start()
 	closeAll(readers)
 	if err != nil {
@@ -100,7 +106,18 @@ func runChild(o childOptions) (int, error) {
 		timer := time.AfterFunc(o.Timeout, func() { timedOut.Store(true); kill(syscall.SIGKILL) })
 		defer timer.Stop()
 	}
+	finished := make(chan struct{})
+	if o.Revoked != nil {
+		go func() {
+			select {
+			case <-o.Revoked:
+				kill(syscall.SIGKILL)
+			case <-finished:
+			}
+		}()
+	}
 	waitErr := cmd.Wait()
+	close(finished)
 	signal.Stop(signals)
 	close(signals)
 	count := 0
@@ -123,22 +140,4 @@ func runChild(o childOptions) (int, error) {
 		return count, waitErr
 	}
 	return count, flushErr
-}
-
-// capBuffer 只保留前 limit 字节，其余丢弃并标记截断。
-type capBuffer struct {
-	buf       bytes.Buffer
-	limit     int
-	truncated bool
-}
-
-func (c *capBuffer) Write(p []byte) (int, error) {
-	n := len(p)
-	room := c.limit - c.buf.Len()
-	if room < n {
-		c.truncated = true
-		p = p[:max(room, 0)]
-	}
-	c.buf.Write(p)
-	return n, nil
 }

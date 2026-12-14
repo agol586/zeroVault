@@ -44,12 +44,13 @@ func (f *fakeBroker) http(r request) (*httpReply, error) {
 	return &httpReply{Status: 200, Headers: map[string]string{}, Body: "ok [REDACTED:TOKEN]"}, nil
 }
 
-func (f *fakeBroker) scope(r request) (string, func(), error) {
+func (f *fakeBroker) scope(r request) (sshScope, error) {
 	f.requests = append(f.requests, r)
-	return "/private/tmp/zv-test-scoped.sock", func() { f.released++ }, nil
+	return sshScope{socket: "/private/tmp/zv-test-scoped.sock", release: func() { f.released++ }}, nil
 }
 
-func (f *fakeBroker) lease() string { return f.leaseName }
+func (f *fakeBroker) activeLease(id string) bool { return id != "" && f.leaseName == id }
+func (f *fakeBroker) lease(request) string       { return f.leaseName }
 
 func newFake() *fakeBroker {
 	caps := &capabilities{}
@@ -158,20 +159,20 @@ func TestEmptyProjectSelectionsDoNotRequestUndeclaredCapabilities(t *testing.T) 
 		t.Fatal(err)
 	}
 	b := newFake()
-	view, err := describeFor(b, root, "", "", "zv")
+	view, err := describeFor(b, root, "", "")
 	if err != nil || len(view.Variables) != 1 || len(view.Variables[0].Variables) != 0 || len(view.Services) != 0 || len(view.SSHKeys) != 0 {
 		t.Fatalf("empty project declarations: %+v, %v", view, err)
 	}
 	server := &mcpServer{b: b}
 	for _, args := range []map[string]any{
-		{"argv": []string{"/usr/bin/true"}, "cwd": root},
-		{"argv": []string{"/usr/bin/true"}, "cwd": root, "ssh_key": "deploy"},
+		{"argv": []string{"/usr/bin/git", "--version"}, "cwd": root},
+		{"argv": []string{"/usr/bin/git", "--version"}, "cwd": root, "ssh_key": "deploy"},
 	} {
 		payload, err := json.Marshal(args)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if result := server.runWithSecrets(payload); !result.IsError {
+		if result := server.runSSH(payload); !result.IsError {
 			t.Fatal("empty declaration allowed a command")
 		}
 	}
@@ -205,7 +206,7 @@ func TestFileVarUsesPipeAndLeavesNoFiles(t *testing.T) {
 func TestPrepareSplitsFileVarsAndSSHScope(t *testing.T) {
 	b := newFake()
 	plan := runPlan{Vault: "合成箱", Set: "dev", Vars: []string{"API_TOKEN"}, FileVars: [][2]string{{"DB_FILE", "DB_PASSWORD"}},
-		SSHKey: "deploy", Argv: []string{"/usr/bin/true"}, Cwd: "/private/tmp", Source: "zv", CleanEnv: true}
+		SSHKey: "deploy", Argv: []string{"/usr/bin/true"}, Cwd: "/private/tmp", CleanEnv: true}
 	plan.Map.Set("API_TOKEN=TOKEN")
 	p, err := prepare(b, plan)
 	if err != nil {
@@ -233,20 +234,20 @@ func TestPrepareSplitsFileVarsAndSSHScope(t *testing.T) {
 
 func TestSSHOnlyRequestsNoValuesAndFileVarOnlyInjectsNoPlainEnv(t *testing.T) {
 	b := newFake()
-	_, err := prepare(b, runPlan{Vault: "合成箱", SSHKey: "deploy", Argv: []string{"/usr/bin/true"}, Cwd: "/private/tmp", Source: "zv"})
+	_, err := prepare(b, runPlan{Vault: "合成箱", SSHKey: "deploy", Argv: []string{"/usr/bin/true"}, Cwd: "/private/tmp"})
 	if err != nil || len(b.requests) != 1 || b.requests[0].Op != "" && b.requests[0].SSHKey != "deploy" {
 		t.Fatalf("%v %+v", err, b.requests)
 	}
 	b = newFake()
 	p, err := prepare(b, runPlan{Vault: "合成箱", Set: "dev", FileVars: [][2]string{{"F", "API_TOKEN"}},
-		Argv: []string{"/usr/bin/true"}, Cwd: "/private/tmp", Source: "zv", CleanEnv: true})
+		Argv: []string{"/usr/bin/true"}, Cwd: "/private/tmp", CleanEnv: true})
 	if err != nil || strings.Contains(strings.Join(p.env, "\n"), "synthetic-token") ||
 		!reflect.DeepEqual(b.requests[0].Vars, []string{"API_TOKEN"}) {
 		t.Fatalf("%v %v", err, p)
 	}
 }
 
-func rpc(t *testing.T, b broker, lines ...string) []map[string]any {
+func rpc(t *testing.T, b mcpBroker, lines ...string) []map[string]any {
 	t.Helper()
 	var out bytes.Buffer
 	if err := runMCP(strings.NewReader(strings.Join(lines, "\n")+"\n"), &out, b); err != nil {
@@ -276,21 +277,21 @@ func toolText(t *testing.T, reply map[string]any) (string, bool) {
 
 func TestMCPHandshakeAndToolsExposeNoSecretGetter(t *testing.T) {
 	replies := rpc(t, newFake(),
-		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}`,
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`,
 		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
 		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
 		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_secret","arguments":{}}}`)
 	if len(replies) != 3 {
 		t.Fatalf("notifications must not be answered: %d", len(replies))
 	}
-	if replies[0]["result"].(map[string]any)["protocolVersion"] != "2025-03-26" {
+	if replies[0]["result"].(map[string]any)["protocolVersion"] != "2025-06-18" {
 		t.Fatalf("%v", replies[0])
 	}
 	var names []string
 	for _, tool := range replies[1]["result"].(map[string]any)["tools"].([]any) {
 		names = append(names, tool.(map[string]any)["name"].(string))
 	}
-	if !reflect.DeepEqual(names, []string{"list_capabilities", "run_with_secrets", "http_request"}) {
+	if !reflect.DeepEqual(names, []string{"list_capabilities", "run_ssh", "http_request"}) {
 		t.Fatalf("%v", names)
 	}
 	if replies[2]["error"] == nil {
@@ -298,91 +299,60 @@ func TestMCPHandshakeAndToolsExposeNoSecretGetter(t *testing.T) {
 	}
 }
 
+func pairedProject(t *testing.T) string {
+	t.Helper()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".zv.toml"), []byte(`vault = "合成箱"
+services = ["github"]
+ssh_key = "deploy"
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
 func TestMCPListCapabilitiesIsNamesOnly(t *testing.T) {
-	root := t.TempDir()
+	root := pairedProject(t)
 	b := newFake()
 	call := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_capabilities","arguments":{"cwd":"` + root + `","vault":"合成箱"}}}`
 	text, isError := toolText(t, rpc(t, b, call)[0])
 	if len(b.requests) != 1 || b.requests[0].Source != "mcp" || b.requests[0].Cwd != root {
 		t.Fatalf("missing MCP source or project directory: %+v", b.requests)
 	}
-	if isError || strings.Contains(text, "synthetic-token") || !strings.Contains(text, "API_TOKEN") || !strings.Contains(text, "deploy") {
+	if isError || strings.Contains(text, "synthetic-token") || strings.Contains(text, "API_TOKEN") || !strings.Contains(text, "deploy") {
 		t.Fatalf("%v %s", isError, text)
 	}
 }
 
-func TestMCPRunWithSecretsRedactsBindsSourceAndLease(t *testing.T) {
-	root := t.TempDir()
+func TestMCPNoPlaintextOrLeaseFallback(t *testing.T) {
 	b := newFake()
-	args := map[string]any{"argv": []string{"/bin/sh", "-c", `echo "$TOKEN"; echo "$LEAK" >&2; echo done`},
-		"vars": []string{"API_TOKEN"}, "map": map[string]string{"API_TOKEN": "TOKEN"}, "cwd": root}
-	t.Setenv("LEAK", "inherited-value")
-	t.Setenv("ZV_VAULT", "合成箱")
-	t.Setenv("ZV_SET", "dev")
-	payload, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-		"params": map[string]any{"name": "run_with_secrets", "arguments": args}})
-	text, isError := toolText(t, rpc(t, b, string(payload))[0])
-	if isError || strings.Contains(text, "synthetic-token-a") {
-		t.Fatalf("%v %s", isError, text)
+	server := mcpServer{b: b}
+	root := pairedProject(t)
+	for _, field := range []string{"vars", "file_vars", "clean_env", "map"} {
+		args, _ := json.Marshal(map[string]any{"cwd": root, "argv": []string{"/usr/bin/git", "--version"}, "ssh_key": "deploy", field: nil})
+		if !server.runSSH(args).IsError {
+			t.Fatal(field)
+		}
 	}
-	var result struct {
-		ExitCode int    `json:"exit_code"`
-		Stdout   string `json:"stdout"`
-		Stderr   string `json:"stderr"`
-		Count    int    `json:"redacted_count"`
-	}
-	if err := json.Unmarshal([]byte(text), &result); err != nil || result.Stdout != "[REDACTED:TOKEN]\ndone\n" ||
-		result.Stderr != "\n" || result.Count != 1 {
-		t.Fatalf("%+v %v", result, err)
-	}
-	r := b.requests[0]
-	if r.Source != "mcp" || r.Lease != b.leaseName || r.Cwd != root || !reflect.DeepEqual(r.Vars, []string{"API_TOKEN"}) {
-		t.Fatalf("%+v", r)
+	b.leaseName = ""
+	args, _ := json.Marshal(map[string]string{"cwd": root})
+	if !server.listCapabilities(args).IsError || len(b.requests) != 0 {
+		t.Fatal("unexpected fallback")
 	}
 }
 
-func TestMCPRunUsesProjectMappings(t *testing.T) {
-	root := t.TempDir()
-	config := "vault = \"合成箱\"\nset = \"dev\"\n[map]\nAPI_TOKEN = \"PROJECT_TOKEN\"\nDB_PASSWORD = \"PROJECT_DB\"\n"
-	if err := os.WriteFile(filepath.Join(root, projectConfigName), []byte(config), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	for _, tc := range []struct {
-		name    string
-		options map[string]any
-		check   string
-	}{
-		{"project defaults", map[string]any{}, `test "$PROJECT_TOKEN" = synthetic-token-a && test "$PROJECT_DB" = synthetic-token-b && test -z "${API_TOKEN+x}"`},
-		{"explicit override", map[string]any{"map": map[string]string{"API_TOKEN": "CUSTOM"}}, `test "$CUSTOM" = synthetic-token-a && test "$PROJECT_DB" = synthetic-token-b && test -z "${PROJECT_TOKEN+x}"`},
-		{"selected subset", map[string]any{"vars": []string{"DB_PASSWORD"}}, `test "$PROJECT_DB" = synthetic-token-b && test -z "${PROJECT_TOKEN+x}"`},
-		{"file only", map[string]any{"file_vars": map[string]string{"INPUT": "API_TOKEN"}}, `test -p "$INPUT" && test -z "${PROJECT_TOKEN+x}" && test -z "${API_TOKEN+x}"`},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			tc.options["argv"] = []string{"/bin/sh", "-c", tc.check}
-			tc.options["cwd"] = root
-			arguments, err := json.Marshal(tc.options)
-			if err != nil {
-				t.Fatal(err)
-			}
-			server := mcpServer{b: newFake()}
-			if result := server.runWithSecrets(arguments); result.IsError {
-				t.Fatal(result.Content)
-			}
-		})
-	}
-}
-
-func TestMCPRunRejectsShellStringsAndEscalation(t *testing.T) {
-	root := t.TempDir()
+func TestMCPRejectsInvalidSSHArguments(t *testing.T) {
+	root := pairedProject(t)
 	b := newFake()
 	for _, arguments := range []string{
-		`{"argv":"echo hi","cwd":"` + root + `"}`,
-		`{"argv":["/usr/bin/true"],"cwd":"relative"}`,
-		`{"argv":["/usr/bin/true"],"cwd":"` + root + `","vars":[]}`,
-		`{"argv":["/usr/bin/true"],"cwd":"` + root + `","secret":"x"}`,
-		`{"argv":["/usr/bin/true"],"cwd":"` + root + `","vars":["A;B"]}`,
+		`{"argv":"git --version","cwd":"` + root + `","ssh_key":"deploy"}`,
+		`{"argv":["git","--version"],"cwd":"relative","ssh_key":"deploy"}`,
+		`{"argv":["git","--version"],"cwd":"` + root + `","ssh_key":"deploy","secret":"x"}`,
 	} {
-		text, isError := toolText(t, rpc(t, b, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_with_secrets","arguments":`+arguments+`}}`)[0])
+		text, isError := toolText(t, rpc(t, b, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_ssh","arguments":`+arguments+`}}`)[0])
 		if !isError {
 			t.Fatalf("accepted %s: %s", arguments, text)
 		}
@@ -399,7 +369,7 @@ func TestMCPSSHKeyMustBeDeclared(t *testing.T) {
 	}
 	b := newFake()
 	call := func(key string) bool {
-		_, isError := toolText(t, rpc(t, b, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_with_secrets","arguments":{"argv":["/usr/bin/true"],"cwd":"`+root+`","ssh_key":"`+key+`"}}}`)[0])
+		_, isError := toolText(t, rpc(t, b, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_ssh","arguments":{"argv":["/usr/bin/git","--version"],"cwd":"`+root+`","ssh_key":"`+key+`"}}}`)[0])
 		return isError
 	}
 	if !call("other") {
@@ -414,7 +384,7 @@ func TestMCPSSHKeyMustBeDeclared(t *testing.T) {
 }
 
 func TestMCPHTTPRequestForwardsWithoutCredentials(t *testing.T) {
-	root := t.TempDir()
+	root := pairedProject(t)
 	t.Setenv("ZV_VAULT", "合成箱")
 	b := newFake()
 	call := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"http_request","arguments":{"service":"github","method":"GET","path":"/repos/a","query":{"q":"x"},"cwd":"` + root + `"}}}`
@@ -423,7 +393,7 @@ func TestMCPHTTPRequestForwardsWithoutCredentials(t *testing.T) {
 		t.Fatalf("%v %s", isError, text)
 	}
 	r := b.requests[0]
-	if r.Op != "" || r.Source != "mcp" || r.Lease != b.leaseName || r.HTTP.Service != "github" || r.HTTP.Path != "/repos/a" || r.Vault != "合成箱" {
+	if r.Op != "http" || r.Version != 2 || r.Project == nil || r.Cwd != root || r.Source != "mcp" || r.Lease != b.leaseName || r.HTTP.Service != "github" || r.HTTP.Path != "/repos/a" || r.Vault != "合成箱" {
 		t.Fatalf("%+v", r)
 	}
 	// .zv.toml 声明了 services 时，未声明的服务不得转发。
@@ -465,7 +435,7 @@ func TestPrepareRejectsConflictingDestinationsBeforeApproval(t *testing.T) {
 		b := newFake()
 		plan := runPlan{Vault: "fixture", Set: "dev", Vars: []string{"API_TOKEN"},
 			FileVars: [][2]string{{dest, "DB_PASSWORD"}}, SSHKey: "deploy",
-			Argv: []string{"/usr/bin/true"}, Cwd: t.TempDir(), Source: "zv"}
+			Argv: []string{"/usr/bin/true"}, Cwd: t.TempDir()}
 		plan.Map.Set("API_TOKEN=TOKEN")
 		if p, err := prepare(b, plan); err == nil {
 			p.release()
@@ -493,28 +463,10 @@ func TestMCPInvalidRequestDoesNotReachBrokerAndNextPingWorks(t *testing.T) {
 	}
 }
 
-func TestMCPRejectsFileDestinationMatchingMappedVariable(t *testing.T) {
-	root := t.TempDir()
-	t.Setenv("ZV_VAULT", "fixture")
-	t.Setenv("ZV_SET", "dev")
-	b := newFake()
-	server := mcpServer{b: b}
-	args, err := json.Marshal(map[string]any{
-		"argv": []string{"/usr/bin/true"}, "cwd": root, "vars": []string{"API_TOKEN"},
-		"map": map[string]string{"API_TOKEN": "TOKEN"}, "file_vars": map[string]string{"TOKEN": "DB_PASSWORD"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result := server.runWithSecrets(args); !result.IsError || len(b.requests) != 0 {
-		t.Fatal("file destination conflict reached the host")
-	}
-}
-
 func TestWholeSetConflictStopsBeforeSSHScope(t *testing.T) {
 	b := newFake()
 	plan := runPlan{Vault: "fixture", Set: "dev", SSHKey: "deploy",
-		Argv: []string{"/usr/bin/true"}, Cwd: t.TempDir(), Source: "zv"}
+		Argv: []string{"/usr/bin/true"}, Cwd: t.TempDir()}
 	if err := plan.Map.Set("API_TOKEN=SSH_AUTH_SOCK"); err != nil {
 		t.Fatal(err)
 	}
@@ -527,21 +479,19 @@ func TestWholeSetConflictStopsBeforeSSHScope(t *testing.T) {
 	}
 }
 
-func TestMCPRelativeCommandUsesRequestedDirectory(t *testing.T) {
-	root := t.TempDir()
-	t.Setenv("ZV_VAULT", "fixture")
-	t.Setenv("ZV_SET", "dev")
+func TestMCPRejectsNonSystemCommand(t *testing.T) {
+	root := pairedProject(t)
 	if err := os.Symlink("/usr/bin/true", filepath.Join(root, "fixture-command")); err != nil {
 		t.Fatal(err)
 	}
 	b := newFake()
 	server := mcpServer{b: b}
-	args, err := json.Marshal(map[string]any{"cwd": root, "argv": []string{"./fixture-command"}})
+	args, err := json.Marshal(map[string]any{"cwd": root, "argv": []string{"./fixture-command", "--version"}, "ssh_key": "deploy"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	result := server.runWithSecrets(args)
-	if result.IsError || len(b.requests) != 1 || b.requests[0].Argv[0] != "/usr/bin/true" || b.requests[0].Cwd != root {
+	result := server.runSSH(args)
+	if !result.IsError || len(b.requests) != 0 {
 		t.Fatalf("unexpected relative command: %v, %+v", result.Content, b.requests)
 	}
 }
@@ -557,5 +507,44 @@ func TestProjectLookupStopsOnFilesystemError(t *testing.T) {
 	}
 	if _, err := findProjectConfig(file); err == nil {
 		t.Fatal("used parent config after lookup error")
+	}
+}
+
+type statusBroker struct{ *fakeBroker }
+
+func (b statusBroker) http(r request) (*httpReply, error) {
+	return &httpReply{Status: 403, Body: "synthetic-business-data"}, nil
+}
+func TestMCPStatusOnlyDropsBodyEvenOnError(t *testing.T) {
+	args, _ := json.Marshal(map[string]string{"cwd": pairedProject(t), "service": "github", "method": "GET", "path": "/repos/a"})
+	server := mcpServer{b: statusBroker{newFake()}}
+	result := server.httpRequest(args)
+	data, _ := json.Marshal(result)
+	if !result.IsError || !strings.Contains(string(data), "output_withheld") || strings.Contains(string(data), "synthetic-business-data") {
+		t.Fatal(string(data))
+	}
+}
+
+func TestChildRefusesRevokedScope(t *testing.T) {
+	revoked := make(chan struct{})
+	close(revoked)
+	_, err := runChild(childOptions{Path: "/usr/bin/true", Argv: []string{"/usr/bin/true"}, Revoked: revoked})
+	if err == nil {
+		t.Fatal("started with revoked scope")
+	}
+}
+
+func TestMCPLateResponseDiscarded(t *testing.T) {
+	b := newFake()
+	server := mcpServer{b: b}
+	req, err := server.projectRequest(pairedProject(t), "", "http", "github")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.leaseName = "replacement"
+	result := server.deliver(req, []byte("synthetic-business-data"), false)
+	data, _ := json.Marshal(result)
+	if !result.IsError || strings.Contains(string(data), "synthetic-business-data") {
+		t.Fatal(string(data))
 	}
 }
