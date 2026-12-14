@@ -6,6 +6,17 @@ import XCTest
 
 @MainActor
 final class LibraryTests: XCTestCase {
+    func testOpenSSHAgentSnippetScopesOneHostAndQuotesPaths() throws {
+        let agent = URL(fileURLWithPath: "/tmp/Fixture Dev/agent.sock")
+        let basic = try XCTUnwrap(SSHAgentSetup.snippet(agent: agent))
+        XCTAssertEqual(basic, "Host example.invalid\n    IdentityAgent \"/tmp/Fixture Dev/agent.sock\"")
+        let full = try XCTUnwrap(SSHAgentSetup.snippet(agent: agent,
+            publicKey: URL(fileURLWithPath: "/tmp/fixture key.pub"),
+            certificate: URL(fileURLWithPath: "/tmp/fixture-cert.pub")))
+        XCTAssertEqual(full, basic + "\n    IdentityFile \"/tmp/fixture key.pub\"\n    CertificateFile \"/tmp/fixture-cert.pub\"\n    IdentitiesOnly yes")
+        XCTAssertNil(SSHAgentSetup.snippet(agent: URL(fileURLWithPath: "/tmp/bad\nHost *")))
+    }
+
     func testCloudKitErrorsOfferLocalizedRecovery() {
         let network = NSError(domain: CKErrorDomain, code: 4)
         L10n.setOverride(.zhHans)

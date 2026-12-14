@@ -928,6 +928,50 @@ struct SSHSigningAudit: View {
 
 }
 
+enum SSHAgentSetup {
+    static func snippet(agent: URL, publicKey: URL? = nil, certificate: URL? = nil) -> String? {
+        var lines = ["Host example.invalid"]
+        for (key, url) in [("IdentityAgent", Optional(agent)), ("IdentityFile", publicKey), ("CertificateFile", certificate)] {
+            guard let path = url?.path else { continue }
+            guard !path.contains(where: { $0.isNewline }), !path.contains("${") else { return nil }
+            let escaped = path.replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"").replacingOccurrences(of: "%", with: "%%")
+            lines.append("    \(key) \"\(escaped)\"")
+        }
+        if publicKey != nil { lines.append("    IdentitiesOnly yes") }
+        return lines.joined(separator: "\n")
+    }
+}
+
+private struct SSHAgentGuide: View {
+    let agent: URL?
+    @State private var installed: [String] = []
+
+    var body: some View {
+        DisclosureGroup(L("与其他 SSH 代理共存")) {
+            VStack(alignment: .leading, spacing: 8) {
+                if !installed.isEmpty {
+                    Text(L("已安装：%@", installed.joined(separator: " / ")))
+                }
+                Text(L("在终端运行 zv doctor 检查代理和配置冲突。使用 zv ssh 只为本次连接选择代理。"))
+                Text(verbatim: "zv ssh --vault DefaultVault --key deploy user@example.invalid")
+                    .font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                if let agent, let snippet = SSHAgentSetup.snippet(agent: agent) {
+                    Text(L("将 example.invalid 换成目标主机，放在匹配的 Host * 之前。按密钥配置请先生成选钥文件，再到密钥详情复制。"))
+                    Text(verbatim: snippet).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                    VaultCopyAction(L("复制 OpenSSH 配置")) {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(snippet, forType: .string)
+                    }
+                }
+            }.font(.callout).frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 6)
+        }.onAppear {
+            installed = [("Secretive", "com.maxgoedjen.Secretive.Host"), ("1Password", "com.1password.1password")]
+                .compactMap { name, id in NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) == nil ? nil : name }
+        }
+    }
+}
+
 struct DeveloperSettings: View {
     @ObservedObject var model: VaultWorkspace
     @Environment(\.dismiss) private var dismiss
@@ -974,6 +1018,7 @@ struct DeveloperSettings: View {
     }
 
     @ViewBuilder private var settings: some View {
+        SSHAgentGuide(agent: model.sockets?.agentURL)
         if let sockets = model.sockets {
             Text("SSH_AUTH_SOCK").font(.headline)
             Text(sockets.agentURL.path).monospaced().textSelection(.enabled)

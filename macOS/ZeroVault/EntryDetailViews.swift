@@ -164,6 +164,10 @@ struct AssetSummary: View {
         codeField(publicLabel, value: publicKey, identifier: "ssh.publicKey")
         #if os(macOS)
         if singleVersion, entry.kind == .ssh, let files = model.sshIdentityFiles?[revision.item] {
+            if let agent = model.sockets?.agentURL,
+               let snippet = SSHAgentSetup.snippet(agent: agent, publicKey: files.publicKey, certificate: files.certificate) {
+                codeField(L("OpenSSH 配置（替换 example.invalid）"), value: snippet, identifier: "ssh.config")
+            }
             codeField(L("IdentityFile 路径"), value: files.publicKey.path, identifier: "ssh.identityFile")
             if let certificate = files.certificate {
                 codeField(L("CertificateFile 路径"), value: certificate.path, identifier: "ssh.certificateFile")

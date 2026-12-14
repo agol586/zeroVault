@@ -1058,3 +1058,9 @@
 "当前未保存的私钥和证书将被清除。" = "The unsaved private key and certificate will be cleared.";
 "补全域名和账号" = "Add Domain and Username";
 "未保存密码" = "No Password Saved";
+"与其他 SSH 代理共存" = "Using multiple SSH agents";
+"已安装：%@" = "Installed: %@";
+"在终端运行 zv doctor 检查代理和配置冲突。使用 zv ssh 只为本次连接选择代理。" = "Run zv doctor in Terminal to check agents and configuration conflicts. Use zv ssh to select an agent for one connection.";
+"将 example.invalid 换成目标主机，放在匹配的 Host * 之前。按密钥配置请先生成选钥文件，再到密钥详情复制。" = "Replace example.invalid with the target host and place this block before a matching Host *. To select a key, generate identity files and copy the configuration from the key details.";
+"复制 OpenSSH 配置" = "Copy OpenSSH Configuration";
+"OpenSSH 配置（替换 example.invalid）" = "OpenSSH Configuration (replace example.invalid)";
