@@ -30,13 +30,13 @@
 		F50000000000000000000013 /* VaultWindow+Sidebar.swift in Sources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000012 /* VaultWindow+Sidebar.swift */; };
 		F50000000000000000000015 /* VaultWindow+Detail.swift in Sources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000014 /* VaultWindow+Detail.swift */; };
 		F50000000000000000000017 /* SharedPairingViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000016 /* SharedPairingViews.swift */; };
-		F60000000000000000000004 /* SharedVaultViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = F60000000000000000000003 /* SharedVaultViews.swift */; };
-		F60000000000000000000002 /* SharedVaultWorkspace.swift in Sources */ = {isa = PBXBuildFile; fileRef = F60000000000000000000001 /* SharedVaultWorkspace.swift */; };
 		F50000000000000000000019 /* CloudKitShareProbe.swift in Sources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000018 /* CloudKitShareProbe.swift */; };
 		F50000000000000000000024 /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000022 /* Localizable.strings */; };
 		F50000000000000000000025 /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000023 /* InfoPlist.strings */; };
 		F50000000000000000000026 /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000022 /* Localizable.strings */; };
 		F50000000000000000000027 /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000023 /* InfoPlist.strings */; };
+		F60000000000000000000002 /* SharedVaultWorkspace.swift in Sources */ = {isa = PBXBuildFile; fileRef = F60000000000000000000001 /* SharedVaultWorkspace.swift */; };
+		F60000000000000000000004 /* SharedVaultViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = F60000000000000000000003 /* SharedVaultViews.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -66,7 +66,7 @@
 /* Begin PBXFileReference section */
 		3B2FCA3CD94F5B3E9DA10BFD /* ZeroVaultApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZeroVaultApp.swift; sourceTree = "<group>"; };
 		66D732BB30C3BA3A009398AF /* ZeroVault.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = ZeroVault.entitlements; sourceTree = "<group>"; };
-		83827DF7A3AA5027B3480488 /* ZeroVault.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; path = ZeroVault.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		83827DF7A3AA5027B3480488 /* ZeroVault Dev.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; path = "ZeroVault Dev.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		F10000000000000000000005 /* VaultWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultWindow.swift; sourceTree = "<group>"; };
 		F20000000000000000000002 /* BundledCLIIdentity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BundledCLIIdentity.swift; sourceTree = DERIVED_FILE_DIR; };
 		F30000000000000000000002 /* ZeroVaultCredentials.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; path = ZeroVaultCredentials.appex; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -87,13 +87,13 @@
 		F50000000000000000000012 /* VaultWindow+Sidebar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "VaultWindow+Sidebar.swift"; sourceTree = "<group>"; };
 		F50000000000000000000014 /* VaultWindow+Detail.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "VaultWindow+Detail.swift"; sourceTree = "<group>"; };
 		F50000000000000000000016 /* SharedPairingViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharedPairingViews.swift; sourceTree = "<group>"; };
-		F60000000000000000000003 /* SharedVaultViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharedVaultViews.swift; sourceTree = "<group>"; };
-		F60000000000000000000001 /* SharedVaultWorkspace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharedVaultWorkspace.swift; sourceTree = "<group>"; };
 		F50000000000000000000018 /* CloudKitShareProbe.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudKitShareProbe.swift; sourceTree = "<group>"; };
 		F5000000000000000000001E /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "Resources/zh-Hans.lproj/Localizable.strings"; sourceTree = SOURCE_ROOT; };
 		F5000000000000000000001F /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = Resources/en.lproj/Localizable.strings; sourceTree = SOURCE_ROOT; };
 		F50000000000000000000020 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "Resources/zh-Hans.lproj/InfoPlist.strings"; sourceTree = SOURCE_ROOT; };
 		F50000000000000000000021 /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = Resources/en.lproj/InfoPlist.strings; sourceTree = SOURCE_ROOT; };
+		F60000000000000000000001 /* SharedVaultWorkspace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharedVaultWorkspace.swift; sourceTree = "<group>"; };
+		F60000000000000000000003 /* SharedVaultViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharedVaultViews.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -120,7 +120,7 @@
 			isa = PBXGroup;
 			children = (
 				F30000000000000000000002 /* ZeroVaultCredentials.appex */,
-				83827DF7A3AA5027B3480488 /* ZeroVault.app */,
+				83827DF7A3AA5027B3480488 /* ZeroVault Dev.app */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -189,7 +189,7 @@
 				F10000000000000000000002 /* VaultCore */,
 			);
 			productName = ZeroVault;
-			productReference = 83827DF7A3AA5027B3480488 /* ZeroVault.app */;
+			productReference = 83827DF7A3AA5027B3480488 /* ZeroVault Dev.app */;
 			productType = "com.apple.product-type.application";
 		};
 		F30000000000000000000001 /* ZeroVaultCredentials */ = {
@@ -394,6 +394,7 @@
 				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "$(ZV_MAC_IDENTITY)";
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 4;
+				DEVELOPMENT_TEAM = Y9L4G2WAGN;
 				ENABLE_APP_SANDBOX = YES;
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_INCOMING_NETWORK_CONNECTIONS = YES;
@@ -401,7 +402,7 @@
 				ENABLE_USER_SELECTED_FILES = readwrite;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = ZeroVault/Info.plist;
-				INFOPLIST_KEY_CFBundleDisplayName = ZeroVault;
+				INFOPLIST_KEY_CFBundleDisplayName = "$(ZV_APP_NAME)";
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
@@ -414,7 +415,8 @@
 				MACOSX_DEPLOYMENT_TARGET = 15.0;
 				MARKETING_VERSION = 0.4;
 				PRODUCT_BUNDLE_IDENTIFIER = "$(ZV_APP_IDENTIFIER)";
-				PRODUCT_NAME = ZeroVault;
+				PRODUCT_MODULE_NAME = ZeroVault;
+				PRODUCT_NAME = "$(ZV_APP_NAME)";
 				PROVISIONING_PROFILE_SPECIFIER = "";
 			};
 			name = Release;
@@ -422,12 +424,13 @@
 		C5E3C7161AEE57AAB321988C /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
-				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIconDev;
 				ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS = NO;
 				CODE_SIGN_ENTITLEMENTS = "$(ZV_HOST_ENTITLEMENTS)";
 				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "$(ZV_MAC_IDENTITY)";
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 4;
+				DEVELOPMENT_TEAM = Y9L4G2WAGN;
 				ENABLE_APP_SANDBOX = YES;
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_INCOMING_NETWORK_CONNECTIONS = YES;
@@ -435,7 +438,7 @@
 				ENABLE_USER_SELECTED_FILES = readwrite;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = ZeroVault/Info.plist;
-				INFOPLIST_KEY_CFBundleDisplayName = ZeroVault;
+				INFOPLIST_KEY_CFBundleDisplayName = "$(ZV_APP_NAME)";
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
@@ -448,7 +451,8 @@
 				MACOSX_DEPLOYMENT_TARGET = 15.0;
 				MARKETING_VERSION = 0.4;
 				PRODUCT_BUNDLE_IDENTIFIER = "$(ZV_APP_IDENTIFIER)";
-				PRODUCT_NAME = ZeroVault;
+				PRODUCT_MODULE_NAME = ZeroVault;
+				PRODUCT_NAME = "$(ZV_APP_NAME)";
 				PROVISIONING_PROFILE_SPECIFIER = "";
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) DEBUG";
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
@@ -466,6 +470,7 @@
 				ENABLE_APP_SANDBOX = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = CredentialProvider/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = "$(ZV_APP_NAME) AutoFill";
 				MARKETING_VERSION = 0.4;
 				PRODUCT_BUNDLE_IDENTIFIER = "$(ZV_APP_IDENTIFIER).credentials";
 				PRODUCT_NAME = ZeroVaultCredentials;
@@ -484,6 +489,7 @@
 				ENABLE_APP_SANDBOX = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = CredentialProvider/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = "$(ZV_APP_NAME) AutoFill";
 				MARKETING_VERSION = 0.4;
 				PRODUCT_BUNDLE_IDENTIFIER = "$(ZV_APP_IDENTIFIER).credentials";
 				PRODUCT_NAME = ZeroVaultCredentials;

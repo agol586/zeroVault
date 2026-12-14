@@ -15,6 +15,24 @@ import (
 	"testing"
 )
 
+func TestHostEndpointUsesBundledAppContainer(t *testing.T) {
+	original := hostBundleIdentifier
+	t.Cleanup(func() { hostBundleIdentifier = original })
+	t.Setenv("HOME", "/fixture")
+	t.Setenv("ZV_SOCKET", "")
+	for _, id := range []string{"agol586.zerovault", "agol586.zerovault.dev"} {
+		hostBundleIdentifier = id
+		got, err := hostEndpoint()
+		if err != nil || got != "/fixture/Library/Containers/"+id+"/Data/zv/cli.sock" {
+			t.Fatalf("hostEndpoint for %s = %q, %v", id, got, err)
+		}
+	}
+	t.Setenv("ZV_SOCKET", "/fixture/custom.sock")
+	if got, err := hostEndpoint(); err != nil || got != "/fixture/custom.sock" {
+		t.Fatalf("custom endpoint = %q, %v", got, err)
+	}
+}
+
 func TestHelpPrintsUsageWithoutConnectingOrReadingScopeIntoOutput(t *testing.T) {
 	t.Setenv("ZV_SOCKET", "/missing/zerovault.sock")
 	t.Setenv("ZV_VAULT", "synthetic-vault-name")

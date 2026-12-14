@@ -104,7 +104,7 @@
 "Secure Enclave 硬件隔离（不可导出）" = "Secure Enclave Hardware-Isolated (Non-Exportable)";
 "Touch ID 当前不可用。打开盖子，或选择「%@」。" = "Touch ID is currently unavailable. Open the lid or choose \"%@\".";
 "Touch ID 或 Mac 登录密码" = "Touch ID or Mac Login Password";
-"ZeroVault，%d 个待确认的 SSH 请求" = "ZeroVault, %d pending SSH requests";
+"%@，%d 个待确认的 SSH 请求" = "%@, %d pending SSH requests";
 "iCloud CloudKit E2EE" = "iCloud CloudKit E2EE";
 "iCloud 同步" = "iCloud Sync";
 "iCloud 同步…" = "iCloud Sync…";

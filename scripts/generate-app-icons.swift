@@ -42,7 +42,7 @@ private func drawBrushing(_ context: CGContext, in bounds: CGRect, strength: CGF
     }
 }
 
-private func drawIcon(pixels: Int, mac: Bool, appearance: Appearance) -> CGImage {
+private func drawIcon(pixels: Int, mac: Bool, appearance: Appearance, development: Bool) -> CGImage {
     let alpha = mac ? CGImageAlphaInfo.premultipliedLast : .noneSkipLast
     let context = CGContext(data: nil, width: pixels, height: pixels, bitsPerComponent: 8,
                             bytesPerRow: 0, space: colorSpace, bitmapInfo: alpha.rawValue)!
@@ -82,6 +82,7 @@ private func drawIcon(pixels: Int, mac: Bool, appearance: Appearance) -> CGImage
     if pixels >= 64 { drawDialPlate(context, appearance: appearance) }
 
     let mark = canvas.insetBy(dx: 229, dy: 229)
+    context.saveGState()
     let markPath = VaultMarkGeometry.path(in: mark)
     let stroke = mark.width * VaultMarkGeometry.strokeRatio
     context.setLineCap(.round)
@@ -106,6 +107,28 @@ private func drawIcon(pixels: Int, mac: Bool, appearance: Appearance) -> CGImage
                                options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
     if pixels >= 256 && appearance != .tinted {
         drawBrushing(context, in: mark, strength: 0.13)
+    }
+    context.restoreGState()
+    if development {
+        let badge = CGRect(x: 318, y: mac ? 744 : 762, width: 388, height: 150)
+        context.setFillColor(sRGBColor(appearance == .tinted ? 0xffffff : 0x60e4ce))
+        context.addPath(CGPath(roundedRect: badge, cornerWidth: 42, cornerHeight: 42, transform: nil))
+        context.fillPath()
+        if pixels >= 32 {
+            context.translateBy(x: badge.minX + 51, y: badge.minY + 35)
+            context.setStrokeColor(sRGBColor(0x10252a))
+            context.setLineWidth(20)
+            context.setLineCap(.square)
+            context.setLineJoin(.round)
+            context.move(to: .zero)
+            context.addLine(to: CGPoint(x: 0, y: 80))
+            context.addArc(center: CGPoint(x: 28, y: 40), radius: 40, startAngle: .pi / 2, endAngle: -.pi / 2, clockwise: true)
+            context.closePath()
+            context.addLines(between: [CGPoint(x: 168, y: 0), CGPoint(x: 112, y: 0), CGPoint(x: 112, y: 80), CGPoint(x: 168, y: 80)])
+            context.addLines(between: [CGPoint(x: 112, y: 40), CGPoint(x: 156, y: 40)])
+            context.addLines(between: [CGPoint(x: 210, y: 0), CGPoint(x: 247, y: 80), CGPoint(x: 284, y: 0)])
+            context.strokePath()
+        }
     }
     return context.makeImage()!
 }
@@ -150,12 +173,14 @@ private func drawDialPlate(_ context: CGContext, appearance: Appearance) {
 @main
 private enum GenerateAppIcons {
     static func main() throws {
-        let folder = URL(fileURLWithPath: "macOS/ZeroVault/Assets.xcassets/AppIcon.appiconset", isDirectory: true)
+        let development = CommandLine.arguments.contains("--dev")
+        let name = development ? "AppIconDev" : "AppIcon"
+        let folder = URL(fileURLWithPath: "macOS/ZeroVault/Assets.xcassets/\(name).appiconset", isDirectory: true)
         for pixels in [16, 32, 64, 128, 256, 512, 1024] {
-            try write(drawIcon(pixels: pixels, mac: true, appearance: .standard), to: folder.appendingPathComponent("Mac-\(pixels).png"))
+            try write(drawIcon(pixels: pixels, mac: true, appearance: .standard, development: development), to: folder.appendingPathComponent("Mac-\(pixels).png"))
         }
         for (name, appearance) in [("iOS", Appearance.standard), ("iOS-Dark", .dark), ("iOS-Tinted", .tinted)] {
-            try write(drawIcon(pixels: 1024, mac: false, appearance: appearance), to: folder.appendingPathComponent(name + ".png"))
+            try write(drawIcon(pixels: 1024, mac: false, appearance: appearance, development: development), to: folder.appendingPathComponent(name + ".png"))
         }
     }
 

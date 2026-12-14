@@ -6,6 +6,8 @@
 	<string>$(ZV_PUSH_ENVIRONMENT)</string>
 	<key>com.apple.developer.authentication-services.autofill-credential-provider</key>
 	<true/>
+	<key>com.apple.developer.icloud-container-environment</key>
+	<string>$(ZV_CLOUD_ENVIRONMENT)</string>
 	<key>com.apple.developer.icloud-container-identifiers</key>
 	<array>
 		<string>$(ZV_CLOUD_CONTAINER)</string>

@@ -1,0 +1,14 @@
+// Opt in from Cloud.local.xcconfig after setting DEVELOPMENT_TEAM.
+ZV_MAC_IDENTITY = Apple Development
+ZV_CLOUD_CONTAINER = iCloud.$(ZV_APP_IDENTIFIER)
+ZV_PUSH_ENVIRONMENT[config=Debug] = development
+ZV_PUSH_ENVIRONMENT[config=Release] = production
+ZV_CLOUD_ENVIRONMENT[config=Debug] = Development
+ZV_CLOUD_ENVIRONMENT[config=Release] = Production
+
+ZV_APP_GROUP = group.$(ZV_APP_IDENTIFIER)
+ZV_APP_GROUP[sdk=macosx*] = $(DEVELOPMENT_TEAM).$(ZV_APP_IDENTIFIER)
+ZV_KEYCHAIN_GROUP = $(DEVELOPMENT_TEAM).$(ZV_APP_IDENTIFIER).autofill
+ZV_HOST_ENTITLEMENTS = Signing/Host-iOS.entitlements
+ZV_HOST_ENTITLEMENTS[sdk=macosx*] = Signing/Host.entitlements
+ZV_PROVIDER_ENTITLEMENTS = Signing/CredentialProvider.entitlements

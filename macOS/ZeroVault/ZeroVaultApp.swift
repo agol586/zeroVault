@@ -40,7 +40,7 @@ final class SingleInstanceGuard {
         case existing(pid_t?)
     }
 
-    static let activateNotification = Notification.Name("ZeroVault.ActivateExistingInstance")
+    static let activateNotification = Notification.Name((Bundle.main.bundleIdentifier ?? "ZeroVault") + ".ActivateExistingInstance")
 
     private var fileDescriptor: Int32 = -1
     let lockURL: URL
@@ -247,7 +247,8 @@ struct ZeroVaultApp: App {
         let activeLanguage = AppLanguage(rawValue: languageRaw) ?? .system
         let _ = L10n.setOverride(activeLanguage)
         let _ = { appDelegate.openMainWindow = { openWindow(id: "vault") } }()
-        Window("ZeroVault", id: "vault") {
+        let appName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "ZeroVault"
+        Window(appName, id: "vault") {
             VaultWindow(model: workspace)
                 .frame(minWidth: 720, minHeight: 450)
         }
@@ -261,10 +262,10 @@ struct ZeroVaultApp: App {
                 .environment(\.locale, activeLanguage.locale)
                 .environment(\.appLanguage, activeLanguage)
         } label: {
-            Label("ZeroVault", systemImage: workspace.sshRequests.isEmpty ? "lock.shield" : "lock.shield.fill")
+            Label(appName, systemImage: workspace.sshRequests.isEmpty ? "lock.shield" : "lock.shield.fill")
                 .accessibilityLabel(workspace.sshRequests.isEmpty
-                    ? "ZeroVault"
-                    : L("ZeroVault，%d 个待确认的 SSH 请求", workspace.sshRequests.count))
+                    ? appName
+                    : L("%@，%d 个待确认的 SSH 请求", appName, workspace.sshRequests.count))
         }
         #else
         WindowGroup { VaultWindow() }

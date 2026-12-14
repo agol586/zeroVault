@@ -17,7 +17,7 @@ import (
 	"syscall"
 )
 
-var hostBundleIdentifier = "com.agol586.zerovault"
+var hostBundleIdentifier = "agol586.zerovault"
 
 const usage = "用法：zv run --vault 箱名 --set 变量集 [--vars A,B] [--map SRC=DST] [--file-var ENV=KEY] [--ssh-key 名称] [--clean-env] [--redact] -- 命令 [参数]\n      zv vars --names-only [--vault 箱名] [--set 变量集]\n      zv mcp"
 
