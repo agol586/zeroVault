@@ -5,13 +5,32 @@
 1. 新建「SSH 私钥」时默认是「生成」，可以选软件密钥或 SEP。已有私钥就切到「导入」，粘贴或选择文件。切换来源或存储方式前，若已有私钥或证书草稿，需确认清除。公钥注释可填邮箱或名字，导入 OpenSSH 密钥时会带入原注释。换私钥时另建条目。
 2. 新建 SEP 密钥默认使用 P-256。支持 P-384 的设备可在「生成算法」里选 P-384。在 Mac 上，「签名策略」可选「仅 Touch ID」或「Touch ID 或 Mac 登录密码」。后者支持合盖工作时签名。已有 SEP 密钥保留创建时的策略。若要更换，创建新密钥，先在服务器登记新公钥并验证连接。点「模拟 git push / SSH 签名」可让系统 `ssh-add -T` 向本机代理请求签名并验签。
 3. 软件 SSH 密钥默认通过本箱生物识别授权。在「保险箱操作 → 本机解锁设置」可单独开启「允许用 Mac 登录密码查看或复制软件 SSH 私钥」。每次查看或复制都要重新通过系统验证，预览最长保留 20 秒。该权限只用于查看和复制。
-4. 要从终端使用，在「本机 SSH 与 CLI」启动代理，把窗口里的路径设为 `SSH_AUTH_SOCK`。运行 `/usr/bin/ssh-add -L` 查看公钥和注释。可点「生成 OpenSSH 选钥文件」，然后在 SSH 私钥详情复制 `IdentityFile` 和 `CertificateFile` 路径。若只希望客户端向该主机提供所配置的身份，可在对应的 `Host` 配置里加 `IdentitiesOnly yes`。应用按当前箱刷新文件，锁箱保留，切箱或停止代理时清除。
+4. 要从终端使用，在「本机 SSH 与 CLI」启动代理，使用下方的单次命令或按主机选择代理。要单独查看 ZeroVault 公钥和注释，运行 `SSH_AUTH_SOCK="窗口显示的代理路径" /usr/bin/ssh-add -L`。可点「生成 OpenSSH 选钥文件」，然后在 SSH 私钥详情复制 `IdentityFile` 和 `CertificateFile` 路径。若只希望客户端向该主机提供所配置的身份，可在对应的 `Host` 配置里加 `IdentitiesOnly yes`。应用按当前箱刷新文件，锁箱保留，切箱或停止代理时清除。
 5. 代理启用后，锁箱仍能接收 SSH 请求。前台终端请求会显示调用进程与公钥指纹，选择解锁并允许本次签名。需要时按密钥配置继续系统验证。后台请求在菜单栏「SSH 待确认」里打开。待确认超过 45 秒或客户端断开时，请求结束。
 6. 解锁后在 SSH 密钥详情查看该密钥的记录，或在「本机 SSH 与 CLI → 查看 SSH 签名历史」查看当前箱的全部记录。记录包含时间、本地进程、请求标识、指纹、密钥算法、授权方式和结果。证书请求另有标记。全箱最近 100 条结果在本机加密保存，锁箱和退出应用后仍可查询。升级前的会话记录没有历史文件。
 
 授权窗口会显示可识别的发起应用、SSH 登录账号或 Git 签名用途。如果签名请求带有主机公钥，且本机 `known_hosts` 中只有一个匹配的主机名，窗口也会显示该名称。可以通过「载入 known_hosts…」选择沙盒外的文件，代理停止后清除已载入的内容。选择文件期间若锁箱或重启代理，请重新选择文件。远端主机仍请在 SSH 客户端核对。选钥文件只写公钥和证书，省略行尾注释。证书仍包含它自身的身份字段。
 
 可以生成 Ed25519、ECDSA P-256、RSA 3072 和 ML-DSA-44 + Ed25519 软件密钥。导入支持 Ed25519 种子、未加密的 OpenSSH Ed25519、P-256 和 `ssh-mldsa44-ed25519`、P-256 PEM、PKCS#1 RSA，以及未加密的 PKCS#8 Ed25519/RSA/P-256。用户证书可附在对应的私钥条目上，公钥和证书也可单独保存。RSA 签名用 SHA-256 或 SHA-512。复合身份经 Agent 登录需要 Apple 签名的系统 SSH 客户端和服务器都支持标准标识 `ssh-mldsa44-ed25519`。
+
+### 多个 SSH 代理共存
+
+在「本机 SSH 与 CLI」启动代理，使用同一版本随附的 `zv`。开发版与正式版各有自己的套接字。已有 Secretive 或 1Password 的默认配置可以保留。以下命令不会写入 SSH 或 Git 配置。
+
+```sh
+zv doctor
+zv ssh --vault DefaultVault --key deploy user@example.invalid
+zv ssh --vault DefaultVault --key deploy -- -p 2222 user@example.invalid
+zv run --vault DefaultVault --ssh-key deploy -- git fetch
+```
+
+将示例中的箱名、密钥条目标题和主机换成实际值。同一箱内的密钥标题应唯一。箱名也可由 `.zv.toml` 或 `ZV_VAULT` 指定。`zv ssh` 遵守项目的 `ssh_key` 清单，不注入环境变量集。把 SSH 选项放在 `--` 后。
+
+- **检查环境**　`zv doctor` 只检查常用套接字路径并提示 `~/.ssh/config` 中可能冲突的指令。它不连接代理、不读取密钥，也不执行或展开 `Match` 和 `Include`。检测到路径不保证代理正在响应。
+- **单次选钥**　`zv ssh` 直接调用 `/usr/bin/ssh`。带单密钥授权的 `zv run` 直接启动系统 SSH 或 Git 时，同样让客户端优先使用本次的 `SSH_AUTH_SOCK`，允许代理提供所选身份，跳过默认私钥文件和旧的复用连接。Git 子进程临时使用 `GIT_SSH_COMMAND` 和 `GIT_SSH_VARIANT`。通过脚本或其他客户端间接启动 SSH 时只注入套接字。选钥范围只约束 ZeroVault 代理，显式配置的其他 `IdentityFile` 和其他登录方式仍可能生效。
+- **固定主机**　在「与其他 SSH 代理共存」复制配置。要绑定具体密钥，先生成 OpenSSH 选钥文件，再到密钥详情复制含 `IdentityFile` 的配置。将 `example.invalid` 改成主机别名，放在匹配的 `Host *` 或包含默认规则的 `Include` 之前。OpenSSH 对 `IdentityAgent` 采用第一个匹配值。
+
+### 环境变量与项目配置
 
 用 `zv` 时，把 `ZV_SOCKET` 设为 CLI 套接字路径，把应用里的 `zv` 所在目录加到 `PATH`。`zv --help` 可查看参数。试下面的命令前，在「工作」箱中建一个叫「开发」的环境变量集，填入 `APP_MODE=fixture`。也可以用 `ZV_VAULT` 和 `ZV_SET` 传箱名和变量集名。
 
