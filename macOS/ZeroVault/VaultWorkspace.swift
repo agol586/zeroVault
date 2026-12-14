@@ -201,10 +201,12 @@ struct WorkspaceToast: Identifiable, Equatable {
             availableTags = Entry.uniqueTags(heads.flatMap { $0.value?.tags ?? [] })
                 .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
             updateWalletAddressIndex(previous: oldValue)
-            passwordFindings = Dictionary(uniqueKeysWithValues: PasswordAudit.findings(heads).map { ($0.id, $0) })
+            orderedPasswordFindings = PasswordAudit.findings(heads)
+            passwordFindings = Dictionary(uniqueKeysWithValues: orderedPasswordFindings.map { ($0.id, $0) })
         }
     }
     @Published private(set) var verifiedWalletAddresses: [UUID: WalletAddresses] = [:]
+    @Published private(set) var invalidWalletRevisionIDs: Set<UUID> = []
     private var walletIndexTask: Task<Void, Never>?
 
     private func updateWalletAddressIndex(previous: [Revision]) {
@@ -233,6 +235,7 @@ struct WorkspaceToast: Identifiable, Equatable {
         }
     }
 
+    private(set) var orderedPasswordFindings: [PasswordFinding] = []
     private(set) var passwordFindings: [UUID: PasswordFinding] = [:]
     @Published var deletedTitles: [UUID:String] = [:]
     @Published var itemID: UUID?

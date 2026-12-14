@@ -118,6 +118,26 @@ final class WorkspaceIntegrationTests: XCTestCase {
         return (model, store, session)
     }
 
+    func testBreachSelectionExpiresWhenLoginChangesOrVaultLocks() async throws {
+        let (model, _, session) = try await fixture()
+        let item = UUID()
+        func login(_ password: String) -> Revision {
+            Revision(id: UUID(), item: item, parents: [], value: Entry(kind: .login, title: "Fixture", secret: password))
+        }
+        let original = login("fixture-original")
+        model.heads = [original]
+        let target = BreachCheckTarget(session: session, revisionID: original.id)
+        XCTAssertNotNil(target.login(in: model))
+        model.heads = [login("fixture-replacement")]
+        XCTAssertNil(target.login(in: model))
+        let empty = login("")
+        model.heads = [empty]
+        XCTAssertNil(BreachCheckTarget(session: session, revisionID: empty.id).login(in: model))
+        model.heads = [original]
+        model.lock()
+        XCTAssertNil(target.login(in: model))
+    }
+
     func testWalletIndexRejectsChangedAddressesAndClearsOnLock() async throws {
         let (model, _, _) = try await fixture()
         let draft = try WalletDraft(wordCount: 12)

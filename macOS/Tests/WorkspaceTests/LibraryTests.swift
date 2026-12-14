@@ -71,6 +71,46 @@ final class LibraryTests: XCTestCase {
         }
     }
 
+    func testPasswordReviewUsesPublicLabelsAndDisambiguatesDuplicateLogins() {
+        var entry = Entry(kind: .login, title: "Fixture", username: "alex", secret: "synthetic-hidden-password")
+        entry.service = "example.test"
+        let first = PasswordReview.loginLabel(entry, id: UUID(uuidString: "11111111-1111-1111-1111-111111111111")!)
+        let second = PasswordReview.loginLabel(entry, id: UUID(uuidString: "22222222-2222-2222-2222-222222222222")!)
+        XCTAssertNotEqual(first, second)
+        XCTAssertTrue(first.contains("alex"))
+        XCTAssertTrue(first.contains("example.test"))
+        XCTAssertFalse(first.contains(entry.secret))
+    }
+
+    func testSecurityReviewAndCodeCardFitNarrowSheets() throws {
+        _ = NSApplication.shared
+        let model = VaultWorkspace()
+        model.heads = [revision(Entry(kind: .login, title: "Fixture", username: "alex", secret: ""))]
+        XCTAssertEqual(model.orderedPasswordFindings.first?.reasons, L("未保存密码"))
+        let sheet = PasswordReview(model: model, repairPassword: { _ in }, addMFA: { _ in })
+        let host = NSHostingView(rootView: sheet)
+        XCTAssertGreaterThan(host.fittingSize.height, 0)
+        XCTAssertLessThanOrEqual(host.fittingSize.width, 600)
+        let token = try TimeCode("JBSWY3DPEHPK3PXP")
+        let card = LoginTimeCodeCard(token: token) { _, _ in }
+        let narrow = NSHostingView(rootView: card.frame(width: 260))
+        let wide = NSHostingView(rootView: card.frame(width: 640))
+        XCTAssertGreaterThan(narrow.fittingSize.height, wide.fittingSize.height)
+    }
+
+    func testReviewRefreshesCachedFindingsAfterEditingAndLocking() {
+        let model = VaultWorkspace()
+        let weak = revision(Entry(kind: .login, title: "Fixture", secret: "short"))
+        model.heads = [weak]
+        XCTAssertEqual(model.orderedPasswordFindings.map(\.id), [weak.id])
+        model.heads = [revision(Entry(kind: .login, title: "Fixture", secret: "fixture-long-password"), item: weak.item)]
+        XCTAssertTrue(model.orderedPasswordFindings.isEmpty)
+        XCTAssertNil(model.passwordFindings[weak.id])
+        model.heads = [weak]
+        model.lock()
+        XCTAssertTrue(model.orderedPasswordFindings.isEmpty)
+    }
+
     func testCopyTOTPUsesTheCodeAndExactExpirationAtClickTime() throws {
         let token = try TimeCode("otpauth://totp/Fixture?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=8")
         var codes: [String] = []
@@ -79,7 +119,9 @@ final class LibraryTests: XCTestCase {
             codes.append(code)
             expirations.append(expiration.timeIntervalSince1970)
         }
-        card.copyCurrent(at: Date(timeIntervalSince1970: 59.875))
+        let receipt = card.copyCurrent(at: Date(timeIntervalSince1970: 59.875))
+        XCTAssertTrue(receipt.isCurrent(for: token, at: Date(timeIntervalSince1970: 59.99)))
+        XCTAssertFalse(receipt.isCurrent(for: token, at: Date(timeIntervalSince1970: 60)))
         card.copyCurrent(at: Date(timeIntervalSince1970: 60))
         XCTAssertEqual(codes, ["94287082", "37359152"])
         XCTAssertEqual(expirations, [60, 90])

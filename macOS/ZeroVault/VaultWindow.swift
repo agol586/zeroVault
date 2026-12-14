@@ -835,9 +835,11 @@ struct VaultWindow: View {
                 openItem(group.item)
                 if group.versions.count == 1 { edit(row, among: group.versions) }
             }
-        }, addMFA: { entry in
-            let context = MFAEditorContext(item: UUID(), title: entry.title, domain: entry.service ?? "", username: entry.username)
+        }, addMFA: { revision in
             runAuditAction(embedded: embedded) {
+                guard let row = PasswordAudit.loginsWithoutSavedMFA(model.heads).first(where: { $0.id == revision }),
+                      let entry = row.value, let account = PasswordAudit.mfaAccount(for: entry) else { return }
+                let context = MFAEditorContext(item: UUID(), title: entry.title, domain: account.domain, username: account.username)
                 #if os(macOS)
                 workspaceTool = nil
                 #endif

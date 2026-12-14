@@ -59,7 +59,6 @@ struct AssetSummary: View {
 
     @State private var tokenRevealed = false
     @State private var copiedCodeField: CopiedCodeState?
-    @State private var copiedTOTP: UUID?
     @Environment(\.scenePhase) private var phase
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -286,12 +285,6 @@ struct AssetSummary: View {
         }
     }
 
-    private func formattedTOTP(_ code: String) -> String {
-        guard code.count >= 4 else { return code }
-        let split = code.index(code.startIndex, offsetBy: code.count / 2)
-        return String(code[..<split]) + " " + String(code[split...])
-    }
-
     @ViewBuilder private var hardwareDetail: some View {
         let serial = entry.hardware?.serial ?? ""
         let services = entry.hardware?.services ?? ""
@@ -383,78 +376,6 @@ struct AssetSummary: View {
         .onDisappear { tokenRevealed = false }
     }
 
-    @ViewBuilder private func totpDetail(_ token: TimeCode) -> some View {
-        TimelineView(.timeCode) { tick in
-            let (code, remaining) = token.current(at: tick.date)
-            let urgent = remaining <= 5
-            let accentColor: Color = contrast == .increased ? .primary : (urgent ? VaultPalette.token : VaultPalette.verification)
-            let copiedColor: Color = contrast == .increased ? .primary : VaultPalette.teal
-            VStack(alignment: .leading, spacing: 10) {
-                if let service = entry.service, !service.isEmpty {
-                    LabeledContent(L("关联服务"), value: service)
-                }
-                if !entry.username.isEmpty {
-                    LabeledContent(L("账号"), value: entry.username)
-                }
-                HStack(alignment: .center, spacing: 16) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Button {
-                            let now = Date()
-                            model.copySecret(token.code(at: now), expiresAt: token.expiration(at: now))
-                            withAnimation(VaultMotion.snappy(reduceMotion: reduceMotion)) {
-                                copiedTOTP = UUID()
-                            }
-                        } label: {
-                            HStack(spacing: 8) {
-                                Text(formattedTOTP(code))
-                                    .font(.title.monospacedDigit().weight(.bold))
-                                    .foregroundStyle(accentColor)
-                                Image(systemName: copiedTOTP != nil ? "checkmark" : "doc.on.doc")
-                                    .font(.callout.weight(.semibold))
-                                    .foregroundStyle(copiedTOTP != nil ? copiedColor : .secondary)
-                                    .accessibilityHidden(true)
-                            }
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(L("复制当前验证码")).accessibilityValue(code)
-                        .help(L("点击复制当前验证码"))
-                        HStack(spacing: 6) {
-                            ZStack {
-                                Circle().stroke(.quaternary, lineWidth: 2)
-                                Circle().trim(from: 0, to: CGFloat(remaining) / CGFloat(max(token.period, 1)))
-                                    .stroke(accentColor, style: StrokeStyle(lineWidth: 2, lineCap: .round))
-                                    .rotationEffect(.degrees(-90))
-                            }.frame(width: 14, height: 14).accessibilityHidden(true)
-                            Text(copiedTOTP != nil ? L("已复制 · %d 秒后刷新", remaining) : L("%d 秒后刷新", remaining))
-                                .font(.caption).monospacedDigit()
-                                .foregroundStyle(urgent ? accentColor : .secondary)
-                        }
-                    }
-                    Spacer(minLength: 0)
-                    VStack(alignment: .trailing, spacing: 2) {
-                        Text(L("下一周期")).font(.caption).foregroundStyle(.secondary)
-                        Text(formattedTOTP(token.code(at: token.expiration(at: tick.date))))
-                            .font(.body.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .padding(.vertical, 6)
-                .privacySensitive()
-            }
-            #if os(macOS)
-            .padding(.horizontal, 14).padding(.vertical, 8)
-            .vaultInsetPanel()
-            #endif
-        }
-        .task(id: copiedTOTP) {
-            guard copiedTOTP != nil else { return }
-            try? await Task.sleep(for: .milliseconds(1400))
-            guard !Task.isCancelled else { return }
-            withAnimation(VaultMotion.gentle(reduceMotion: reduceMotion)) { copiedTOTP = nil }
-        }
-    }
-
     @ViewBuilder private var environmentDetail: some View {
         let keys = (try? EnvironmentSet.parse(entry.secret).keys.sorted()) ?? []
         VStack(alignment: .leading, spacing: 10) {
@@ -500,8 +421,19 @@ struct AssetSummary: View {
         case .token:
             tokenDetail
         case .totp:
+            if let service = entry.service, !service.isEmpty {
+                LabeledContent(L("关联服务"), value: service)
+            }
+            if !entry.username.isEmpty {
+                LabeledContent(L("账号"), value: entry.username)
+            }
             if let token = try? TimeCode(entry.secret) {
-                totpDetail(token)
+                LoginTimeCodeCard(token: token) { code, expiration in
+                    model.copySecret(code, expiresAt: expiration)
+                }
+            } else {
+                Label(L(AssetError.seed), systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.secondary)
             }
         case .sshPublic:
             if let key = try? SSHPublicIdentity(entry.secret) {

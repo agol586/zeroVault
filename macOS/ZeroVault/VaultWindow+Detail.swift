@@ -330,35 +330,42 @@ extension VaultWindow {
                 }
             }
         }
-        LabeledContent {
-            let revealed = revealedLogin == revision.id
-            HStack(spacing: 4) {
-                Group {
-                    if revealed {
-                        Text(entry.secret).textSelection(.enabled).privacySensitive()
+        if entry.secret.isEmpty {
+            LabeledContent(L("登录密码"), value: L("未保存密码"))
+        } else {
+            LabeledContent {
+                let revealed = revealedLogin == revision.id
+                HStack(spacing: 4) {
+                    Group {
+                        if revealed {
+                            Text(entry.secret).textSelection(.enabled).privacySensitive()
+                        } else {
+                            Text("••••••••••••••••")
+                        }
+                    }
+                    .monospaced()
+                    .padding(.horizontal, 7).padding(.vertical, 3)
+                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 5))
+                    .accessibilityLabel(revealed ? entry.secret : L("已隐藏"))
+                    VaultIconAction(revealed ? L("隐藏密码") : L("显示密码"), systemImage: revealed ? "eye.slash" : "eye") {
+                        withAnimation(VaultMotion.gentle(reduceMotion: reduceMotion)) {
+                            revealedLogin = revealed ? nil : revision.id
+                        }
+                    }
+                    VaultCopyAction(L("复制密码")) { model.copySecret(entry.secret) }
+                }
+            } label: {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(L("登录密码"))
+                    if let warning = model.passwordFindings[revision.id]?.reasons {
+                        Label(warning, systemImage: "exclamationmark.triangle").font(.footnote).foregroundStyle(.orange)
                     } else {
-                        Text("••••••••••••••••")
+                        Text(L("%d 位 · 已通过本地密码检查", entry.secret.count)).font(.footnote).foregroundStyle(.secondary)
                     }
                 }
-                .monospaced()
-                .padding(.horizontal, 7).padding(.vertical, 3)
-                .background(.quaternary, in: RoundedRectangle(cornerRadius: 5))
-                .accessibilityLabel(revealed ? entry.secret : L("已隐藏"))
-                VaultIconAction(revealed ? L("隐藏密码") : L("显示密码"), systemImage: revealed ? "eye.slash" : "eye") {
-                    withAnimation(VaultMotion.gentle(reduceMotion: reduceMotion)) {
-                        revealedLogin = revealed ? nil : revision.id
-                    }
-                }
-                VaultCopyAction(L("复制密码")) { model.copySecret(entry.secret) }
             }
-        } label: {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(L("登录密码"))
-                if let warning = model.passwordFindings[revision.id]?.reasons {
-                    Label(warning, systemImage: "exclamationmark.triangle").font(.footnote).foregroundStyle(.orange)
-                } else {
-                    Text(L("%d 位 · 已通过本地密码检查", entry.secret.count)).font(.footnote).foregroundStyle(.secondary)
-                }
+            .onDisappear {
+                if revealedLogin == revision.id { revealedLogin = nil }
             }
         }
         if let token = PasswordAudit.linkedTimeCode(for: revision, in: model.heads) {

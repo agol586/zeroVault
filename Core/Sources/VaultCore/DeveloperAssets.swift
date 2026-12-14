@@ -163,6 +163,7 @@ public struct PasswordFinding: Identifiable {
     public enum Pattern { case repetition, sequence }
     public let id: UUID
     public let title: String
+    public let missing: Bool
     public let short: Bool
     public let reused: Bool
     public let pattern: Pattern?
@@ -179,6 +180,12 @@ public enum PasswordAudit {
             self.domain = domain
             self.username = username
         }
+    }
+
+    /// Use the same account normalization for MFA setup and matching.
+    public static func mfaAccount(for login: Entry) -> (domain: String, username: String)? {
+        guard login.kind == .login, let account = Account(login) else { return nil }
+        return (account.domain, account.username)
     }
 
     public static func linkedTimeCode(for login: Revision, in heads: [Revision]) -> TimeCode? {
@@ -244,11 +251,12 @@ public enum PasswordAudit {
         }
         let groups = Dictionary(grouping: entries, by: { $0.2 }).mapValues { Set($0.map { $0.0.item }).count }
         return entries.compactMap { r, e, digest in
-            let reused = groups[digest, default: 0] > 1
+            let reused = !e.secret.isEmpty && groups[digest, default: 0] > 1
             let length = e.secret.count
             let pattern = pattern(in: e.secret)
             guard length < 12 || reused || pattern != nil else { return nil }
-            return PasswordFinding(id: r.id, title: e.title, short: length < 12, reused: reused, pattern: pattern)
+            return PasswordFinding(id: r.id, title: e.title, missing: length == 0,
+                                   short: (1..<12).contains(length), reused: reused, pattern: pattern)
         }.sorted { $0.title < $1.title }
     }
 

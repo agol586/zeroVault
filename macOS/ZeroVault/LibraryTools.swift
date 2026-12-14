@@ -214,6 +214,7 @@ private extension PasswordFinding.Pattern {
 
 extension PasswordFinding {
     var reasons: String {
+        if missing { return L("未保存密码") }
         var labels: [String] = []
         if short { labels.append(L("少于 12 个字符")) }
         if let pattern { labels.append(pattern.localizedReason) }
@@ -222,15 +223,35 @@ extension PasswordFinding {
     }
 }
 
+struct BreachCheckTarget: Equatable {
+    let session: Session
+    let revisionID: UUID
+
+    @MainActor
+    func login(in model: VaultWorkspace) -> Entry? {
+        guard model.session == session,
+              let entry = model.heads.first(where: { $0.id == revisionID })?.value,
+              entry.kind == .login, !entry.secret.isEmpty else { return nil }
+        return entry
+    }
+}
+
 struct PasswordReview: View {
     @ObservedObject var model: VaultWorkspace
     var embedded = false
     let repairPassword: (UUID) -> Void
-    let addMFA: (Entry) -> Void
+    let addMFA: (UUID) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var result: String?
     @State private var selected: UUID?
     @State private var pickingDirectory = false
+    @State private var directoryTarget: BreachCheckTarget?
+
+    private var target: BreachCheckTarget? {
+        guard let selected, let session = model.session else { return nil }
+        let target = BreachCheckTarget(session: session, revisionID: selected)
+        return target.login(in: model) == nil ? nil : target
+    }
     @State private var job: Task<Void, Never>?
     @State private var requestID = UUID()
 
@@ -240,26 +261,28 @@ struct PasswordReview: View {
     }
     private func lookup(directory: URL?) {
         cancelQuery()
-        guard let session = model.session, let row = model.heads.first(where: { $0.id == selected }), let entry = row.value else { return }
+        guard let target else { return }
         let token = requestID
         job = Task {
+            defer { if requestID == token { job = nil } }
+            guard !Task.isCancelled, let entry = target.login(in: model) else { return }
             let scoped = directory?.startAccessingSecurityScopedResource() == true
             defer { if scoped { directory?.stopAccessingSecurityScopedResource() } }
+            let message: String
             do {
                 let count: Int
                 if let directory { count = try await PasswordAudit.offlineBreachCount(password: entry.secret, directory: directory) }
                 else { count = try await PasswordAudit.breachCount(password: entry.secret) }
-                guard !Task.isCancelled, requestID == token, model.session == session else { return }
                 let source = directory == nil ? L("联网查询") : L("本地哈希库")
-                result = count == 0
+                message = count == 0
                     ? L("%@未收录此密码。", source)
                     : L("%@记录此密码出现 %d 次。", source, count)
-            } catch {
-                if !Task.isCancelled, requestID == token { result = L(error) }
-            }
-            if requestID == token { job = nil }
+            } catch { message = L(error) }
+            guard !Task.isCancelled, requestID == token, self.target == target else { return }
+            result = message
         }
     }
+
     @ViewBuilder private func passwordRows(_ findings: [PasswordFinding]) -> some View {
         if findings.isEmpty { Label(L("未发现弱密码或跨条目复用"), systemImage: "checkmark.circle") }
         ForEach(findings) { finding in
@@ -287,18 +310,30 @@ struct PasswordReview: View {
         if missing.isEmpty { Label(L("未发现缺少 MFA 记录的登录条目"), systemImage: "checkmark.circle") }
         ForEach(missing) { row in
             if let entry = row.value {
+                let canLink = PasswordAudit.mfaAccount(for: entry) != nil
+                let account = [entry.service ?? "", entry.username].filter { !$0.isEmpty }.joined(separator: " · ")
+                let action = canLink ? L("添加动态验证码") : L("补全域名和账号")
+                let perform = {
+                    if !embedded { dismiss() }
+                    if canLink { addMFA(row.id) } else { repairPassword(row.id) }
+                }
                 if embedded {
                     HStack(spacing: 12) {
-                        Label(entry.title, systemImage: "shield")
+                        VStack(alignment: .leading, spacing: 3) {
+                            Label(entry.title, systemImage: "shield")
+                            if !account.isEmpty { Text(account).font(.footnote).foregroundStyle(.secondary) }
+                        }
                         Spacer(minLength: 0)
-                        Button(L("添加动态验证码")) { addMFA(entry) }.buttonStyle(.bordered)
+                        Button(action, action: perform).buttonStyle(.bordered)
                     }.padding(.vertical, 6)
                 } else {
-                    Button {
-                        dismiss()
-                        addMFA(entry)
-                    } label: {
-                        LabeledContent(entry.title, value: L("添加动态验证码"))
+                    Button(action: perform) {
+                        LabeledContent {
+                            Text(action)
+                        } label: {
+                            Text(entry.title)
+                            if !account.isEmpty { Text(account) }
+                        }
                     }
                 }
             }
@@ -306,16 +341,40 @@ struct PasswordReview: View {
     }
 
     private var breachLookup: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let logins = model.heads.filter { $0.value?.kind == .login && $0.value?.secret.isEmpty == false }
+        return VStack(alignment: .leading, spacing: 8) {
             Picker(L("检查泄露记录"), selection: $selected) {
                 Text(L("选择登录条目")).tag(nil as UUID?)
-                ForEach(model.heads.filter { $0.value?.kind == .login }) { r in Text(r.value?.title ?? "").tag(Optional(r.id)) }
-            }.onChange(of: selected) { _, _ in cancelQuery() }
-            Button(L("选择本地 SHA-1 前缀目录…")) { pickingDirectory = true }.disabled(selected == nil || job != nil)
-            Button(L("向 Pwned Passwords 查询哈希前 5 位")) { lookup(directory: nil) }.disabled(selected == nil || job != nil)
-            if job != nil { ProgressView().controlSize(.small) }
-            if let result { Text(result) }
+                ForEach(logins) { row in
+                    if let entry = row.value {
+                        Text(Self.loginLabel(entry, id: row.id)).tag(Optional(row.id))
+                    }
+                }
+            }
+            .onChange(of: target) { _, current in
+                cancelQuery()
+                directoryTarget = nil
+                if current == nil { selected = nil }
+            }
+            Button(L("选择本地 SHA-1 前缀目录…")) {
+                directoryTarget = target
+                pickingDirectory = true
+            }.disabled(target == nil || job != nil)
+            Button(L("向 Pwned Passwords 查询哈希前 5 位")) { lookup(directory: nil) }
+                .disabled(target == nil || job != nil)
+            if job != nil {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Button(L("取消")) { cancelQuery() }
+                }
+            }
+            if target != nil, let result { Text(result) }
         }
+    }
+
+    static func loginLabel(_ entry: Entry, id: UUID) -> String {
+        [entry.title, entry.service ?? "", entry.username, String(id.uuidString.prefix(8))]
+            .filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
     #if os(macOS)
@@ -330,7 +389,7 @@ struct PasswordReview: View {
     #endif
 
     var body: some View {
-        let findings = PasswordAudit.findings(model.heads)
+        let findings = model.orderedPasswordFindings
         let missingMFA = PasswordAudit.loginsWithoutSavedMFA(model.heads)
         let heading = VaultHeading(title: L("安全健康度"), subtitle: model.selected?.name ?? "", symbol: "checkmark.shield")
         return Group {
@@ -374,10 +433,12 @@ struct PasswordReview: View {
             #endif
         }
         .fileImporter(isPresented: $pickingDirectory, allowedContentTypes: [.folder]) { response in
+            guard let directoryTarget, directoryTarget == target else { return }
+            self.directoryTarget = nil
             do { lookup(directory: try response.get()) }
             catch { if (error as NSError).code != NSUserCancelledError { result = L(error) } }
         }
-        .onDisappear { cancelQuery() }
+        .onDisappear { directoryTarget = nil; cancelQuery() }
     }
 
     private func reviewSheet(heading: VaultHeading, findings: [PasswordFinding], missingMFA: [Revision]) -> some View {
@@ -798,7 +859,15 @@ extension TimelineSchedule where Self == PeriodicTimelineSchedule {
 struct LoginTimeCodeCard: View {
     let token: TimeCode
     let copy: (String, Date) -> Void
-    @State private var copiedToken: UUID?
+    struct CopyReceipt: Equatable {
+        let id = UUID()
+        let expiration: Date
+
+        func isCurrent(for token: TimeCode, at date: Date) -> Bool {
+            expiration == token.expiration(at: date)
+        }
+    }
+    @State private var copiedToken: CopyReceipt?
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -807,13 +876,17 @@ struct LoginTimeCodeCard: View {
         return String(code[..<split]) + " " + String(code[split...])
     }
 
-    func copyCurrent(at date: Date = Date()) {
-        copy(token.code(at: date), token.expiration(at: date))
+    @discardableResult
+    func copyCurrent(at date: Date = Date()) -> CopyReceipt {
+        let receipt = CopyReceipt(expiration: token.expiration(at: date))
+        copy(token.code(at: date), receipt.expiration)
+        return receipt
     }
 
     var body: some View {
         TimelineView(.timeCode) { tick in
             let current = token.current(at: tick.date)
+            let copied = copiedToken?.isCurrent(for: token, at: tick.date) == true
             let urgent = current.remaining <= 5
             let accentColor: Color = contrast == .increased ? .primary : (urgent ? VaultPalette.token : VaultPalette.verification)
             let copiedColor: Color = contrast == .increased ? .primary : VaultPalette.teal
@@ -821,16 +894,16 @@ struct LoginTimeCodeCard: View {
                 .font(.headline).foregroundStyle(VaultPalette.verification)
             let currentCode = VStack(alignment: .leading, spacing: 3) {
                 Button {
-                    copyCurrent()
+                    let receipt = copyCurrent()
                     withAnimation(VaultMotion.snappy(reduceMotion: reduceMotion)) {
-                        copiedToken = UUID()
+                        copiedToken = receipt
                     }
                 } label: {
                     HStack(spacing: 6) {
                         Text(formatted(current.code)).font(.title2.monospaced().bold())
-                        Image(systemName: copiedToken != nil ? "checkmark" : "doc.on.doc")
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
                             .font(.footnote.weight(.semibold))
-                            .foregroundStyle(copiedToken != nil ? copiedColor : .secondary)
+                            .foregroundStyle(copied ? copiedColor : .secondary)
                             .accessibilityHidden(true)
                     }
                     #if os(iOS)
@@ -851,7 +924,7 @@ struct LoginTimeCodeCard: View {
                     }
                     .frame(width: 13, height: 13)
                     .accessibilityHidden(true)
-                    Text(copiedToken != nil ? L("已复制 · 剩余 %d 秒", current.remaining) : L("剩余 %d 秒", current.remaining))
+                    Text(copied ? L("已复制 · 剩余 %d 秒", current.remaining) : L("剩余 %d 秒", current.remaining))
                         .font(.caption).monospacedDigit()
                         .foregroundStyle(urgent ? accentColor : .secondary)
                 }

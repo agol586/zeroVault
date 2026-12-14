@@ -4,6 +4,19 @@ import Darwin
 @testable import VaultCore
 
 final class DeveloperTests: XCTestCase {
+    func testMFASetupRequiresTheSameAccountAsTheAudit() throws {
+        var login = Entry(kind: .login, title: "Fixture", username: "  alex  ", secret: "fixture")
+        XCTAssertNil(PasswordAudit.mfaAccount(for: login))
+        login.service = "https://example.test"
+        XCTAssertNil(PasswordAudit.mfaAccount(for: login))
+        login.service = "ExAmple.TEST"
+        let account = try XCTUnwrap(PasswordAudit.mfaAccount(for: login))
+        XCTAssertEqual(account.domain, "example.test")
+        XCTAssertEqual(account.username, "alex")
+        login.username = "  "
+        XCTAssertNil(PasswordAudit.mfaAccount(for: login))
+    }
+
     func testTOTPAndEnvironment() throws {
         let token = try TimeCode("otpauth://totp/test?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=8")
         XCTAssertEqual(token.code(at: Date(timeIntervalSince1970: 59)), "94287082")
@@ -170,6 +183,15 @@ final class DeveloperTests: XCTestCase {
         let results = PasswordAudit.findings([a, login("long-fixture-password", item: UUID()), login("short", item: UUID())])
         XCTAssertEqual(results.filter(\.reused).count, 2)
         XCTAssertEqual(results.filter(\.short).count, 1)
+    }
+
+    func testEmptyLoginPasswordsAreMissingRatherThanReused() {
+        let logins = ["one", "two"].map { title in
+            Revision(id: UUID(), item: UUID(), parents: [], value: Entry(kind: .login, title: title, secret: ""))
+        }
+        let findings = PasswordAudit.findings(logins)
+        XCTAssertEqual(findings.count, 2)
+        XCTAssertTrue(findings.allSatisfy { $0.missing && !$0.reused && !$0.short && $0.pattern == nil })
     }
 
     func testAuditFlagsWholePasswordPatterns() throws {
