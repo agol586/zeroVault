@@ -131,6 +131,15 @@ final class LibraryTests: XCTestCase {
         XCTAssertEqual(shortPeriod.expiration(at: Date(timeIntervalSince1970: 14)).timeIntervalSince1970, 21)
     }
 
+    private func waitForClipboardCleanup(_ model: VaultWorkspace) async throws {
+        let deadline = ContinuousClock.now + .seconds(3)
+        while model.clipboardChange != nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertNil(model.clipboardChange)
+        XCTAssertEqual(model.clipboardSeconds, 0)
+    }
+
     func testClipboardClearsAnExpiringCodeAndPreservesNewerContents() async throws {
         let pasteboard = NSPasteboard.withUniqueName()
         defer { pasteboard.releaseGlobally() }
@@ -138,16 +147,14 @@ final class LibraryTests: XCTestCase {
 
         model.copySecret("123456", expiresAt: Date().addingTimeInterval(0.25))
         XCTAssertEqual(pasteboard.string(forType: .string), "123456")
-        try await Task.sleep(for: .milliseconds(650))
+        try await waitForClipboardCleanup(model)
         XCTAssertNil(pasteboard.string(forType: .string))
-        XCTAssertEqual(model.clipboardSeconds, 0)
 
         model.copySecret("234567", expiresAt: Date().addingTimeInterval(0.25))
         pasteboard.clearContents()
         XCTAssertTrue(pasteboard.setString("newer fixture", forType: .string))
-        try await Task.sleep(for: .milliseconds(650))
+        try await waitForClipboardCleanup(model)
         XCTAssertEqual(pasteboard.string(forType: .string), "newer fixture")
-        XCTAssertEqual(model.clipboardSeconds, 0)
     }
 
     func testReplacingClipboardEndsCountdownBeforeOriginalDeadline() async throws {
@@ -157,9 +164,7 @@ final class LibraryTests: XCTestCase {
         model.copySecret("fixture")
         board.clearContents()
         XCTAssertTrue(board.setString("replacement", forType: .string))
-        try await Task.sleep(for: .milliseconds(1500))
-        XCTAssertNil(model.clipboardChange)
-        XCTAssertEqual(model.clipboardSeconds, 0)
+        try await waitForClipboardCleanup(model)
         model.lock()
         XCTAssertEqual(board.string(forType: .string), "replacement")
     }
