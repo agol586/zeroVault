@@ -365,9 +365,10 @@ struct WorkspaceToast: Identifiable, Equatable {
         cancelSSHRequests()
     }
 
-    func setSSHKnownHosts(_ url: URL?) throws {
-        guard let url else { sshKnownHosts = nil; return }
-        guard sockets != nil else { throw VaultError.locked }
+    func clearSSHKnownHosts() { sshKnownHosts = nil }
+
+    func loadSSHKnownHosts(_ url: URL, for session: Session, agent: DeveloperSockets) throws {
+        guard self.session == session, sockets === agent else { throw VaultError.locked }
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
         sshKnownHosts = try SSHRequestPurpose.readKnownHosts(from: url)
@@ -553,7 +554,7 @@ struct WorkspaceToast: Identifiable, Equatable {
                 }
                 let window = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 460, height: 360),
                                      styleMask: [.titled], backing: .buffered, defer: false)
-                window.title = L("zv 环境变量请求")
+                window.title = prompt.isMCP ? L("MCP 请求") : L("zv 请求")
                 window.contentViewController = NSHostingController(rootView: CLIPromptView(model: self, prompt: prompt))
                 window.isReleasedWhenClosed = false
                 window.hidesOnDeactivate = false

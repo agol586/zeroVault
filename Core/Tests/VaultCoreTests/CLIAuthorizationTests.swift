@@ -344,6 +344,21 @@ final class CLIAuthorizationTests: XCTestCase {
         XCTAssertEqual(script.approvals.count, 2)
     }
 
+    func testLockedMCPDescriptionShowsSourceAndDirectoryBeforeUnlock() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let host = CLIHost(session: { nil }, unlock: { request in
+            XCTAssertEqual(request.source, "mcp")
+            XCTAssertEqual(request.argv0, "list_capabilities")
+            XCTAssertEqual(request.cwd, "/fixture/project")
+            XCTAssertEqual(request.set, "dev")
+            return f.session
+        }, approve: { _ in XCTFail("A names-only query should not request values"); return .deny })
+        let result = try await f.store.describeCapabilities(vault: "合成箱", set: "dev", source: "mcp",
+                                                            cwd: "/fixture/project", host: host)
+        XCTAssertEqual(result.sets.map(\.name), ["dev"])
+    }
+
     func testDescribeReturnsNamesOnly() async throws {
         let f = try await fixture()
         defer { try? FileManager.default.removeItem(at: f.root) }

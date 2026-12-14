@@ -1044,3 +1044,7 @@
 "无法核验本机发布进度" = "Local publication progress could not be verified";
 "已暂停邀请和写入。你仍可停止这个箱的云端分享。" = "Invitations and publishing are paused. You can still stop sharing this vault.";
 "已核验旧箱和云端所有者，可停止旧分享。" = "The old vault and its cloud owner were verified. You can now stop sharing it.";
+"MCP 请求" = "MCP Request";
+"zv 请求" = "zv Request";
+"解锁保险箱以处理 MCP 请求" = "Unlock Vault for MCP Request";
+"允许 MCP 注入环境变量？" = "Allow MCP to inject environment variables?";

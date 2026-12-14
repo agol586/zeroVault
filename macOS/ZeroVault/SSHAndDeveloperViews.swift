@@ -512,6 +512,13 @@ enum CLIPrompt: Identifiable {
     case unlock(CLIUnlockRequest, UUID)
     case approve(CLIApprovalRequest)
 
+    var isMCP: Bool {
+        switch self {
+        case .unlock(let request, _): request.source.hasPrefix("mcp")
+        case .approve(let request): request.source.hasPrefix("mcp")
+        }
+    }
+
     var id: UUID {
         switch self {
         case .unlock(_, let id): id
@@ -550,8 +557,14 @@ struct CLIPromptView: View {
 
     private func unlock(_ request: CLIUnlockRequest) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            Label(L("解锁保险箱以运行 zv"), systemImage: "lock.open").font(.headline)
-            details(vault: request.vault, set: request.set, argv0: request.argv0, cwd: request.cwd)
+            Label(prompt.isMCP ? L("解锁保险箱以处理 MCP 请求") : L("解锁保险箱以运行 zv"), systemImage: "lock.open").font(.headline)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    details(vault: request.vault, set: request.set, argv0: request.argv0, cwd: request.cwd)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .textSelection(.enabled)
+            }.frame(height: 144)
             SecureField(L("保险箱主密码"), text: $password)
                 .vaultPlainTextInput()
                 .focused($passwordFocused)
@@ -590,7 +603,8 @@ struct CLIPromptView: View {
 
     private func approve(_ request: CLIApprovalRequest) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            Label(request.http == nil ? L("允许 zv 注入环境变量？") : L("允许 MCP 发送 HTTP 请求？"),
+            let title = prompt.isMCP ? L("允许 MCP 注入环境变量？") : L("允许 zv 注入环境变量？")
+            Label(request.http == nil ? title : L("允许 MCP 发送 HTTP 请求？"),
                   systemImage: request.http == nil ? "terminal" : "network").font(.headline)
                 .accessibilityAddTraits(.isHeader)
             ScrollView {
@@ -733,22 +747,28 @@ struct SSHApprovalView: View {
         VStack(alignment: .leading, spacing: 12) {
             Label(L("允许本次 SSH 签名？"), systemImage: "signature")
                 .font(.headline).accessibilityAddTraits(.isHeader)
-            LabeledContent(L("调用进程"), value: request.process)
-            if let application = request.applicationName {
-                LabeledContent(L("发起应用"), value: application).lineLimit(1)
-            }
-            switch request.purpose {
-            case .login(let user, let knownHost):
-                LabeledContent(L("用途"), value: L("SSH 登录 · %@", user)).lineLimit(1)
-                if let knownHost { LabeledContent(L("known_hosts 主机"), value: knownHost).lineLimit(1) }
-            case .signature(let namespace):
-                LabeledContent(L("用途"), value: namespace == "git" ? L("Git 签名") : L("SSHSIG · %@", namespace)).lineLimit(1)
-            case nil:
-                EmptyView()
-            }
-            LabeledContent(L("保险箱"), value: request.box.name)
-            LabeledContent(L("公钥指纹")) { Text(request.fingerprint).font(.system(.footnote, design: .monospaced)) }
-            LabeledContent(L("请求"), value: request.requestID)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    LabeledContent(L("调用进程"), value: request.process)
+                    if let application = request.applicationName {
+                        LabeledContent(L("发起应用"), value: application)
+                    }
+                    switch request.purpose {
+                    case .login(let user, let knownHost):
+                        LabeledContent(L("用途"), value: L("SSH 登录 · %@", user))
+                        if let knownHost { LabeledContent(L("known_hosts 主机"), value: knownHost) }
+                    case .signature(let namespace):
+                        LabeledContent(L("用途"), value: namespace == "git" ? L("Git 签名") : L("SSHSIG · %@", namespace))
+                    case nil:
+                        EmptyView()
+                    }
+                    LabeledContent(L("保险箱"), value: request.box.name)
+                    LabeledContent(L("公钥指纹")) { Text(request.fingerprint).font(.system(.footnote, design: .monospaced)) }
+                    LabeledContent(L("请求"), value: request.requestID)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .textSelection(.enabled)
+            }.frame(height: 164)
             if !unlocked {
                 SecureField(L("保险箱主密码"), text: $password)
                     .vaultPlainTextInput()
@@ -902,6 +922,7 @@ struct DeveloperSettings: View {
     @Environment(\.dismiss) private var dismiss
     @State private var showingAudit = false
     @State private var choosingKnownHosts = false
+    @State private var knownHostsSelection: (Session, DeveloperSockets)?
     @State private var knownHostsError: String?
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -914,8 +935,10 @@ struct DeveloperSettings: View {
             HStack { Spacer(); Button(L("完成")) { dismiss() }.keyboardShortcut(.cancelAction) }
         }.padding(24).frame(width: 480, height: 500)
         .fileImporter(isPresented: $choosingKnownHosts, allowedContentTypes: [.data]) { result in
+            guard let (session, agent) = knownHostsSelection else { return }
+            knownHostsSelection = nil
             do {
-                try model.setSSHKnownHosts(result.get())
+                try model.loadSSHKnownHosts(result.get(), for: session, agent: agent)
                 knownHostsError = nil
             } catch let error as CocoaError where error.code == .userCancelled {
             } catch { knownHostsError = L("无法读取 known_hosts。") }
@@ -931,7 +954,12 @@ struct DeveloperSettings: View {
                 .modifier(SheetPrivacy())
             }
         }
-        .onChange(of: model.session) { _, _ in showingAudit = false }
+        .onChange(of: model.session) { _, _ in
+            showingAudit = false
+            knownHostsSelection = nil
+            choosingKnownHosts = false
+            knownHostsError = nil
+        }
     }
 
     @ViewBuilder private var settings: some View {
@@ -955,9 +983,13 @@ struct DeveloperSettings: View {
                 Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.secondary)
             }
             HStack {
-                Button(model.hasSSHKnownHosts ? L("更换 known_hosts…") : L("载入 known_hosts…")) { choosingKnownHosts = true }
+                Button(model.hasSSHKnownHosts ? L("更换 known_hosts…") : L("载入 known_hosts…")) {
+                    guard let session = model.session else { return }
+                    knownHostsSelection = (session, sockets)
+                    choosingKnownHosts = true
+                }.disabled(model.session == nil)
                 if model.hasSSHKnownHosts {
-                    Button(L("清除")) { try? model.setSSHKnownHosts(nil); knownHostsError = nil }
+                    Button(L("清除")) { model.clearSSHKnownHosts(); knownHostsError = nil }
                 }
             }
             if let knownHostsError {

@@ -460,7 +460,12 @@ final class WorkspaceIntegrationTests: XCTestCase {
         }
         model.lock()
         mount(SSHApprovalView(model: model, request: ssh), passwordField: true)
-        let unlock = CLIUnlockRequest(vault: session.box.name, set: "Fixture", argv0: "/usr/bin/true", cwd: "/tmp/fixture")
+        let unlock = CLIUnlockRequest(source: "mcp", vault: session.box.name, set: "Fixture", argv0: "list_capabilities", cwd: longValue)
+        XCTAssertTrue(CLIPrompt.unlock(unlock, UUID()).isMCP)
+        let longSSH = SSHAgentRequest(id: UUID(), box: session.box, process: "ssh", applicationName: longValue,
+                                      purpose: .login(user: "fixture", knownHost: longValue),
+                                      fingerprint: "SHA256:fixture", requestID: "fixture")
+        mount(SSHApprovalView(model: model, request: longSSH), passwordField: true)
         mount(CLIPromptView(model: model, prompt: .unlock(unlock, UUID())), passwordField: true)
     }
 
@@ -843,6 +848,25 @@ final class WorkspaceIntegrationTests: XCTestCase {
         let unwritable = SingleInstanceGuard(lockURL: blockedParent.appendingPathComponent("instance.lock"))
         XCTAssertEqual(unwritable.acquire(ownerPID: 53535, fallbackExistingPID: { 42424 }), .existing(42424))
         XCTAssertEqual(unwritable.acquire(ownerPID: 53535, fallbackExistingPID: { nil }), .acquired)
+    }
+
+    func testKnownHostsSelectionExpiresOnAgentRestartAndLock() async throws {
+        let (model, _, session) = try await fixture()
+        let root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent(UUID().uuidString)
+        defer { model.stopSockets(); try? FileManager.default.removeItem(at: root) }
+        model.startSockets(directory: root)
+        let first = try XCTUnwrap(model.sockets)
+        let url = root.appendingPathComponent("known_hosts")
+        try Data("# synthetic fixture".utf8).write(to: url)
+        try model.loadSSHKnownHosts(url, for: session, agent: first)
+        XCTAssertTrue(model.hasSSHKnownHosts)
+        model.stopSockets()
+        model.startSockets(directory: root)
+        let second = try XCTUnwrap(model.sockets)
+        XCTAssertThrowsError(try model.loadSSHKnownHosts(url, for: session, agent: first))
+        model.lock()
+        XCTAssertThrowsError(try model.loadSSHKnownHosts(url, for: session, agent: second))
+        XCTAssertFalse(model.hasSSHKnownHosts)
     }
 
     func testLockedWorkspaceQueuesBackgroundSSHRequestAndAuditsRejection() async throws {

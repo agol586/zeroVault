@@ -303,7 +303,7 @@ public final class DeveloperSockets: @unchecked Sendable {
                                 switch request.op ?? "run" {
                                 case "describe":
                                     response = try JSONEncoder().encode(try await self.store.describeCapabilities(
-                                        vault: request.vault, set: request.set, host: self.cli))
+                                        vault: request.vault, set: request.set, source: request.source, cwd: request.cwd, host: self.cli))
                                 case "lease":
                                     guard let id = request.lease.flatMap(UUID.init(uuidString:)) else { throw AssetError.environment }
                                     await self.store.beginCLILease(id)

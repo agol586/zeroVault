@@ -20,6 +20,7 @@ public enum CLIError: LocalizedError {
 
 /// Shown while the target box is locked. It carries no secret and no variable names.
 public struct CLIUnlockRequest: Sendable {
+    public let source: String
     public let vault: String
     public let set: String
     public let argv0: String
@@ -296,12 +297,13 @@ extension VaultStore {
         for key in Array(cliGrants.keys) { cliGrants[key] = cliGrants[key]?.filter { $0.lease != id } }
     }
 
-    private func attemptSession(_ vault: String, argv0: String, cwd: String, host: CLIHost, attempt: inout Attempt) async throws -> Session {
+    private func attemptSession(_ vault: String, set: String = "", host: CLIHost, attempt: inout Attempt) async throws -> Session {
         var session = await host.session()
         if let current = session, (try? key(current)) == nil { session = nil }
         if session == nil {
             attempt.afterUnlock = true
-            session = try await host.unlock(CLIUnlockRequest(vault: vault, set: "", argv0: argv0, cwd: cwd))
+            session = try await host.unlock(CLIUnlockRequest(source: attempt.source, vault: vault, set: set,
+                                                             argv0: attempt.argv0, cwd: attempt.cwd))
         }
         guard let session, VaultName.key(vault) == VaultName.key(session.box.name) else { throw AssetError.environment }
         _ = try key(session)
@@ -310,9 +312,11 @@ extension VaultStore {
     }
 
     /// Metadata only: names of sets, variables and SSH keys. Needs an unlocked box but no approval, and releases no value.
-    public func describeCapabilities(vault: String, set: String?, host: CLIHost) async throws -> CLICapabilities {
-        var attempt = Attempt(box: nil, item: nil, variables: [], tier: nil, argv0: "zv vars", cwd: "")
-        let session = try await attemptSession(vault, argv0: "zv vars", cwd: "", host: host, attempt: &attempt)
+    public func describeCapabilities(vault: String, set: String?, source: String? = nil, cwd: String = "", host: CLIHost) async throws -> CLICapabilities {
+        var attempt = Attempt(box: nil, item: nil, variables: [], tier: nil,
+                              argv0: source == "mcp" ? "list_capabilities" : "zv vars",
+                              cwd: Self.displayable(cwd), source: source == "mcp" ? "mcp" : "zv")
+        let session = try await attemptSession(vault, set: set ?? "", host: host, attempt: &attempt)
         let heads = try heads(session)
         let environments = try usable(.environment, session).compactMap { revision -> (Entry, [String:String])? in
             guard let entry = revision.value else { return nil }
@@ -341,7 +345,7 @@ extension VaultStore {
                               source: request.source == "mcp" ? "mcp_ssh" : "zv_ssh")
         do {
             guard request.version == 1, let name = request.sshKey, !name.isEmpty else { throw AssetError.environment }
-            let session = try await attemptSession(request.vault, argv0: attempt.argv0, cwd: attempt.cwd, host: host, attempt: &attempt)
+            let session = try await attemptSession(request.vault, host: host, attempt: &attempt)
             let heads = try heads(session)
             let blobs = try Self.sshAgentIdentities(heads, includeComments: false).filter { identity in
                 heads.first(where: { $0.item == identity.item })?.value?.title == name
@@ -387,7 +391,7 @@ extension VaultStore {
         if let current = session, (try? key(current)) == nil { session = nil }
         let afterUnlock = session == nil
         if session == nil {
-            session = try await host.unlock(CLIUnlockRequest(vault: request.vault, set: request.set,
+            session = try await host.unlock(CLIUnlockRequest(source: attempt.source, vault: request.vault, set: request.set,
                                                              argv0: attempt.argv0, cwd: attempt.cwd))
         }
         guard let session, VaultName.key(request.vault) == VaultName.key(session.box.name) else { throw AssetError.environment }
@@ -534,7 +538,7 @@ extension VaultStore {
     private func http(_ request: RunRequest, host: CLIHost, transport: HTTPTransport, attempt: inout Attempt) async throws -> HTTPReply {
         guard request.version == 1, request.source == "mcp", request.op == "http", let call = request.http,
               HTTPGuard.validate(call) else { throw AssetError.environment }
-        let session = try await attemptSession(request.vault, argv0: attempt.argv0, cwd: "", host: host, attempt: &attempt)
+        let session = try await attemptSession(request.vault, host: host, attempt: &attempt)
         let entries = try usable(.environment, session).filter { $0.value?.title == call.service }
         guard entries.count == 1, let selected = entries.first, let entry = selected.value else { throw VaultError.invalid }
         attempt.item = selected.item
