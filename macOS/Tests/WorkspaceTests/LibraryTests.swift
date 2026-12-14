@@ -108,6 +108,20 @@ final class LibraryTests: XCTestCase {
         XCTAssertEqual(model.clipboardSeconds, 0)
     }
 
+    func testReplacingClipboardEndsCountdownBeforeOriginalDeadline() async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let model = VaultWorkspace(clipboard: board)
+        model.copySecret("fixture")
+        board.clearContents()
+        XCTAssertTrue(board.setString("replacement", forType: .string))
+        try await Task.sleep(for: .milliseconds(1500))
+        XCTAssertNil(model.clipboardChange)
+        XCTAssertEqual(model.clipboardSeconds, 0)
+        model.lock()
+        XCTAssertEqual(board.string(forType: .string), "replacement")
+    }
+
     func testMnemonicPanelLooksIdenticalBeforeAuthorizationForBothLengths() throws {
         let model = VaultWorkspace()
         func render(wordCount: Int) throws -> Data {
@@ -136,6 +150,31 @@ final class LibraryTests: XCTestCase {
             XCTAssertTrue(MnemonicGrid(count: count, secret: phrase, pressing: true, phase: .inactive).words.isEmpty)
             XCTAssertTrue(MnemonicGrid(count: count, secret: phrase, pressing: true, phase: .background).words.isEmpty)
         }
+    }
+
+    func testWalletAddressWrapsWithItsCopyButtonOnNarrowScreens() {
+        _ = NSApplication.shared
+        for chain in WalletAddresses.Chain.allCases {
+            let row = WalletAddressRow(chain: chain, address: String(repeating: "x", count: 44), copy: {})
+            let narrow = NSHostingView(rootView: row.frame(width: 280))
+            let wide = NSHostingView(rootView: row.frame(width: 800))
+            XCTAssertGreaterThan(narrow.fittingSize.height, wide.fittingSize.height, chain.rawValue)
+            XCTAssertLessThanOrEqual(narrow.fittingSize.width, 280)
+        }
+    }
+
+    func testWalletReplacementPreservesDraftOnFailureAndRequiresNewAuthorization() throws {
+        var state = WalletDraftState()
+        try state.updateBiometrics(ready: true, wordCount: 12)
+        let original = try XCTUnwrap(state.draft)
+        let token = state.revealID
+        state.authorize(token)
+        XCTAssertThrowsError(try state.replace(wordCount: 18))
+        XCTAssertEqual(state.draft?.addresses, original.addresses)
+        try state.replace(wordCount: 24)
+        state.authorize(token)
+        XCTAssertFalse(state.isAuthorized)
+        XCTAssertNotEqual(state.draft?.addresses, original.addresses)
     }
 
     func testWalletDraftSurvivesBiometricInterruptionAndRequiresFreshConsent() throws {

@@ -640,7 +640,7 @@ struct VaultWindow: View {
             biometricEnrollment = enrollment
             unlockGate.checkedBoxID = box.id
         }
-        .onChange(of: password) { _, _ in model.lastActivity = Date() }
+        .onChange(of: password) { _, _ in _ = model.recordActivity() }
         .onChange(of: model.epoch) { _, _ in
             libraryColumn = .content
             lockedColumn = .detail
@@ -680,6 +680,7 @@ struct VaultWindow: View {
         .onChange(of: phase) { _, phase in
             if phase != .active { revealedLogin = nil }
             if phase == .background { model.lock() }
+            if phase == .active { model.tick() }
         }
         #if os(macOS)
         .onChange(of: model.epoch) { _, _ in
@@ -690,7 +691,7 @@ struct VaultWindow: View {
         .onAppear {
             if eventMonitor == nil {
                 eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .scrollWheel]) { event in
-                    model.lastActivity = Date()
+                    guard model.recordActivity() else { return nil }
                     if event.type == .keyDown, event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command {
                         switch event.charactersIgnoringModifiers?.lowercased() {
                         case "l" where model.session != nil || model.busy:
@@ -708,7 +709,7 @@ struct VaultWindow: View {
         }
         .onDisappear { if let eventMonitor { NSEvent.removeMonitor(eventMonitor); self.eventMonitor = nil }; model.lock() }
         #else
-        .simultaneousGesture(TapGesture().onEnded { model.lastActivity = Date() })
+        .simultaneousGesture(TapGesture().onEnded { _ = model.recordActivity() })
         #endif
         .accessibilityHidden(phase != .active)
         .overlay { if phase != .active { Rectangle().fill(.background).overlay { Label("ZeroVault", systemImage: "lock") } } }

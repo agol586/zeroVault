@@ -183,6 +183,7 @@ struct WorkspaceToast: Identifiable, Equatable {
             #endif
             walletIndexTask?.cancel()
             verifiedWalletAddresses = [:]
+            invalidWalletRevisionIDs = []
             runningSync = nil
             pendingEditSync = nil
             cloudSyncEnabled = nil
@@ -215,6 +216,7 @@ struct WorkspaceToast: Identifiable, Equatable {
                                     uniquingKeysWith: { first, _ in first })
         let unchanged = Set(wallets.filter { oldWallets[$0.id] == $0 }.map(\.id))
         verifiedWalletAddresses = verifiedWalletAddresses.filter { unchanged.contains($0.key) }
+        invalidWalletRevisionIDs = []
         let pending = wallets.filter { verifiedWalletAddresses[$0.id] == nil }
         guard !pending.isEmpty else { return }
         walletIndexTask = Task {
@@ -222,7 +224,11 @@ struct WorkspaceToast: Identifiable, Equatable {
                 guard !Task.isCancelled else { return }
                 let addresses = try? await store.receiveAddresses(for: revision, session: session)
                 guard !Task.isCancelled, self.session == session else { return }
-                if let addresses { verifiedWalletAddresses[revision.id] = addresses }
+                if let addresses {
+                    verifiedWalletAddresses[revision.id] = addresses
+                } else {
+                    invalidWalletRevisionIDs.insert(revision.id)
+                }
             }
         }
     }
@@ -669,6 +675,9 @@ struct WorkspaceToast: Identifiable, Equatable {
                 if !self.desktopCanPromptSSH { self.lock() }
             }
         }
+        NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
+            .sink { [weak self] _ in self?.tick() }
+            .store(in: &desktopNotifications)
         NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)
             .sink { [weak self] _ in self?.stopSockets() }
             .store(in: &desktopNotifications)
@@ -702,7 +711,12 @@ struct WorkspaceToast: Identifiable, Equatable {
                 for remaining in (1..<seconds).reversed() {
                     try await clock.sleep(until: deadline.advanced(by: .seconds(-remaining)))
                     guard !Task.isCancelled else { return }
-                    self?.clipboardSeconds = remaining
+                    guard let self else { return }
+                    guard board.changeCount == self.clipboardChange else {
+                        self.clearClipboard()
+                        return
+                    }
+                    self.clipboardSeconds = remaining
                 }
                 try await clock.sleep(until: deadline, tolerance: .zero)
                 guard !Task.isCancelled else { return }
@@ -1357,8 +1371,21 @@ struct WorkspaceToast: Identifiable, Equatable {
             return { self.show(contents, session: session, afterEdit: true) }
         }
     }
-    func tick() {
-        if (session != nil || panel != nil || busy), Date().timeIntervalSince(lastActivity) >= Double(autoLockMinutes * 60) { lock() }
+    // Input may arrive before a delayed timer after the app resumes.
+    @discardableResult
+    func recordActivity(at now: Date = Date()) -> Bool {
+        guard !lockIfExpired(at: now) else { return false }
+        lastActivity = now
+        return true
+    }
+
+    func tick() { _ = lockIfExpired(at: Date()) }
+
+    private func lockIfExpired(at now: Date) -> Bool {
+        guard session != nil || panel != nil || busy,
+              now.timeIntervalSince(lastActivity) >= Double(autoLockMinutes * 60) else { return false }
+        lock()
+        return true
     }
     private(set) var groups: [(item: UUID, versions: [Revision])] = []
     private(set) var availableTags: [String] = []

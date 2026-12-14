@@ -118,6 +118,28 @@ final class WorkspaceIntegrationTests: XCTestCase {
         return (model, store, session)
     }
 
+    func testWalletIndexRejectsChangedAddressesAndClearsOnLock() async throws {
+        let (model, _, _) = try await fixture()
+        let draft = try WalletDraft(wordCount: 12)
+        var entry = draft.verifiedEntry(title: "Fixture", tags: [])
+        let id = UUID(), item = UUID()
+        model.heads = [Revision(id: id, item: item, parents: [], value: entry)]
+        for _ in 0..<200 where model.verifiedWalletAddresses[id] == nil {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(model.verifiedWalletAddresses[id], draft.addresses)
+        entry.walletAddresses = WalletAddresses(eth: "wrong", sol: "wrong", btc: "wrong")
+        model.heads = [Revision(id: id, item: item, parents: [], value: entry)]
+        XCTAssertNil(model.verifiedWalletAddresses[id])
+        for _ in 0..<200 where !model.invalidWalletRevisionIDs.contains(id) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(model.invalidWalletRevisionIDs.contains(id))
+        model.lock()
+        XCTAssertTrue(model.invalidWalletRevisionIDs.isEmpty)
+        XCTAssertTrue(model.verifiedWalletAddresses.isEmpty)
+    }
+
     func testDamagedCatalogFileDoesNotPreventOpeningAnotherVault() async throws {
         let (model, store, session) = try await fixture()
         let damaged = try await store.create(name: "Damaged fixture", password: password)
@@ -395,8 +417,8 @@ final class WorkspaceIntegrationTests: XCTestCase {
     #endif
 
     private func waitForOperation(_ model: VaultWorkspace) async throws {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(10))
-        while model.busy && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        let deadline = SuspendingClock.now.advanced(by: .seconds(10))
+        while model.busy && SuspendingClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
         XCTAssertFalse(model.busy, "The workspace must release its busy state so the user can retry")
     }
 
@@ -765,6 +787,18 @@ final class WorkspaceIntegrationTests: XCTestCase {
         XCTAssertEqual(model.heads.first?.value?.isFavorite, false)
     }
 
+    func testFirstActivityAtDeadlineCannotReviveExpiredSession() async throws {
+        let (model, _, session) = try await fixture()
+        let interval = TimeInterval(model.autoLockMinutes * 60)
+        let now = Date()
+        model.lastActivity = now.addingTimeInterval(1 - interval)
+        XCTAssertTrue(model.recordActivity(at: now))
+        XCTAssertEqual(model.session, session)
+        XCTAssertFalse(model.recordActivity(at: now.addingTimeInterval(interval)))
+        XCTAssertNil(model.session)
+        XCTAssertTrue(model.heads.isEmpty)
+    }
+
     func testWorkspaceAutoLocksAnExpiredSessionWithoutAWindow() async throws {
         let (model, store, initial) = try await fixture()
         model.lock()
@@ -775,13 +809,14 @@ final class WorkspaceIntegrationTests: XCTestCase {
 
         // The SSH approval panel also installs its session through show(_:session:).
         model.lastActivity = Date().addingTimeInterval(-Double(model.autoLockMinutes * 60))
-        let deadline = ContinuousClock.now.advanced(by: .seconds(7))
-        while model.session != nil && ContinuousClock.now < deadline {
+        // Only the test watchdog pauses during system sleep. Expiration still uses wall time.
+        let deadline = SuspendingClock.now.advanced(by: .seconds(7))
+        while model.session != nil && SuspendingClock.now < deadline {
             try await Task.sleep(for: .milliseconds(20))
         }
         XCTAssertNil(model.session, "An expired session must lock even when there is no workspace window")
         guard model.session == nil else { return }
-        while (try? await store.heads(session)) != nil && ContinuousClock.now < deadline {
+        while (try? await store.heads(session)) != nil && SuspendingClock.now < deadline {
             try await Task.sleep(for: .milliseconds(20))
         }
         do {

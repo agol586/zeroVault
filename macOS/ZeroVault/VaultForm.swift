@@ -23,6 +23,12 @@ struct WalletDraftState {
         if draft == nil { draft = try WalletDraft(wordCount: wordCount) }
     }
 
+    mutating func replace(wordCount: Int) throws {
+        let replacement = try WalletDraft(wordCount: wordCount)
+        revokeAccess()
+        draft = replacement
+    }
+
     mutating func authorize(_ id: UUID) {
         if revealID == id, draft != nil { isAuthorized = true }
     }
@@ -122,6 +128,18 @@ struct VaultForm: View {
     @State private var biometricAlgorithm = DeviceEnvelopeAlgorithm.p256
     @State private var generateWallet = true
     @State private var walletWordCount = 24
+    private enum DraftChange {
+        case wallet(Int), walletMode(Bool), kind(Entry.Kind), sshSource(SSHKeySource), sshStorage(Bool)
+
+        var warning: String {
+            switch self {
+            case .wallet, .walletMode: L("当前未保存的助记词将被清除。")
+            case .kind: L("切换类型将清除当前类型的内容，保留标题和标签。")
+            case .sshSource, .sshStorage: L("当前未保存的私钥和证书将被清除。")
+            }
+        }
+    }
+    @State private var pendingChange: DraftChange?
     @State private var walletDraftState = WalletDraftState()
     @State private var kind = Entry.Kind.note
     @State private var preview: RestorePreview?
@@ -155,14 +173,12 @@ struct VaultForm: View {
     private func clearSSHKeyDraft() {
         text = ""
         certificate = ""
-        model.error = nil
     }
 
     @ViewBuilder private var newSSHKeyFields: some View {
         Picker(L("密钥来源"), selection: Binding(get: { sshKeySource }, set: { source in
             guard source != sshKeySource else { return }
-            clearSSHKeyDraft()
-            sshKeySource = source
+            requestChange(.sshSource(source))
         })) {
             Text(L("生成")).tag(SSHKeySource.generate)
             Text(L("导入")).tag(SSHKeySource.importKey)
@@ -174,8 +190,7 @@ struct VaultForm: View {
         case .generate:
             SSHStoragePicker(hardware: Binding(get: { hardwareSSH }, set: { hardware in
                 guard hardware != hardwareSSH else { return }
-                clearSSHKeyDraft()
-                hardwareSSH = hardware
+                requestChange(.sshStorage(hardware))
             }))
 
             if generatesHardwareSSH {
@@ -296,8 +311,43 @@ struct VaultForm: View {
         }
     }
 
-    private func refreshWallet(ready: Bool, replacingDraft: Bool = false) {
-        if replacingDraft { walletDraftState.reset() }
+    private func requestChange(_ change: DraftChange) {
+        let wouldDiscard: Bool
+        switch change {
+        case .wallet, .walletMode:
+            wouldDiscard = walletDraftState.draft != nil || !text.isEmpty || !current.isEmpty
+        case .sshSource, .sshStorage:
+            wouldDiscard = !text.isEmpty || !certificate.isEmpty
+        case .kind:
+            wouldDiscard = walletDraftState.draft != nil || hardware != HardwareInventory() ||
+                [text, username, service, certificate, sshComment ?? "", current].contains { !$0.isEmpty }
+        }
+        if wouldDiscard { pendingChange = change }
+        else { applyChange(change) }
+    }
+
+    private func applyChange(_ change: DraftChange) {
+        guard !model.busy else { return }
+        model.error = nil
+        switch change {
+        case .kind(let choice): applyKind(choice)
+        case .sshSource(let source):
+            clearSSHKeyDraft()
+            sshKeySource = source
+        case .sshStorage(let hardware):
+            clearSSHKeyDraft()
+            hardwareSSH = hardware
+        case .walletMode(let enabled): generateWallet = enabled
+        case .wallet(let count):
+            guard walletBiometricsReady else { return }
+            do {
+                try walletDraftState.replace(wordCount: count)
+                walletWordCount = count
+            } catch { model.error = L(error) }
+        }
+    }
+
+    private func refreshWallet(ready: Bool) {
         let needsDraft = walletDraftState.draft == nil
         do {
             try walletDraftState.updateBiometrics(ready: ready, wordCount: walletWordCount)
@@ -319,7 +369,9 @@ struct VaultForm: View {
                         .focused($focusedField, equals: .secret)
                 }
             } else {
-                Picker(L("方式"), selection: $generateWallet) {
+                Picker(L("方式"), selection: Binding(get: { generateWallet }, set: { enabled in
+                    if enabled != generateWallet { requestChange(.walletMode(enabled)) }
+                })) {
                     Text(L("生成离线钱包")).tag(true)
                     Text(L("导入助记词")).tag(false)
                 }.pickerStyle(.segmented).disabled(model.busy)
@@ -336,12 +388,14 @@ struct VaultForm: View {
                                 .disabled(current.isEmpty || model.busy)
                         }.accessibilityIdentifier("wallet.recoverySetup")
                     } else {
-                        Picker(L("助记词长度"), selection: $walletWordCount) {
+                        Picker(L("助记词长度"), selection: Binding(get: { walletWordCount }, set: { count in
+                            if count != walletWordCount { requestChange(.wallet(count)) }
+                        })) {
                             Text(L("12 词 · 128 bit")).tag(12)
                             Text(L("24 词 · 256 bit")).tag(24)
                         }.accessibilityIdentifier("wallet.words").disabled(model.busy)
                         Button {
-                            refreshWallet(ready: walletBiometricsReady, replacingDraft: true)
+                            requestChange(.wallet(walletWordCount))
                         } label: {
                             Label(L("重新生成"), systemImage: "arrow.clockwise")
                         }.disabled(model.busy)
@@ -373,9 +427,6 @@ struct VaultForm: View {
         }
         .onAppear {
             if existingSeed == nil && generateWallet { refreshWallet(ready: walletBiometricsReady) }
-        }
-        .onChange(of: walletWordCount) { _, _ in
-            refreshWallet(ready: walletBiometricsReady, replacingDraft: true)
         }
         .onChange(of: walletBiometricsReady) { _, ready in
             if existingSeed == nil && generateWallet { refreshWallet(ready: ready) }
@@ -482,8 +533,9 @@ struct VaultForm: View {
                 return titled && (generatesHardwareSSH ? signingPolicy.isAvailable : !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             if kind == .seed, model.usesSampleStore { return false }
-            if kind == .seed, existingSeed == nil, generateWallet {
-                return titled && walletBiometricsReady && walletDraftState.draft != nil
+            if kind == .seed, existingSeed == nil {
+                if generateWallet { return titled && walletBiometricsReady && walletDraftState.draft != nil }
+                return titled && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             }
             return titled
         case .password: return !current.isEmpty
@@ -537,8 +589,16 @@ struct VaultForm: View {
             let resolved = nameGuard.reconcile(oldValue: oldValue, newValue: newValue, nameFocused: focusedField == .name)
             if resolved != newValue { name = resolved }
         }
-        .onChange(of: [name, pass, confirm, current, username, text, tagText, sshComment ?? ""]) { _, _ in model.lastActivity = Date() }
+        .onChange(of: [name, pass, confirm, current, username, text, tagText, sshComment ?? ""]) { _, _ in _ = model.recordActivity() }
         .onAppear(perform: loadInitialState)
+        .confirmationDialog(L("替换当前草稿？"), isPresented: Binding(
+            get: { pendingChange != nil }, set: { if !$0 { pendingChange = nil } }
+        ), titleVisibility: .visible, presenting: pendingChange) { change in
+            Button(L("替换草稿"), role: .destructive) { applyChange(change) }
+            Button(L("取消"), role: .cancel) {}
+        } message: { change in
+            Text(change.warning)
+        }
         .confirmationDialog(L("放弃未保存的更改？"), isPresented: $discarding) {
             Button(L("放弃更改"), role: .destructive) { model.error = nil; model.panel = nil }
             Button(L("继续编辑"), role: .cancel) {}
@@ -581,6 +641,10 @@ struct VaultForm: View {
 
     private func selectKind(_ choice: Entry.Kind) {
         guard kind != choice else { return }
+        requestChange(.kind(choice))
+    }
+
+    private func applyKind(_ choice: Entry.Kind) {
         text = ""; certificate = ""; sshComment = nil; hardware = HardwareInventory(); username = ""; service = ""
         if kind == .seed { walletDraftState.reset(); current = "" }
         if choice == .ssh {
@@ -959,15 +1023,16 @@ struct VaultForm: View {
                 }
             }
             do {
+                var secret = savedSecret
                 switch kind {
                 case .totp: _ = try TimeCode(text)
                 case .sshPublic: _ = try SSHPublicIdentity(text)
                 case .ssh: _ = try SSHIdentity(savedSecret).certificateBlob(certificate)
-                case .seed: _ = try Mnemonic.validate(text)
+                case .seed: secret = try Mnemonic.validate(text).joined(separator: " ")
                 case .environment: _ = try EnvironmentSet.parse(text)
                 default: break
                 }
-                var entry = Entry(kind: kind, title: name, username: [.login, .totp, .passkey].contains(kind) ? username : "", secret: kind == .hardware ? "" : savedSecret)
+                var entry = Entry(kind: kind, title: name, username: [.login, .totp, .passkey].contains(kind) ? username : "", secret: kind == .hardware ? "" : secret)
                 entry.tags = editedTags
                 if [.login,.totp,.passkey].contains(kind), !service.isEmpty { entry.service = try CredentialDomain.normalize(service) }
                 if case .edit(_, let versions) = panel { entry.isFavorite = versions.first?.value?.isFavorite == true }

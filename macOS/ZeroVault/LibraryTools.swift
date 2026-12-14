@@ -989,20 +989,37 @@ struct WalletAddressRow: View {
         }
     }
 
-    var body: some View {
-        LabeledContent {
-            HStack(spacing: 5) {
-                Text(address).font(.callout.monospaced()).fixedSize(horizontal: false, vertical: true)
-                if let copy {
-                    VaultCopyAction(L("复制 %@ 收款地址", chain.rawValue), action: copy)
-                }
+    private var networkLabel: some View {
+        HStack(spacing: 8) {
+            VaultBadge(title: chain.rawValue, foreground: VaultPalette.steel, tint: VaultPalette.steel)
+            Text(network).font(.callout.weight(.medium))
+        }.help(chain.path)
+    }
+
+    private var addressLine: some View {
+        HStack(spacing: 5) {
+            Text(address).font(.callout.monospaced()).fixedSize(horizontal: false, vertical: true)
+            if let copy {
+                VaultCopyAction(L("复制 %@ 收款地址", chain.rawValue), action: copy)
+                    .fixedSize()
             }
-        } label: {
-            HStack(spacing: 8) {
-                VaultBadge(title: chain.rawValue, foreground: VaultPalette.steel, tint: VaultPalette.steel)
-                Text(network).font(.callout.weight(.medium))
-            }.help(chain.path)
         }
+    }
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+                networkLabel
+                Spacer(minLength: 0)
+                addressLine
+            }.fixedSize(horizontal: true, vertical: false)
+            VStack(alignment: .leading, spacing: 6) {
+                networkLabel
+                addressLine
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 6)
     }
 }
 

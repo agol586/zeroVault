@@ -52,8 +52,6 @@ struct AssetSummary: View {
     private var canAccessSSHPrivateKey: Bool { deviceEnabled || allowsSSHPrivateKeyPassword }
     @State private var revealed: Entry?
     @State private var privateKeyPreview: String?
-    @State private var receivingAddresses: WalletAddresses?
-    @State private var invalidAddresses = false
     private struct CopiedCodeState: Equatable {
         let identifier: String
         let token = UUID()
@@ -92,19 +90,6 @@ struct AssetSummary: View {
         }
         .onChange(of: phase) { _, phase in if phase != .active { revealed = nil } }
     }
-    private func checkReceivingAddresses() async {
-        receivingAddresses = nil
-        invalidAddresses = false
-        guard entry.hasWalletRecoveryVerification, let session = model.session, let store = model.store else { return }
-        do {
-            let checked = try await store.receiveAddresses(for: revision, session: session)
-            guard !Task.isCancelled, model.session == session else { return }
-            receivingAddresses = checked
-        } catch {
-            if !Task.isCancelled, model.session == session { invalidAddresses = true }
-        }
-    }
-
     private func codeField(_ label: String, value: String, identifier: String) -> some View {
         let isCopied = copiedCodeField?.identifier == identifier
         let copiedColor: Color = contrast == .increased ? .primary : VaultPalette.teal
@@ -552,6 +537,7 @@ struct AssetSummary: View {
             .vaultInsetPanel()
             #endif
         case .seed:
+            let receivingAddresses = model.usesSampleStore ? nil : model.verifiedWalletAddresses[revision.id]
             if model.usesSampleStore || receivingAddresses != nil {
                 HStack {
                     Label(L("离线派生多链收款地址"), systemImage: "point.3.connected.trianglepath.dotted").font(.headline)
@@ -565,7 +551,10 @@ struct AssetSummary: View {
                 }
                 VStack(spacing: 0) {
                     if let receivingAddresses {
-                        WalletAddressRows(addresses: receivingAddresses, copy: { model.copySecret($0) })
+                        WalletAddressRows(addresses: receivingAddresses) { address in
+                            guard model.verifiedWalletAddresses[revision.id] == receivingAddresses else { return }
+                            model.copySecret(address)
+                        }
                     } else if model.usesSampleStore {
                         ForEach(WalletAddresses.Chain.allCases, id: \.self) { chain in
                             WalletAddressRow(chain: chain, address: chain.rawValue + "-DEMO-ADDRESS")
@@ -575,10 +564,12 @@ struct AssetSummary: View {
                 #if os(macOS)
                 .padding(.horizontal, 12).vaultInsetPanel()
                 #endif
-            } else if invalidAddresses {
+            } else if model.invalidWalletRevisionIDs.contains(revision.id) {
                 Label(L("收款地址与助记词无法核对，请检查备份来源。"), systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.secondary)
-            } else if entry.walletAddresses != nil && !entry.hasWalletRecoveryVerification {
+            } else if entry.hasWalletRecoveryVerification {
+                ProgressView()
+            } else if entry.walletAddresses != nil {
                 if VaultStore.biometricsAvailable, deviceEnabled, let session = model.session {
                     Button(L("验证助记词访问后显示收款地址…")) {
                         model.run { store in
@@ -592,9 +583,7 @@ struct AssetSummary: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            mnemonicPanel.task(id: entry.hasWalletRecoveryVerification) {
-                if !model.usesSampleStore { await checkReceivingAddresses() }
-            }
+            mnemonicPanel
         default: EmptyView()
         }
     }
