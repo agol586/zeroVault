@@ -8,17 +8,21 @@ macOS Debug 构建提供原生邀请验收入口，仅使用合成标记。[双 
 
 给宿主 App ID 关联 CloudKit 容器并启用推送。同一同步环境使用匹配的团队、容器和分发配置。发布前把使用的记录类型部署到生产环境。[Apple CloudKit 配置](https://developer.apple.com/documentation/cloudkit/enabling-cloudkit-in-your-app)
 
-本机构建可用 `macOS/Signing/Cloud.local.xcconfig`，配置开发团队、Bundle ID 和需要的容器。以下示例使用占位值。
+在本机 `macOS/Signing/Cloud.local.xcconfig` 中启用系统填充和 CloudKit。两个目标使用同一团队，保留项目按构建配置选择的 Bundle ID。
 
 ```xcconfig
-#include "CloudKit.xcconfig"
-DEVELOPMENT_TEAM = YOUR_TEAM_ID
-ZV_APP_IDENTIFIER = com.example.ZeroVault
+DEVELOPMENT_TEAM = Y9L4G2WAGN
+#include "Development.xcconfig"
 ```
 
-默认容器是 `iCloud.$(ZV_APP_IDENTIFIER)`，可通过 `ZV_CLOUD_CONTAINER` 指定。核对 `ZV_PUSH_ENVIRONMENT` 和分发描述文件。[签名基线](implementation-roadmap.md#待验收)
+| 构建 | 宿主 | CloudKit 容器 | 云环境 / 推送 |
+| --- | --- | --- | --- |
+| Debug | ZeroVault Dev | `iCloud.agol586.zerovault.dev` | Development / development |
+| Release | ZeroVault | `iCloud.agol586.zerovault` | Production / production |
 
-在 Google Cloud 项目启用 Drive API，为签名宿主的 Bundle ID 注册 iOS 类型 OAuth Client ID。发布构建注入正式项目的各平台客户端，开发构建可在 `Cloud.local.xcconfig` 配置独立测试项目。以下值仅为示例。
+只给宿主关联对应容器。扩展与宿主共享同一环境的 App Group 和钥匙串组。Release 构建还需匹配的分发身份和描述文件。[签名基线](implementation-roadmap.md#待验收)
+
+在 Google Cloud 项目启用 Drive API，为签名宿主的 Bundle ID 注册 iOS 类型 OAuth Client ID。发布构建注入正式项目的各平台客户端，开发构建可在 `Cloud.local.xcconfig` 配置独立测试项目。以下为正式版示例，开发版将变量前缀 `ZV_GOOGLE_DRIVE_` 改为 `ZV_GOOGLE_DRIVE_DEV_`，未设置时不会沿用正式版配置。
 
 ```xcconfig
 ZV_GOOGLE_DRIVE_MAC_CLIENT_ID = 1234-example-mac.apps.googleusercontent.com

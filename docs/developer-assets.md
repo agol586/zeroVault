@@ -158,7 +158,13 @@ flowchart TD
 
 ## 配置 Apple 系统能力
 
-宿主的默认 Bundle ID 是 `com.agol586.zerovault`，凭据扩展是 `com.agol586.zerovault.credentials`。配置系统填充时，给两个目标各注册一个 App ID，启用 AutoFill Credential Provider，并加入同一个 App Group 和 Keychain Group。要用 iCloud，再配宿主的同步权限。[iCloud 签名](cloud-sync.md#签名构建)
+Debug 的 ZeroVault Dev 使用 `agol586.zerovault.dev`，Release 的 ZeroVault 使用 `agol586.zerovault`。凭据扩展在对应标识后追加 `.credentials`。配置系统填充时，给两个目标各注册一个 App ID，启用 AutoFill Credential Provider，并加入同一个 App Group 和 Keychain Group。要用 iCloud，再配宿主的同步权限。[iCloud 签名](cloud-sync.md#签名构建)
+
+同时启用系统填充和 CloudKit 开发权限时，在本机的 `macOS/Signing/Cloud.local.xcconfig` 中保留已有 OAuth 配置，设置 `DEVELOPMENT_TEAM`，再加入 `#include "Development.xcconfig"`。团队须与 Xcode 两个目标一致。该模板按 Debug 和 Release 分别选择开发和生产推送环境，适用于 App ID 前缀等于团队 ID 的项目。
+
+- 主应用和扩展在同一平台共用 App Group。iOS 使用 `group.<主应用 Bundle ID>`，macOS 使用[团队前缀](https://developer.apple.com/documentation/xcode/accessing-app-group-containers) `<团队 ID>.<主应用 Bundle ID>`。两个平台的共享钥匙串组为 `<团队 ID>.<主应用 Bundle ID>.autofill`。每个目标仍保留各自的默认钥匙串组。
+- 只有主应用使用 `iCloud.<主应用 Bundle ID>`、CloudKit 和开发推送权限。开发签名需要为主应用、扩展分别配置描述文件。
+- 构建后在 Mac 上运行 `scripts/verify-development-signing.py "<ZeroVault Dev.app 路径>" <团队 ID>`。验签脚本默认检查 `agol586.zerovault.dev`，其他标识需追加 `--bundle <主应用 Bundle ID>`。检查包括两份签名、描述文件、运行时标识及 Mac 内嵌 CLI 的签名。无签名编译无法验证权限。
 
 使用过 `local.zerovault.offline` 开发版时，先在旧版导出加密备份，再在正式版恢复并重新启用本机解锁和系统填充。需要重新构建旧版以读取原沙盒时，可将 `ZV_APP_IDENTIFIER` 覆盖为 `local.zerovault.offline`。[备份与恢复](vault-format.md#备份与恢复)
 
