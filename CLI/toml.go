@@ -204,6 +204,8 @@ func findProjectConfig(dir string) (*projectConfig, error) {
 			}
 			cfg.Path = path
 			return cfg, nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir || dir == home {

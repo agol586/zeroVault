@@ -161,3 +161,54 @@ func TestRunRedactedStreamsAndForwardsExitCode(t *testing.T) {
 		t.Fatalf("%q %v", data, err)
 	}
 }
+
+func TestResolveCommandPreservesPathComponents(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "project", "bin"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("project/bin", filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{root, filepath.Join(root, "project")} {
+		if err := os.WriteFile(filepath.Join(dir, "tool"), []byte("fixture"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"./missing/../tool", "./tool/", "./tool/../tool"} {
+		if path, _, err := resolveCommand(name, root); err == nil {
+			t.Errorf("%q incorrectly resolved to %q", name, path)
+		}
+	}
+	want, err := os.Stat(filepath.Join(root, "project", "tool"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"./link/../tool", root + "/link/../tool"} {
+		path, got, err := resolveCommand(name, root)
+		if err != nil || !os.SameFile(want, got) {
+			t.Errorf("%q resolved to %q instead of project/tool: %v", name, path, err)
+		}
+	}
+}
+
+func TestMCPWorkingDirectoryPreservesParentTraversal(t *testing.T) {
+	root := t.TempDir()
+	if _, err := absoluteDir(root + "/missing/.."); err == nil {
+		t.Error("accepted a missing intermediate directory")
+	}
+	if err := os.MkdirAll(filepath.Join(root, "project", "bin"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("project/bin", filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	got, err := absoluteDir(root + "/link/..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := filepath.EvalSymlinks(filepath.Join(root, "project"))
+	if err != nil || got != want {
+		t.Fatalf("working directory = %q, want %q: %v", got, want, err)
+	}
+}

@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -24,10 +25,13 @@ const (
 
 var mcpProtocols = []string{"2025-06-18", "2025-03-26", "2024-11-05"}
 
+var integerID = regexp.MustCompile(`^-?[0-9]+$`)
+
 type rpcRequest struct {
-	ID     json.RawMessage `json:"id"`
-	Method string          `json:"method"`
-	Params json.RawMessage `json:"params"`
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params"`
 }
 
 type rpcError struct {
@@ -151,12 +155,24 @@ func runMCP(in io.Reader, out io.Writer, b broker) error {
 }
 
 func (s *mcpServer) handle(line []byte) *rpcResponse {
+	invalid := func(code int, message string) *rpcResponse {
+		return &rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{code, message}}
+	}
 	var req rpcRequest
 	if err := json.Unmarshal(line, &req); err != nil {
-		return &rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{-32700, "无法解析 JSON"}}
+		if !json.Valid(line) {
+			return invalid(-32700, "无法解析 JSON")
+		}
+		return invalid(-32600, "请求无效")
+	}
+	if req.JSONRPC != "2.0" || req.Method == "" {
+		return invalid(-32600, "请求无效")
 	}
 	if len(req.ID) == 0 { // 通知不需要回复
 		return nil
+	}
+	if req.ID[0] != '"' && !integerID.Match(req.ID) {
+		return invalid(-32600, "请求 ID 必须是字符串或整数")
 	}
 	reply := func(result any) *rpcResponse { return &rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: result} }
 	fail := func(code int, message string) *rpcResponse {
@@ -221,11 +237,14 @@ func absoluteDir(path string) (string, error) {
 	if !filepath.IsAbs(path) {
 		return "", errors.New("cwd 必须是绝对路径")
 	}
-	path = filepath.Clean(path)
 	if info, err := os.Stat(path); err != nil || !info.IsDir() {
 		return "", errors.New("cwd 不是现有目录")
 	}
-	return path, nil
+	// Preserve ordinary directory aliases, but resolve links before traversing parents.
+	if strings.Contains(path+"/", "/../") {
+		return filepath.EvalSymlinks(path)
+	}
+	return filepath.Clean(path), nil
 }
 
 func (s *mcpServer) listCapabilities(arguments json.RawMessage) toolResult {
@@ -241,7 +260,7 @@ func (s *mcpServer) listCapabilities(arguments json.RawMessage) toolResult {
 	if err != nil {
 		return textResult(err.Error(), true)
 	}
-	view, err := describeFor(s.b, cwd, args.Vault, args.Set)
+	view, err := describeFor(s.b, cwd, args.Vault, args.Set, "mcp")
 	if err != nil {
 		return textResult(err.Error(), true)
 	}

@@ -166,15 +166,19 @@ func setEnv(env []string, key, value string) []string {
 	return append(out, key+"="+value)
 }
 
-func resolveCommand(argv0 string) (string, os.FileInfo, error) {
+func resolveCommand(argv0, cwd string) (string, os.FileInfo, error) {
+	// Keep ".." and trailing slashes intact until LookPath checks the actual file.
+	if cwd != "" && !filepath.IsAbs(argv0) && strings.ContainsRune(argv0, os.PathSeparator) {
+		argv0 = cwd + string(os.PathSeparator) + argv0
+	}
 	path, err := exec.LookPath(argv0)
 	if err != nil {
 		return "", nil, err
 	}
-	if path, err = filepath.Abs(path); err != nil {
+	if path, err = filepath.EvalSymlinks(path); err != nil {
 		return "", nil, err
 	}
-	if path, err = filepath.EvalSymlinks(path); err != nil {
+	if path, err = filepath.Abs(path); err != nil {
 		return "", nil, err
 	}
 	target, err := os.Stat(path)
@@ -185,6 +189,22 @@ func resolveCommand(argv0 string) (string, os.FileInfo, error) {
 		return "", nil, errors.New("所选命令不是普通文件")
 	}
 	return path, target, nil
+}
+
+// A child environment can carry only one value per destination.
+func (p runPlan) checkDestinations(plain map[string]string) error {
+	if p.SSHKey != "" {
+		if _, exists := plain["SSH_AUTH_SOCK"]; exists {
+			return errors.New("SSH_AUTH_SOCK 已用于指定的 SSH 代理")
+		}
+	}
+	for _, pair := range p.FileVars {
+		name := pair[0]
+		if _, exists := plain[name]; exists || (name == "SSH_AUTH_SOCK" && p.SSHKey != "") {
+			return fmt.Errorf("--file-var 的目标变量 %s 已被占用", name)
+		}
+	}
+	return nil
 }
 
 func prepare(b broker, p runPlan) (*prepared, error) {
@@ -200,8 +220,22 @@ func prepare(b broker, p runPlan) (*prepared, error) {
 	if p.Vars != nil && len(p.Vars) == 0 && len(p.FileVars) == 0 {
 		return nil, errors.New("未选择要注入的变量")
 	}
+	// Explicit selections can be checked before prompting. Whole sets are only known after approval.
+	if p.Vars != nil || len(p.FileVars) > 0 {
+		selected := make(map[string]string, len(p.Vars))
+		for _, name := range p.Vars {
+			selected[name] = ""
+		}
+		mapped, err := applyMap(selected, p.Map)
+		if err != nil {
+			return nil, err
+		}
+		if err := p.checkDestinations(mapped); err != nil {
+			return nil, err
+		}
+	}
 	argv := append([]string(nil), p.Argv...)
-	path, target, err := resolveCommand(argv[0])
+	path, target, err := resolveCommand(argv[0], p.Cwd)
 	if err != nil {
 		return nil, err
 	}
@@ -245,6 +279,9 @@ func prepare(b broker, p runPlan) (*prepared, error) {
 		for k, v := range plain {
 			out.secrets[k] = v
 		}
+	}
+	if err := p.checkDestinations(plain); err != nil {
+		return nil, err
 	}
 	out.env = buildEnv(os.Environ(), plain, p.CleanEnv)
 	if p.SSHKey != "" {
@@ -410,7 +447,7 @@ func runVars(args []string, output io.Writer, b broker) error {
 	if err != nil {
 		return err
 	}
-	result, err := describeFor(b, cwd, *vault, *set)
+	result, err := describeFor(b, cwd, *vault, *set, "zv")
 	if err != nil {
 		return err
 	}
@@ -437,7 +474,7 @@ type sshKeyView struct {
 }
 
 // describeFor 合并服务端的名称清单与 .zv.toml 的声明；声明存在时只显示其允许的变量与 SSH 密钥。
-func describeFor(b broker, cwd, vault, set string) (*capabilityView, error) {
+func describeFor(b broker, cwd, vault, set, source string) (*capabilityView, error) {
 	cfg, err := findProjectConfig(cwd)
 	if err != nil {
 		return nil, err
@@ -454,7 +491,7 @@ func describeFor(b broker, cwd, vault, set string) (*capabilityView, error) {
 	if vault == "" {
 		return nil, errors.New("请指定保险箱")
 	}
-	caps, err := b.describe(request{Version: 1, Vault: vault, Set: set, Argv: []string{}, Cwd: "/", Source: "zv"})
+	caps, err := b.describe(request{Version: 1, Vault: vault, Set: set, Argv: []string{}, Cwd: cwd, Source: source})
 	if err != nil {
 		return nil, err
 	}

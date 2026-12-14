@@ -158,7 +158,7 @@ func TestEmptyProjectSelectionsDoNotRequestUndeclaredCapabilities(t *testing.T) 
 		t.Fatal(err)
 	}
 	b := newFake()
-	view, err := describeFor(b, root, "", "")
+	view, err := describeFor(b, root, "", "", "zv")
 	if err != nil || len(view.Variables) != 1 || len(view.Variables[0].Variables) != 0 || len(view.Services) != 0 || len(view.SSHKeys) != 0 {
 		t.Fatalf("empty project declarations: %+v, %v", view, err)
 	}
@@ -303,6 +303,9 @@ func TestMCPListCapabilitiesIsNamesOnly(t *testing.T) {
 	b := newFake()
 	call := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_capabilities","arguments":{"cwd":"` + root + `","vault":"合成箱"}}}`
 	text, isError := toolText(t, rpc(t, b, call)[0])
+	if len(b.requests) != 1 || b.requests[0].Source != "mcp" || b.requests[0].Cwd != root {
+		t.Fatalf("missing MCP source or project directory: %+v", b.requests)
+	}
 	if isError || strings.Contains(text, "synthetic-token") || !strings.Contains(text, "API_TOKEN") || !strings.Contains(text, "deploy") {
 		t.Fatalf("%v %s", isError, text)
 	}
@@ -454,5 +457,105 @@ func TestMCPRejectsOversizedFrame(t *testing.T) {
 	err := runMCP(strings.NewReader(huge), &out, newFake())
 	if err == nil || !strings.Contains(err.Error(), "exceeds") {
 		t.Fatalf("expected frame size error, got %v", err)
+	}
+}
+
+func TestPrepareRejectsConflictingDestinationsBeforeApproval(t *testing.T) {
+	for _, dest := range []string{"TOKEN", "SSH_AUTH_SOCK"} {
+		b := newFake()
+		plan := runPlan{Vault: "fixture", Set: "dev", Vars: []string{"API_TOKEN"},
+			FileVars: [][2]string{{dest, "DB_PASSWORD"}}, SSHKey: "deploy",
+			Argv: []string{"/usr/bin/true"}, Cwd: t.TempDir(), Source: "zv"}
+		plan.Map.Set("API_TOKEN=TOKEN")
+		if p, err := prepare(b, plan); err == nil {
+			p.release()
+			t.Errorf("accepted conflicting destination %s", dest)
+		}
+		if len(b.requests) != 0 {
+			t.Errorf("requested approval for conflicting destination %s", dest)
+		}
+	}
+}
+
+func TestMCPInvalidRequestDoesNotReachBrokerAndNextPingWorks(t *testing.T) {
+	b := newFake()
+	replies := rpc(t, b,
+		`{"jsonrpc":"1.0","id":1,"method":"tools/call","params":{"name":"list_capabilities","arguments":{"vault":"fixture"}}}`,
+		`{"jsonrpc":"2.0","id":{},"method":"ping"}`,
+		`{"jsonrpc":"2.0","id":"next","method":"ping"}`)
+	if len(b.requests) != 0 || len(replies) != 3 || replies[2]["id"] != "next" || replies[2]["result"] == nil {
+		t.Fatalf("unexpected requests or replies: %d, %v", len(b.requests), replies)
+	}
+	for _, reply := range replies[:2] {
+		if e, ok := reply["error"].(map[string]any); !ok || e["code"] != float64(-32600) {
+			t.Fatalf("expected invalid request: %v", reply)
+		}
+	}
+}
+
+func TestMCPRejectsFileDestinationMatchingMappedVariable(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("ZV_VAULT", "fixture")
+	t.Setenv("ZV_SET", "dev")
+	b := newFake()
+	server := mcpServer{b: b}
+	args, err := json.Marshal(map[string]any{
+		"argv": []string{"/usr/bin/true"}, "cwd": root, "vars": []string{"API_TOKEN"},
+		"map": map[string]string{"API_TOKEN": "TOKEN"}, "file_vars": map[string]string{"TOKEN": "DB_PASSWORD"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result := server.runWithSecrets(args); !result.IsError || len(b.requests) != 0 {
+		t.Fatal("file destination conflict reached the host")
+	}
+}
+
+func TestWholeSetConflictStopsBeforeSSHScope(t *testing.T) {
+	b := newFake()
+	plan := runPlan{Vault: "fixture", Set: "dev", SSHKey: "deploy",
+		Argv: []string{"/usr/bin/true"}, Cwd: t.TempDir(), Source: "zv"}
+	if err := plan.Map.Set("API_TOKEN=SSH_AUTH_SOCK"); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := prepare(b, plan); err == nil {
+		p.release()
+		t.Fatal("mapped variable was silently replaced by the SSH socket")
+	}
+	if len(b.requests) != 1 || b.released != 0 {
+		t.Fatal("requested an SSH scope after detecting the conflict")
+	}
+}
+
+func TestMCPRelativeCommandUsesRequestedDirectory(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("ZV_VAULT", "fixture")
+	t.Setenv("ZV_SET", "dev")
+	if err := os.Symlink("/usr/bin/true", filepath.Join(root, "fixture-command")); err != nil {
+		t.Fatal(err)
+	}
+	b := newFake()
+	server := mcpServer{b: b}
+	args, err := json.Marshal(map[string]any{"cwd": root, "argv": []string{"./fixture-command"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := server.runWithSecrets(args)
+	if result.IsError || len(b.requests) != 1 || b.requests[0].Argv[0] != "/usr/bin/true" || b.requests[0].Cwd != root {
+		t.Fatalf("unexpected relative command: %v, %+v", result.Content, b.requests)
+	}
+}
+
+func TestProjectLookupStopsOnFilesystemError(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, projectConfigName), []byte("vault = 'outer'"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(root, "not-a-directory")
+	if err := os.WriteFile(file, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := findProjectConfig(file); err == nil {
+		t.Fatal("used parent config after lookup error")
 	}
 }
