@@ -79,6 +79,11 @@ struct VaultSyncSettings: View {
     @State private var problem: String?
     @State private var choosePassword = false
 
+    private var syncFailed: Bool {
+        if case .error = model.syncState { return true }
+        return false
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             if let session = model.session {
@@ -103,7 +108,12 @@ struct VaultSyncSettings: View {
                     }
                 }.formStyle(.grouped).disabled(model.cloudBusy)
                 if model.vaultSyncSettingsError == nil, let status = problem ?? model.syncStatusText {
-                    Text(status).font(.callout).foregroundStyle(problem != nil ? VaultPalette.danger : .secondary)
+                    if problem != nil || syncFailed {
+                        Label(status, systemImage: "exclamationmark.triangle")
+                            .font(.callout).foregroundStyle(VaultPalette.danger)
+                    } else {
+                        Text(status).font(.callout).foregroundStyle(.secondary)
+                    }
                 }
             }
             HStack {
@@ -141,7 +151,8 @@ struct VaultSyncSettings: View {
             Section {
                 Text(enabled ? L("保存条目后自动同步，解锁期间也会定期检查变更。")
                              : L("开启后，加密的修订将上传到 %@。", backend.displayName))
-                Button(enabled ? L("立即同步") : L("为本箱开启同步")) {
+                let action = syncFailed ? L("重试同步") : L("立即同步")
+                Button(enabled ? action : L("为本箱开启同步")) {
                     sync(session, backend: backend, enable: !enabled)
                 }
                 if model.syncState == .passwordConflict {

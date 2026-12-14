@@ -1,3 +1,4 @@
+import CloudKit
 import SwiftUI
 import XCTest
 @testable import VaultCore
@@ -5,6 +6,19 @@ import XCTest
 
 @MainActor
 final class LibraryTests: XCTestCase {
+    func testCloudKitErrorsOfferLocalizedRecovery() {
+        let network = NSError(domain: CKErrorDomain, code: 4)
+        L10n.setOverride(.zhHans)
+        defer { L10n.setOverride(nil) }
+        XCTAssertEqual(L(network), "无法连接 iCloud。请检查网络连接后重试。")
+        XCTAssertEqual(L(CKError(.networkUnavailable)), L(network))
+        XCTAssertEqual(L(CKError(.requestRateLimited)), "iCloud 暂时无法处理请求，请稍后重试。")
+        XCTAssertEqual(L(CKError(.notAuthenticated)), "请在系统设置中登录 iCloud，再重试同步。")
+        L10n.setOverride(.en)
+        XCTAssertEqual(L(network), "Couldn’t connect to iCloud. Check your network connection and try again.")
+        XCTAssertEqual(L("重试同步"), "Retry Sync")
+    }
+
     private func revision(_ value: Entry?, item: UUID = UUID()) -> Revision {
         Revision(id: UUID(), item: item, parents: [], value: value)
     }

@@ -534,6 +534,9 @@
 "请核对 BIP-39 词表、词数和校验和。支持英文、简体中文和繁体中文。" = "Check the BIP-39 word list, word count, and checksum. English, Simplified Chinese, and Traditional Chinese are supported.";
 "同步服务尚未正确配置。" = "The sync service is not configured correctly.";
 "同步账号与本箱绑定的账号不一致。请切回原账号。" = "This vault is linked to a different sync account. Switch back to its original account.";
+"无法连接 iCloud。请检查网络连接后重试。" = "Couldn’t connect to iCloud. Check your network connection and try again.";
+"iCloud 暂时无法处理请求，请稍后重试。" = "iCloud can’t process this request right now. Try again later.";
+"重试同步" = "Retry Sync";
 "请在系统设置中登录 iCloud，再重试同步。" = "Sign in to iCloud in system settings, then retry sync.";
 "此设备的 iCloud 访问受到限制，请检查系统设置。" = "iCloud access is restricted on this device. Check your system settings.";
 "暂时无法确认 iCloud 账号状态，请稍后重试。" = "The iCloud account status is unavailable. Try again later.";

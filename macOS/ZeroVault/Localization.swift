@@ -1,3 +1,4 @@
+import CloudKit
 import Foundation
 import SwiftUI
 import VaultCore
@@ -126,6 +127,17 @@ func L(_ key: String, _ args: CVarArg...) -> String {
 }
 
 func L(_ error: Error) -> String {
+    if let cloud = error as? CKError {
+        switch cloud.code {
+        case .networkFailure, .networkUnavailable:
+            return L("无法连接 iCloud。请检查网络连接后重试。")
+        case .serviceUnavailable, .requestRateLimited, .zoneBusy:
+            return L("iCloud 暂时无法处理请求，请稍后重试。")
+        case .notAuthenticated:
+            return L("请在系统设置中登录 iCloud，再重试同步。")
+        default: break
+        }
+    }
     if error as? VaultError == .weakPassword {
         return L("请使用至少 %d 个字符，避开常见口令、简单重复和连续序列。", VaultPasswordPolicy.minimumLength)
     }
