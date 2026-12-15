@@ -25,6 +25,7 @@
 		F50000000000000000000009 /* VaultForm.swift in Sources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000008 /* VaultForm.swift */; };
 		F5000000000000000000000B /* EntryDetailViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = F5000000000000000000000A /* EntryDetailViews.swift */; };
 		F5000000000000000000000D /* SSHAndDeveloperViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = F5000000000000000000000C /* SSHAndDeveloperViews.swift */; };
+		FB224000000000000000000D /* ApprovalInbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB224000000000000000000C /* ApprovalInbox.swift */; };
 		FB114000000000000000000D /* AgentAccessViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB114000000000000000000C /* AgentAccessViews.swift */; };
 		F5000000000000000000000F /* EnvironmentAndAutoFillViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = F5000000000000000000000E /* EnvironmentAndAutoFillViews.swift */; };
 		F50000000000000000000011 /* VaultWindow+EntryList.swift in Sources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000010 /* VaultWindow+EntryList.swift */; };
@@ -83,6 +84,7 @@
 		F50000000000000000000008 /* VaultForm.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultForm.swift; sourceTree = "<group>"; };
 		F5000000000000000000000A /* EntryDetailViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EntryDetailViews.swift; sourceTree = "<group>"; };
 		F5000000000000000000000C /* SSHAndDeveloperViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SSHAndDeveloperViews.swift; sourceTree = "<group>"; };
+		FB224000000000000000000C /* ApprovalInbox.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApprovalInbox.swift; sourceTree = "<group>"; };
 		FB114000000000000000000C /* AgentAccessViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentAccessViews.swift; sourceTree = "<group>"; };
 		F5000000000000000000000E /* EnvironmentAndAutoFillViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EnvironmentAndAutoFillViews.swift; sourceTree = "<group>"; };
 		F50000000000000000000010 /* VaultWindow+EntryList.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "VaultWindow+EntryList.swift"; sourceTree = "<group>"; };
@@ -154,6 +156,7 @@
 				F50000000000000000000008 /* VaultForm.swift */,
 				F5000000000000000000000A /* EntryDetailViews.swift */,
 				F5000000000000000000000C /* SSHAndDeveloperViews.swift */,
+				FB224000000000000000000C /* ApprovalInbox.swift */,
 				FB114000000000000000000C /* AgentAccessViews.swift */,
 				F5000000000000000000000E /* EnvironmentAndAutoFillViews.swift */,
 				F10000000000000000000005 /* VaultWindow.swift */,
@@ -304,6 +307,7 @@
 				F50000000000000000000009 /* VaultForm.swift in Sources */,
 				F5000000000000000000000B /* EntryDetailViews.swift in Sources */,
 				F5000000000000000000000D /* SSHAndDeveloperViews.swift in Sources */,
+				FB224000000000000000000D /* ApprovalInbox.swift in Sources */,
 				FB114000000000000000000D /* AgentAccessViews.swift in Sources */,
 				F5000000000000000000000F /* EnvironmentAndAutoFillViews.swift in Sources */,
 				F10000000000000000000006 /* VaultWindow.swift in Sources */,

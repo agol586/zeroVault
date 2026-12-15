@@ -374,13 +374,10 @@ extension VaultWindow {
                 }
                 .padding(8)
                 .background(.quaternary.opacity(0.65), in: RoundedRectangle(cornerRadius: 10))
-                if !model.sshRequests.isEmpty {
-                    Menu {
-                        ForEach(model.sshRequests) { request in
-                            Button(request.process + " · " + request.requestID) { model.presentSSHRequest(request) }
-                        }
-                    } label: { Label(L("SSH 待确认（%d）", model.sshRequests.count), systemImage: "signature") }
-                    .padding(.horizontal, 8)
+                if model.pendingApprovalCount > 0 {
+                    Button(action: model.showApprovalInbox) {
+                        Label(L("待审批（%d）", model.pendingApprovalCount), systemImage: "bell.badge.fill")
+                    }
                 }
             }
             HStack(spacing: 4) {

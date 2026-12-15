@@ -552,12 +552,14 @@ struct CLIPromptView: View {
             case .unlock(let request, _): unlock(request)
             case .approve(let request):
                 if prompt.isMCP {
-                    AgentApprovalView(request: request) { model.answerCLI(prompt, $0) }.id(request.id)
+                    AgentApprovalView(request: request, deadline: model.approvalDeadlines[prompt.id]) {
+                        model.answerCLI(prompt, $0)
+                    }.id(request.id)
                 } else { approve(request) }
             }
         }
         .padding(20)
-        .frame(width: prompt.isMCP ? 520 : 460)
+        .frame(width: 520)
     }
 
     private func details(vault: String, set: String, argv0: String, cwd: String) -> some View {
@@ -571,7 +573,8 @@ struct CLIPromptView: View {
 
     private func unlock(_ request: CLIUnlockRequest) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            Label(prompt.isMCP ? L("解锁保险箱以处理 MCP 请求") : L("解锁保险箱以运行 zv"), systemImage: "lock.open").font(.headline)
+            ApprovalHeading(title: prompt.isMCP ? L("解锁保险箱以处理 MCP 请求") : L("解锁保险箱以运行 zv"),
+                            subtitle: request.vault, symbol: "lock.open", deadline: model.approvalDeadlines[prompt.id])
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
                     details(vault: request.vault, set: request.set, argv0: request.argv0, cwd: request.cwd)
@@ -579,6 +582,8 @@ struct CLIPromptView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .textSelection(.enabled)
             }.frame(height: 144)
+            .padding(12)
+            .background(VaultPalette.card, in: RoundedRectangle(cornerRadius: 10))
             SecureField(L("保险箱主密码"), text: $password)
                 .vaultPlainTextInput()
                 .focused($passwordFocused)
@@ -617,8 +622,8 @@ struct CLIPromptView: View {
 
     private func approve(_ request: CLIApprovalRequest) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            Label(L("允许 zv 注入环境变量？"), systemImage: "terminal").font(.headline)
-                .accessibilityAddTraits(.isHeader)
+            ApprovalHeading(title: L("允许 zv 注入环境变量？"), subtitle: request.argv.first ?? "zv",
+                            symbol: "terminal", deadline: model.approvalDeadlines[prompt.id])
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
                     LabeledContent(L("来源"), value: "zv")
@@ -633,6 +638,8 @@ struct CLIPromptView: View {
                 .textSelection(.enabled)
             }
             .frame(height: 190)
+            .padding(12)
+            .background(VaultPalette.card, in: RoundedRectangle(cornerRadius: 10))
             if request.highRisk {
                 Label(L("此条目带有生产或高风险标签，不能设为始终允许。"), systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.orange).font(.caption)
@@ -748,7 +755,6 @@ struct CLIAuthorizationSection: View {
 struct SSHApprovalView: View {
     @ObservedObject var model: VaultWorkspace
     let request: SSHAgentRequest
-    var biometricStatus: () -> DeviceBiometricsStatus = { VaultStore.biometricStatus }
     @State private var password = ""
     @State private var allowsMacPassword = false
     @State private var canUseDevice = false
@@ -761,24 +767,19 @@ struct SSHApprovalView: View {
         if setup { return unlocked ? L("启用本箱生物识别…") : L("解锁并设置生物识别…") }
         return unlocked ? L("允许本次") : L("解锁并允许本次")
     }
-    private var setupProblem: String? {
-        guard setup else { return nil }
-        if model.panel != nil { return L("请先关闭保险箱中打开的表单。") }
-        switch biometricStatus() {
-        case .available: return nil
-        case .notEnrolled: return L("请先在系统设置中录入 Touch ID 或 Face ID。")
-        case .lockedOut: return L("请先在系统中解除生物识别锁定，再重试。")
-        case .unavailable: return L("请打开 Mac 上盖或连接已配对的 Touch ID 键盘，然后重新运行命令。")
-        }
+    private var approvalProblem: String? {
+        if setup, model.panel != nil { return L("请先关闭保险箱中打开的表单。") }
+        return model.sshBiometricProblem
     }
 
     private var blocked: Bool { model.busy || model.approvingSSH }
 
     var body: some View {
-        let problem = setupProblem
+        let problem = approvalProblem
         VStack(alignment: .leading, spacing: 12) {
-            Label(setup ? L("SSH 签名需要生物识别") : L("允许本次 SSH 签名？"), systemImage: setup ? "touchid" : "signature")
-                .font(.headline).accessibilityAddTraits(.isHeader)
+            ApprovalHeading(title: setup ? L("SSH 签名需要生物识别") : L("允许本次 SSH 签名？"),
+                            subtitle: request.approvalPurpose, symbol: setup ? "touchid" : "signature",
+                            deadline: model.approvalDeadlines[request.id])
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
                     LabeledContent(L("调用进程"), value: request.process)
@@ -792,7 +793,8 @@ struct SSHApprovalView: View {
                     case .signature(let namespace):
                         LabeledContent(L("用途"), value: namespace == "git" ? L("Git 签名") : L("SSHSIG · %@", namespace))
                     case nil:
-                        EmptyView()
+                        Label(L("无法识别签名用途，请核对调用进程。"), systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(VaultPalette.warning)
                     }
                     LabeledContent(L("保险箱"), value: request.box.name)
                     LabeledContent(L("公钥指纹")) { Text(request.fingerprint).font(.system(.footnote, design: .monospaced)) }
@@ -800,9 +802,12 @@ struct SSHApprovalView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .textSelection(.enabled)
-            }.frame(height: 164)
+            }.frame(height: 186)
+            .padding(12)
+            .background(VaultPalette.card, in: RoundedRectangle(cornerRadius: 10))
             if let problem {
-                Label(problem, systemImage: "exclamationmark.circle")
+                Label(problem, systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(VaultPalette.warning)
                     .fixedSize(horizontal: false, vertical: true)
             } else if setup {
                 Text(L("请先在这台 Mac 上为本箱设置生物识别。打开设置会结束本次请求，启用后请重新运行命令。"))
@@ -819,11 +824,13 @@ struct SSHApprovalView: View {
                 Button(L("拒绝")) { model.rejectSSHRequest(request) }.keyboardShortcut(.cancelAction)
                 Spacer()
                 if model.approvingSSH { ProgressView().controlSize(.small).accessibilityLabel(L("正在解锁")) }
-                if !unlocked && canUseDevice && !setup {
+                if !unlocked && canUseDevice && !setup && problem == nil {
                     Button(allowsMacPassword ? L("用 Mac 验证并允许") : L("用 Touch ID 并允许")) { submit(password: nil) }
                         .disabled(model.busy || model.approvingSSH)
                 }
-                if problem == nil {
+                if model.sshBiometricProblem != nil {
+                    Button(L("重新检测 Touch ID")) { model.checkSSHBiometrics(request) }
+                } else if problem == nil {
                     Button(primaryTitle) { submit(password: unlocked ? nil : password) }
                         .buttonStyle(.borderedProminent)
                         .keyboardShortcut(.defaultAction)
@@ -832,10 +839,20 @@ struct SSHApprovalView: View {
             }
         }
         .padding(20)
-        .frame(width: 440)
+        .frame(width: 520)
+        .task(id: problem) {
+            if problem != nil { password = "" }
+            passwordFocused = !unlocked && problem == nil
+        }
         .task {
-            passwordFocused = !unlocked
-            guard !setup, !unlocked, let store = model.store,
+            while request.requiresBiometrics && model.sshPresentedID == request.id {
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                model.checkSSHBiometrics(request)
+            }
+        }
+        .task(id: problem) {
+            canUseDevice = false
+            guard problem == nil, !setup, !unlocked, let store = model.store,
                   let status = try? await store.localUnlockStatus(request.box), !status.requiresMasterPassword
             else { return }
             let enrollment = try? await store.biometricEnrollment(request.box)
@@ -927,7 +944,7 @@ struct SSHSigningAudit: View {
                 ForEach(events) { event in
                     VStack(alignment: .leading, spacing: 3) {
                         HStack {
-                            Text(resultLabel(event.result)).fontWeight(.medium)
+                            Text(event.result.sshLabel).fontWeight(.medium)
                             Spacer()
                             Text(event.time.formatted(date: .abbreviated, time: .standard)).monospacedDigit()
                         }
@@ -941,19 +958,6 @@ struct SSHSigningAudit: View {
                 }
             }
             .padding(12).vaultInsetPanel()
-        }
-    }
-
-    private func resultLabel(_ result: SSHSigningEvent.Result) -> String {
-        switch result {
-        case .signed: L("签名成功")
-        case .refused: L("已拒绝")
-        case .timedOut: L("请求超时")
-        case .cancelled: L("授权已取消")
-        case .authenticationFailed: L("身份验证失败")
-        case .enrollmentRequired: L("本箱未启用生物识别")
-        case .changed: L("授权或条目已变更")
-        case .failed: L("签名失败")
         }
     }
 
@@ -1049,6 +1053,11 @@ struct DeveloperSettings: View {
     }
 
     @ViewBuilder private var settings: some View {
+        if model.pendingApprovalCount > 0 {
+            Button(action: model.showApprovalInbox) {
+                Label(L("待审批（%d）", model.pendingApprovalCount), systemImage: "bell.badge.fill")
+            }
+        }
         if let session = model.session { AgentSessionsView(session: session, model: model).id(session) }
         SSHAgentGuide(agent: model.sockets?.agentURL)
         if let sockets = model.sockets {

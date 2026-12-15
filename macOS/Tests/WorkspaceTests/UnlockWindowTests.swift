@@ -467,6 +467,13 @@ final class WorkspaceIntegrationTests: XCTestCase {
         return nil
     }
 
+    func testApprovalCountdownRoundsUpAndStopsAtZero() {
+        let now = ContinuousClock.now
+        XCTAssertEqual(ApprovalCountdown.seconds(until: now.advanced(by: .milliseconds(44_001)), now: now), 45)
+        XCTAssertEqual(ApprovalCountdown.seconds(until: now.advanced(by: .milliseconds(1)), now: now), 1)
+        XCTAssertEqual(ApprovalCountdown.seconds(until: now.advanced(by: .seconds(-1)), now: now), 0)
+    }
+
     func testDeveloperSheetsFitOffscreenAndOnlyUnlockPromptsMountPasswordFields() async throws {
         _ = NSApplication.shared
         let (model, _, session) = try await fixture()
@@ -492,7 +499,7 @@ final class WorkspaceIntegrationTests: XCTestCase {
         mount(SSHApprovalView(model: model, request: ssh))
         var setup = ssh
         setup.requiresBiometricSetup = true
-        mount(SSHApprovalView(model: model, request: setup, biometricStatus: { .available }))
+        mount(SSHApprovalView(model: model, request: setup))
         let longValue = String(repeating: "fixture-segment/", count: 80)
         var pairing = CLIApprovalRequest(id: UUID(), box: session.box, set: "", item: UUID(), variables: [],
                                          argv: [], cwd: longValue, highRisk: false, interpreter: false,
@@ -512,10 +519,15 @@ final class WorkspaceIntegrationTests: XCTestCase {
         }
         model.lock()
         mount(SSHApprovalView(model: model, request: ssh), passwordField: true)
-        mount(SSHApprovalView(model: model, request: setup, biometricStatus: { .available }), passwordField: true)
-        mount(SSHApprovalView(model: model, request: setup, biometricStatus: { .notEnrolled }))
-        mount(SSHApprovalView(model: model, request: setup, biometricStatus: { .lockedOut }))
-        mount(SSHApprovalView(model: model, request: setup, biometricStatus: { .unavailable }))
+        mount(SSHApprovalView(model: model, request: setup), passwordField: true)
+        for status in [DeviceBiometricsStatus.unavailable, .notEnrolled, .lockedOut] {
+            model.sshBiometricProblem = status.sshProblem
+            mount(SSHApprovalView(model: model, request: setup))
+            mount(SSHApprovalView(model: model, request: ssh))
+        }
+        model.sshBiometricProblem = nil
+        mount(SSHSigningStatus(failure: nil, dismiss: {}))
+        mount(SSHSigningStatus(failure: SSHSigningEvent.Result.systemCancelled.sshFailureMessage, dismiss: {}))
         let unlock = CLIUnlockRequest(source: "mcp", vault: session.box.name, set: "Fixture", argv0: "list_capabilities", cwd: longValue)
         XCTAssertTrue(CLIPrompt.unlock(unlock, UUID()).isMCP)
         let longSSH = SSHAgentRequest(id: UUID(), box: session.box, process: "ssh", applicationName: longValue,
@@ -938,8 +950,25 @@ final class WorkspaceIntegrationTests: XCTestCase {
         XCTAssertFalse(model.hasSSHKnownHosts)
     }
 
+    func testSSHBiometricFailuresHaveDistinctReasons() {
+        let cases: [(LAError.Code, SSHSigningEvent.Result)] = [
+            (.userCancel, .cancelled), (.appCancel, .appCancelled), (.systemCancel, .systemCancelled),
+            (.biometryLockout, .biometryLocked), (.biometryNotAvailable, .biometryUnavailable),
+            (.biometryNotEnrolled, .biometryNotEnrolled)
+        ]
+        for (code, result) in cases {
+            XCTAssertEqual(SSHSigningEvent.Result(error: LAError(code)), result)
+            XCTAssertFalse(result.sshFailureMessage.isEmpty)
+        }
+        XCTAssertEqual(Set(cases.map { $0.1.sshLabel }).count, cases.count)
+    }
+
     func testSSHEnrollmentEndsRequestAndRetryNeedsFreshApproval() async throws {
-        let device = DeviceUnlockOperations(evaluate: { _, _, _ in true }, wrap: { box, key, _, _, _ in
+        let interrupt = OSAllocatedUnfairLock(initialState: false)
+        let device = DeviceUnlockOperations(evaluate: { _, _, _ in
+            if interrupt.withLock({ $0 }) { throw LAError(.systemCancel) }
+            return true
+        }, wrap: { box, key, _, _, _ in
             DeviceEnvelope(version: 1, boxID: box.id, protectedKey: Data(), peer: Data(), wrapped: key.withUnsafeBytes { Data($0) })
         }, unwrap: { envelope, _, _, _ in SymmetricKey(data: envelope.wrapped) },
            supportsEnvelope: { _, _ in true })
@@ -956,7 +985,9 @@ final class WorkspaceIntegrationTests: XCTestCase {
         defer { sockets.stop() }
         var opened = 0
         model.openSSHSetupWindow = { opened += 1 }
-        for needsSetup in [true, false] {
+        for expected in [SSHSigningEvent.Result.enrollmentRequired, .systemCancelled, .signed] {
+            let needsSetup = expected == .enrollmentRequired
+            interrupt.withLock { $0 = expected == .systemCancelled }
             let client = Task { try await sockets.testSignature(publicKey: publicKey) }
             let deadline = ContinuousClock.now.advanced(by: .seconds(5))
             while model.sshRequests.isEmpty && ContinuousClock.now < deadline {
@@ -964,13 +995,33 @@ final class WorkspaceIntegrationTests: XCTestCase {
             }
             let request = try XCTUnwrap(model.sshRequests.first)
             XCTAssertEqual(request.requiresBiometricSetup, needsSetup)
+            XCTAssertTrue(request.requiresBiometrics)
+            model.sshBiometricStatus = { .unavailable }
             model.presentSSHRequest(request)
+            XCTAssertNotNil(model.sshBiometricProblem)
+            let originalDeadline = try XCTUnwrap(model.approvalDeadlines[request.id])
+            model.sshBiometricStatus = { .available }
+            model.checkSSHBiometrics(request)
+            XCTAssertNil(model.sshBiometricProblem)
+            model.sshBiometricStatus = { .lockedOut }
+            model.submitSSHRequest(request, password: nil, allowMacPassword: true)
+            XCTAssertFalse(model.approvingSSH)
+            XCTAssertEqual(model.sshBiometricProblem, DeviceBiometricsStatus.lockedOut.sshProblem)
+            XCTAssertEqual(model.approvalDeadlines[request.id], originalDeadline)
+            model.sshBiometricStatus = { .available }
             model.submitSSHRequest(request, password: nil, allowMacPassword: false)
             if needsSetup {
                 do { try await client.value; XCTFail("Setup must not authorize signing") } catch AssetError.signatureTest {}
                 XCTAssertEqual(model.sshSetupSession, session)
                 model.sshSetupSession = nil
                 try await store.enableBiometrics(session, password: password)
+            } else if expected == .systemCancelled {
+                do { try await client.value; XCTFail("An interrupted prompt must not sign") } catch AssetError.signatureTest {}
+                XCTAssertNil(model.sshSigningID)
+                let status = NSApplication.shared.windows.compactMap {
+                    $0.isVisible ? ($0.contentViewController as? NSHostingController<SSHSigningStatus>) : nil
+                }.first
+                XCTAssertEqual(status?.rootView.failure, expected.sshFailureMessage)
             } else {
                 try await client.value
                 XCTAssertNil(model.sshSetupSession)
@@ -979,7 +1030,7 @@ final class WorkspaceIntegrationTests: XCTestCase {
             XCTAssertTrue(model.sshRequests.isEmpty)
         }
         let events = try await store.sshAudit(session, item: item)
-        XCTAssertEqual(events.map(\.result), [.signed, .enrollmentRequired])
+        XCTAssertEqual(events.map(\.result), [.signed, .systemCancelled, .enrollmentRequired])
     }
 
     func testLockedWorkspaceQueuesBackgroundSSHRequestAndAuditsRejection() async throws {
@@ -1012,7 +1063,28 @@ final class WorkspaceIntegrationTests: XCTestCase {
         XCTAssertEqual(request.box, session.box)
         XCTAssertTrue(request.requiresBiometricSetup)
         XCTAssertNil(model.session)
+        XCTAssertEqual(model.pendingApprovalCount, 1)
+        let expiry = try XCTUnwrap(model.approvalDeadlines[request.id])
+        XCTAssertNil(model.sshPresentedID)
+        func visibleInbox() -> NSWindow? {
+            NSApplication.shared.windows.first { $0.title == L("ZeroVault · 待审批") && $0.isVisible }
+        }
+        let reminder = try XCTUnwrap(visibleInbox())
+        XCTAssertTrue(reminder.styleMask.contains(.nonactivatingPanel))
+        XCTAssertFalse(reminder.isKeyWindow)
+        model.hideApprovalInbox()
+        XCTAssertNil(visibleInbox())
+        XCTAssertEqual(model.approvalDeadlines[request.id], expiry)
+        model.showApprovalInbox()
+        let inbox = try XCTUnwrap(visibleInbox())
+        XCTAssertTrue(inbox.styleMask.contains(.titled))
+        XCTAssertGreaterThan(inbox.frame.height, reminder.frame.height)
+        XCTAssertEqual(model.pendingApprovalCount, 1)
+        XCTAssertNil(model.sshPresentedID)
         model.rejectSSHRequest(request)
+        XCTAssertEqual(model.pendingApprovalCount, 0)
+        XCTAssertTrue(model.approvalDeadlines.isEmpty)
+        XCTAssertNil(visibleInbox())
         do {
             try await client.value
             XCTFail("The original SSH client must receive failure")

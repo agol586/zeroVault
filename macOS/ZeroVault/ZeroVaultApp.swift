@@ -262,10 +262,10 @@ struct ZeroVaultApp: App {
                 .environment(\.locale, activeLanguage.locale)
                 .environment(\.appLanguage, activeLanguage)
         } label: {
-            Label(appName, systemImage: workspace.sshRequests.isEmpty ? "lock.shield" : "lock.shield.fill")
-                .accessibilityLabel(workspace.sshRequests.isEmpty
+            Label(appName, systemImage: workspace.pendingApprovalCount == 0 ? "lock.shield" : "\(workspace.pendingApprovalCount).circle.fill")
+                .accessibilityLabel(workspace.pendingApprovalCount == 0
                     ? appName
-                    : L("%@，%d 个待确认的 SSH 请求", appName, workspace.sshRequests.count))
+                    : appName + " · " + L("待审批（%d）", workspace.pendingApprovalCount))
         }
         #else
         WindowGroup { VaultWindow() }

@@ -1133,11 +1133,9 @@ struct VaultMenu: View {
             }.disabled(model.busy || model.panel != nil || model.exporting)
         }
         if let session = model.session { Button(L("锁定「%@」", session.box.name)) { model.lock() } }
-        if !model.sshRequests.isEmpty {
-            Menu(L("SSH 待确认（%d）", model.sshRequests.count)) {
-                ForEach(model.sshRequests) { request in
-                    Button(request.process + " · " + request.requestID) { model.presentSSHRequest(request) }
-                }
+        if model.pendingApprovalCount > 0 {
+            Button(action: model.showApprovalInbox) {
+                Label(L("待审批（%d）", model.pendingApprovalCount), systemImage: "bell.badge.fill")
             }
         }
         Divider()

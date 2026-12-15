@@ -322,6 +322,15 @@ struct WorkspaceToast: Identifiable, Equatable {
     @Published private(set) var sshRequests: [SSHAgentRequest] = []
     @Published private(set) var approvingSSH = false
     @Published private(set) var sshApprovalError: String?
+    var sshBiometricStatus: () -> DeviceBiometricsStatus = { VaultStore.biometricStatus }
+    @Published var sshBiometricProblem: String?
+
+    func checkSSHBiometrics(_ request: SSHAgentRequest) {
+        guard sshPresentedID == request.id, !approvingSSH else { return }
+        let problem = request.requiresBiometrics ? sshBiometricStatus().sshProblem : nil
+        if problem != sshBiometricProblem { sshBiometricProblem = problem }
+    }
+
     private var sshSocketID: UUID?
     private var sshIdentities: [SSHAgentIdentity] = []
     @Published private(set) var sshIdentityFiles: [UUID: SSHIdentityFilePaths]?
@@ -330,8 +339,35 @@ struct WorkspaceToast: Identifiable, Equatable {
     var hasSSHKnownHosts: Bool { sshKnownHosts != nil }
     private var sshWaiters: [UUID: CheckedContinuation<Session, Error>] = [:]
     private var sshTimeouts: [UUID: Task<Void, Never>] = [:]
-    private var sshPresentedID: UUID?
-    private var sshSigningID: UUID?
+    @Published private(set) var sshPresentedID: UUID?
+    private let inbox = ApprovalInboxPresenter()
+    private(set) var approvalDeadlines: [UUID: ContinuousClock.Instant] = [:]
+    var pendingApprovalCount: Int { sshRequests.count + (cliPrompt == nil ? 0 : 1) }
+
+    func showApprovalInbox() {
+        guard desktopCanPromptSSH, pendingApprovalCount > 0 else { return }
+        inbox.show(model: self, expanded: true)
+    }
+
+    func hideApprovalInbox() { inbox.hide() }
+
+    func focusCLI(_ prompt: CLIPrompt) {
+        guard desktopCanPromptSSH, cliPrompt?.id == prompt.id else { return }
+        inbox.hide()
+        NSApp.activate(ignoringOtherApps: true)
+        cliPanel?.makeKeyAndOrderFront(nil)
+    }
+
+    private func startApprovalTimer(_ id: UUID, expire: @escaping @MainActor (VaultWorkspace) -> Void) -> Task<Void, Never> {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(45))
+        approvalDeadlines[id] = deadline
+        return Task { [weak self] in
+            do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+            if let self { expire(self) }
+        }
+    }
+
+    @Published private(set) var sshSigningID: UUID?
     private var sshApprovalTask: Task<Void, Never>?
     private var sshPanel: NSPanel?
     @Published var sshSetupSession: Session?
@@ -418,21 +454,31 @@ struct WorkspaceToast: Identifiable, Equatable {
     private func sshReply(_ packet: Data, peer: SSHAgentPeer, box: Box, socketID: UUID) async throws -> Data {
         guard sshSocketID == socketID, selected == box, let store else { throw VaultError.locked }
         let id = UUID()
-        defer { if sshSigningID == id { sshSigningID = nil } }
         let signs = packet.first == 13
         let inForeground = signs &&
             peer.isForeground(applicationPID: NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0)
         let applicationName = signs ? peer.processAncestry.lazy.compactMap {
             NSRunningApplication(processIdentifier: $0)?.localizedName
         }.first : nil
-        return try await store.agentReply(packet, box: box, identities: sshIdentities, peer: peer.identifier,
-                                          revealComments: session?.box == box, id: id,
-                                          applicationName: applicationName, knownHosts: sshKnownHosts) { [weak self] request in
-            guard let self else { throw VaultError.locked }
-            if peer.initiatedByVault, let session = await self.sshSession(socketID: socketID, box: box) {
-                return session
+        do {
+            let reply = try await store.agentReply(packet, box: box, identities: sshIdentities, peer: peer.identifier,
+                                              revealComments: session?.box == box, id: id,
+                                              applicationName: applicationName, knownHosts: sshKnownHosts) { [weak self] request in
+                guard let self else { throw VaultError.locked }
+                if peer.initiatedByVault, let session = await self.sshSession(socketID: socketID, box: box) {
+                    return session
+                }
+                return try await self.waitForSSHApproval(request, socketID: socketID, foreground: inForeground)
             }
-            return try await self.waitForSSHApproval(request, socketID: socketID, foreground: inForeground)
+            if sshSigningID == id { closeSSHPanel() }
+            return reply
+        } catch {
+            if sshSigningID == id {
+                sshSigningID = nil
+                let result = SSHSigningEvent.Result(error: error)
+                showSSHStatus(failure: result.sshFailureMessage)
+            }
+            throw error
         }
     }
 
@@ -443,12 +489,14 @@ struct WorkspaceToast: Identifiable, Equatable {
             try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { continuation in
                 sshWaiters[request.id] = continuation
-                sshRequests.append(request)
-                sshTimeouts[request.id] = Task { [weak self] in
-                    do { try await Task.sleep(for: .seconds(45)) } catch { return }
-                    self?.finishSSHRequest(request.id, result: .failure(SSHAgentRequest.End.timedOut))
+                sshTimeouts[request.id] = startApprovalTimer(request.id) {
+                    $0.finishSSHRequest(request.id, result: .failure(SSHAgentRequest.End.timedOut))
                 }
-                if foreground { presentSSHRequest(request) }
+                sshRequests.append(request)
+                if foreground, sshPresentedID == nil { presentSSHRequest(request) }
+                if desktopCanPromptSSH, sshPresentedID != request.id {
+                    inbox.show(model: self, expanded: false)
+                }
             }
         } onCancel: { [weak self] in
             Task { @MainActor in self?.finishSSHRequest(request.id, result: .failure(CancellationError())) }
@@ -456,9 +504,17 @@ struct WorkspaceToast: Identifiable, Equatable {
     }
 
     func presentSSHRequest(_ request: SSHAgentRequest) {
-        guard desktopCanPromptSSH, sshPresentedID == nil, sshSigningID == nil,
+        guard desktopCanPromptSSH, sshPresentedID == nil || sshPresentedID == request.id, sshSigningID == nil,
               sshWaiters[request.id] != nil else { return }
+        inbox.hide()
+        if sshPresentedID == request.id, let sshPanel {
+            NSApp.activate(ignoringOtherApps: true)
+            sshPanel.makeKeyAndOrderFront(nil)
+            return
+        }
+        closeSSHPanel()
         sshPresentedID = request.id
+        checkSSHBiometrics(request)
         sshApprovalError = nil
         let window = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 440, height: 344),
                              styleMask: [.titled], backing: .buffered, defer: false)
@@ -481,6 +537,8 @@ struct WorkspaceToast: Identifiable, Equatable {
     func submitSSHRequest(_ request: SSHAgentRequest, password: String?, allowMacPassword: Bool) {
         guard sshPresentedID == request.id, sshWaiters[request.id] != nil, desktopCanPromptSSH,
               !busy, !approvingSSH, let store else { return }
+        checkSSHBiometrics(request)
+        guard sshBiometricProblem == nil else { return }
         let started = epoch
         let barrier = pendingLock
         sshApprovalError = nil
@@ -517,8 +575,10 @@ struct WorkspaceToast: Identifiable, Equatable {
                 self.finishSSHRequest(request.id, result: .success(approved))
             } catch {
                 if let unlocked { await store.endSession(unlocked) }
-                if let code = (error as? LAError)?.code, [.userCancel, .systemCancel, .appCancel].contains(code) {
-                    self.finishSSHRequest(request.id, result: .failure(CancellationError()))
+                if let code = (error as? LAError)?.code, [.userCancel, .systemCancel, .appCancel].contains(code),
+                   self.sshPresentedID == request.id {
+                    self.sshSigningID = request.id
+                    self.finishSSHRequest(request.id, result: .failure(error))
                 } else if self.sshPresentedID == request.id {
                     self.approvingSSH = false
                     self.sshApprovalTask = nil
@@ -528,20 +588,43 @@ struct WorkspaceToast: Identifiable, Equatable {
         }
     }
 
-    private func finishSSHRequest(_ id: UUID, result: Result<Session, Error>) {
+    private func finishSSHRequest(_ id: UUID, result: Result<Session, Error>, cancelling: Bool = false) {
         guard let continuation = sshWaiters.removeValue(forKey: id) else { return }
         sshTimeouts.removeValue(forKey: id)?.cancel()
+        approvalDeadlines[id] = nil
         sshRequests.removeAll { $0.id == id }
+        if pendingApprovalCount == 0 { inbox.hide() }
         if sshPresentedID == id {
             sshApprovalTask?.cancel()
             sshApprovalTask = nil
             sshPresentedID = nil
             approvingSSH = false
             sshApprovalError = nil
-            sshPanel?.orderOut(nil)
-            sshPanel = nil
+            sshBiometricProblem = nil
+            if sshSigningID == id {
+                showSSHStatus(failure: nil)
+            } else {
+                closeSSHPanel()
+            }
+            if desktopCanPromptSSH, !sshRequests.isEmpty, !cancelling {
+                inbox.show(model: self, expanded: false)
+            }
         }
         continuation.resume(with: result)
+    }
+
+    private func closeSSHPanel() {
+        sshSigningID = nil
+        sshPanel?.orderOut(nil)
+        sshPanel = nil
+    }
+
+    private func showSSHStatus(failure: String?) {
+        guard let sshPanel else { return }
+        let status = SSHSigningStatus(failure: failure) { [weak self] in self?.closeSSHPanel() }
+        let controller = NSHostingController(rootView: status)
+        sshPanel.contentViewController = controller
+        sshPanel.setContentSize(controller.view.fittingSize)
     }
 
     private func cliHost(socketID: UUID, box: Box) -> CLIHost {
@@ -566,21 +649,21 @@ struct WorkspaceToast: Identifiable, Equatable {
             try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { continuation in
                 cliContinuation = continuation
+                cliTimeout = startApprovalTimer(id) {
+                    $0.finishCLI(id, result: .failure(CLIError.timedOut))
+                }
                 cliPrompt = prompt
                 cliPromptError = nil
-                cliTimeout = Task { [weak self] in
-                    do { try await Task.sleep(for: .seconds(45)) } catch { return }
-                    self?.finishCLI(id, result: .failure(CLIError.timedOut))
-                }
                 let window = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 460, height: 360),
                                      styleMask: [.titled], backing: .buffered, defer: false)
                 window.title = prompt.isMCP ? L("MCP 请求") : L("zv 请求")
                 window.contentViewController = NSHostingController(rootView: CLIPromptView(model: self, prompt: prompt))
-                if prompt.isMCP, let view = window.contentView { window.setContentSize(view.fittingSize) }
+                if let view = window.contentView { window.setContentSize(view.fittingSize) }
                 window.isReleasedWhenClosed = false
                 window.hidesOnDeactivate = false
                 window.center()
                 cliPanel = window
+                if !NSApp.isActive { NSApp.requestUserAttention(.informationalRequest) }
                 NSApp.activate(ignoringOtherApps: true)
                 window.makeKeyAndOrderFront(nil)
             }
@@ -635,7 +718,9 @@ struct WorkspaceToast: Identifiable, Equatable {
         cliTimeout = nil
         if case .failure = result { cliUnlockTask?.cancel() }
         cliUnlockTask = nil
+        approvalDeadlines[id] = nil
         cliPrompt = nil
+        if pendingApprovalCount == 0 { inbox.hide() }
         cliBusy = false
         cliPromptError = nil
         cliPanel?.orderOut(nil)
@@ -645,8 +730,8 @@ struct WorkspaceToast: Identifiable, Equatable {
 
     private func cancelSSHRequests() {
         if let cliPrompt { finishCLI(cliPrompt.id, result: .failure(CancellationError())) }
-        sshSigningID = nil
-        for request in sshRequests { finishSSHRequest(request.id, result: .failure(CancellationError())) }
+        closeSSHPanel()
+        for request in sshRequests { finishSSHRequest(request.id, result: .failure(CancellationError()), cancelling: true) }
     }
     #endif
     private var loadingDirectory = false
@@ -687,7 +772,11 @@ struct WorkspaceToast: Identifiable, Equatable {
             publisher.receive(on: DispatchQueue.main).sink { [weak self] _ in
                 guard let self else { return }
                 self[keyPath: property] = value
-                if !self.desktopCanPromptSSH { self.lock() }
+                if !self.desktopCanPromptSSH {
+                    self.lock()
+                } else if !self.sshRequests.isEmpty {
+                    self.inbox.show(model: self, expanded: false)
+                }
             }
         }
         NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)

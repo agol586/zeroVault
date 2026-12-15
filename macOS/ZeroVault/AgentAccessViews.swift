@@ -16,6 +16,7 @@ private struct AgentScopeView: View {
 
 struct AgentApprovalView: View {
     let request: CLIApprovalRequest
+    let deadline: ContinuousClock.Instant?
     let answer: (CLIApprovalDecision) -> Void
     @State private var shareOutput = false
 
@@ -27,7 +28,11 @@ struct AgentApprovalView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Label(title, systemImage: pairing ? "link" : "checkmark.shield").font(.title3.bold())
+            HStack {
+                Label(title, systemImage: pairing ? "link" : "checkmark.shield").font(.title3.bold())
+                Spacer()
+                ApprovalCountdown(deadline: deadline)
+            }
             if let pid = request.bridgePID ?? request.connection?.pid {
                 Text(verbatim: "zv mcp · PID \(pid)").font(.callout.monospaced())
             }

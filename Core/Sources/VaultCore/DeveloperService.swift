@@ -41,14 +41,21 @@ public struct SSHSigningEvent: Codable, Equatable, Identifiable, Sendable {
     public enum Result: String, Codable, Sendable {
         case signed, refused, cancelled, timedOut, authenticationFailed, enrollmentRequired, changed, failed
 
-        init(error: Error) {
+        case systemCancelled, appCancelled, biometryUnavailable, biometryLocked, biometryNotEnrolled
+
+        public init(error: Error) {
             switch error {
             case SSHAgentRequest.End.refused: self = .refused
             case SSHAgentRequest.End.timedOut: self = .timedOut
             case is CancellationError, VaultError.locked: self = .cancelled
             case let error as LAError:
                 switch error.code {
-                case .userCancel, .systemCancel, .appCancel: self = .cancelled
+                case .userCancel: self = .cancelled
+                case .systemCancel: self = .systemCancelled
+                case .appCancel: self = .appCancelled
+                case .biometryNotAvailable: self = .biometryUnavailable
+                case .biometryLockout: self = .biometryLocked
+                case .biometryNotEnrolled: self = .biometryNotEnrolled
                 default: self = .authenticationFailed
                 }
             case VaultError.deviceRequired: self = .enrollmentRequired
@@ -89,6 +96,7 @@ public struct SSHAgentRequest: Identifiable, Sendable {
     public let requestID: String
     /// Software signing needs a device enrollment. Enclave keys carry their own policy.
     public internal(set) var requiresBiometricSetup = false
+    public internal(set) var requiresBiometrics = true
 }
 
 public struct SSHAgentIdentity: Sendable {
@@ -261,6 +269,7 @@ extension VaultStore {
                                           applicationName: applicationName.flatMap(sshApprovalLabel),
                                           purpose: purpose, fingerprint: target.fingerprint,
                                           requestID: String(Data(SHA256.hash(data: packet)).base64EncodedString().prefix(12)))
+            request.requiresBiometrics = target.policy != .deviceOwner
             func record(_ result: SSHSigningEvent.Result) throws {
                 try recordSSHSigning(SSHSigningEvent(id: request.id, item: target.item, process: peer, time: now(),
                     result: result, requestID: request.requestID, fingerprint: target.fingerprint,
