@@ -98,6 +98,7 @@ final class DeviceBoundCompatibilityTests: XCTestCase {
             return try await store.agentReply(packet, box: session.box, identities: identities, peer: peer.identifier,
                                        revealComments: false) { request in
                 XCTAssertEqual(request.box, session.box)
+                XCTAssertFalse(request.requiresBiometricSetup)
                 return try await store.unlock(request.box, password: password)
             }
         }, cliSession: { nil })

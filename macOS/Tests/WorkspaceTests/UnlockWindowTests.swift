@@ -490,6 +490,9 @@ final class WorkspaceIntegrationTests: XCTestCase {
         let ssh = SSHAgentRequest(id: UUID(), box: session.box, process: "ssh", applicationName: "Fixture",
                                   purpose: .signature(namespace: "git"), fingerprint: "SHA256:fixture", requestID: "fixture")
         mount(SSHApprovalView(model: model, request: ssh))
+        var setup = ssh
+        setup.requiresBiometricSetup = true
+        mount(SSHApprovalView(model: model, request: setup, biometricStatus: { .available }))
         let longValue = String(repeating: "fixture-segment/", count: 80)
         var pairing = CLIApprovalRequest(id: UUID(), box: session.box, set: "", item: UUID(), variables: [],
                                          argv: [], cwd: longValue, highRisk: false, interpreter: false,
@@ -509,6 +512,10 @@ final class WorkspaceIntegrationTests: XCTestCase {
         }
         model.lock()
         mount(SSHApprovalView(model: model, request: ssh), passwordField: true)
+        mount(SSHApprovalView(model: model, request: setup, biometricStatus: { .available }), passwordField: true)
+        mount(SSHApprovalView(model: model, request: setup, biometricStatus: { .notEnrolled }))
+        mount(SSHApprovalView(model: model, request: setup, biometricStatus: { .lockedOut }))
+        mount(SSHApprovalView(model: model, request: setup, biometricStatus: { .unavailable }))
         let unlock = CLIUnlockRequest(source: "mcp", vault: session.box.name, set: "Fixture", argv0: "list_capabilities", cwd: longValue)
         XCTAssertTrue(CLIPrompt.unlock(unlock, UUID()).isMCP)
         let longSSH = SSHAgentRequest(id: UUID(), box: session.box, process: "ssh", applicationName: longValue,
@@ -931,6 +938,50 @@ final class WorkspaceIntegrationTests: XCTestCase {
         XCTAssertFalse(model.hasSSHKnownHosts)
     }
 
+    func testSSHEnrollmentEndsRequestAndRetryNeedsFreshApproval() async throws {
+        let device = DeviceUnlockOperations(evaluate: { _, _, _ in true }, wrap: { box, key, _, _, _ in
+            DeviceEnvelope(version: 1, boxID: box.id, protectedKey: Data(), peer: Data(), wrapped: key.withUnsafeBytes { Data($0) })
+        }, unwrap: { envelope, _, _, _ in SymmetricKey(data: envelope.wrapped) },
+           supportsEnvelope: { _, _ in true })
+        let (model, store, session) = try await fixture(deviceUnlock: device)
+        let root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let secret = try SSHIdentity.generate(.ed25519)
+        let publicKey = try SSHIdentity(secret).authorizedKey
+        let item = UUID()
+        try await store.save(Entry(kind: .ssh, title: "Fixture", secret: secret), item: item, parents: [], session: session)
+        model.show(try await store.contents(session), session: session)
+        model.startSockets(directory: root)
+        let sockets = try XCTUnwrap(model.sockets)
+        defer { sockets.stop() }
+        var opened = 0
+        model.openSSHSetupWindow = { opened += 1 }
+        for needsSetup in [true, false] {
+            let client = Task { try await sockets.testSignature(publicKey: publicKey) }
+            let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+            while model.sshRequests.isEmpty && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            let request = try XCTUnwrap(model.sshRequests.first)
+            XCTAssertEqual(request.requiresBiometricSetup, needsSetup)
+            model.presentSSHRequest(request)
+            model.submitSSHRequest(request, password: nil, allowMacPassword: false)
+            if needsSetup {
+                do { try await client.value; XCTFail("Setup must not authorize signing") } catch AssetError.signatureTest {}
+                XCTAssertEqual(model.sshSetupSession, session)
+                model.sshSetupSession = nil
+                try await store.enableBiometrics(session, password: password)
+            } else {
+                try await client.value
+                XCTAssertNil(model.sshSetupSession)
+            }
+            XCTAssertEqual(opened, 1)
+            XCTAssertTrue(model.sshRequests.isEmpty)
+        }
+        let events = try await store.sshAudit(session, item: item)
+        XCTAssertEqual(events.map(\.result), [.signed, .enrollmentRequired])
+    }
+
     func testLockedWorkspaceQueuesBackgroundSSHRequestAndAuditsRejection() async throws {
         let (model, store, session) = try await fixture()
         let root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent(UUID().uuidString)
@@ -959,6 +1010,7 @@ final class WorkspaceIntegrationTests: XCTestCase {
         }
         let request = try XCTUnwrap(model.sshRequests.first)
         XCTAssertEqual(request.box, session.box)
+        XCTAssertTrue(request.requiresBiometricSetup)
         XCTAssertNil(model.session)
         model.rejectSSHRequest(request)
         do {
