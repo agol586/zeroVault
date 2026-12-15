@@ -748,6 +748,7 @@ struct CLIAuthorizationSection: View {
 struct SSHApprovalView: View {
     @ObservedObject var model: VaultWorkspace
     let request: SSHAgentRequest
+    var biometricStatus: () -> DeviceBiometricsStatus = { VaultStore.biometricStatus }
     @State private var password = ""
     @State private var allowsMacPassword = false
     @State private var canUseDevice = false
@@ -755,9 +756,28 @@ struct SSHApprovalView: View {
 
     private var unlocked: Bool { model.session?.box == request.box }
 
+    private var setup: Bool { request.requiresBiometricSetup }
+    private var primaryTitle: String {
+        if setup { return unlocked ? L("启用本箱生物识别…") : L("解锁并设置生物识别…") }
+        return unlocked ? L("允许本次") : L("解锁并允许本次")
+    }
+    private var setupProblem: String? {
+        guard setup else { return nil }
+        if model.panel != nil { return L("请先关闭保险箱中打开的表单。") }
+        switch biometricStatus() {
+        case .available: return nil
+        case .notEnrolled: return L("请先在系统设置中录入 Touch ID 或 Face ID。")
+        case .lockedOut: return L("请先在系统中解除生物识别锁定，再重试。")
+        case .unavailable: return L("请打开 Mac 上盖或连接已配对的 Touch ID 键盘，然后重新运行命令。")
+        }
+    }
+
+    private var blocked: Bool { model.busy || model.approvingSSH }
+
     var body: some View {
+        let problem = setupProblem
         VStack(alignment: .leading, spacing: 12) {
-            Label(L("允许本次 SSH 签名？"), systemImage: "signature")
+            Label(setup ? L("SSH 签名需要生物识别") : L("允许本次 SSH 签名？"), systemImage: setup ? "touchid" : "signature")
                 .font(.headline).accessibilityAddTraits(.isHeader)
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
@@ -781,32 +801,41 @@ struct SSHApprovalView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .textSelection(.enabled)
             }.frame(height: 164)
-            if !unlocked {
+            if let problem {
+                Label(problem, systemImage: "exclamationmark.circle")
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if setup {
+                Text(L("请先在这台 Mac 上为本箱设置生物识别。打开设置会结束本次请求，启用后请重新运行命令。"))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if !unlocked && problem == nil {
                 SecureField(L("保险箱主密码"), text: $password)
                     .vaultPlainTextInput()
                     .focused($passwordFocused)
-                    .onSubmit { if !password.isEmpty { approve(password: password) } }
+                    .onSubmit { if !password.isEmpty { submit(password: password) } }
             }
             if let error = model.sshApprovalError { Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.secondary) }
             HStack {
                 Button(L("拒绝")) { model.rejectSSHRequest(request) }.keyboardShortcut(.cancelAction)
                 Spacer()
                 if model.approvingSSH { ProgressView().controlSize(.small).accessibilityLabel(L("正在解锁")) }
-                if !unlocked && canUseDevice {
-                    Button(allowsMacPassword ? L("用 Mac 验证并允许") : L("用 Touch ID 并允许")) { approve(password: nil) }
+                if !unlocked && canUseDevice && !setup {
+                    Button(allowsMacPassword ? L("用 Mac 验证并允许") : L("用 Touch ID 并允许")) { submit(password: nil) }
                         .disabled(model.busy || model.approvingSSH)
                 }
-                Button(unlocked ? L("允许本次") : L("解锁并允许本次")) { approve(password: unlocked ? nil : password) }
-                    .buttonStyle(.borderedProminent)
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(model.busy || model.approvingSSH || !unlocked && password.isEmpty)
+                if problem == nil {
+                    Button(primaryTitle) { submit(password: unlocked ? nil : password) }
+                        .buttonStyle(.borderedProminent)
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(blocked || !unlocked && password.isEmpty)
+                }
             }
         }
         .padding(20)
         .frame(width: 440)
         .task {
             passwordFocused = !unlocked
-            guard !unlocked, let store = model.store,
+            guard !setup, !unlocked, let store = model.store,
                   let status = try? await store.localUnlockStatus(request.box), !status.requiresMasterPassword
             else { return }
             let enrollment = try? await store.biometricEnrollment(request.box)
@@ -816,8 +845,9 @@ struct SSHApprovalView: View {
         }
     }
 
-    private func approve(password: String?) {
-        model.approveSSHRequest(request, password: password, allowMacPassword: allowsMacPassword)
+    private func submit(password: String?) {
+        guard !blocked else { return }
+        model.submitSSHRequest(request, password: password, allowMacPassword: allowsMacPassword)
         self.password = ""
     }
 }

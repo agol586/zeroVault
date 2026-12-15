@@ -334,6 +334,8 @@ struct WorkspaceToast: Identifiable, Equatable {
     private var sshSigningID: UUID?
     private var sshApprovalTask: Task<Void, Never>?
     private var sshPanel: NSPanel?
+    @Published var sshSetupSession: Session?
+    var openSSHSetupWindow: (() -> Void)?
     @Published private(set) var cliPrompt: CLIPrompt?
     @Published private(set) var cliPromptError: String?
     @Published private(set) var cliBusy = false
@@ -461,7 +463,9 @@ struct WorkspaceToast: Identifiable, Equatable {
         let window = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 440, height: 344),
                              styleMask: [.titled], backing: .buffered, defer: false)
         window.title = L("SSH 签名请求")
-        window.contentViewController = NSHostingController(rootView: SSHApprovalView(model: self, request: request))
+        let controller = NSHostingController(rootView: SSHApprovalView(model: self, request: request))
+        window.contentViewController = controller
+        window.setContentSize(controller.view.fittingSize)
         window.isReleasedWhenClosed = false
         window.hidesOnDeactivate = false
         window.center()
@@ -474,7 +478,7 @@ struct WorkspaceToast: Identifiable, Equatable {
         finishSSHRequest(request.id, result: .failure(SSHAgentRequest.End.refused))
     }
 
-    func approveSSHRequest(_ request: SSHAgentRequest, password: String?, allowMacPassword: Bool) {
+    func submitSSHRequest(_ request: SSHAgentRequest, password: String?, allowMacPassword: Bool) {
         guard sshPresentedID == request.id, sshWaiters[request.id] != nil, desktopCanPromptSSH,
               !busy, !approvingSSH, let store else { return }
         let started = epoch
@@ -501,8 +505,15 @@ struct WorkspaceToast: Identifiable, Equatable {
                     self.show(contents, session: approved)
                 }
                 self.lastActivity = Date()
-                self.sshSigningID = request.id
                 self.sshApprovalTask = nil
+                if request.requiresBiometricSetup {
+                    // Enrollment changes future requests only. Never resume this client with a signing session.
+                    self.finishSSHRequest(request.id, result: .failure(VaultError.deviceRequired))
+                    self.sshSetupSession = approved
+                    self.openSSHSetupWindow?()
+                    return
+                }
+                self.sshSigningID = request.id
                 self.finishSSHRequest(request.id, result: .success(approved))
             } catch {
                 if let unlocked { await store.endSession(unlocked) }
@@ -1049,6 +1060,7 @@ struct WorkspaceToast: Identifiable, Equatable {
         #if os(macOS)
         sockets?.disconnectClients()
         cancelSSHRequests()
+        sshSetupSession = nil
         sshIdentities = sshIdentities.map(\.publicOnly)
         #endif
         epoch = UUID()

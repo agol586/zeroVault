@@ -127,6 +127,9 @@ struct VaultWindow: View {
     @State var libraryColumn = NavigationSplitViewColumn.content
     @State var lockedColumn = NavigationSplitViewColumn.detail
     @State var password = ""
+    #if os(macOS)
+    @Environment(\.openWindow) private var openWindow
+    #endif
     @Environment(\.scenePhase) var phase
     @Environment(\.accessibilityReduceMotion) var reduceMotion
     #if os(macOS)
@@ -688,7 +691,23 @@ struct VaultWindow: View {
             deletingEntry = nil
             confirmingAgentStop = false
         }
+        .onChange(of: model.sshSetupSession, initial: true) { _, session in
+            guard let session else { return }
+            model.sshSetupSession = nil
+            let present = {
+                guard model.session == session, model.panel == nil else { return }
+                model.panel = .biometrics
+            }
+            if showingDeveloper {
+                nextToolAction = present
+                showingDeveloper = false
+            } else { present() }
+        }
         .onAppear {
+            model.openSSHSetupWindow = { [openWindow] in
+                openWindow(id: "vault")
+                NSApp.activate(ignoringOtherApps: true)
+            }
             if eventMonitor == nil {
                 eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .scrollWheel]) { event in
                     guard model.recordActivity() else { return nil }
@@ -771,7 +790,7 @@ struct VaultWindow: View {
                 SharedVaultViews(model: model, shared: model.sharedVaults).modifier(SheetPrivacy())
             }
         }
-        .sheet(isPresented: $showingDeveloper) { DeveloperSettings(model: model).modifier(SheetPrivacy()) }
+        .sheet(isPresented: $showingDeveloper, onDismiss: runNextToolAction) { DeveloperSettings(model: model).modifier(SheetPrivacy()) }
         #endif
         .sheet(isPresented: $showingCloud, onDismiss: runNextToolAction) {
             VaultSyncSettings(model: model, exportBackup: {

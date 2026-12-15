@@ -87,6 +87,8 @@ public struct SSHAgentRequest: Identifiable, Sendable {
     public let purpose: SSHRequestPurpose?
     public let fingerprint: String
     public let requestID: String
+    /// Software signing needs a device enrollment. Enclave keys carry their own policy.
+    public internal(set) var requiresBiometricSetup = false
 }
 
 public struct SSHAgentIdentity: Sendable {
@@ -255,7 +257,7 @@ extension VaultStore {
                 if let knownHosts { return SSHRequestPurpose.hostName(for: key, in: knownHosts) }
                 return SSHRequestPurpose.knownHostName(key)
             }
-            let request = SSHAgentRequest(id: id, box: box, process: peer,
+            var request = SSHAgentRequest(id: id, box: box, process: peer,
                                           applicationName: applicationName.flatMap(sshApprovalLabel),
                                           purpose: purpose, fingerprint: target.fingerprint,
                                           requestID: String(Data(SHA256.hash(data: packet)).base64EncodedString().prefix(12)))
@@ -267,6 +269,9 @@ extension VaultStore {
             let signature: Data
             do {
                 try Task.checkCancellation()
+                if target.policy == nil {
+                    request.requiresBiometricSetup = try biometricEnrollment(box)?.isAvailableOnThisDevice != true
+                }
                 let session = try await authorize(request)
                 try Task.checkCancellation()
                 guard session.box == box else { throw VaultError.changed }

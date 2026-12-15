@@ -1087,3 +1087,8 @@
 "已暂停" = "Paused";
 "查看项目能力" = "Listed project capabilities";
 "撤销会停止后续授权，无法撤回已发送的请求。" = "Revocation stops further access. Requests already sent cannot be recalled.";
+"SSH 签名需要生物识别" = "SSH signing requires biometrics";
+"解锁并设置生物识别…" = "Unlock and Set Up Biometrics…";
+"请先在这台 Mac 上为本箱设置生物识别。打开设置会结束本次请求，启用后请重新运行命令。" = "Set up biometrics for this vault on this Mac. Opening settings ends this request. Run the command again after setup.";
+"请先关闭保险箱中打开的表单。" = "Close the open vault form first.";
+"请打开 Mac 上盖或连接已配对的 Touch ID 键盘，然后重新运行命令。" = "Open your Mac lid or connect a paired Touch ID keyboard, then run the command again.";
