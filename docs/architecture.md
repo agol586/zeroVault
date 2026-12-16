@@ -1,5 +1,7 @@
 # ZeroVault 架构与安全边界
 
+[Mac 访问管理规划](#访问管理与活动记录) · [现有模块](#模块职责)
+
 ## 模块职责
 
 | 模块 | 职责 |
@@ -29,7 +31,7 @@
 - 备份有独立口令。恢复前验完整份备份和修订图。同源合并保留并发分支，恢复为独立副本会生成新身份和新 VEK。[备份与恢复](vault-format.md#备份与恢复)
 - 旧密码还可能通过旧信封打开同一把 VEK。怀疑密钥泄露时，要评估轮换 VEK 和重加密的需要。服务中断、密文删除、回滚和已解锁设备被控制都要单独考虑。
 
-[核心状态机与闭环审计](core-state-machines/README.md) · [领域术语](../GLOSSARY.md) · [设备密钥决策](adr/pro-asset-storage.md) · [共享箱发布与撤权决策](adr/shared-vault-publication.md) · [验证与待办](implementation-roadmap.md)
+[核心状态机与闭环审计](core-state-machines/README.md) · [领域术语](../GLOSSARY.md) · [设备密钥决策](adr/pro-asset-storage.md) · [共享箱发布与撤权决策](adr/shared-vault-publication.md) · [路线图与验收](implementation-roadmap.md)
 
 ## MCP 授权分层
 
@@ -54,3 +56,25 @@ flowchart LR
 - **交互与结果**　[配对和会话面板](../macOS/ZeroVault/AgentAccessViews.swift) 展示来源、项目和回传范围。HTTP 状态模式在 Swift 端移除正文。Go 丢弃命令输出，仅传递退出状态。参见[操作与撤销流程](developer-assets.md#mcp-服务)。
 
 项目绑定按请求核对目录及能力声明，不监控文件的实时变化，也不提供进程或网络沙盒。配对不持久化。
+
+## 访问管理与活动记录
+
+[macOS V1 规划](../specs/agent-credentials/spec.md)沿用现有 Swift 和 Go 模块。三个工作区共用当前箱与解锁会话，无需拆分进程。Swift 核心负责授权，界面展示核心生成的操作摘要。各接入方式保留独立策略。
+
+```mermaid
+flowchart LR
+    P[SSH Agent / CLI / MCP] --> A[Access 核验请求]
+    A <-->|需要确认时| U[待审批]
+    A -->|授权有效| V[Vault 执行获批操作]
+    V --> R[交付前复核]
+    A -->|申请与决定| E[本机加密审计]
+    V -->|执行结果| E
+    R -->|交付状态| E
+    E --> H[Activity 只读查询]
+```
+
+**读取现有记录**　分别读取 SSH 签名历史和 CLI／MCP 共用的活动记录。按来源与事件标识去重，按时间稳定排序。两处独立报告错误，保留各自的存储、保留范围和修复流程。锁箱、切箱或解锁会话变化后丢弃旧查询结果。
+
+**关联新事件**　请求编号串联申请、决定和执行，授权编号关联复用和撤销。连接标识仅用于分组。跨来源只能按可靠标识关联，保留 MCP 调用与 SSH 签名各自的结果。禁止根据时间推测关联，历史记录不能授予权限。
+
+**审计与恢复**　按箱在本机加密记录操作摘要，排除秘密值、完整命令参数、原始请求体、响应和对话内容。敏感发送和交付前复核授权并写入必要审计。写入失败时阻止操作并提示，仍允许撤销。重启后不重放未完成操作。
