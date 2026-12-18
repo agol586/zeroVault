@@ -3,21 +3,41 @@ import AuthenticationServices
 import LocalAuthentication
 import VaultCore
 
-private struct Selection {
+struct ProviderChoice {
     let title: String
     let action: () -> Void
 }
-private struct ProviderPicker: View {
+struct ProviderPicker: View {
     let title: String
-    let choices: [Selection]
+    let detail: String?
+    let choices: [ProviderChoice]
     let authenticating: Bool
     let cancel: () -> Void
+
+    private var message: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(title).font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
+            if let detail { Text(detail).foregroundStyle(.secondary) }
+            if authenticating {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text(L("正在验证身份")).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Label("ZeroVault", systemImage: "lock.shield").font(.subheadline).foregroundStyle(.secondary)
-            Text(title).font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
-            if authenticating { ProgressView(L("正在验证身份")) }
-            if !choices.isEmpty {
+            if choices.isEmpty {
+                ViewThatFits(in: .vertical) {
+                    message.fixedSize(horizontal: false, vertical: true)
+                    ScrollView { message }
+                }
+                Spacer(minLength: 0)
+            } else {
+                message
                 List(choices.indices, id: \.self) { index in
                     Button(action: choices[index].action) {
                         HStack(spacing: 10) {
@@ -29,15 +49,30 @@ private struct ProviderPicker: View {
                     }.buttonStyle(.plain)
                 }
             }
-            Spacer(minLength: 0)
             Divider()
-            HStack { Spacer(); Button(L("取消"), action: cancel).keyboardShortcut(.cancelAction) }
-        }.padding(20)
+            HStack {
+                Spacer()
+                Button(choices.isEmpty && !authenticating ? L("关闭") : L("取消"), action: cancel)
+                    .keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        #if os(macOS)
+        .background(Color(nsColor: .windowBackgroundColor))
+        #endif
     }
 }
 
+#if os(macOS)
+private final class PickerContainer: NSView {
+    static let size = NSSize(width: 392, height: 268)
+    override var intrinsicContentSize: NSSize { Self.size }
+}
+#endif
+
 @MainActor final class CredentialProviderController: ASCredentialProviderViewController {
-    private var authentication: LAContext?
+    private var cancelOperation: (() -> Void)?
     private var generation = UUID()
     #if os(iOS)
     private var host: UIHostingController<ProviderPicker>?
@@ -45,16 +80,39 @@ private struct ProviderPicker: View {
 
     override func loadView() {
         #if os(macOS)
-        self.view = NSView(frame: CGRect(x: 0, y: 0, width: 480, height: 320))
+        // The AutoFill host can measure the extension before delivering its request.
+        let container = PickerContainer(frame: NSRect(origin: .zero, size: PickerContainer.size))
+        NSLayoutConstraint.activate([
+            container.widthAnchor.constraint(greaterThanOrEqualToConstant: 352),
+            container.heightAnchor.constraint(greaterThanOrEqualToConstant: 224)
+        ])
+        view = container
+        preferredContentSize = PickerContainer.size
         #else
         self.view = UIView()
         #endif
     }
-    private func show(_ title: String, _ choices: [Selection], authenticating: Bool = false) {
-        let picker = ProviderPicker(title: title, choices: choices, authenticating: authenticating, cancel: { [weak self] in self?.cancel(.userCanceled) })
+    func showChoices(_ title: String, _ choices: [ProviderChoice], detail: String? = nil) {
+        invalidateRequest()
+        let token = generation
+        show(title, choices.map { choice in
+            ProviderChoice(title: choice.title) { [weak self] in
+                guard let self, generation == token else { return }
+                choice.action()
+            }
+        }, detail: detail)
+    }
+    private func show(_ title: String, _ choices: [ProviderChoice], detail: String? = nil, authenticating: Bool = false) {
+        let token = generation
+        let picker = ProviderPicker(title: title, detail: detail, choices: choices, authenticating: authenticating) { [weak self] in
+            guard let self, generation == token else { return }
+            cancel(.userCanceled)
+        }
         #if os(macOS)
         view.subviews.forEach { $0.removeFromSuperview() }
         let content = NSHostingView(rootView: picker)
+        // The container owns sizing across empty, list, and authentication states.
+        content.sizingOptions = []
         #else
         host?.willMove(toParent: nil)
         host?.view.removeFromSuperview()
@@ -75,39 +133,50 @@ private struct ProviderPicker: View {
     #if os(macOS)
     override func viewWillDisappear() {
         super.viewWillDisappear()
-        generation = UUID(); authentication?.invalidate()
+        invalidateRequest()
     }
     #else
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        generation = UUID(); authentication?.invalidate()
+        invalidateRequest()
     }
     #endif
-    private func cancel(_ code: ASExtensionError.Code) {
+    private func invalidateRequest() {
         generation = UUID()
-        authentication?.invalidate()
+        cancelOperation?()
+        cancelOperation = nil
+    }
+    private func cancel(_ code: ASExtensionError.Code) {
+        invalidateRequest()
         extensionContext.cancelRequest(withError: NSError(domain: ASExtensionErrorDomain, code: code.rawValue))
     }
     private func store() throws -> ProviderStore {
         guard let store = try ProviderStore.configured() else { throw VaultError.keychain }
         return store
     }
-    private func perform<T: Sendable>(reason: String, operation: @escaping @Sendable (LAContext) throws -> T,
-                                       completion: @escaping (T) -> Void) {
-        authentication?.invalidate()
-        let context = LAContext(), token = UUID()
+    func perform<T: Sendable>(reason: String, operation: @escaping @Sendable (LAContext) throws -> T,
+                               completion: @escaping (T) -> Void) {
+        invalidateRequest()
+        let context = LAContext(), token = generation
         context.localizedReason = reason
-        authentication = context
-        generation = token
         show(reason, [], authenticating: true)
+        let worker = Task.detached {
+            try Task.checkCancellation()
+            return try operation(context)
+        }
+        cancelOperation = {
+            worker.cancel()
+            context.invalidate()
+        }
         Task {
-            defer { context.invalidate() }
-            do {
-                let value = try await Task.detached { try operation(context) }.value
-                guard generation == token else { return }
+            let result = await worker.result
+            guard generation == token else { return }
+            cancelOperation = nil
+            context.invalidate()
+            switch result {
+            case .success(let value):
                 completion(value)
-            } catch {
-                guard generation == token else { return }
+            case .failure(let error):
                 cancel((error as? LAError)?.code == .userCancel ? .userCanceled : .failed)
             }
         }
@@ -124,6 +193,18 @@ private struct ProviderPicker: View {
             return host.flatMap { try? CredentialDomain.normalize($0) }
         })
     }
+    func showAutoFillSetup() {
+        showChoices(L("请先在 ZeroVault 为保险箱启用系统填充"), [],
+                    detail: L("关闭此窗口，在 ZeroVault 中创建或解锁保险箱。打开“系统支持情况”，为此保险箱启用自动填充。"))
+    }
+
+    func showCredentials(_ choices: [ProviderChoice]) {
+        if choices.isEmpty {
+            showChoices(L("没有已授权的匹配凭据"), [], detail: L("请在 ZeroVault 中确认保险箱已启用系统填充，并检查条目的网站域名。"))
+        } else {
+            showChoices(L("选择要使用的凭据"), choices)
+        }
+    }
     private func choices(_ services: [ASCredentialServiceIdentifier], kind: Entry.Kind,
                          parameters: ASPasskeyCredentialRequestParameters? = nil) {
         do {
@@ -134,13 +215,16 @@ private struct ProviderPicker: View {
                 }
                 return row.kind == kind && (services.isEmpty || hosts.contains(row.domain))
             }
-            let token = generation
-            show(rows.isEmpty ? L("没有已授权的匹配凭据") : L("选择要使用的凭据"), rows.map { row in
+            if rows.isEmpty, try store.boxes().isEmpty {
+                showAutoFillSetup()
+                return
+            }
+            showCredentials(rows.map { row in
                 let parts = [row.domain, row.user, row.box.name].filter { !$0.isEmpty }
                 let kind = row.kind == .passkey ? L("通行密钥") : L("密码")
                 let title = (parameters == nil ? parts : [kind] + parts).joined(separator: " · ")
-                return Selection(title: title) { [weak self] in
-                    guard let self, self.generation == token else { return }
+                return ProviderChoice(title: title) { [weak self] in
+                    guard let self else { return }
                     self.provide(row, store: store, hash: parameters?.clientDataHash)
                 }
             })
@@ -215,12 +299,12 @@ private struct ProviderPicker: View {
             var excluded = Set<Data>()
             if #available(macOS 15, iOS 18, *) { excluded = Set((request.excludedCredentials ?? []).map(\.credentialID)) }
             let excludedIDs = excluded, rp = identity.relyingPartyIdentifier, user = identity.userName, handle = identity.userHandle
-            let token = generation
-            show(boxes.isEmpty ? L("请先在 ZeroVault 为保险箱启用系统填充") : L("为 %@ 选择保险箱", rp), boxes.flatMap { box in
+            guard !boxes.isEmpty else { showAutoFillSetup(); return }
+            showChoices(L("为 %@ 选择保险箱", rp), boxes.flatMap { box in
                 options.map { hardwareBound, algorithm in
                     let kindLabel = hardwareBound ? L("SEP 本机通行密钥") : L("软件通行密钥")
-                    return Selection(title: L("%@ · %@ · %@", box.name, kindLabel, algorithm.displayName)) { [weak self] in
-                        guard let self, self.generation == token else { return }
+                    return ProviderChoice(title: L("%@ · %@ · %@", box.name, kindLabel, algorithm.displayName)) { [weak self] in
+                        guard let self else { return }
                         self.perform(reason: L("为 %@ 的 %@ 创建通行密钥", rp, user), operation: { context in
                             try store.registrationResponse(box: box, rp: rp, user: user, handle: handle, excluding: excludedIDs,
                                                            context: context, hardwareBound: hardwareBound, algorithm: algorithm)
