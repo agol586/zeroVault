@@ -1,0 +1,173 @@
+--- a/address.c
++++ b/address.c
+@@ -27 +27 @@
+-size_t address_prefix_bytes_len(uint32_t address_type) {
++uint8_t address_prefix_bytes_len(uint32_t address_type) {
+@@ -75,3 +75,3 @@
+-    char prefix[16] = {0};
+-    int prefix_size = bn_format_uint64(chain_id, NULL, "0x", 0, 0, false, 0,
+-                                       prefix, sizeof(prefix));
++    char prefix[sizeof("184467440737095516150x")] = {0};
++    size_t prefix_size = bn_format_uint64(chain_id, NULL, "0x", 0, 0, false, 0,
++                                          prefix, sizeof(prefix));
+--- a/address.h
++++ b/address.h
+@@ -32 +32 @@
+-size_t address_prefix_bytes_len(uint32_t address_type);
++uint8_t address_prefix_bytes_len(uint32_t address_type);
+--- a/base58.c
++++ b/base58.c
+@@ -190,3 +190,4 @@
+-  if (datalen > 128) {
+-    return 0;
+-  }
++  if (datalen < 0 || datalen > 128) {
++    return 0;
++  }
++  if (strsize <= 0) return 0;
+@@ -201 +202 @@
+-  return success ? res : 0;
++  return success ? (int)res : 0;
+@@ -206 +207 @@
+-  if (datalen > 128) {
++  if (datalen < 0 || datalen > 128) {
+@@ -220,2 +221,2 @@
+-  return res - 4;
+-}
++  return (int)(res - 4);
++}
+--- a/bignum.c
++++ b/bignum.c
+@@ -194 +194 @@
+-  out_number->val[2] = in_number >> BN_BITS_PER_LIMB;
++  out_number->val[2] = (uint32_t)(in_number >> BN_BITS_PER_LIMB);
+@@ -603 +603,2 @@
+-  res->val[2 * BN_LIMBS - 1] = acc;
++  assert(acc <= BN_LIMB_MASK);
++  res->val[2 * BN_LIMBS - 1] = (uint32_t)acc;
+@@ -982,3 +983,2 @@
+-  x->val[BN_LIMBS - 1] = acc;
+-
+-  assert(acc >> BN_BITS_PER_LIMB == 0);
++  assert(acc <= BN_LIMB_MASK);
++  x->val[BN_LIMBS - 1] = (uint32_t)acc;
+@@ -1765,3 +1765,2 @@
+-    --position;                                                    \
+-    if (output <= position && position < output + output_length) { \
+-      *position = (c);                                             \
++    if (position > 0) {                                            \
++      output[--position] = (c);                                    \
+@@ -1778 +1777 @@
+-  char *position = output + output_length;
++  size_t position = output_length;
+@@ -1785,2 +1784,2 @@
+-  for (int i = suffix_length - 1; i >= 0; --i)
+-    BN_FORMAT_ADD_OUTPUT_CHAR(suffix[i])
++  for (size_t i = suffix_length; i > 0; --i)
++    BN_FORMAT_ADD_OUTPUT_CHAR(suffix[i - 1])
+@@ -1868,2 +1867,2 @@
+-  for (int i = prefix_length - 1; i >= 0; --i)
+-    BN_FORMAT_ADD_OUTPUT_CHAR(prefix[i])
++  for (size_t i = prefix_length; i > 0; --i)
++    BN_FORMAT_ADD_OUTPUT_CHAR(prefix[i - 1])
+@@ -1872,2 +1871,2 @@
+-  int length = output - position + output_length;
+-  memmove(output, position, length);
++  size_t length = output_length - position;
++  memmove(output, output + position, length);
+--- a/bignum.h
++++ b/bignum.h
+@@ -58,3 +58,3 @@
+-  data[1] = x >> 16;
+-  data[2] = x >> 8;
+-  data[3] = x;
++  data[1] = (x >> 16) & 0xff;
++  data[2] = (x >> 8) & 0xff;
++  data[3] = x & 0xff;
+@@ -70,3 +70,3 @@
+-  data[2] = x >> 16;
+-  data[1] = x >> 8;
+-  data[0] = x;
++  data[2] = (x >> 16) & 0xff;
++  data[1] = (x >> 8) & 0xff;
++  data[0] = x & 0xff;
+--- a/bip32.c
++++ b/bip32.c
+@@ -148,0 +149 @@
++  if (seed_len < 0) return 0;
+@@ -154,0 +156,2 @@
++  const size_t name_len = strlen(out->curve->bip32_name);
++  if (name_len > UINT32_MAX) return 0;
+@@ -157 +160 @@
+-                   strlen(out->curve->bip32_name));
++                   (uint32_t)name_len);
+@@ -170 +173 @@
+-                       strlen(out->curve->bip32_name));
++                       (uint32_t)name_len);
+--- a/blake256.c
++++ b/blake256.c
+@@ -161 +161,2 @@
+-  uint32_t lo = S->t[0] + (S->buflen << 3), hi = S->t[1];
++  const uint32_t buffered_bits = (uint32_t)S->buflen << 3;  // Less than one block.
++  uint32_t lo = S->t[0] + buffered_bits, hi = S->t[1];
+@@ -164 +165 @@
+-  if (lo < (S->buflen << 3)) hi++;
++  if (lo < buffered_bits) hi++;
+@@ -178 +179 @@
+-      S->t[0] -= 440 - (S->buflen << 3);
++      S->t[0] -= 440 - buffered_bits;
+@@ -182 +183 @@
+-      S->t[0] -= 512 - (S->buflen << 3);
++      S->t[0] -= 512 - buffered_bits;
+--- a/byte_order.h
++++ b/byte_order.h
+@@ -46 +46 @@
+-    (x) = ((tmp & 0xff00ff00UL) >> 8) | ((tmp & 0x00ff00ffUL) << 8); \
++    (x) = ((tmp & 0xff00ff00U) >> 8) | ((tmp & 0x00ff00ffU) << 8);   \
+--- a/ecdsa.c
++++ b/ecdsa.c
+@@ -869 +869 @@
+-  size_t prefix_len = address_prefix_bytes_len(version);
++  uint8_t prefix_len = address_prefix_bytes_len(version);
+@@ -878 +878 @@
+-  size_t prefix_len = address_prefix_bytes_len(version);
++  uint8_t prefix_len = address_prefix_bytes_len(version);
+@@ -892 +892 @@
+-  size_t prefix_len = address_prefix_bytes_len(version);
++  uint8_t prefix_len = address_prefix_bytes_len(version);
+@@ -902 +902 @@
+-  size_t prefix_len = address_prefix_bytes_len(version);
++  uint8_t prefix_len = address_prefix_bytes_len(version);
+@@ -911 +911 @@
+-  size_t prefix_len = address_prefix_bytes_len(version);
++  uint8_t prefix_len = address_prefix_bytes_len(version);
+--- a/ed25519-donna/curve25519-donna-scalarmult-base.c
++++ b/ed25519-donna/curve25519-donna-scalarmult-base.c
+@@ -14 +14 @@
+-	size_t bit = 0, lastbit = 0;
++	uint32_t bit = 0, lastbit = 0;
+--- a/groestl.c
++++ b/groestl.c
+@@ -357 +357 @@
+-  for (size_t i = 0; i < 16; i++) {
++  for (int i = 0; i < 16; i++) {
+@@ -381 +381 @@
+-  for (size_t i = 0; i < 16; i++) {
++  for (int i = 0; i < 16; i++) {
+--- a/rand.c
++++ b/rand.c
+@@ -34,2 +34,4 @@
+-  for (int i = len - 1; i >= 1; i--) {
+-    int j = random_uniform(i + 1);
++  if (len > UINT32_MAX) return;
++  for (uint32_t i = (uint32_t)len; i > 1;) {
++    uint32_t j = random_uniform(i);
++    --i;
+--- a/sha3.c
++++ b/sha3.c
+@@ -341 +341 @@
+-		((char*)ctx->message)[block_size - 1] |= 0x80;
++		((unsigned char*)ctx->message)[block_size - 1] |= 0x80;
+@@ -370 +370 @@
+-		((char*)ctx->message)[block_size - 1] |= 0x80;
++		((unsigned char*)ctx->message)[block_size - 1] |= 0x80;

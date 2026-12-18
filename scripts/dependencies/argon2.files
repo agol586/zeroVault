@@ -1,0 +1,13 @@
+LICENSE
+argon2.c
+blake2/blake2-impl.h
+blake2/blake2.h
+blake2/blake2b.c
+blake2/blamka-round-ref.h
+core.c
+core.h
+encoding.c
+encoding.h
+include/argon2.h
+ref.c
+thread.h

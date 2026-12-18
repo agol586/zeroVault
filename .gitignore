@@ -28,3 +28,6 @@ xcuserdata/
 /.skills-setup/backups/
 /skills-lock.json
 /.codegraph/
+
+# Prepared third-party C sources (external cache link)
+/Core/Sources/CWallet/upstream

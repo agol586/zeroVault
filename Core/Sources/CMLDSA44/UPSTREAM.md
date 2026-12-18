@@ -2,7 +2,7 @@
 
 The SSH wrapper uses the portable ML-DSA-44 key generation and contextual signing functions from Cryspen libcrux revision `c46481ce3cd1cc8315e90db114581d8c992c3d7d`, as distributed in OpenSSH Portable 10.6p1. The upstream header carries the MIT license. [Pinned source](https://github.com/openssh/openssh-portable/blob/V_10_6_P1/libcrux_internal.h)
 
-Run `./scripts/prepare-libcrux.sh` from the repository root before a direct Xcode or SwiftPM build. The script downloads the single header, verifies its SHA-256, and keeps it under `~/Library/Caches/ZeroVault`. Each checkout uses an ignored directory link under `Core/.external`. A verified cache works offline and survives `swift package clean`.
+Run `python3 -B scripts/prepare-dependencies.py` from the repository root before a direct Xcode or SwiftPM build. The libcrux step downloads the single header, verifies its SHA-256, and keeps it under `~/Library/Caches/ZeroVault`. Each checkout uses an ignored directory link under `Core/.external`. A verified cache works offline and survives `swift package clean`.
 
 When updating the dependency, update the release, download URL and checksum in the preparation script and the versioned include in `mldsa44.c`. Run the full suite with the pinned OpenSSH interoperability tools. [Preparation script](../../../scripts/prepare-libcrux.sh) · [Acceptance tests](../../../specs/post-quantum/tasks.md)
 

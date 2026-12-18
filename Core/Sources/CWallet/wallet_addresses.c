@@ -1,11 +1,11 @@
 #include "wallet_addresses.h"
 #include <stdlib.h>
-#include "vendor/address.h"
-#include "vendor/base58.h"
-#include "vendor/bip32.h"
-#include "vendor/memzero.h"
-#include "vendor/rand.h"
-#include "vendor/segwit_addr.h"
+#include "upstream/address.h"
+#include "upstream/base58.h"
+#include "upstream/bip32.h"
+#include "upstream/memzero.h"
+#include "upstream/rand.h"
+#include "upstream/segwit_addr.h"
 
 #define HARDENED 0x80000000u
 
