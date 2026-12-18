@@ -170,6 +170,7 @@ async def exercise_http(project, host, env, mode):
     async with tool_client(mode, project, host, env) as limited, tool_client(mode, project, host, env) as full:
         await limited("http_request", request, cancel=True)
         check(await limited("http_request", request) == withheld, "Status-only retry returned output")
+        verify_cancellation(host)
         await check_full(full)
         check(await limited("http_request", request) == withheld, "HTTP output permission crossed clients")
         check(exchange(host, b"revoke-http") == b"revoked", "HTTP grant not revoked")
@@ -275,6 +276,7 @@ def exercise_codex(project, host, env, bootstrap):
         for name, arguments, retry, expected in cancellation_cases(project):
             codex_tool(call, thread, host, name, arguments, cancel=True)
             check(codex_tool(call, thread, host, name, retry) == expected, f"Codex retry failed for {name}")
+            verify_cancellation(host)
         check(exchange(host, b"check-mcp") == b"verified", "Codex audit failed")
         print("PASS Codex app-server discovery, pairing and SSH timeout cancellation, retries and audit")
         query = {"threadId": thread, "server": "zerovault", "tool": "list_capabilities",
@@ -299,11 +301,17 @@ def tool_payload(result):
     return json.loads(content[0]["text"])
 
 
+def verify_cancellation(host):
+    # Check after the retry. Waiting for the old window to close first hides
+    # races between client cancellation and host cleanup.
+    check(exchange(host) == b"cancelled", "Cancellation did not reach the host")
+
+
 def codex_tool(call, thread, host, name, arguments, cancel=False):
     params = {"threadId": thread, "server": "zerovault", "tool": name, "arguments": arguments}
     result = call("mcpServer/tool/call", params, expect_error=cancel)
     if cancel:
-        check(exchange(host) == b"awaiting-cancel" and exchange(host) == b"cancelled",
+        check(exchange(host) == b"awaiting-cancel",
               f"Codex timeout did not cancel {name} on the host")
     else:
         return tool_payload(result)
@@ -327,7 +335,6 @@ async def tool_client(mode, project, host, env):
                     return tool_payload(result)
                 check(exchange(host) == b"awaiting-cancel", "No pending approval")
                 call(None, "notifications/cancelled", {"requestId": number})
-                check(exchange(host) == b"cancelled", "Cancellation did not reach the host")
             yield request
         return
 
@@ -351,8 +358,6 @@ async def tool_client(mode, project, host, env):
                 pending.cancel()
                 await asyncio.gather(pending, return_exceptions=True)
             check(pending.cancelled(), "SDK call finished before cancellation")
-            check(await asyncio.to_thread(exchange, host) == b"cancelled", "SDK cancellation did not reach host")
-            await client.send_ping()
 
         yield sdk_request
 
@@ -362,6 +367,7 @@ async def exercise_panels(project, host, env, mode):
         for name, arguments, retry, expected in cancellation_cases(project):
             await call(name, arguments, cancel=True)
             check(await call(name, retry) == expected, f"Unexpected {mode} result for {name}")
+            verify_cancellation(host)
         check(await asyncio.to_thread(exchange, host, b"check-mcp") == b"locked", "Panel and Activity records disagree")
         print(f"PASS {mode} native MCP pairing and SSH panels, refocus, cancellation, retry and Activity IDs")
         caps = await call("list_capabilities", {"cwd": str(project)})

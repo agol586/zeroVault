@@ -331,15 +331,17 @@ enum AccessAcceptance {
                 else { throw Failure.unexpectedState }
                 if cancel {
                     report("awaiting-cancel")
-                    try await waitUntil { model.cliPrompt == nil }
+                    try await waitUntil { model.cliPrompt?.id != prompt.id }
                 } else if source == "mcp_pair", request.project?.keys == ["fixture"], request.project?.services == [] {
                     model.answerCLI(prompt, .pairStatus)
                 } else if source == "mcp_ssh", request.sshKey == "fixture", request.argv.first == "/usr/bin/ssh",
                           request.argv.suffix(4) == ["-G", "-F", "/dev/null", "fixture.invalid"] {
                     model.answerCLI(prompt, .once)
                 } else { throw Failure.unexpectedState }
-                guard !panel.isVisible, panel.contentViewController == nil, model.approvalDeadlines.isEmpty,
-                      model.pendingApprovalCount == 0 else { throw Failure.unexpectedState }
+                guard !panel.isVisible, panel.contentViewController == nil,
+                      model.approvalDeadlines[prompt.id] == nil,
+                      model.pendingApprovalCount == (model.cliPrompt == nil ? 0 : 1)
+                else { throw Failure.unexpectedState }
                 if cancel { report("cancelled") }
             }
         }

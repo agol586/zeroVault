@@ -38,7 +38,7 @@ func (s *mcpServer) projectRequest(path, vault, op, name string) (request, error
 		req.Lease = s.b.lease(req)
 	}
 	if req.Lease == "" {
-		return request{}, errors.New("未能配对，请检查保险箱、授权和暂停状态后重试")
+		return request{}, errors.New("配对未完成。请核对项目请求的保险箱名称与 ZeroVault 当前保险箱是否一致，并确认本机代理已启动、MCP 未暂停。需要继续时请重新申请配对。")
 	}
 	if !s.projectCurrent(req) {
 		return request{}, errors.New("项目声明或连接已变化，请检查配置后重新配对")

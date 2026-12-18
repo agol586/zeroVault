@@ -85,6 +85,7 @@ func runMCP(in io.Reader, out io.Writer, b mcpBroker) error {
 	var pending []*rpcResponse
 	var written chan error
 	var active *toolCall
+	var batchStarted bool
 	defer func() {
 		// Continue catching termination signals until the active tool has
 		// closed the scope and reaped its child, including on input EOF.
@@ -96,6 +97,9 @@ func runMCP(in io.Reader, out io.Writer, b mcpBroker) error {
 	for {
 		if ctx.Err() != nil {
 			return nil
+		}
+		if active == nil && len(queue) == 0 {
+			batchStarted = false
 		}
 		// Keep a single writer. While stdout is blocked, process cancellation
 		// and EOF, but don't dispatch more work or collect another tool result.
@@ -150,10 +154,16 @@ func runMCP(in io.Reader, out io.Writer, b mcpBroker) error {
 			}
 			if len(req.ID) == 0 {
 				if id := cancellationID(req); id != "" {
-					if active != nil && id == active.id {
+					if active != nil && id == active.id && active.ctx.Err() == nil {
 						active.cancel()
+						// Start a new batch at the cancellation notification, not
+						// when socket cleanup completes. Keep older calls queued.
+						batchStarted = slices.ContainsFunc(queue, func(r waitingTool) bool { return !r.behindTool })
 					}
 					if i := queuedIndex(queue, id); i >= 0 {
+						if !queue[i].behindTool {
+							batchStarted = false
+						}
 						queue = slices.Delete(queue, i, i+1)
 					}
 				}
@@ -169,9 +179,8 @@ func runMCP(in io.Reader, out io.Writer, b mcpBroker) error {
 			case len(queue) >= maxWaitingTools:
 				response = &rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{-32000, "等待队列已满"}}
 			default:
-				// A preceding ping alone must not turn an explicit retry into
-				// a backlog request that cannot initiate pairing.
-				queue = append(queue, waitingTool{req, active != nil || len(queue) > 0})
+				queue = append(queue, waitingTool{req, batchStarted})
+				batchStarted = true
 				continue
 			}
 		}

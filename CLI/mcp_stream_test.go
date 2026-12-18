@@ -189,6 +189,69 @@ func TestMCPCancelDuringPairingStopsBeforeOperation(t *testing.T) {
 	}
 }
 
+func TestMCPImmediateRetryWhileCancelledPairingDrains(t *testing.T) {
+	first, retry := pairedProject(t), pairedProject(t)
+	started, release := make(chan struct{}), make(chan struct{})
+	var prompts []string
+	b := &socketBroker{open: func(r request, _ time.Duration) (net.Conn, error) {
+		prompts = append(prompts, r.Cwd)
+		if len(prompts) == 1 {
+			close(started)
+			<-release
+		}
+		return nil, io.ErrClosedPipe
+	}}
+	client, done := mcpPipe(t, b)
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	call := func(id int, path string) {
+		t.Helper()
+		if _, err := fmt.Fprintf(client, `{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"list_capabilities","arguments":{"cwd":%q}}}`+"\n", id, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	call(1, first)
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("missing first prompt")
+	}
+	const cancel = `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}`
+	call(2, first)
+	fmt.Fprintln(client, cancel)
+	call(3, retry)
+	fmt.Fprintln(client, cancel) // Duplicate cancellation must not start another batch.
+	call(4, first)
+	fmt.Fprintln(client, `{"jsonrpc":"2.0","id":5,"method":"ping"}`)
+	decoder := json.NewDecoder(client)
+	var pong rpcResponse
+	if err := decoder.Decode(&pong); err != nil || string(pong.ID) != "5" {
+		t.Fatal("stream did not accept the retry before cleanup", err)
+	}
+	close(release)
+	for _, id := range []string{"2", "3", "4"} {
+		var result struct {
+			ID     json.RawMessage
+			Result toolResult
+		}
+		if err := decoder.Decode(&result); err != nil || string(result.ID) != id || !result.Result.IsError {
+			t.Fatal("expected refusal", id, err)
+		}
+	}
+	client.Close()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if len(prompts) != 2 || prompts[0] != first || prompts[1] != retry {
+		t.Fatalf("only first call and explicit retry should prompt, got %v", prompts)
+	}
+}
+
 func TestQueuedMCPCallDoesNotReopenFailedPairing(t *testing.T) {
 	root := pairedProject(t)
 	first, host := net.Pipe()

@@ -227,7 +227,8 @@ func readLimitedFrame(conn net.Conn, limit uint32) ([]byte, error) {
 	return data, nil
 }
 
-// Closing the operation socket interrupts readFrame and signals the host.
+// Half-close on cancellation so the host can dismiss its pending approval
+// before EOF releases the next tool. Bound the wait if the host stalls.
 // Detach an acknowledged pairing so later calls can still use it.
 func (b *socketBroker) openCall(req request, timeout time.Duration) (net.Conn, func() bool, error) {
 	if req.ctx != nil && req.ctx.Err() != nil {
@@ -240,7 +241,13 @@ func (b *socketBroker) openCall(req request, timeout time.Duration) (net.Conn, f
 	if req.ctx == nil {
 		return conn, func() bool { return true }, nil
 	}
-	return conn, context.AfterFunc(req.ctx, func() { conn.Close() }), nil
+	return conn, context.AfterFunc(req.ctx, func() {
+		if socket, ok := conn.(*net.UnixConn); ok &&
+			socket.SetReadDeadline(time.Now().Add(time.Second)) == nil && socket.CloseWrite() == nil {
+			return
+		}
+		conn.Close()
+	}), nil
 }
 
 func (b *socketBroker) roundTrip(req request) ([]byte, error) {
