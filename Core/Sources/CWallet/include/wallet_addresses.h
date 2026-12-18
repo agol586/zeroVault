@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stddef.h>
 
 typedef struct {
     char eth[43];
@@ -10,6 +11,6 @@ typedef struct {
     char btc[91];
 } ZVWalletAddresses;
 
-bool zv_wallet_addresses(const uint8_t seed[64], ZVWalletAddresses *output);
+bool zv_wallet_addresses(const uint8_t *seed, size_t seed_len, ZVWalletAddresses *output);
 
 #endif

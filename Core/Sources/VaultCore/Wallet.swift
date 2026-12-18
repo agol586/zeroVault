@@ -7,6 +7,11 @@ public struct WalletAddresses: Codable, Equatable, Sendable {
     public let sol: String
     public let btc: String
 
+    // Swift String equality normalizes Unicode. Receiving addresses are byte strings.
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        Chain.allCases.allSatisfy { lhs[$0].utf8.elementsEqual(rhs[$0].utf8) }
+    }
+
     public enum Chain: String, CaseIterable {
         case eth = "ETH", sol = "SOL", btc = "BTC"
 
@@ -43,7 +48,8 @@ public struct WalletAddresses: Codable, Equatable, Sendable {
         }
         guard status == kCCSuccess else { throw VaultError.invalid }
         var result = ZVWalletAddresses()
-        guard zv_wallet_addresses(&seed, &result) else { throw VaultError.invalid }
+        let derived = seed.withUnsafeBufferPointer { zv_wallet_addresses($0.baseAddress, $0.count, &result) }
+        guard derived else { throw VaultError.invalid }
         func address<T>(_ bytes: T) -> String {
             withUnsafeBytes(of: bytes) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
         }
@@ -71,9 +77,10 @@ public struct WalletDraft: Sendable {
 
 extension Entry {
     func checkedWalletAddresses() throws -> WalletAddresses {
-        guard kind == .seed, let stored = walletAddresses,
-              try WalletAddresses.derive(from: secret) == stored else { throw VaultError.invalid }
-        return stored
+        guard kind == .seed, let stored = walletAddresses else { throw VaultError.invalid }
+        let derived = try WalletAddresses.derive(from: secret)
+        guard derived == stored else { throw VaultError.invalid }
+        return derived
     }
 }
 

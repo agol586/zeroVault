@@ -27,7 +27,14 @@ static bool derive(HDNode *node, const uint8_t seed[64], const char *curve,
     return true;
 }
 
-bool zv_wallet_addresses(const uint8_t seed[64], ZVWalletAddresses *output) {
+bool zv_wallet_addresses(const uint8_t *seed, size_t seed_len, ZVWalletAddresses *output) {
+    if (!output) {
+        return false;
+    }
+    memzero(output, sizeof(*output));
+    if (!seed || seed_len != 64) {
+        return false;
+    }
     static const uint32_t eth_path[] = {44 | HARDENED, 60 | HARDENED, HARDENED, 0, 0};
     static const uint32_t sol_path[] = {44 | HARDENED, 501 | HARDENED, HARDENED, HARDENED};
     static const uint32_t btc_path[] = {84 | HARDENED, HARDENED, HARDENED, 0, 0};

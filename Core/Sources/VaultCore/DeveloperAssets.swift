@@ -381,19 +381,28 @@ public enum Mnemonic {
         }.joined(separator: " ")
     }
     public static func validate(_ phrase: String) throws -> [String] {
-        let words = phrase.decomposedStringWithCompatibilityMapping.split(whereSeparator: \.isWhitespace).map(String.init)
-        guard [12,15,18,21,24].contains(words.count) else { throw Error.invalid }
+        let parts = phrase.decomposedStringWithCompatibilityMapping.split(maxSplits: 24, whereSeparator: \.isWhitespace)
+        guard [12, 15, 18, 21, 24].contains(parts.count) else { throw Error.invalid }
+        let words = parts.map(String.init)
+        let byteCount = words.count * 4 / 3
+        let checksumSize = words.count / 3
         for dictionary in dictionaries {
-            let indices = words.compactMap { dictionary[$0] }
-            guard indices.count == words.count else { continue }
-            let bits = indices.flatMap { index in (0..<11).reversed().map { (index >> $0) & 1 } }
-            let checksumSize = words.count / 3
-            var entropy = Data()
-            for i in stride(from: 0, to: bits.count-checksumSize, by: 8) {
-                entropy.append(bits[i..<i+8].reduce(UInt8(0)) { $0 << 1 | UInt8($1) })
+            var entropy = Data(capacity: byteCount)
+            defer { entropy.resetBytes(in: entropy.indices) }
+            var buffer: UInt32 = 0
+            var bits = 0
+            for word in words {
+                guard let index = dictionary[word] else { break }
+                buffer = (buffer << 11) | UInt32(index)
+                bits += 11
+                while bits >= 8 && entropy.count < byteCount {
+                    bits -= 8
+                    entropy.append(UInt8(truncatingIfNeeded: buffer >> bits))
+                }
             }
-            let checksum = Int(Data(SHA256.hash(data: entropy))[0]) >> (8-checksumSize)
-            if bits.suffix(checksumSize).reduce(0, { $0 << 1 | $1 }) == checksum { return words }
+            guard entropy.count == byteCount, bits == checksumSize else { continue }
+            let checksum = Data(SHA256.hash(data: entropy))[0] >> (8 - checksumSize)
+            if buffer & ((1 << checksumSize) - 1) == UInt32(checksum) { return words }
         }
         throw Error.invalid
     }

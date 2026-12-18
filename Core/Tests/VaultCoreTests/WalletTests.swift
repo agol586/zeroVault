@@ -1,3 +1,4 @@
+import CWallet
 import Foundation
 import XCTest
 @testable import VaultCore
@@ -11,6 +12,46 @@ final class WalletTests: XCTestCase {
         XCTAssertEqual(addresses.eth, "0x9858EfFD232B4033E47d90003D41EC34EcaEda94")
         XCTAssertEqual(addresses.sol, "HAgk14JpMQLgt6rVgv7cBQFJWFto5Dqxi472uT3DKpqk")
         XCTAssertThrowsError(try WalletAddresses.derive(from: "invalid"))
+    }
+
+    func testMnemonicChecksumAcrossWordCountsAndWhitespace() throws {
+        for byteCount in [16, 20, 24, 28, 32] {
+            let phrase = Mnemonic.encode(entropy: Data(0..<UInt8(byteCount)))
+            let words = try Mnemonic.validate(phrase.replacingOccurrences(of: " ", with: "\n\u{3000}"))
+            XCTAssertEqual(words.count, byteCount * 3 / 4)
+            XCTAssertEqual(words.joined(separator: " "), phrase)
+            var invalid = words
+            let last = try XCTUnwrap(words.last)
+            let index = try XCTUnwrap(Mnemonic.englishWords.firstIndex(of: last))
+            invalid[words.count - 1] = Mnemonic.englishWords[index ^ 1]
+            XCTAssertThrowsError(try Mnemonic.validate(invalid.joined(separator: " ")))
+        }
+        XCTAssertThrowsError(try Mnemonic.validate(String(repeating: "abandon ", count: 10_000)))
+    }
+
+    func testWalletAdapterRejectsInvalidSeedLengthsAndClearsOutput() {
+        var output = ZVWalletAddresses()
+        var bytes = [UInt8](repeating: 1, count: 65)
+        XCTAssertTrue(zv_wallet_addresses(&bytes, 64, &output))
+        for length in [0, 63, 65] {
+            XCTAssertFalse(zv_wallet_addresses(&bytes, length, &output))
+            XCTAssertTrue(withUnsafeBytes(of: output) { $0.allSatisfy { $0 == 0 } })
+        }
+        XCTAssertFalse(zv_wallet_addresses(nil, 64, &output))
+        XCTAssertFalse(zv_wallet_addresses(&bytes, 64, nil))
+    }
+
+    func testAddressComparisonRejectsUnicodeEquivalentBytes() throws {
+        let phrase = Mnemonic.encode(entropy: Data(repeating: 0, count: 16))
+        let valid = try WalletAddresses.derive(from: phrase)
+        let substituted = valid.sol.replacingOccurrences(of: "K", with: "\u{212A}")
+        XCTAssertEqual(valid.sol, substituted)
+        XCTAssertFalse(valid.sol.utf8.elementsEqual(substituted.utf8))
+        let altered = WalletAddresses(eth: valid.eth, sol: substituted, btc: valid.btc)
+        XCTAssertNotEqual(valid, altered)
+        var entry = Entry(kind: .seed, title: "Mock", secret: phrase)
+        entry.walletAddresses = altered
+        XCTAssertThrowsError(try entry.checkedWalletAddresses())
     }
 
     func testGeneratedWalletPersistsAndRejectsLegacyReplay() async throws {
