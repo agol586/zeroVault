@@ -1,13 +1,13 @@
 #!/bin/sh
-# Check a local archive, or verify the exported Developer ID app for distribution.
+# Check a build, a signed archive, or the exported Developer ID app.
 set -eu
 if [ "$#" -ne 2 ]; then
-    echo "Usage: $0 /path/to/ZeroVault.app APPLE_TEAM_ID|--local" >&2
+    echo "Usage: $0 /path/to/ZeroVault.app APPLE_TEAM_ID|--local|--unsigned" >&2
     exit 2
 fi
 app=$1
 team=$2
-if [ "$team" != --local ]; then
+if [ "$team" != --local ] && [ "$team" != --unsigned ]; then
     case "$team" in
         ''|*[!A-Z0-9]*) echo "Expected an Apple Team ID" >&2; exit 2 ;;
     esac
@@ -16,25 +16,14 @@ fi
 
 provider="$app/Contents/PlugIns/ZeroVaultCredentials.appex"
 helper="$app/Contents/Helpers/zv"
-for component in "$app" "$provider" "$helper"; do
-    if [ ! -e "$component" ]; then
-        echo "Missing release component: $component" >&2
-        exit 1
-    fi
-done
-for executable in "$app/Contents/MacOS/ZeroVault" "$provider/Contents/MacOS/ZeroVaultCredentials" "$helper"; do
-    for arch in arm64 x86_64; do
-        if ! /usr/bin/lipo "$executable" -verify_arch "$arch"; then
-            echo "Missing $arch in $executable" >&2
-            exit 1
-        fi
-    done
-done
+python3 -B "$(dirname "$0")/verify-bundled-cli.py" "$app" --universal
+if [ "$team" = --unsigned ]; then
+    echo "Universal binaries and embedded CLI verified. Host and extension signatures and entitlements NOT checked."
+    exit 0
+fi
 /usr/bin/codesign --verify --all-architectures --deep --strict "$app"
-for component in "$app" "$provider"; do
-    /usr/bin/codesign --verify --all-architectures --strict '-R=entitlement["com.apple.security.app-sandbox"] exists and !(entitlement["com.apple.security.get-task-allow"] exists)' "$component"
-done
 if [ "$team" = --local ]; then
+    python3 "$(dirname "$0")/verify_signing.py" "$app" --local
     echo "Local archive signature and sandbox checks passed."
     exit 0
 fi
@@ -42,4 +31,5 @@ developer_id="anchor apple generic and certificate 1[field.1.2.840.113635.100.6.
 for component in "$app" "$provider" "$helper"; do
     /usr/bin/codesign --verify --all-architectures --strict "-R=$developer_id" "$component"
 done
+python3 "$(dirname "$0")/verify_signing.py" "$app" "$team" --production
 /usr/bin/syspolicy_check distribution "$app"

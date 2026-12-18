@@ -25,7 +25,7 @@ if (process.argv[2] === '--verify') {
 }
 
 const page = `<!doctype html><meta charset="utf-8"><title>ZeroVault ML-DSA-65 验收</title>
-<h1>ML-DSA-65 通行密钥验收</h1><p>启用 ZeroVault 凭据扩展，选择合成保险箱。</p>
+<h1>ML-DSA-65 通行密钥验收</h1><p>启用 ZeroVault 凭据扩展，选择 mock 保险箱。</p>
 <button id="create">注册（仅 -49）</button> <button id="get">登录并验签</button><pre id="result"></pre>
 <script>
 const bytes = s => Uint8Array.fromBase64(s, {alphabet:'base64url'})
