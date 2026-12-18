@@ -654,3 +654,21 @@ func TestScopedCommandCannotLeaveBackgroundWorkAfterExit(t *testing.T) {
 		t.Fatal("background work continued after the scoped command returned")
 	}
 }
+
+func TestMCPConnectionGuidanceIsVisibleToClients(t *testing.T) {
+	replies := rpc(t, newFake(),
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
+	instructions, _ := replies[0]["result"].(map[string]any)["instructions"].(string)
+	if !strings.Contains(instructions, "复用当前 ZeroVault MCP 连接") || !strings.Contains(instructions, "cwd") {
+		t.Fatal("missing MCP connection reuse guidance")
+	}
+	// Some clients only expose individual tool descriptions to the model.
+	for _, raw := range replies[1]["result"].(map[string]any)["tools"].([]any) {
+		tool := raw.(map[string]any)
+		description, _ := tool["description"].(string)
+		if !strings.Contains(description, "连接") || (tool["name"] != "list_capabilities" && !strings.Contains(description, "cwd")) {
+			t.Errorf("%v does not describe project connection reuse", tool["name"])
+		}
+	}
+}
