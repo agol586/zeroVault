@@ -10,10 +10,26 @@ struct MFAEditorContext {
     let username: String
 }
 
+extension VaultPanel {
+    func initialEntry(suggestedTag: String?, mfa: MFAEditorContext?) -> Entry? {
+        guard case .edit(let item, let revisions) = self else { return nil }
+        if let first = revisions.first { return first.value }
+        var entry = Entry(kind: .secret, title: "", secret: "")
+        if let mfa, item == mfa.item {
+            entry.kind = .totp
+            entry.title = mfa.title + " · MFA"
+            entry.service = mfa.domain
+            entry.username = mfa.username
+        }
+        if let suggestedTag { entry.tags = [suggestedTag] }
+        return entry
+    }
+}
+
 struct WalletDraftState {
     private(set) var draft: WalletDraft?
     private(set) var revealID = UUID()
-    var isAuthorized = false
+    private(set) var window: RevealWindow?
 
     mutating func updateBiometrics(ready: Bool, wordCount: Int) throws {
         guard ready else {
@@ -29,8 +45,19 @@ struct WalletDraftState {
         draft = replacement
     }
 
-    mutating func authorize(_ id: UUID) {
-        if revealID == id, draft != nil { isAuthorized = true }
+    mutating func authorize(_ id: UUID, at now: ContinuousClock.Instant = .now) {
+        guard revealID == id, draft != nil else { return }
+        revealID = UUID()
+        window = RevealWindow(at: now)
+    }
+
+    mutating func transition(to phase: ScenePhase) {
+        // Device authentication may briefly make the scene inactive.
+        if phase == .background || (phase != .active && window != nil) { revokeAccess() }
+    }
+
+    mutating func expire(_ expired: RevealWindow) {
+        if window == expired { revokeAccess() }
     }
 
     mutating func reset() {
@@ -40,36 +67,48 @@ struct WalletDraftState {
 
     private mutating func revokeAccess() {
         revealID = UUID()
-        isAuthorized = false
+        window = nil
     }
 }
 
-struct VaultForm: View {
-    private enum SSHKeySource { case generate, importKey }
+/// Only newly typed text has separators. Stored tag names are opaque values.
+struct EntryTagDraft {
+    private(set) var selected: [String]
+    var input = ""
 
-    let panel: VaultPanel
-    @ObservedObject var model: VaultWorkspace
-    @Binding var biometricEnrollment: BiometricEnrollment?
-    private var deviceEnabled: Bool { biometricEnrollment?.isAvailableOnThisDevice == true }
-    let suggestedTag: String?
-    let mfaContext: MFAEditorContext?
-    let onSave: (UUID) -> Void
-    @State private var tagText = ""
-    private var editedTags: [String] {
-        Entry.uniqueTags(tagText.components(separatedBy: CharacterSet(charactersIn: ",，")))
+    var tags: [String] {
+        guard !input.isEmpty else { return selected }
+        return Entry.uniqueTags(selected + input.components(separatedBy: CharacterSet(charactersIn: ",，")))
     }
 
-    @ViewBuilder private var existingTagChoices: some View {
-        let availableTags = model.availableTags
+    mutating func toggle(_ tag: String) {
+        selected = tags
+        input = ""
+        let key = VaultName.key(tag)
+        if let index = selected.firstIndex(where: { VaultName.key($0) == key }) {
+            selected.remove(at: index)
+        } else {
+            selected.append(tag)
+        }
+    }
+}
+
+private struct EntryTagEditor: View {
+    @Binding var draft: EntryTagDraft
+    let available: [String]
+
+    var body: some View {
+        VaultFormField(L("标签"), text: $draft.input, prompt: L("用逗号分隔多个标签"), fieldIdentifier: "entry.tags")
+        let availableTags = Entry.uniqueTags(available + draft.selected)
         if !availableTags.isEmpty {
-            let selectedKeys = Set(editedTags.map(VaultName.key))
+            let selectedKeys = Set(draft.tags.map(VaultName.key))
             VStack(alignment: .leading, spacing: 6) {
                 Text(L("已有标签")).font(.footnote).foregroundStyle(.secondary)
                     .accessibilityAddTraits(.isHeader)
                 VaultBadgeFlow {
                     ForEach(availableTags, id: \.self) { tag in
                         let selected = selectedKeys.contains(VaultName.key(tag))
-                        Button { toggleTag(tag) } label: {
+                        Button { draft.toggle(tag) } label: {
                             VaultBadge(title: tag, symbol: selected ? "checkmark" : "plus",
                                        foreground: selected ? VaultPalette.login : .primary,
                                        tint: selected ? VaultPalette.login : nil, wrap: true)
@@ -86,16 +125,152 @@ struct VaultForm: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
+}
 
-    private func toggleTag(_ tag: String) {
-        var tags = editedTags
-        let key = VaultName.key(tag)
-        if let index = tags.firstIndex(where: { VaultName.key($0) == key }) {
-            tags.remove(at: index)
-        } else {
-            tags.append(tag)
+struct EnvironmentAccessChange {
+    let entry: Entry
+    let message: String
+
+    init?(from previous: [Entry], to entry: Entry) {
+        guard let restrictions = entry.environmentRestrictions,
+              let warning = restrictions.warning(replacing: previous.compactMap(\.environmentRestrictions))
+        else { return nil }
+        self.entry = entry
+        message = warning
+    }
+}
+
+enum SensitiveTextPurpose { case environment, secret }
+
+struct SensitiveTextEditor<Trailing: View>: View {
+    let purpose: SensitiveTextPurpose
+    @ViewBuilder let trailing: () -> Trailing
+    @Binding var text: String
+    @State private var revealRequested: Bool
+    @Environment(\.scenePhase) private var phase
+    private var revealed: Bool { phase == .active && revealRequested }
+
+    init(_ purpose: SensitiveTextPurpose, text: Binding<String>, isNew: Bool,
+         @ViewBuilder trailing: @escaping () -> Trailing = { EmptyView() }) {
+        self.trailing = trailing
+        self.purpose = purpose
+        _text = text
+        _revealRequested = State(initialValue: isNew)
+    }
+
+    private var actionLabel: String {
+        switch purpose {
+        case .environment: revealed ? L("隐藏变量值") : L("显示并编辑变量值")
+        case .secret: revealed ? L("隐藏机密信息") : L("显示并编辑机密信息")
         }
-        tagText = tags.joined(separator: "，")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                if purpose == .secret {
+                    Text(L("机密信息"))
+                    Spacer()
+                    VaultIconAction(actionLabel, systemImage: revealed ? "eye.slash" : "eye") {
+                        revealRequested.toggle()
+                    }
+                } else {
+                    Button { revealRequested.toggle() } label: {
+                        Label(actionLabel, systemImage: revealed ? "eye.slash" : "eye")
+                    }
+                }
+                trailing()
+            }
+            if revealed {
+                Group {
+                    if purpose == .secret {
+                        TextEditor(text: $text)
+                            .frame(height: 84)
+                            .padding(4)
+                            .overlay(alignment: .topLeading) {
+                                if text.isEmpty {
+                                    Text(L("输入 API Key、Token 或多行文本")).foregroundStyle(.tertiary)
+                                        .padding(8).allowsHitTesting(false).accessibilityHidden(true)
+                                }
+                            }
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary))
+                            .accessibilityLabel(L("机密信息"))
+                            .accessibilityIdentifier("entry.secret")
+                    } else {
+                        TextField(L("每行一个 NAME=value"), text: $text, axis: .vertical)
+                            .labelsHidden()
+                            .lineLimit(3...8)
+                    }
+                }
+                    .font(.body.monospaced())
+                    .vaultPlainTextInput()
+                    .autocorrectionDisabled()
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    #endif
+                    .privacySensitive()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else if purpose == .secret {
+                if !text.isEmpty { Text("••••••••••••").accessibilityLabel(L("已隐藏")) }
+            } else if let summary = try? EnvironmentSet.summary(text) {
+                Text(L("环境变量名（%d 个）", summary.names.count)).font(.footnote).foregroundStyle(.secondary)
+            } else if !text.isEmpty {
+                Text(L("无法解析配置，请显示变量值后检查。")).font(.footnote).foregroundStyle(.secondary)
+            }
+        }
+        .resetRevealOnExit($revealRequested, phase: phase)
+    }
+}
+
+enum SSHFileTarget: Sendable {
+    case privateKey, publicKey, certificate
+
+    func wouldDiscardDraft(text: String, certificate: String, initial: Entry?, replacement: String) -> Bool {
+        let current = self == .certificate ? certificate : text
+        let saved = self == .certificate ? initial?.sshCertificate : initial?.secret
+        return !current.isEmpty && !current.utf8.elementsEqual((saved ?? "").utf8) &&
+            !current.utf8.elementsEqual(replacement.utf8)
+    }
+
+    func read(_ url: URL, pairedWith other: String) async throws -> String {
+        let data = try await CoordinatedFileRead().read(at: url, as: .ssh)
+        try Task.checkCancellation()
+        return try validated(data, pairedWith: other)
+    }
+
+    func validated(_ data: Data, pairedWith other: String) throws -> String {
+        guard let contents = String(data: data, encoding: .utf8) else { throw AssetError.key }
+        switch self {
+        case .publicKey:
+            return try SSHPublicIdentity(contents).authorizedKey
+        case .certificate:
+            guard try SSHIdentity(other).certificateBlob(contents) != nil else { throw AssetError.key }
+            return contents.trimmingCharacters(in: .whitespacesAndNewlines)
+        case .privateKey:
+            _ = try SSHIdentity(contents).certificateBlob(other)
+            return contents
+        }
+    }
+}
+
+struct VaultForm: View {
+    private enum SSHKeySource { case generate, importKey }
+
+    let presentation: VaultPresentation
+    private var panel: VaultPanel { presentation.panel }
+    var isCurrent: Bool { model.presentation?.id == presentation.id && model.session == presentation.session }
+    @ObservedObject var model: VaultWorkspace
+    @Binding var biometricEnrollment: BiometricEnrollment?
+    private var deviceEnabled: Bool { biometricEnrollment?.isAvailableOnThisDevice == true }
+    let suggestedTag: String?
+    let mfaContext: MFAEditorContext?
+    let onSave: (UUID) -> Void
+    @State private var tagDraft = EntryTagDraft(selected: [])
+    @State private var accessChange: EnvironmentAccessChange?
+    private var editedTags: [String] { tagDraft.tags }
+
+    private var httpOnly: Bool {
+        editedTags.contains { VaultName.key($0) == Entry.httpOnlyTag }
     }
 
     private enum FormField: Hashable {
@@ -114,12 +289,15 @@ struct VaultForm: View {
     @State private var current = ""
     @State private var username = ""
     @State private var text = ""
+    @State private var passwordClipboard = DraftClipboard()
     @State private var hardware = HardwareInventory()
     @State private var service = ""
+    @State private var note = ""
     @State private var certificate = ""
     @State private var sshComment: String?
     @State private var choosingSSHFile = false
-    @State private var importingCertificate = false
+    @State private var sshFileTarget = SSHFileTarget.privateKey
+    @State private var sshFileURL: URL?
     @State private var sshKeySource = SSHKeySource.generate
     @State private var sshAlgorithm = SSHAlgorithm.ed25519
     @State private var hardwareSSH = false
@@ -130,19 +308,21 @@ struct VaultForm: View {
     @State private var walletWordCount = 24
     private enum DraftChange {
         case wallet(Int), walletMode(Bool), kind(Entry.Kind), sshSource(SSHKeySource), sshStorage(Bool)
+        case sshImport(SSHFileTarget, String)
 
         var warning: String {
             switch self {
             case .wallet, .walletMode: L("当前未保存的助记词将被清除。")
             case .kind: L("切换类型将清除当前类型的内容，保留标题和标签。")
+            case .sshImport: L("导入文件将替换此栏中未保存的内容。")
             case .sshSource, .sshStorage: L("当前未保存的私钥和证书将被清除。")
             }
         }
     }
     @State private var pendingChange: DraftChange?
     @State private var walletDraftState = WalletDraftState()
-    @State private var kind = Entry.Kind.note
-    @State private var preview: RestorePreview?
+    @State private var kind = Entry.Kind.secret
+    private var preview: RestorePreview? { model.restorePreview }
     @State private var restoreAsCopy = false
     private var forcesIndependentRestore: Bool {
         if case .restore(_, independent: true) = panel { return true }
@@ -250,7 +430,7 @@ struct VaultForm: View {
                 }
             }
         case .importKey:
-            let importButton = Button(L("从文件导入私钥…")) { importingCertificate = false; choosingSSHFile = true }
+            let importButton = Button(L("从文件导入私钥…")) { sshFileTarget = .privateKey; choosingSSHFile = true }
                 .buttonStyle(.borderless)
             #if os(macOS)
             VaultFormField(L("私钥"), text: $text, prompt: L("粘贴私钥"), kind: .secret, fieldIdentifier: "ssh.import.privateKey", controlWidth: 340) {
@@ -267,7 +447,7 @@ struct VaultForm: View {
 
     @ViewBuilder private var sshCertificateFields: some View {
         let label = L("OpenSSH 用户证书（可选）")
-        let importButton = Button(L("从文件导入配套证书…")) { importingCertificate = true; choosingSSHFile = true }
+        let importButton = Button(L("从文件导入配套证书…")) { sshFileTarget = .certificate; choosingSSHFile = true }
             .disabled(savedSecret.isEmpty)
         #if os(macOS)
         if isNewEntry {
@@ -297,17 +477,10 @@ struct VaultForm: View {
     }
 
     private func enableBiometrics(closePanel: Bool) {
-        guard let session = model.session else { return }
-        let password = current
-        let algorithm = biometricAlgorithm
-        model.run { store in
-            try await store.enableBiometrics(session, password: password, algorithm: algorithm)
-            let enrollment = try await store.biometricEnrollment(session.box)
-            return {
-                current = ""
-                biometricEnrollment = enrollment
-                if closePanel { model.panel = nil }
-            }
+        model.enableBiometrics(for: presentation, password: current, algorithm: biometricAlgorithm) { enrollment in
+            current = ""
+            biometricEnrollment = enrollment
+            if closePanel { model.panel = nil }
         }
     }
 
@@ -316,21 +489,26 @@ struct VaultForm: View {
         switch change {
         case .wallet, .walletMode:
             wouldDiscard = walletDraftState.draft != nil || !text.isEmpty || !current.isEmpty
+        case .sshImport(let target, let value):
+            wouldDiscard = target.wouldDiscardDraft(text: text, certificate: certificate, initial: initialEntry, replacement: value)
         case .sshSource, .sshStorage:
             wouldDiscard = !text.isEmpty || !certificate.isEmpty
         case .kind:
             wouldDiscard = walletDraftState.draft != nil || hardware != HardwareInventory() ||
-                [text, username, service, certificate, sshComment ?? "", current].contains { !$0.isEmpty }
+                [text, username, service, note, certificate, sshComment ?? "", current].contains { !$0.isEmpty }
         }
         if wouldDiscard { pendingChange = change }
         else { applyChange(change) }
     }
 
     private func applyChange(_ change: DraftChange) {
-        guard !model.busy else { return }
+        guard isCurrent, !model.busy, !model.lockIfExpired() else { return }
         model.error = nil
         switch change {
         case .kind(let choice): applyKind(choice)
+        case .sshImport(let target, let value):
+            guard target == sshFileTarget, acceptsSSHFile else { return }
+            if target == .certificate { certificate = value } else { text = value }
         case .sshSource(let source):
             clearSSHKeyDraft()
             sshKeySource = source
@@ -400,13 +578,15 @@ struct VaultForm: View {
                             Label(L("重新生成"), systemImage: "arrow.clockwise")
                         }.disabled(model.busy)
                         if let walletDraft = walletDraftState.draft {
-                            if walletDraftState.isAuthorized {
-                                HoldToRevealSecret(secret: walletDraft.phrase).id(walletDraftState.revealID)
-                            } else if let session = model.session {
+                            if let window = walletDraftState.window, window.valid() {
+                                HoldToRevealSecret(secret: walletDraft.phrase, window: window, wordCount: walletWordCount)
+                                    .id(walletDraftState.revealID)
+                            } else if let session = presentation.session {
                                 Button(L("验证后可按住查看助记词…")) {
+                                    guard isCurrent else { return }
                                     let revealID = walletDraftState.revealID
                                     let draftTitle = name
-                                    model.runMnemonicReveal { store in
+                                    model.runMnemonicReveal(for: presentation) { store in
                                         try await store.authorizeWalletDraft(session, title: draftTitle)
                                         return { walletDraftState.authorize(revealID) }
                                     }
@@ -436,26 +616,19 @@ struct VaultForm: View {
             current = ""
             if enabled { refreshWallet(ready: walletBiometricsReady) } else { walletDraftState.reset() }
         }
-        .onChange(of: phase) { _, value in
-            if value != .active {
-                walletDraftState.isAuthorized = false
-            }
-        }
-        .task(id: walletDraftState.isAuthorized) {
-            guard walletDraftState.isAuthorized else { return }
-            do { try await Task.sleep(for: .seconds(20)); walletDraftState.isAuthorized = false } catch {}
-        }
+        .onChange(of: phase) { _, value in walletDraftState.transition(to: value) }
+        .onDisappear { walletDraftState.transition(to: .background) }
+        .onRevealExpiry(walletDraftState.window) { walletDraftState.expire($0) }
     }
 
+    @State private var initialEntry: Entry?
     private var dirtyEditor: Bool {
-        guard loaded, case .edit(_, let revisions) = panel else { return false }
-        let base = revisions.first?.value
-        let initialTags = base?.tags ?? (revisions.isEmpty ? [suggestedTag].compactMap { $0 } : [])
-        return kind != (base?.kind ?? .note) || name != (base?.title ?? "") || savedSecret != (base?.secret ?? "") ||
-            editedTags != initialTags ||
-            username != (base?.username ?? "") || service != (base?.service ?? "") ||
-            certificate != (base?.sshCertificate ?? "") || sshComment != base?.sshComment ||
-            hardware != (base?.hardware ?? HardwareInventory()) ||
+        guard let base = initialEntry else { return false }
+        return kind != base.kind || name != base.title || !savedSecret.utf8.elementsEqual(base.secret.utf8) ||
+            editedTags != base.tags || username != base.username || service != (base.uri ?? base.service ?? "") ||
+            !note.utf8.elementsEqual((base.note ?? "").utf8) ||
+            certificate != (base.sshCertificate ?? "") || sshComment != base.sshComment ||
+            hardware != (base.hardware ?? HardwareInventory()) ||
             (existingSeed != nil && !text.isEmpty)
     }
     @Environment(\.scenePhase) private var phase
@@ -468,7 +641,7 @@ struct VaultForm: View {
     private var title: String {
         switch panel {
         case .create: L("新建保险箱")
-        case .edit(_, let versions): versions.isEmpty ? L("新建条目") : L("编辑条目")
+        case .edit(_, let versions): versions.isEmpty ? L("新建条目") : L("编辑%@", kind.localizedLabel)
         case .password: L("修改主密码")
         case .biometrics: L("启用本箱生物识别")
         case .backup: L("导出加密备份")
@@ -522,15 +695,20 @@ struct VaultForm: View {
         default: return L("保存")
         }
     }
+    private var passwordsMatch: Bool { VaultPasswordPolicy.matches(pass, confirmation: confirm) }
     private var valid: Bool {
-        if model.busy { return false }
-        if needsNewPassword && (!VaultPasswordPolicy.accepts(pass) || pass != confirm) { return false }
+        if !isCurrent || model.busy || sshFileURL != nil { return false }
+        if needsNewPassword && (!VaultPasswordPolicy.accepts(pass) || !passwordsMatch) { return false }
         switch panel {
         case .create: return !duplicateName && (try? VaultName.display(name)) != nil
         case .edit:
             let titled = !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             if kind == .ssh, existingKey == nil {
                 return titled && (generatesHardwareSSH ? signingPolicy.isAvailable : !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            if kind == .login { return titled && !text.isEmpty }
+            if [.secret, .sharedNote, .environment, .totp, .sshPublic].contains(kind) {
+                return titled && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             }
             if kind == .seed, model.usesSampleStore { return false }
             if kind == .seed, existingSeed == nil {
@@ -568,6 +746,7 @@ struct VaultForm: View {
                 if needsNewPassword { newPasswordSection }
             }
             .formStyle(.grouped)
+            .disabled(model.busy || sshFileURL != nil)
             #if os(macOS)
             .scrollIndicators(isNewEntry ? .never : .automatic)
             #endif
@@ -580,6 +759,9 @@ struct VaultForm: View {
                minHeight: isNewEntry ? 660 : 420, idealHeight: isNewEntry ? 700 : 530)
         #endif
         .fileImporter(isPresented: $choosingSSHFile, allowedContentTypes: [.data], onCompletion: handleSSHFileImport)
+        .task(id: sshFileURL) { [sshFileURL] in
+            if let sshFileURL { await importSSHFile(sshFileURL) }
+        }
         .interactiveDismissDisabled(model.busy || dirtyEditor)
         .onChange(of: focusedField) { _, field in
             nameGuard.focusChanged(isName: field == .name, isPassword: field?.isPasswordLike == true)
@@ -589,7 +771,9 @@ struct VaultForm: View {
             let resolved = nameGuard.reconcile(oldValue: oldValue, newValue: newValue, nameFocused: focusedField == .name)
             if resolved != newValue { name = resolved }
         }
-        .onChange(of: [name, pass, confirm, current, username, text, tagText, sshComment ?? ""]) { _, _ in _ = model.recordActivity() }
+        .onChange(of: [name, pass, confirm, current, username, text, tagDraft.input, service, note, certificate, sshComment ?? ""]) { _, _ in _ = model.recordActivity() }
+        .onChange(of: tagDraft.selected) { _, _ in _ = model.recordActivity() }
+        .onChange(of: hardware) { _, _ in _ = model.recordActivity() }
         .onAppear(perform: loadInitialState)
         .confirmationDialog(L("替换当前草稿？"), isPresented: Binding(
             get: { pendingChange != nil }, set: { if !$0 { pendingChange = nil } }
@@ -600,7 +784,7 @@ struct VaultForm: View {
             Text(change.warning)
         }
         .confirmationDialog(L("放弃未保存的更改？"), isPresented: $discarding) {
-            Button(L("放弃更改"), role: .destructive) { model.error = nil; model.panel = nil }
+            Button(L("放弃更改"), role: .destructive) { if isCurrent { model.error = nil; model.panel = nil } }
             Button(L("继续编辑"), role: .cancel) {}
         }
         .modifier(SheetPrivacy())
@@ -645,7 +829,8 @@ struct VaultForm: View {
     }
 
     private func applyKind(_ choice: Entry.Kind) {
-        text = ""; certificate = ""; sshComment = nil; hardware = HardwareInventory(); username = ""; service = ""
+        passwordClipboard.invalidate(in: model)
+        text = ""; certificate = ""; sshComment = nil; hardware = HardwareInventory(); username = ""; service = ""; note = ""
         if kind == .seed { walletDraftState.reset(); current = "" }
         if choice == .ssh {
             sshKeySource = .generate
@@ -657,37 +842,47 @@ struct VaultForm: View {
     }
 
     @ViewBuilder private func editEntrySection(revisions: [Revision]) -> some View {
-        let selectedCategory = EntryCategory(kind)
-        Section(L("条目信息")) {
-            Picker(L("类型"), selection: Binding(get: { selectedCategory }, set: { category in
-                guard category != selectedCategory else { return }
-                selectKind(category.defaultKind)
-            })) {
-                ForEach(EntryCategory.availableCases(forEditing: revisions.first?.value?.kind), id: \.self) { category in
-                    Label(category.title(isNew: revisions.isEmpty), systemImage: category.symbol)
-                        .labelStyle(.titleAndIcon)
-                        .tag(category)
-                }
-            }
-            .disabled(!revisions.isEmpty || model.busy)
-            .accessibilityIdentifier("entry.kind")
-            VaultFormField(L("标题"), text: $name, prompt: L("输入标题"), fieldIdentifier: "entry.title")
-                .focused($focusedField, equals: .name)
-            VaultFormField(L("标签"), text: $tagText, prompt: L("用逗号分隔多个标签"), fieldIdentifier: "entry.tags")
-            existingTagChoices
-        }
-        Section(kind.localizedLabel) {
-            if selectedCategory == .textAsset {
-                Picker(L("子类型"), selection: Binding(get: { kind }, set: selectKind)) {
-                    ForEach(EntryCategory.textAssetSubtypes, id: \.self) { subtype in
-                        Text(subtype.textAssetSubtypeLabel).tag(subtype)
+        Section {
+            if revisions.isEmpty {
+                Picker(L("类型"), selection: Binding(get: { kind.creationKind }, set: selectKind)) {
+                    ForEach(Entry.Kind.creatable, id: \.self) { choice in
+                        Label(choice.creationLabel, systemImage: choice.typeAppearance.symbol).tag(choice)
                     }
                 }
-                .pickerStyle(.segmented)
-                .disabled(!revisions.isEmpty || model.busy)
-                .accessibilityIdentifier("entry.subtype")
+                .accessibilityIdentifier("entry.kind")
+                if kind.creationKind == .ssh {
+                    Picker(L("SSH 密钥"), selection: Binding(get: { kind }, set: selectKind)) {
+                        Text(L("私钥")).tag(Entry.Kind.ssh)
+                        Text(L("SSH 公钥 / 证书")).tag(Entry.Kind.sshPublic)
+                    }
+                    .pickerStyle(.segmented)
+                }
             }
+            VaultFormField(L("名称"), text: $name, prompt: L("输入名称"), fieldIdentifier: "entry.title")
+                .focused($focusedField, equals: .name)
+        }
+        Section {
             entryKindFields
+        } header: {
+            if !kind.isCredential { Text(kind.localizedLabel) }
+        }
+        Section {
+            if kind.isCredential {
+                LabeledContent(L("备注（可选）")) {
+                    TextField(L("备注"), text: $note, axis: .vertical)
+                        .labelsHidden()
+                        .lineLimit(1...5)
+                        .multilineTextAlignment(.leading)
+                        .vaultPlainTextInput()
+                        .privacySensitive()
+                        .accessibilityIdentifier("entry.note")
+                        #if os(macOS)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: VaultFormField<EmptyView>.defaultControlWidth)
+                        #endif
+                }
+            }
+            EntryTagEditor(draft: $tagDraft, available: model.availableTags)
         }
         if let saved = revisions.first?.value {
             Button(L("删除条目…"), role: .destructive) { deleting = true }
@@ -702,13 +897,25 @@ struct VaultForm: View {
 
     @ViewBuilder private var entryKindFields: some View {
         switch kind {
-        case .note: multilineEntryField(L("正文"), lines: 10...18)
-        case .login:
-            VaultFormField(L("服务域名（可选）"), text: $service, prompt: L("例如 github.com"))
-            VaultFormField(L("用户名"), text: $username, prompt: L("输入用户名或邮箱"), kind: .username)
-            LoginPasswordField(password: $text, copy: { model.copySecret($0) })
-            if model.clipboardSeconds > 0 {
-                Text(L("剪贴板将在 %d 秒后清除", model.clipboardSeconds)).font(.footnote)
+        case .sharedNote: multilineEntryField(L("正文"), lines: 10...18)
+        case .secret, .login:
+            VaultFormField(L("URI（可选）"), text: $service, prompt: L("例如 https://example.com"), fieldIdentifier: "entry.uri")
+                .autocorrectionDisabled()
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                .keyboardType(.URL)
+                #endif
+            if kind == .login {
+                VaultFormField(L("用户名"), text: $username, prompt: L("输入用户名或邮箱"), kind: .username)
+            }
+            CredentialValueField(isLogin: kind == .login, isNew: isNewEntry, password: Binding(get: { text }, set: { value in
+                passwordClipboard.replace(&text, with: value, in: model)
+            }), feedbackID: passwordClipboard.feedbackID) { value in
+                isCurrent && passwordClipboard.copy(value, in: model, session: presentation.session)
+            }
+            let remaining = passwordClipboard.remaining(in: model)
+            if remaining > 0 {
+                Text(L("剪贴板将在 %d 秒后清除", remaining)).font(.footnote)
             }
         case .hardware:
             VaultFormField(L("序列号"), text: $hardware.serial, prompt: L("输入序列号"))
@@ -726,27 +933,32 @@ struct VaultForm: View {
             VaultFormField(L("Base32 密钥或 otpauth 地址"), text: $text, prompt: L("输入 Base32 密钥或 otpauth://"),
                            kind: .secret, revealable: true, revealLabel: L("密钥"))
                 .focused($focusedField, equals: .secret)
-            if mfaContext != nil {
+            if isNewEntry, initialEntry?.kind == .totp {
                 Text(L("在服务的安全设置中启用验证器，再输入服务提供的密钥。"))
                     .font(.footnote).foregroundStyle(.secondary)
-                if let domain = mfaContext?.domain, !domain.isEmpty,
+                if let domain = initialEntry?.service, !domain.isEmpty, domain == service,
                    let site = URL(string: "https://" + domain) {
                     Link(L("打开 %@", domain), destination: site)
                 }
             }
-        case .environment: multilineEntryField(L("每行一个 NAME=value"), lines: 3...8)
+        case .environment:
+            SensitiveTextEditor(.environment, text: $text, isNew: isNewEntry)
+            Toggle(L("仅限 HTTP 代理"), isOn: Binding(
+                get: { httpOnly },
+                set: { if $0 != httpOnly { tagDraft.toggle(Entry.httpOnlyTag) } }
+            ))
+            .accessibilityIdentifier("environment.httpOnly")
+            Text(httpOnly ? L("启用 http-only 标签后，zv run 无法读取此变量集。") :
+                    L("获批后，zv run 启动的进程可以读取所选变量的明文。"))
+                .font(.footnote).foregroundStyle(.secondary)
         case .seed: walletEditor
-        case .token:
-            VaultFormField("API Token", text: $text, prompt: L("输入 API Token"),
-                           kind: .secret, revealable: true, revealLabel: "Token")
-                .focused($focusedField, equals: .secret)
         case .sshPublic:
             TextField(L("OpenSSH 公钥或用户证书"), text: $text, prompt: Text(L("OpenSSH 公钥或用户证书")), axis: .vertical)
                 .labelsHidden()
                 .multilineTextAlignment(.leading)
                 .lineLimit(2...6)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            Button(L("从文件导入…")) { importingCertificate = false; choosingSSHFile = true }
+            Button(L("从文件导入…")) { sshFileTarget = .publicKey; choosingSSHFile = true }
         case .ssh:
             if let existingKey {
                 LabeledContent(L("私钥"), value: L("只读"))
@@ -785,7 +997,7 @@ struct VaultForm: View {
             Section(L("备份来源")) {
                 LabeledContent(L("箱名"), value: preview.name)
                 DisclosureGroup(L("保险箱 ID")) { Text(preview.sourceID.uuidString).font(.footnote.monospaced()).textSelection(.enabled) }
-                if let date = preview.exportedAt { LabeledContent(L("备份时间"), value: date.formatted()) }
+                if let date = preview.exportedAt { LabeledContent(L("备份时间"), value: L10n.timestamp(date, time: .standard)) }
             }
             Section(L("本机目标")) {
                 switch preview.route {
@@ -803,15 +1015,13 @@ struct VaultForm: View {
                 }
                 if preview.route != .independent {
                     Button(L("改为恢复独立副本…")) {
-                        model.run { store in
-                            let plan = try await store.previewIndependentCopy(insteadOf: preview)
-                            return {
-                                self.preview = plan
-                                restoreAsCopy = true
-                                pass = ""; confirm = ""
-                                nameGuard.syncProgrammatic("")
-                                name = ""
-                            }
+                        model.updateRestorePreview(for: presentation) { store in
+                            try await store.previewIndependentCopy(insteadOf: preview)
+                        } onSuccess: {
+                            restoreAsCopy = true
+                            pass = ""; confirm = ""
+                            nameGuard.syncProgrammatic("")
+                            name = ""
                         }
                     }
                 }
@@ -832,8 +1042,8 @@ struct VaultForm: View {
                         }
                     }
                     LabeledContent(L("新增修订"), value: String(preview.addedRevisions))
-                    if preview.enrichedRevisions > 0 {
-                        LabeledContent(L("补全标签、收藏或时间的修订"), value: String(preview.enrichedRevisions))
+                    if preview.unavailableRevisions > 0 {
+                        Label(VaultWorkspace.unavailableNotice, systemImage: "info.circle")
                     }
                     LabeledContent(L("已有修订"), value: String(preview.existingRevisions))
                     LabeledContent(L("新增修订中的删除记录"), value: String(preview.incomingDeletions))
@@ -854,7 +1064,7 @@ struct VaultForm: View {
                 .focused($focusedField, equals: .password)
             VaultFormField(L("再次输入"), text: $confirm, prompt: L("再次输入以确认"), kind: .newPassword)
                 .focused($focusedField, equals: .confirm)
-            if !confirm.isEmpty && confirm != pass { Text(L("两次输入的口令不同。")).foregroundStyle(.red) }
+            if !confirm.isEmpty && !passwordsMatch { Text(L("两次输入的口令不同。")).foregroundStyle(.red) }
         } header: {
             Text(passwordLabel)
         } footer: {
@@ -866,11 +1076,12 @@ struct VaultForm: View {
     @ViewBuilder private var formErrorSection: some View {
         if let error = model.error {
             Text(error).foregroundStyle(.red)
-            if case .restore = panel, preview != nil {
+            if case .restore = panel, let preview {
                 Button(L("重新核对目标")) {
-                    model.run { store in
-                        let updated = try await store.preview()
-                        return { preview = updated; pass = ""; confirm = ""; current = "" }
+                    model.updateRestorePreview(for: presentation) { store in
+                        try await store.recheckRestore(preview)
+                    } onSuccess: {
+                        pass = ""; confirm = ""; current = ""
                     }
                 }
             }
@@ -880,46 +1091,63 @@ struct VaultForm: View {
     private var formFooter: some View {
         HStack {
             Spacer()
-            Button(L("取消")) { if dirtyEditor { discarding = true } else { model.error = nil; model.panel = nil } }
+            Button(L("取消")) {
+                if sshFileURL != nil { sshFileURL = nil }
+                else if dirtyEditor { discarding = true }
+                else if isCurrent { model.error = nil; model.panel = nil }
+            }
                 .keyboardShortcut(.cancelAction)
                 .disabled(model.busy)
-            if model.busy { ProgressView().controlSize(.small) }
+            if model.busy || sshFileURL != nil { ProgressView().controlSize(.small) }
             Button(actionLabel, action: submit)
                 .vaultAction(prominent: true)
                 .keyboardShortcut(.defaultAction)
                 .disabled(!valid)
                 .accessibilityIdentifier("form.save")
+                .confirmationDialog(L("放宽此变量集的访问限制？"), isPresented: Binding(
+                    get: { accessChange != nil }, set: { if !$0 { accessChange = nil } }
+                ), titleVisibility: .visible, presenting: accessChange) { change in
+                    Button(L("放宽限制并保存"), role: .destructive) {
+                        if valid { save(change.entry) }
+                    }
+                    Button(L("继续编辑"), role: .cancel) {}
+                } message: { change in Text(change.message) }
+        }
+    }
+
+    private var acceptsSSHFile: Bool {
+        guard isCurrent, case .edit = panel, model.session != nil else { return false }
+        switch sshFileTarget {
+        case .publicKey: return kind == .sshPublic
+        case .privateKey: return kind == .ssh && existingKey == nil && sshKeySource == .importKey
+        case .certificate: return kind == .ssh && (existingKey != nil || !generatesHardwareSSH) && !savedSecret.isEmpty
         }
     }
 
     private func handleSSHFileImport(_ result: Result<URL, Error>) {
-        guard case .edit = panel, model.session != nil, [.ssh, .sshPublic].contains(kind) else { return }
-        if importingCertificate {
-            guard kind == .ssh, existingKey != nil || !generatesHardwareSSH, !savedSecret.isEmpty else { return }
-        } else if kind == .ssh {
-            guard existingKey == nil, sshKeySource == .importKey else { return }
-        }
+        guard acceptsSSHFile, !model.busy, model.recordActivity() else { return }
         do {
-            let url = try result.get()
-            let scoped = url.startAccessingSecurityScopedResource()
-            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            let file = try FileHandle(forReadingFrom: url)
-            defer { try? file.close() }
-            let limit = 256 * 1024
-            guard let data = try file.read(upToCount: limit + 1), data.count <= limit,
-                  let contents = String(data: data, encoding: .utf8) else { throw AssetError.key }
-            if kind == .sshPublic {
-                text = try SSHPublicIdentity(contents).authorizedKey
-            } else if importingCertificate {
-                guard try SSHIdentity(savedSecret).certificateBlob(contents) != nil else { throw AssetError.key }
-                certificate = contents.trimmingCharacters(in: .whitespacesAndNewlines)
-            } else {
-                let key = try SSHIdentity(contents)
-                _ = try key.certificateBlob(certificate)
-                text = contents
-            }
+            sshFileURL = try result.get()
             model.error = nil
-        } catch { if (error as NSError).code != NSUserCancelledError { model.error = L(error) } }
+        } catch {
+            if (error as? CocoaError)?.code != .userCancelled { model.error = L(error) }
+        }
+    }
+
+    private func importSSHFile(_ url: URL) async {
+        defer { if !Task.isCancelled, sshFileURL == url { sshFileURL = nil } }
+        func canApply() -> Bool {
+            !Task.isCancelled && sshFileURL == url && acceptsSSHFile && !model.lockIfExpired()
+        }
+        guard canApply() else { return }
+        do {
+            let target = sshFileTarget
+            let value = try await target.read(url, pairedWith: target == .certificate ? savedSecret : certificate)
+            guard canApply(), target == sshFileTarget else { return }
+            requestChange(.sshImport(target, value))
+        } catch {
+            if canApply(), (error as? CocoaError)?.code != .userCancelled { model.error = L(error) }
+        }
     }
 
     private func loadInitialState() {
@@ -928,24 +1156,18 @@ struct VaultForm: View {
            let algorithm = DeviceEnvelopeAlgorithm(rawValue: enrollment.algorithmIdentifier) {
             biometricAlgorithm = algorithm
         }
-        if case .edit(_, let revisions) = panel {
-            tagText = revisions.isEmpty ? (suggestedTag ?? "") : (revisions.first?.value?.tags.joined(separator: "，") ?? "")
-        }
-        if case .edit(_, let revisions) = panel, let value = revisions.first?.value {
+        if let value = panel.initialEntry(suggestedTag: suggestedTag, mfa: mfaContext) {
+            initialEntry = value
+            tagDraft = EntryTagDraft(selected: value.tags)
             kind = value.kind
             certificate = value.sshCertificate ?? ""
             hardware = value.hardware ?? HardwareInventory()
-            service = value.service ?? ""
+            service = value.uri ?? value.service ?? ""
+            note = value.note ?? ""
             name = value.title
             username = value.username
             text = value.hasPrivateKey || value.kind == .seed ? "" : value.secret
             sshComment = value.sshComment
-        }
-        if let mfaContext, case .edit(let item, let revisions) = panel, revisions.isEmpty, item == mfaContext.item {
-            kind = .totp
-            name = mfaContext.title + " · MFA"
-            service = mfaContext.domain
-            username = mfaContext.username
         }
         nameGuard.syncProgrammatic(name)
         loaded = true
@@ -955,15 +1177,12 @@ struct VaultForm: View {
         return L("新主密码")
     }
     private func save(_ entry: Entry?) {
-        guard case let .edit(item, revisions) = panel, let session = model.session else { return }
-        model.run { store in
+        guard isCurrent, case let .edit(item, revisions) = panel, let session = presentation.session else { return }
+        model.runEntryEdit(session: session) { store in
             try await store.save(entry, item: item, parents: Set(revisions.map(\.id)), session: session)
-            let contents = try await store.contents(session)
-            return {
-                model.show(contents, session: session, afterEdit: true)
-                model.panel = nil
-                if entry != nil { onSave(item) } else { model.itemID = nil }
-            }
+        } onSuccess: {
+            model.panel = nil
+            if entry != nil { onSave(item) } else { model.itemID = nil }
         }
     }
     private func submit() {
@@ -971,7 +1190,7 @@ struct VaultForm: View {
         let password = pass
         switch panel {
         case .create:
-            model.createVault(name: name, password: password)
+            model.createVault(for: presentation, name: name, password: password)
         case .edit(let item, let revisions):
             let comment = SSHIdentity.normalizedComment(sshComment)
             if kind == .ssh, sshComment != nil, comment == nil {
@@ -989,35 +1208,29 @@ struct VaultForm: View {
                 save(entry)
                 return
             }
-            if revisions.isEmpty, let session = model.session {
+            if revisions.isEmpty, let session = presentation.session {
                 let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
                 let tags = editedTags
                 if kind == .seed, generateWallet, let draft = walletDraftState.draft {
-                    model.run { store in
+                    model.runEntryEdit(session: session) { store in
                         try await store.saveWallet(draft, item: item, title: title, tags: tags, session: session)
-                        let contents = try await store.contents(session)
-                        return {
-                            model.show(contents, session: session, afterEdit: true)
-                            model.panel = nil
-                            onSave(item)
-                        }
+                    } onSuccess: {
+                        model.panel = nil
+                        onSave(item)
                     }
                     return
                 }
                 if kind == .ssh, generatesHardwareSSH {
-                    model.run { store in
+                    model.runEntryEdit(session: session) { store in
                         let key = try await store.generateHardwareSSHKey(session, title: title,
                                                                          algorithm: hardwareSSHAlgorithm, policy: signingPolicy)
                         var entry = Entry(kind: .ssh, title: title, secret: key)
                         entry.tags = tags
                         entry.sshComment = comment
                         try await store.save(entry, item: item, parents: [], session: session)
-                        let contents = try await store.contents(session)
-                        return {
-                            model.show(contents, session: session, afterEdit: true)
-                            model.panel = nil
-                            onSave(item)
-                        }
+                    } onSuccess: {
+                        model.panel = nil
+                        onSave(item)
                     }
                     return
                 }
@@ -1029,53 +1242,61 @@ struct VaultForm: View {
                 case .sshPublic: _ = try SSHPublicIdentity(text)
                 case .ssh: _ = try SSHIdentity(savedSecret).certificateBlob(certificate)
                 case .seed: secret = try Mnemonic.validate(text).joined(separator: " ")
-                case .environment: _ = try EnvironmentSet.parse(text)
+                case .environment: _ = try EnvironmentSet.summary(text)
                 default: break
                 }
                 var entry = Entry(kind: kind, title: name, username: [.login, .totp, .passkey].contains(kind) ? username : "", secret: kind == .hardware ? "" : secret)
                 entry.tags = editedTags
-                if [.login,.totp,.passkey].contains(kind), !service.isEmpty { entry.service = try CredentialDomain.normalize(service) }
+                if kind.isCredential {
+                    try entry.setCredentialDetails(uri: service, note: note)
+                } else if [.totp, .passkey].contains(kind), !service.isEmpty {
+                    entry.service = try CredentialDomain.normalize(service)
+                }
                 if case .edit(_, let versions) = panel { entry.isFavorite = versions.first?.value?.isFavorite == true }
                 if kind == .ssh {
                     entry.sshComment = comment
                     if !certificate.isEmpty { entry.sshCertificate = certificate }
                 }
                 if kind == .hardware { entry.hardware = hardware }
-                save(entry)
+                if let change = EnvironmentAccessChange(from: revisions.compactMap(\.value), to: entry) {
+                    accessChange = change
+                } else {
+                    save(entry)
+                }
             } catch { model.error = L(error) }
         case .biometrics:
             enableBiometrics(closePanel: true)
         case .password:
-            guard let session = model.session else { return }
-            let old = current
-            model.run { store in
-                try await store.changePassword(session, current: old, new: password)
-                return { model.lock(); model.notify(L("主密码已更新，请重新解锁。"), severity: .success, autoDismissAfter: .seconds(6)) }
-            }
+            model.changePassword(for: presentation, current: current, new: password)
         case .backup:
-            guard let session = model.session else { return }
+            guard isCurrent, let session = presentation.session else { return }
             let authorization: BackupAuthorization = (deviceEnabled && !useMasterForBackup) ? .biometrics : .masterPassword(current)
-            model.run { store in
+            model.run(for: presentation) { store in
                 let file = try await store.exportFile(session, password: password, authorization: authorization)
-                return { model.panel = nil; model.document = BackupDocument(file) }
+                return {
+                    model.panel = nil
+                    model.document = BackupDocument(file)
+                }
             }
         case .restore(let data, let independent):
             guard let preview else {
                 let asCopy = independent || restoreAsCopy
-                model.run { store in
-                    let plan = try await store.inspect(data, password: password, asCopy: asCopy)
-                    return { self.preview = plan; restoreAsCopy = asCopy; pass = ""; confirm = "" }
+                model.updateRestorePreview(for: presentation) { store in
+                    try await store.inspect(data, password: password, asCopy: asCopy)
+                } onSuccess: {
+                    restoreAsCopy = asCopy; pass = ""; confirm = ""
                 }
                 return
             }
             if case .unlock = preview.route {
-                model.run { store in
-                    let plan = try await store.unlockForRestore(preview, password: password)
-                    return { self.preview = plan; pass = "" }
+                model.updateRestorePreview(for: presentation) { store in
+                    try await store.unlockForRestore(preview, password: password)
+                } onSuccess: {
+                    pass = ""
                 }
                 return
             }
-            model.restoreBackup(preview, alias: name, password: password)
+            model.restoreBackup(for: presentation, alias: name, password: password)
         }
     }
 }

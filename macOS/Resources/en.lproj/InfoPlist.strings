@@ -1,1 +1,1 @@
-"NSFaceIDUsageDescription" = "Authenticate on this device to unlock your biometrics-enabled vaults.";
+"NSFaceIDUsageDescription" = "Use Face ID to unlock your vault and approve access to saved credentials.";

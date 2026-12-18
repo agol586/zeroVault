@@ -6,17 +6,75 @@ import LocalAuthentication
 import UniformTypeIdentifiers
 import VaultCore
 
-enum VaultPanel: Identifiable {
+extension ContinuousClock.Instant {
+    func secondsRemaining(at now: Self) -> Int {
+        let remaining = now.duration(to: self).components
+        return max(0, Int(remaining.seconds) + (remaining.attoseconds > 0 ? 1 : 0))
+    }
+}
+
+#if os(macOS)
+extension NSPasteboard {
+    func writeLocalText(_ text: String) -> Int? {
+        let item = NSPasteboardItem()
+        guard !text.isEmpty, item.setString(text, forType: .string),
+              item.setData(Data(), forType: .init("org.nspasteboard.ConcealedType")) else { return nil }
+        return replaceLocalContents { writeObjects([item]) }
+    }
+
+    func replaceLocalContents(_ write: () -> Bool) -> Int? {
+        // Only the count returned at preparation belongs to this write.
+        let owner = prepareForNewContents(with: .currentHostOnly)
+        guard write(), changeCount == owner else { return nil }
+        return owner
+    }
+}
+#endif
+
+enum VaultPanel {
     case create, edit(UUID, [Revision]), backup, restore(Data, independent: Bool = false), password, biometrics
-    var id: String {
-        switch self {
-        case .create: "create"
-        case .edit(let item, _): item.uuidString
-        case .backup: "backup"
-        case .restore: "restore"
-        case .password: "password"
-        case .biometrics: "biometrics"
-        }
+}
+
+// Reopening the same item must start a fresh draft, even during sheet dismissal.
+struct VaultPresentation: Identifiable {
+    let id = UUID()
+    let panel: VaultPanel
+    let session: Session?
+}
+
+// A menu or confirmation may outlive the displayed entry. Keep no secret in the target.
+struct EntryActionTarget {
+    let session: Session
+    let item: UUID
+    let revision: UUID
+    let heads: Set<UUID>
+    let title: String
+
+    init(_ revision: Revision, session: Session, among versions: [Revision]? = nil) {
+        self.session = session
+        item = revision.item
+        self.revision = revision.id
+        heads = Set((versions ?? [revision]).map(\.id))
+        title = revision.value?.title ?? ""
+    }
+}
+
+struct VersionHistoryTarget: Identifiable {
+    let id = UUID()
+    let session: Session
+    let item: UUID
+}
+
+struct VersionChoice {
+    let revision: RevisionSummary
+    let heads: Set<UUID>
+    let currentRestrictions: [EnvironmentRestrictions]
+
+    init(_ revision: RevisionSummary, in rows: [RevisionSummary]) {
+        self.revision = revision
+        let current = rows.filter(\.isHead)
+        heads = Set(current.map(\.id))
+        currentRestrictions = current.compactMap(\.environmentRestrictions)
     }
 }
 
@@ -39,7 +97,7 @@ struct BackupDocument: FileDocument {
 }
 
 // One worker coordinates and reads. Cancellation may arrive on any thread.
-final class BackupFileRead: @unchecked Sendable {
+final class CoordinatedFileRead: @unchecked Sendable {
     private let coordinator: NSFileCoordinator
     private let cancellation = Progress(parent: nil)
 
@@ -47,16 +105,24 @@ final class BackupFileRead: @unchecked Sendable {
         self.coordinator = coordinator
     }
 
-    func read(at url: URL) async throws -> Data {
+    enum Purpose: Sendable {
+        case backup, ssh
+
+        var limit: Int { self == .backup ? VaultStore.archiveLimit : 256 * 1024 }
+        var sizeError: Error { self == .backup ? VaultError.backupSizeLimit : AssetError.key }
+        var invalidError: Error { self == .backup ? VaultError.invalid : AssetError.key }
+    }
+
+    func read(at url: URL, as purpose: Purpose) async throws -> Data {
         try await withTaskCancellationHandler {
-            try await Task.detached(priority: .userInitiated) { try self.readCoordinated(at: url) }.value
+            try await Task.detached(priority: .userInitiated) { try self.readCoordinated(at: url, purpose: purpose) }.value
         } onCancel: {
             self.cancellation.cancel()
             DispatchQueue.global(qos: .userInitiated).async { self.coordinator.cancel() }
         }
     }
 
-    private func readCoordinated(at url: URL) throws -> Data {
+    private func readCoordinated(at url: URL, purpose: Purpose) throws -> Data {
         guard !cancellation.isCancelled else { throw CancellationError() }
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
@@ -66,19 +132,19 @@ final class BackupFileRead: @unchecked Sendable {
             result = Result {
                 guard !cancellation.isCancelled else { throw CancellationError() }
                 let values = try fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-                guard values.isRegularFile == true else { throw VaultError.invalid }
-                if let size = values.fileSize, size > VaultStore.archiveLimit { throw VaultError.backupSizeLimit }
+                guard values.isRegularFile == true else { throw purpose.invalidError }
+                if let size = values.fileSize, size > purpose.limit { throw purpose.sizeError }
                 let file = try FileHandle(forReadingFrom: fileURL)
                 defer { try? file.close() }
                 var bytes = Data()
                 while true {
                     guard !cancellation.isCancelled else { throw CancellationError() }
-                    let limit = min(256 * 1024, VaultStore.archiveLimit + 1 - bytes.count)
+                    let limit = min(256 * 1024, purpose.limit + 1 - bytes.count)
                     guard let chunk = try file.read(upToCount: limit), !chunk.isEmpty else { break }
-                    guard bytes.count + chunk.count <= VaultStore.archiveLimit else { throw VaultError.backupSizeLimit }
+                    guard bytes.count + chunk.count <= purpose.limit else { throw purpose.sizeError }
                     bytes.append(chunk)
                 }
-                guard !bytes.isEmpty else { throw VaultError.invalid }
+                guard !bytes.isEmpty else { throw purpose.invalidError }
                 return bytes
             }
         }
@@ -128,14 +194,42 @@ enum VaultSyncState: Equatable {
     case syncing(vaultName: String)
     case synced(vaultName: String)
     case paused
-    case passwordConflict
+    case passwordConflict(SyncPasswordConflict)
     case remoteMissing
-    case error(message: String)
+    case unsupportedFormat(SyncFormatIssue)
+    case error(message: String, kind: SyncErrorKind = .permanent)
+
+    var allowsAutomaticSync: Bool {
+        switch self {
+        case .idle, .syncing, .synced: true
+        case .error(_, let kind): kind == .retryable
+        case .paused, .passwordConflict, .remoteMissing, .unsupportedFormat: false
+        }
+    }
+
+    var passwordReview: SyncPasswordConflict? {
+        if case .passwordConflict(let conflict) = self { return conflict }
+        return nil
+    }
+
+    var formatIssue: SyncFormatIssue? {
+        if case .unsupportedFormat(let issue) = self { return issue }
+        return nil
+    }
+
+    static func failure(_ error: Error) -> Self {
+        switch error {
+        case let issue as SyncFormatIssue: .unsupportedFormat(issue)
+        case VaultSyncError.passwords(let conflict): .passwordConflict(conflict)
+        case VaultSyncError.remoteDataLost: .remoteMissing
+        default: .error(message: L(error), kind: SyncErrorKind(error: error))
+        }
+    }
 
     /// States that need user attention and may surface in the floating bar.
     var needsAttention: Bool {
         switch self {
-        case .passwordConflict, .remoteMissing, .error: true
+        case .passwordConflict, .remoteMissing, .unsupportedFormat, .error: true
         default: false
         }
     }
@@ -157,12 +251,65 @@ struct WorkspaceToast: Identifiable, Equatable {
     }
 }
 
+/// A draft tracks only its successful write, never a second copy of the secret.
+@MainActor struct DraftClipboard {
+    private var change: Int?
+    private(set) var feedbackID = UUID()
+
+    func remaining(in model: VaultWorkspace) -> Int {
+        guard let change, change == model.clipboardChange else { return 0 }
+        return model.clipboardSeconds
+    }
+
+    mutating func copy(_ value: String, in model: VaultWorkspace, session: Session?) -> Bool {
+        guard model.copySecret(value, session: session) else { return false }
+        change = model.clipboardChange
+        return true
+    }
+
+    mutating func replace(_ current: inout String, with next: String, in model: VaultWorkspace) {
+        // Swift String equality treats canonically equivalent passwords as identical.
+        if !current.utf8.elementsEqual(next.utf8) { invalidate(in: model) }
+        current = next
+    }
+
+    mutating func invalidate(in model: VaultWorkspace) {
+        guard let change else { return }
+        self.change = nil
+        feedbackID = UUID()
+        if change == model.clipboardChange { model.clearClipboard() }
+    }
+}
+
 @MainActor final class VaultWorkspace: ObservableObject {
     @Published var boxes: [Box] = []
     @Published private(set) var unreadableVaultFiles: [String] = []
     @Published private(set) var directoryError: String?
     var directoryNeedsAttention: Bool { directoryError != nil || !unreadableVaultFiles.isEmpty }
     @Published private(set) var unreadableRevisions = 0
+    @Published private(set) var unavailableRevisions = 0
+    @Published private(set) var unverifiedInventory = false
+    @Published var credentialRefresh: VaultContents.CredentialRefresh = .current
+    private var suggestionUpdate = UUID()
+    @Published private(set) var suggestionsFailed = false
+    var autoFillIssue: String? {
+        switch credentialRefresh {
+        case .current:
+            if hasDamagedRevisions { return L("本机历史不完整") }
+            return suggestionsFailed ? L("系统未能更新自动填充建议。请在“系统支持情况”中选择“重新检测”以重试。") : nil
+        case .suspended: return L("本箱已暂停自动填充。修复本机历史并重新读取后再试。")
+        case .failed: return L("自动填充索引未能更新。系统可能仍提供旧凭据，请核对后再使用。")
+        }
+    }
+    var hasDamagedRevisions: Bool { unreadableRevisions > unavailableRevisions }
+    var entryRecoveryNotice: String {
+        if unverifiedInventory {
+            return L("无法验证本机条目清单。此保险箱已设为只读，无法新增或删除条目。可从加密备份恢复到独立副本，或新建保险箱。原文件会保留。")
+        }
+        return hasDamagedRevisions ? L("无法验证条目历史，原箱已保留。若刚升级 Alpha 版本，请用原版本导出加密备份。") : Self.unavailableNotice
+    }
+    var canModifyEntries: Bool { session != nil && !busy && !hasDamagedRevisions }
+    static var unavailableNotice: String { L("部分条目的格式暂不支持，已隐藏。同步和加密备份会保留这些条目的原始数据。") }
     @Published var selected: Box?
     #if os(macOS)
     let sharedVaults = SharedVaultWorkspace()
@@ -171,10 +318,20 @@ struct WorkspaceToast: Identifiable, Equatable {
         didSet { if oldValue && !showingSharedVaults { sharedVaults.close() } }
     }
     #endif
+    // A detail can be closed and reopened before SwiftUI processes a change.
+    // Invalidate old actions synchronously, without retaining a copy of the entry.
+    private(set) var detailID = UUID()
     @Published var session: Session? {
         didSet {
             guard session != oldValue else { return }
+            detailID = UUID()
+            if let presentation, presentation.session != session { panel = nil }
+            historyTarget = nil
+            if clipboardChange != nil { clearClipboard() }
             #if os(macOS)
+            if let session, !cliBusy, case .unlock(_, let id) = cliPrompt, session.box == selected {
+                finishCLI(id, result: .failure(CancellationError()))
+            }
             if oldValue != nil {
                 sharedVaults.close()
                 showingSharedVaults = false
@@ -184,6 +341,7 @@ struct WorkspaceToast: Identifiable, Equatable {
             walletIndexTask?.cancel()
             verifiedWalletAddresses = [:]
             invalidWalletRevisionIDs = []
+            walletIndexFailed = false
             runningSync = nil
             pendingEditSync = nil
             cloudSyncEnabled = nil
@@ -196,54 +354,107 @@ struct WorkspaceToast: Identifiable, Equatable {
     }
     @Published var heads: [Revision] = [] {
         didSet {
+            let previous = itemID.flatMap { id in allGroups.first { $0.item == id }?.versions }
             allGroups = Self.grouped(heads)
+            if let itemID, previous != allGroups.first(where: { $0.item == itemID })?.versions {
+                detailID = UUID()
+            }
             groups = allGroups.filter { $0.versions.count > 1 || $0.versions.first?.value != nil }
+            validateClipboard(previous: oldValue)
             availableTags = Entry.uniqueTags(heads.flatMap { $0.value?.tags ?? [] })
                 .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
             updateWalletAddressIndex(previous: oldValue)
+            cachedReview = nil
             orderedPasswordFindings = PasswordAudit.findings(heads)
             passwordFindings = Dictionary(uniqueKeysWithValues: orderedPasswordFindings.map { ($0.id, $0) })
         }
     }
     @Published private(set) var verifiedWalletAddresses: [UUID: WalletAddresses] = [:]
     @Published private(set) var invalidWalletRevisionIDs: Set<UUID> = []
+    @Published private(set) var walletIndexFailed = false
     private var walletIndexTask: Task<Void, Never>?
 
     private func updateWalletAddressIndex(previous: [Revision]) {
         walletIndexTask?.cancel()
         walletIndexTask = nil
         guard let session, let store else { return }
-        let wallets = heads.filter { $0.value?.kind == .seed && $0.value?.hasWalletRecoveryVerification == true }
+        let wallets = allGroups.compactMap { group -> Revision? in
+            guard group.versions.count == 1, let revision = group.versions.first,
+                  revision.value?.kind == .seed, revision.value?.hasWalletRecoveryVerification == true else { return nil }
+            return revision
+        }
         let oldWallets = Dictionary(previous.filter { $0.value?.kind == .seed }.map { ($0.id, $0) },
                                     uniquingKeysWith: { first, _ in first })
         let unchanged = Set(wallets.filter { oldWallets[$0.id] == $0 }.map(\.id))
         verifiedWalletAddresses = verifiedWalletAddresses.filter { unchanged.contains($0.key) }
         invalidWalletRevisionIDs = []
+        walletIndexFailed = false
         let pending = wallets.filter { verifiedWalletAddresses[$0.id] == nil }
         guard !pending.isEmpty else { return }
         walletIndexTask = Task {
-            for revision in pending {
-                guard !Task.isCancelled else { return }
-                let addresses = try? await store.receiveAddresses(for: revision, session: session)
+            do {
+                let checked = try await store.receiveAddresses(for: pending, session: session)
                 guard !Task.isCancelled, self.session == session else { return }
-                if let addresses {
-                    verifiedWalletAddresses[revision.id] = addresses
-                } else {
-                    invalidWalletRevisionIDs.insert(revision.id)
-                }
+                verifiedWalletAddresses.merge(checked) { _, new in new }
+                invalidWalletRevisionIDs = Set(pending.map(\.id)).subtracting(checked.keys)
+            } catch {
+                guard !Task.isCancelled, self.session == session else { return }
+                walletIndexFailed = true
             }
         }
+    }
+
+    private var cachedReview: PasswordReviewIndex?
+    var passwordReview: PasswordReviewIndex {
+        if let cachedReview { return cachedReview }
+        let review = PasswordReviewIndex(model: self)
+        cachedReview = review
+        return review
     }
 
     private(set) var orderedPasswordFindings: [PasswordFinding] = []
     private(set) var passwordFindings: [UUID: PasswordFinding] = [:]
     @Published var deletedTitles: [UUID:String] = [:]
-    @Published var itemID: UUID?
-    @Published var panel: VaultPanel?
+    @Published var historyTarget: VersionHistoryTarget? {
+        didSet { if oldValue?.id != historyTarget?.id { detailID = UUID() } }
+    }
+    @Published var itemID: UUID? {
+        didSet { if oldValue != itemID { detailID = UUID(); historyTarget = nil } }
+    }
+    @Published var restorePreview: RestorePreview?
+    var panel: VaultPanel? {
+        get { presentation?.panel }
+        set { presentation = newValue.map { VaultPresentation(panel: $0, session: session) } }
+    }
+
+    // Both the lock screen and modal forms own pending authentication work.
+    private var presentationTask: Task<Void, Never>?
+    private func cancelPresentationTask() {
+        presentationTask?.cancel()
+        presentationTask = nil
+    }
+
+    @Published var presentation: VaultPresentation? {
+        didSet {
+            if oldValue?.id != presentation?.id {
+                detailID = UUID()
+                cancelPresentationTask()
+            }
+            if panel != nil, readingBackup { cancelBackupImport() }
+            guard case .restore = oldValue?.panel, let preview = restorePreview else { return }
+            restorePreview = nil
+            Task { [store] in await store?.cancelRestore(preview) }
+        }
+    }
     @Published var error: String?
     enum Activity { case working, unlocking, readingDirectory }
     @Published var activity: Activity?
-    var busy: Bool { activity != nil || readingBackup }
+    var busy: Bool {
+        #if os(macOS)
+        if approvingSSH || cliBusy { return true }
+        #endif
+        return activity != nil || readingBackup
+    }
     @Published private var runningSync: (id: UUID, backend: SyncBackendKind)?
     var cloudBusy: Bool { runningSync != nil }
     private var pendingEditSync: Session?
@@ -294,9 +505,10 @@ struct WorkspaceToast: Identifiable, Equatable {
         case .syncing(let name): L("正在同步「%@」", name)
         case .synced(let name): L("已同步「%@」", name)
         case .paused: L("本箱已暂停同步")
-        case .passwordConflict: L(VaultSyncError.passwords)
+        case .passwordConflict(let conflict): L(VaultSyncError.passwords(conflict))
         case .remoteMissing: L("云端副本已丢失，本箱同步已暂停。")
-        case .error(let message): message
+        case .unsupportedFormat(let issue): L(issue)
+        case .error(let message, _): message
         }
     }
 
@@ -309,6 +521,7 @@ struct WorkspaceToast: Identifiable, Equatable {
             guard googleDriveSignedIn else { return L("需要登录 Google 账号") }
         }
         guard session != nil else { return L("保险箱已锁定") }
+        if hasDamagedRevisions { return L("本机历史不完整") }
         if let syncStatusText { return syncStatusText }
         guard let cloudSyncEnabled else { return L("同步设置待确认") }
         return cloudSyncEnabled ? L("E2EE 已启用") : L("本箱未启用同步")
@@ -322,17 +535,23 @@ struct WorkspaceToast: Identifiable, Equatable {
     @Published private(set) var sshRequests: [SSHAgentRequest] = []
     @Published private(set) var approvingSSH = false
     @Published private(set) var sshApprovalError: String?
-    var sshBiometricStatus: () -> DeviceBiometricsStatus = { VaultStore.biometricStatus }
+    var approvalBiometricStatus: () -> DeviceBiometricsStatus = { VaultStore.biometricStatus }
     @Published var sshBiometricProblem: String?
 
     func checkSSHBiometrics(_ request: SSHAgentRequest) {
         guard sshPresentedID == request.id, !approvingSSH else { return }
-        let problem = request.requiresBiometrics ? sshBiometricStatus().sshProblem : nil
+        let problem = request.requiresBiometrics ? approvalBiometricStatus().approvalProblem : nil
         if problem != sshBiometricProblem { sshBiometricProblem = problem }
     }
 
     private var sshSocketID: UUID?
     private var sshIdentities: [SSHAgentIdentity] = []
+    var hasSkippedSSHKeys: Bool {
+        guard sockets != nil, session != nil else { return false }
+        let listed = Set(sshIdentities.map(\.item))
+        return heads.contains { $0.value?.kind == .ssh && !listed.contains($0.item) }
+    }
+
     @Published private(set) var sshIdentityFiles: [UUID: SSHIdentityFilePaths]?
     @Published private(set) var sshIdentityFilesError: String?
     @Published private var sshKnownHosts: String?
@@ -346,16 +565,36 @@ struct WorkspaceToast: Identifiable, Equatable {
 
     func showApprovalInbox() {
         guard desktopCanPromptSSH, pendingApprovalCount > 0 else { return }
+        if pendingApprovalCount == 1 {
+            if let prompt = cliPrompt { focusCLI(prompt); return }
+            if let request = sshRequests.first, sshSigningID == nil {
+                presentSSHRequest(request)
+                return
+            }
+        }
         inbox.show(model: self, expanded: true)
     }
 
     func hideApprovalInbox() { inbox.hide() }
 
-    func focusCLI(_ prompt: CLIPrompt) {
-        guard desktopCanPromptSSH, cliPrompt?.id == prompt.id else { return }
+    private func currentCLI(_ prompt: CLIPrompt, at now: ContinuousClock.Instant = .now) -> CLIPrompt? {
+        guard let current = cliPrompt, current.id == prompt.id else { return nil }
+        guard isPending(current.id, at: now) else {
+            finishCLI(current.id, result: .failure(CLIError.timedOut))
+            return nil
+        }
+        return current
+    }
+
+    func focusCLI(_ prompt: CLIPrompt, at now: ContinuousClock.Instant = .now) {
+        guard desktopCanPromptSSH, let current = currentCLI(prompt, at: now) else { return }
         inbox.hide()
-        NSApp.activate(ignoringOtherApps: true)
-        cliPanel?.makeKeyAndOrderFront(nil)
+        cliPresenter.show(model: self, prompt: current)
+    }
+
+    private func isPending(_ id: UUID, at now: ContinuousClock.Instant = .now) -> Bool {
+        guard let deadline = approvalDeadlines[id] else { return false }
+        return now < deadline
     }
 
     private func startApprovalTimer(_ id: UUID, expire: @escaping @MainActor (VaultWorkspace) -> Void) -> Task<Void, Never> {
@@ -378,7 +617,7 @@ struct WorkspaceToast: Identifiable, Equatable {
     private var cliContinuation: CheckedContinuation<CLIPrompt.Answer, Error>?
     private var cliTimeout: Task<Void, Never>?
     private var cliUnlockTask: Task<Void, Never>?
-    private var cliPanel: NSPanel?
+    private let cliPresenter: CLIApprovalPresenter
     private var screenLocked = false
     private var sleeping = false
     private var desktopSessionActive = true
@@ -390,7 +629,7 @@ struct WorkspaceToast: Identifiable, Equatable {
         guard sockets == nil, let session, let store else { return }
         do {
             let box = session.box, id = UUID()
-            let identities = try VaultStore.sshAgentIdentities(heads, boxName: box.name)
+            let identities = VaultStore.sshAgentIdentities(heads, boxName: box.name)
             sockets = try DeveloperSockets(directory: directory, trustedCLIHashes: BundledCLIIdentity.cdHashes,
                                            store: store, sshReply: { [weak self] packet, peer in
                 guard let self else { throw VaultError.locked }
@@ -447,12 +686,12 @@ struct WorkspaceToast: Identifiable, Equatable {
     }
 
     private func sshSession(socketID: UUID, box: Box) -> Session? {
-        guard sshSocketID == socketID, selected == box, session?.box == box else { return nil }
+        guard sshSocketID == socketID, selected == box, session?.box == box, !lockIfExpired() else { return nil }
         return session
     }
 
     private func sshReply(_ packet: Data, peer: SSHAgentPeer, box: Box, socketID: UUID) async throws -> Data {
-        guard sshSocketID == socketID, selected == box, let store else { throw VaultError.locked }
+        guard sshSocketID == socketID, selected == box, let store, !lockIfExpired() else { throw VaultError.locked }
         let id = UUID()
         let signs = packet.first == 13
         let inForeground = signs &&
@@ -463,7 +702,7 @@ struct WorkspaceToast: Identifiable, Equatable {
         do {
             let reply = try await store.agentReply(packet, box: box, identities: sshIdentities, peer: peer.identifier,
                                               revealComments: session?.box == box, id: id,
-                                              applicationName: applicationName, knownHosts: sshKnownHosts) { [weak self] request in
+                                              applicationName: applicationName, knownHosts: sshKnownHosts, selection: peer.selection) { [weak self] request in
                 guard let self else { throw VaultError.locked }
                 if peer.initiatedByVault, let session = await self.sshSession(socketID: socketID, box: box) {
                     return session
@@ -484,7 +723,7 @@ struct WorkspaceToast: Identifiable, Equatable {
 
     private func waitForSSHApproval(_ request: SSHAgentRequest, socketID: UUID, foreground: Bool) async throws -> Session {
         guard sshSocketID == socketID, selected == request.box else { throw VaultError.locked }
-        guard sshWaiters.count < 4 else { throw SSHAgentRequest.End.refused }
+        guard sshWaiters.count < 4 else { throw ApprovalError.queueFull }
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { continuation in
@@ -493,7 +732,7 @@ struct WorkspaceToast: Identifiable, Equatable {
                     $0.finishSSHRequest(request.id, result: .failure(SSHAgentRequest.End.timedOut))
                 }
                 sshRequests.append(request)
-                if foreground, sshPresentedID == nil { presentSSHRequest(request) }
+                if foreground, sshPresentedID == nil, cliPrompt == nil { presentSSHRequest(request) }
                 if desktopCanPromptSSH, sshPresentedID != request.id {
                     inbox.show(model: self, expanded: false)
                 }
@@ -506,6 +745,10 @@ struct WorkspaceToast: Identifiable, Equatable {
     func presentSSHRequest(_ request: SSHAgentRequest) {
         guard desktopCanPromptSSH, sshPresentedID == nil || sshPresentedID == request.id, sshSigningID == nil,
               sshWaiters[request.id] != nil else { return }
+        guard isPending(request.id) else {
+            finishSSHRequest(request.id, result: .failure(SSHAgentRequest.End.timedOut))
+            return
+        }
         inbox.hide()
         if sshPresentedID == request.id, let sshPanel {
             NSApp.activate(ignoringOtherApps: true)
@@ -530,13 +773,19 @@ struct WorkspaceToast: Identifiable, Equatable {
         window.makeKeyAndOrderFront(nil)
     }
 
-    func rejectSSHRequest(_ request: SSHAgentRequest) {
-        finishSSHRequest(request.id, result: .failure(SSHAgentRequest.End.refused))
+    func rejectSSHRequest(_ request: SSHAgentRequest, at now: ContinuousClock.Instant = .now) {
+        let reason: SSHAgentRequest.End = isPending(request.id, at: now) ? .refused : .timedOut
+        finishSSHRequest(request.id, result: .failure(reason))
     }
 
     func submitSSHRequest(_ request: SSHAgentRequest, password: String?, allowMacPassword: Bool) {
         guard sshPresentedID == request.id, sshWaiters[request.id] != nil, desktopCanPromptSSH,
-              !busy, !approvingSSH, let store else { return }
+              !busy, let store else { return }
+        guard isPending(request.id) else {
+            finishSSHRequest(request.id, result: .failure(SSHAgentRequest.End.timedOut))
+            return
+        }
+        guard recordActivity() else { return }
         checkSSHBiometrics(request)
         guard sshBiometricProblem == nil else { return }
         let started = epoch
@@ -549,6 +798,7 @@ struct WorkspaceToast: Identifiable, Equatable {
             do {
                 await barrier?.value
                 try Task.checkCancellation()
+                guard self.isPending(request.id) else { throw SSHAgentRequest.End.timedOut }
                 let approved: Session
                 if let session = self.session, session.box == request.box {
                     approved = session
@@ -560,9 +810,10 @@ struct WorkspaceToast: Identifiable, Equatable {
                     try Task.checkCancellation()
                     guard self.epoch == started, self.selected == request.box, self.desktopCanPromptSSH,
                           self.sshWaiters[request.id] != nil else { throw VaultError.locked }
+                    guard self.isPending(request.id) else { throw SSHAgentRequest.End.timedOut }
                     self.show(contents, session: approved)
                 }
-                self.lastActivity = Date()
+                self.lastActivity = ContinuousClock.now
                 self.sshApprovalTask = nil
                 if request.requiresBiometricSetup {
                     // Enrollment changes future requests only. Never resume this client with a signing session.
@@ -575,7 +826,9 @@ struct WorkspaceToast: Identifiable, Equatable {
                 self.finishSSHRequest(request.id, result: .success(approved))
             } catch {
                 if let unlocked { await store.endSession(unlocked) }
-                if let code = (error as? LAError)?.code, [.userCancel, .systemCancel, .appCancel].contains(code),
+                if case SSHAgentRequest.End.timedOut = error {
+                    self.finishSSHRequest(request.id, result: .failure(error))
+                } else if let code = (error as? LAError)?.code, [.userCancel, .systemCancel, .appCancel].contains(code),
                    self.sshPresentedID == request.id {
                     self.sshSigningID = request.id
                     self.finishSSHRequest(request.id, result: .failure(error))
@@ -606,7 +859,7 @@ struct WorkspaceToast: Identifiable, Equatable {
             } else {
                 closeSSHPanel()
             }
-            if desktopCanPromptSSH, !sshRequests.isEmpty, !cancelling {
+            if desktopCanPromptSSH, pendingApprovalCount > 0, !cancelling {
                 inbox.show(model: self, expanded: false)
             }
         }
@@ -643,7 +896,8 @@ struct WorkspaceToast: Identifiable, Equatable {
     }
 
     private func presentCLI(_ prompt: CLIPrompt, socketID: UUID, box: Box) async throws -> CLIPrompt.Answer {
-        guard sshSocketID == socketID, selected == box, desktopCanPromptSSH, cliPrompt == nil else { throw CLIError.refused }
+        guard sshSocketID == socketID, selected == box, desktopCanPromptSSH else { throw VaultError.locked }
+        guard cliPrompt == nil else { throw ApprovalError.queueFull }
         let id = prompt.id
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
@@ -654,30 +908,36 @@ struct WorkspaceToast: Identifiable, Equatable {
                 }
                 cliPrompt = prompt
                 cliPromptError = nil
-                let window = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 460, height: 360),
-                                     styleMask: [.titled], backing: .buffered, defer: false)
-                window.title = prompt.isMCP ? L("MCP 请求") : L("zv 请求")
-                window.contentViewController = NSHostingController(rootView: CLIPromptView(model: self, prompt: prompt))
-                if let view = window.contentView { window.setContentSize(view.fittingSize) }
-                window.isReleasedWhenClosed = false
-                window.hidesOnDeactivate = false
-                window.center()
-                cliPanel = window
-                if !NSApp.isActive { NSApp.requestUserAttention(.informationalRequest) }
-                NSApp.activate(ignoringOtherApps: true)
-                window.makeKeyAndOrderFront(nil)
+                // Never replace the key window while the user is reviewing an SSH request.
+                if sshPresentedID != nil || sshSigningID != nil {
+                    inbox.show(model: self, expanded: false)
+                    return
+                }
+                cliPresenter.show(model: self, prompt: prompt)
             }
         } onCancel: { [weak self] in
             Task { @MainActor in self?.finishCLI(id, result: .failure(CancellationError())) }
         }
     }
 
+    func cancelCLI(_ prompt: CLIPrompt) {
+        guard let current = currentCLI(prompt) else { return }
+        finishCLI(current.id, result: .failure(CancellationError()))
+    }
+
     func answerCLI(_ prompt: CLIPrompt, _ decision: CLIApprovalDecision) {
-        finishCLI(prompt.id, result: .success(.decision(decision)))
+        guard let current = currentCLI(prompt), !lockIfExpired() else { return }
+        // Rejecting an unlock must also cancel the device authentication in progress.
+        if case .unlock = current {
+            finishCLI(prompt.id, result: .failure(ApprovalError.denied))
+        } else {
+            finishCLI(prompt.id, result: .success(.decision(decision)))
+        }
     }
 
     func submitCLIUnlock(_ prompt: CLIPrompt, password: String?, allowMacPassword: Bool) {
-        guard cliPrompt?.id == prompt.id, !busy, !cliBusy, let store, let box = selected else { return }
+        guard desktopCanPromptSSH, case .unlock = currentCLI(prompt), !busy,
+              let store, let box = selected, recordActivity() else { return }
         let started = epoch, barrier = pendingLock
         cliPromptError = nil
         cliBusy = true
@@ -687,6 +947,7 @@ struct WorkspaceToast: Identifiable, Equatable {
             do {
                 await barrier?.value
                 try Task.checkCancellation()
+                guard self.isPending(prompt.id) else { throw CLIError.timedOut }
                 let session: Session
                 if let password { session = try await store.unlock(box, password: password) }
                 else { session = try await store.unlockDevice(box, allowMacPassword: allowMacPassword) }
@@ -695,14 +956,17 @@ struct WorkspaceToast: Identifiable, Equatable {
                 try Task.checkCancellation()
                 guard self.epoch == started, self.selected == box, self.desktopCanPromptSSH,
                       self.cliPrompt?.id == prompt.id else { throw VaultError.locked }
+                guard self.isPending(prompt.id) else { throw CLIError.timedOut }
                 self.show(contents, session: session)
-                self.lastActivity = Date()
+                self.lastActivity = ContinuousClock.now
                 self.finishCLI(prompt.id, result: .success(.session(session)))
             } catch {
                 if let unlocked { await store.endSession(unlocked) }
-                if let code = (error as? LAError)?.code, [.userCancel, .systemCancel, .appCancel].contains(code) {
-                    self.finishCLI(prompt.id, result: .failure(CancellationError()))
-                } else if self.cliPrompt?.id == prompt.id {
+                guard self.cliPrompt?.id == prompt.id else { return }
+                switch error {
+                case CLIError.timedOut, LAError.userCancel, LAError.systemCancel, LAError.appCancel:
+                    self.finishCLI(prompt.id, result: .failure(error))
+                default:
                     self.cliBusy = false
                     self.cliUnlockTask = nil
                     self.cliPromptError = L(error)
@@ -711,7 +975,7 @@ struct WorkspaceToast: Identifiable, Equatable {
         }
     }
 
-    private func finishCLI(_ id: UUID, result: Result<CLIPrompt.Answer, Error>) {
+    private func finishCLI(_ id: UUID, result: Result<CLIPrompt.Answer, Error>, cancelling: Bool = false) {
         guard cliPrompt?.id == id, let continuation = cliContinuation else { return }
         cliContinuation = nil
         cliTimeout?.cancel()
@@ -723,13 +987,15 @@ struct WorkspaceToast: Identifiable, Equatable {
         if pendingApprovalCount == 0 { inbox.hide() }
         cliBusy = false
         cliPromptError = nil
-        cliPanel?.orderOut(nil)
-        cliPanel = nil
+        cliPresenter.hide()
+        if !cancelling, desktopCanPromptSSH, !sshRequests.isEmpty, sshPresentedID == nil {
+            inbox.show(model: self, expanded: false)
+        }
         continuation.resume(with: result)
     }
 
     private func cancelSSHRequests() {
-        if let cliPrompt { finishCLI(cliPrompt.id, result: .failure(CancellationError())) }
+        if let cliPrompt { finishCLI(cliPrompt.id, result: .failure(CancellationError()), cancelling: true) }
         closeSSHPanel()
         for request in sshRequests { finishSSHRequest(request.id, result: .failure(CancellationError()), cancelling: true) }
     }
@@ -742,24 +1008,42 @@ struct WorkspaceToast: Identifiable, Equatable {
     private var toastTask: Task<Void, Never>?
     @Published var epoch = UUID()
     var store: VaultStore?
-    var lastActivity = Date()
+    var lastActivity = ContinuousClock.now
     private var pendingLock: Task<Void, Never>?
     @Published private var backupReader: Task<Void, Never>?
     var readingBackup: Bool { backupReader != nil }
 
     private var clipboardTask: Task<Void, Never>?
+    private var clipboardSource: (item: UUID, linkedFactor: UUID?)?
+
+    // Use the previous snapshot for comparison without retaining copied secrets.
+    private func validateClipboard(previous: [Revision]) {
+        guard let source = clipboardSource else { return }
+        guard let row = previous.first(where: { $0.item == source.item }),
+              groups.first(where: { $0.item == source.item })?.versions == [row] else {
+            clearClipboard()
+            return
+        }
+        if let factor = source.linkedFactor,
+           PasswordAudit.timeCode(for: row, in: heads)?.revisionID != factor ||
+            previous.first(where: { $0.id == factor }) != heads.first(where: { $0.id == factor }) {
+            clearClipboard()
+        }
+    }
     private(set) var clipboardChange: Int?
     @Published var clipboardSeconds = 0
     #if os(macOS)
     private let clipboard: NSPasteboard
 
-    init(clipboard: NSPasteboard = .general) {
+    init(clipboard: NSPasteboard = .general,
+         distributed: NotificationCenter = DistributedNotificationCenter.default(),
+         workspace: NotificationCenter = NSWorkspace.shared.notificationCenter,
+         cliPresenter: CLIApprovalPresenter? = nil) {
+        self.cliPresenter = cliPresenter ?? CLIApprovalPresenter()
         self.clipboard = clipboard
         autoLockTimer = Timer.publish(every: 5, on: .main, in: .common).autoconnect().sink { [weak self] _ in
             self?.tick()
         }
-        let distributed = DistributedNotificationCenter.default()
-        let workspace = NSWorkspace.shared.notificationCenter
         let events: [(AnyPublisher<Notification, Never>, ReferenceWritableKeyPath<VaultWorkspace, Bool>, Bool)] = [
             (distributed.publisher(for: Notification.Name("com.apple.screenIsLocked")).eraseToAnyPublisher(), \.screenLocked, true),
             (distributed.publisher(for: Notification.Name("com.apple.screenIsUnlocked")).eraseToAnyPublisher(), \.screenLocked, false),
@@ -783,53 +1067,71 @@ struct WorkspaceToast: Identifiable, Equatable {
             .sink { [weak self] _ in self?.tick() }
             .store(in: &desktopNotifications)
         NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)
-            .sink { [weak self] _ in self?.stopSockets() }
+            .sink { [weak self] _ in
+                self?.clearClipboard()
+                self?.stopSockets()
+            }
             .store(in: &desktopNotifications)
     }
     #endif
 
-    func copySecret(_ text: String, expiresAt: Date? = nil) {
+    @discardableResult
+    func copyTimeCode(_ code: String, expiresAt: Date, session expected: Session,
+                      source: Revision, factorID: UUID) -> Bool {
+        guard session == expected, !lockIfExpired() else { return false }
+        guard let current = PasswordAudit.timeCode(for: source, in: heads),
+              current.revisionID == factorID else { return false }
+        let now = Date()
+        guard current.token.expiration(at: now) == expiresAt, current.token.code(at: now) == code,
+              copySecret(code, from: source, session: expected, expiresAt: expiresAt) else { return false }
+        if factorID != source.id { clipboardSource?.linkedFactor = factorID }
+        return true
+    }
+
+    @discardableResult
+    func copySecret(_ text: String, from revision: Revision? = nil, session expected: Session?,
+                    expiresAt: Date? = nil) -> Bool {
+        guard let expected, session == expected, !text.isEmpty else { return false }
+        if let revision {
+            guard let group = groups.first(where: { $0.item == revision.item }),
+                  group.versions == [revision] else { return false }
+        }
         let now = Date()
         let expiration = min(expiresAt ?? .distantFuture, now.addingTimeInterval(30))
         let lifetime = expiration.timeIntervalSince(now)
-        guard lifetime > 0 else { return }
+        guard lifetime > 0, recordActivity() else { return false }
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: .seconds(lifetime))
-        let seconds = Int(lifetime.rounded(.up))
         clearClipboard()
         #if os(macOS)
         let board = clipboard
-        board.prepareForNewContents(with: .currentHostOnly)
-        let item = NSPasteboardItem()
-        item.setString(text, forType: .string)
-        item.setData(Data(), forType: .init("org.nspasteboard.ConcealedType"))
-        guard board.writeObjects([item]) else { return }
+        guard let owner = board.writeLocalText(text) else { return false }
+        clipboardChange = owner
         #else
         let board = UIPasteboard.general
         board.setItems([[UTType.utf8PlainText.identifier: text]], options: [.localOnly: true, .expirationDate: expiration])
-        #endif
         clipboardChange = board.changeCount
-        clipboardSeconds = seconds
+        #endif
+        clipboardSource = revision.map { ($0.item, nil) }
+        clipboardSeconds = deadline.secondsRemaining(at: clock.now)
         clipboardTask = Task { [weak self] in
-            do {
-                for remaining in (1..<seconds).reversed() {
-                    try await clock.sleep(until: deadline.advanced(by: .seconds(-remaining)))
-                    guard !Task.isCancelled else { return }
-                    guard let self else { return }
-                    guard board.changeCount == self.clipboardChange else {
-                        self.clearClipboard()
-                        return
-                    }
-                    self.clipboardSeconds = remaining
+            while !Task.isCancelled {
+                // Recompute after a delayed wake instead of replaying missed ticks.
+                let remaining = deadline.secondsRemaining(at: clock.now)
+                guard let self else { return }
+                guard remaining > 0, board.changeCount == self.clipboardChange else {
+                    self.clearClipboard()
+                    return
                 }
-                try await clock.sleep(until: deadline, tolerance: .zero)
-                guard !Task.isCancelled else { return }
-                self?.clearClipboard()
-            } catch {
-                return
+                if self.clipboardSeconds != remaining { self.clipboardSeconds = remaining }
+                let next = deadline.advanced(by: .seconds(1 - remaining))
+                do { try await clock.sleep(until: next, tolerance: .zero) }
+                catch { return }
             }
         }
+        return true
     }
+
     func notify(_ text: String, severity: WorkspaceToast.Severity = .info, autoDismissAfter: Duration? = nil) {
         let toast = WorkspaceToast(severity: severity, text: text, autoDismissAfter: autoDismissAfter)
         toastTask?.cancel()
@@ -852,6 +1154,7 @@ struct WorkspaceToast: Identifiable, Equatable {
         toast = nil
     }
     func clearClipboard() {
+        clipboardSource = nil
         clipboardTask?.cancel()
         clipboardTask = nil
         clipboardSeconds = 0
@@ -950,10 +1253,18 @@ struct WorkspaceToast: Identifiable, Equatable {
 
     private func recordCommittedBox(_ box: Box) {
         if !boxes.contains(box) {
-            boxes.append(box)
-            boxes.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            var updated = boxes.filter { !$0.conflictsInCatalog(with: box) }
+            updated.append(box)
+            boxes = updated.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         }
-        if selected == nil { selected = box }
+        if let selected, selected != box, selected.conflictsInCatalog(with: box) {
+            #if os(macOS)
+            stopSockets()
+            #endif
+            self.selected = box
+        } else if selected == nil {
+            selected = box
+        }
     }
 
     func accountGeneration(for backend: SyncBackendKind) -> UUID {
@@ -1062,11 +1373,7 @@ struct WorkspaceToast: Identifiable, Equatable {
 
     private func applySyncError(_ error: Error, for active: Session, backend: SyncBackendKind) {
         guard session == active else { return }
-        switch error {
-        case VaultSyncError.passwords: syncState = .passwordConflict
-        case VaultSyncError.remoteDataLost: syncState = .remoteMissing
-        default: syncState = .error(message: L(error))
-        }
+        syncState = .failure(error)
         if case VaultSyncError.authRequired = error, backend == .googleDrive {
             googleDriveSignedIn = false
             googleDriveAccountSummary = nil
@@ -1074,26 +1381,60 @@ struct WorkspaceToast: Identifiable, Equatable {
     }
 
     // Apply UI changes only if the originating window session is still current.
-    func run(activity: Activity = .working, _ operation: @escaping (VaultStore) async throws -> (@MainActor () -> Void)) {
-        guard let store, !busy else { return }
-        #if os(macOS)
-        guard !approvingSSH else { return }
-        #endif
+    func run(activity: Activity = .working, for origin: VaultPresentation? = nil,
+             _ operation: @escaping (VaultStore) async throws -> (@MainActor () -> Void)) {
+        func isCurrent() -> Bool {
+            guard let origin else { return true }
+            return presentation?.id == origin.id && session == origin.session
+        }
+        guard let store, !busy, isCurrent() else { return }
         let started = epoch
         let barrier = pendingLock
-        lastActivity = Date()
+        guard recordActivity() else { return }
+        func canApply() -> Bool {
+            epoch == started && !Task.isCancelled && !lockIfExpired() && isCurrent()
+        }
         self.activity = activity
         error = nil
-        Task {
-            defer { if epoch == started { self.activity = nil } }
+        let task = Task {
+            defer {
+                if epoch == started {
+                    presentationTask = nil
+                    self.activity = nil
+                }
+            }
             await barrier?.value
-            guard epoch == started else { return }
+            guard canApply() else { return }
             do {
                 let apply = try await operation(store)
-                if epoch == started { apply() }
+                if canApply() { apply() }
             } catch {
-                if epoch == started { self.error = L(error) }
+                if canApply() { self.error = L(error) }
             }
+        }
+        if origin != nil || activity == .unlocking { presentationTask = task }
+    }
+
+    func enableBiometrics(for origin: VaultPresentation, password: String, algorithm: DeviceEnvelopeAlgorithm,
+                          onSuccess: @escaping @MainActor (BiometricEnrollment?) -> Void) {
+        guard let session = origin.session else { return }
+        run(for: origin) { store in
+            try await store.enableBiometrics(session, password: password, algorithm: algorithm)
+            let enrollment = try await store.biometricEnrollment(session.box)
+            return { onSuccess(enrollment) }
+        }
+    }
+
+    func changePassword(for origin: VaultPresentation, current: String, new: String) {
+        guard case .password = origin.panel, let session = origin.session else { return }
+        run(for: origin) { store in
+            try await store.changePassword(session, current: current, new: new)
+            // A committed password change must lock the original session even if the sheet closed.
+            if self.session == session {
+                self.lock()
+                self.notify(L("主密码已更新，请重新解锁。"), severity: .success, autoDismissAfter: .seconds(6))
+            }
+            return {}
         }
     }
 
@@ -1115,10 +1456,11 @@ struct WorkspaceToast: Identifiable, Equatable {
         }
     }
 
-    func runMnemonicReveal(biometricStatus: @escaping () -> DeviceBiometricsStatus = { VaultStore.biometricStatus },
+    func runMnemonicReveal(for origin: VaultPresentation? = nil,
+                           biometricStatus: @escaping () -> DeviceBiometricsStatus = { VaultStore.biometricStatus },
                            _ operation: @escaping (VaultStore) async throws -> (@MainActor () -> Void)) {
         #if os(macOS)
-        run { core in
+        run(for: origin) { core in
             guard biometricStatus() != .unavailable else {
                 return { self.error = Self.mnemonicTouchIDUnavailable }
             }
@@ -1132,7 +1474,7 @@ struct WorkspaceToast: Identifiable, Equatable {
             }
         }
         #else
-        run(operation)
+        run(for: origin, operation)
         #endif
     }
 
@@ -1144,6 +1486,7 @@ struct WorkspaceToast: Identifiable, Equatable {
     }
 
     private func clearSessionPresentation() {
+        cancelPresentationTask()
         cancelBackupImport()
         clearClipboard()
         #if os(macOS)
@@ -1156,6 +1499,11 @@ struct WorkspaceToast: Identifiable, Equatable {
         panel = nil
         heads = []; deletedTitles = [:]
         unreadableRevisions = 0
+        unavailableRevisions = 0
+        unverifiedInventory = false
+        suggestionUpdate = UUID()
+        suggestionsFailed = false
+        credentialRefresh = .current
         itemID = nil
         session = nil
         pendingEditSync = nil
@@ -1174,12 +1522,15 @@ struct WorkspaceToast: Identifiable, Equatable {
         selected = box
     }
 
-    func createVault(name: String, password: String) {
-        let origin = epoch
-        run { store in
+    func createVault(for origin: VaultPresentation, name: String, password: String) {
+        guard case .create = origin.panel else { return }
+        let started = epoch
+        run(for: origin) { store in
             let session = try await store.createAndUnlock(name: name, password: password)
             self.recordCommittedBox(session.box)
-            guard self.epoch == origin else {
+            guard self.epoch == started, self.presentation?.id == origin.id else {
+                // Publication revoked the previous session even if the form was dismissed.
+                if self.epoch == started, self.session == origin.session { self.lock() }
                 await store.endSession(session)
                 return {}
             }
@@ -1215,13 +1566,20 @@ struct WorkspaceToast: Identifiable, Equatable {
     }
     #endif
 
+    // SwiftUI can reset the binding separately from its completion callback.
+    var backupExportPresented: Binding<Bool> {
+        guard let id = document?.id else { return .constant(false) }
+        return Binding(get: { self.document?.id == id && self.exporting },
+                       set: { if self.document?.id == id { self.exporting = $0 } })
+    }
+
     func finishBackupExport(_ id: UUID?, result: Result<URL, Error>? = nil) {
         guard let id, document?.id == id else { return }
         document = nil
         exporting = false
         switch result {
         case .success(let url):
-            notify(L("已保存 %@ · %@", url.lastPathComponent, Date().formatted(date: .abbreviated, time: .shortened)),
+            notify(L("已保存 %@ · %@", url.lastPathComponent, L10n.timestamp(Date())),
                    severity: .success, autoDismissAfter: .seconds(5))
         case .failure(let failure):
             if (failure as? CocoaError)?.code != .userCancelled { error = L(failure) }
@@ -1229,21 +1587,19 @@ struct WorkspaceToast: Identifiable, Equatable {
         }
     }
 
-    func importBackup(at url: URL, independent: Bool, reader: BackupFileRead = BackupFileRead()) {
-        guard store != nil, !busy else { return }
-        #if os(macOS)
-        guard !approvingSSH else { return }
-        #endif
+    func importBackup(at url: URL, independent: Bool, reader: CoordinatedFileRead = CoordinatedFileRead()) {
+        guard store != nil, !busy, panel == nil, !exporting else { return }
         let barrier = pendingLock
-        lastActivity = Date()
+        guard recordActivity() else { return }
         error = nil
         backupReader = Task {
-            defer { if !Task.isCancelled { backupReader = nil } }
+            defer { if !Task.isCancelled, readingBackup { backupReader = nil } }
             await barrier?.value
             guard !Task.isCancelled else { return }
             do {
-                let data = try await reader.read(at: url)
-                guard !Task.isCancelled else { return }
+                let data = try await reader.read(at: url, as: .backup)
+                guard !Task.isCancelled, !lockIfExpired() else { return }
+                backupReader = nil
                 panel = .restore(data, independent: independent)
             } catch {
                 if !Task.isCancelled { self.error = L(error) }
@@ -1256,10 +1612,46 @@ struct WorkspaceToast: Identifiable, Equatable {
         backupReader = nil
     }
 
-    func restoreBackup(_ preview: RestorePreview, alias: String, password: String) {
-        run { store in
+    func updateRestorePreview(for origin: VaultPresentation,
+                              load: @escaping @MainActor (VaultStore) async throws -> RestorePreview,
+                              onSuccess: @escaping @MainActor () -> Void) {
+        guard case .restore = origin.panel else { return }
+        run(for: origin) { store in
+            let plan = try await load(store)
+            guard self.presentation?.id == origin.id else {
+                await store.cancelRestore(plan)
+                return {}
+            }
+            return {
+                self.restorePreview = plan
+                onSuccess()
+            }
+        }
+    }
+
+    private func refreshReplacedVault(_ box: Box) {
+        refreshSystemIdentities()
+        #if os(macOS)
+        if selected?.id == box.id {
+            sshIdentities = []
+            if sshIdentityFiles != nil { publishSSHIdentityFiles(for: box) }
+        }
+        #endif
+    }
+
+    func restoreBackup(for origin: VaultPresentation, alias: String, password: String) {
+        guard case .restore = origin.panel, let preview = restorePreview else { return }
+        run(for: origin) { store in
+            guard self.restorePreview == preview else { return {} }
             let box = try await store.restore(preview, alias: alias, newPassword: password)
             self.recordCommittedBox(box)
+            let replaced = preview.route == .new || (preview.route == .merge(box) && preview.hasChanges)
+            if replaced { self.refreshReplacedVault(box) }
+            // A committed replacement invalidates the displayed contents even if the sheet closed.
+            if self.presentation?.id != origin.id, replaced,
+               self.session == origin.session, self.session?.box.conflictsInCatalog(with: box) == true {
+                self.lock()
+            }
             return {
                 if case .merge = preview.route, !preview.hasChanges {
                     self.select(box)
@@ -1267,13 +1659,8 @@ struct WorkspaceToast: Identifiable, Equatable {
                     self.notify(L("「%@」已是最新。", box.name), severity: .success, autoDismissAfter: .seconds(5))
                     return
                 }
-                if self.selected == box {
-                    #if os(macOS)
-                    self.sshIdentities = []
-                    if self.sshIdentityFiles != nil { self.publishSSHIdentityFiles(for: box) }
-                    #endif
-                    self.lock()
-                } else { self.select(box) }
+                if self.selected == box { self.lock() }
+                else { self.select(box) }
                 self.notify(preview.conflicts > 0
                     ? L("已恢复「%@」。解锁后可在条目列表查看冲突。", box.name)
                     : L("已恢复「%@」，解锁后可查看条目。", box.name),
@@ -1292,20 +1679,44 @@ struct WorkspaceToast: Identifiable, Equatable {
             let ids = Set((heads + previousHeads).filter { $0.value?.kind == .ssh }.map(\.item))
             let current = heads.filter { ids.contains($0.item) }
             if current != previousHeads.filter({ ids.contains($0.item) }) || sshIdentities.isEmpty {
-                sshIdentities = (try? VaultStore.sshAgentIdentities(current, boxName: session.box.name)) ?? []
+                sshIdentities = VaultStore.sshAgentIdentities(current, boxName: session.box.name)
                 if sshIdentityFiles != nil { publishSSHIdentityFiles(for: session.box) }
             }
         }
         #endif
         deletedTitles = contents.deletedTitles
         unreadableRevisions = contents.unreadableRevisions
-        if contents.credentialRefreshFailed {
-            notify(L("系统填充索引更新失败，可继续使用本机保险箱。"), severity: .warning)
+        unavailableRevisions = contents.unavailableRevisions
+        unverifiedInventory = contents.unverifiedInventory
+        credentialRefresh = contents.credentialRefresh
+        if credentialRefresh != .current, let autoFillIssue {
+            notify(autoFillIssue, severity: .warning)
         } else { dismissToast() }
-        if !usesSampleStore, let provider = try? ProviderStore.configured() {
-            Task { try? await provider.updateSystemIdentities() }
-        }
+        refreshSystemIdentities()
         if afterEdit { syncAfterPersonalEdit(session) }
+    }
+
+    func recordAutoFillChange(published: Bool) {
+        suggestionUpdate = UUID()
+        credentialRefresh = .current
+        suggestionsFailed = !published
+    }
+
+    @discardableResult
+    func refreshSystemIdentities(
+        publish: @escaping @Sendable (VaultStore) async throws -> Void = { try await $0.refreshSystemIdentities() }
+    ) -> Task<Void, Never>? {
+        guard !usesSampleStore, let store else { return nil }
+        let request = UUID()
+        suggestionUpdate = request
+        return Task { [weak self] in
+            let failed: Bool
+            do { try await publish(store); failed = false }
+            catch { failed = true }
+            // A newer enrollment, revocation or lock owns the visible state.
+            guard let self, self.suggestionUpdate == request else { return }
+            self.suggestionsFailed = failed
+        }
     }
 
     func syncAfterPersonalEdit(_ session: Session) {
@@ -1314,10 +1725,22 @@ struct WorkspaceToast: Identifiable, Equatable {
             Task { await synchronize(session, queueIfBusy: true) }
         }
     }
-    func unlockDevice(_ box: Box, gate: UnlockGate,
+
+    var unlockSelection: UnlockSelection {
+        UnlockSelection(box: selected?.id, epoch: epoch, session: session)
+    }
+
+    private func unlockTarget(_ origin: UnlockSelection) -> Box? {
+        guard origin == unlockSelection, session == nil, panel == nil else { return nil }
+        return selected
+    }
+
+    func unlockDevice(_ origin: UnlockSelection, gate: UnlockGate,
                       biometricsAvailable: @escaping () -> Bool = { VaultStore.biometricsAvailable },
                       updateGate: @escaping (UnlockGate) -> Void) {
+        guard let box = unlockTarget(origin), gate.checkedBoxID == box.id, !gate.needsMasterConfirmation else { return }
         run(activity: .unlocking) { core in
+            guard self.unlockTarget(origin) == box else { return {} }
             let session: Session
             do {
                 session = try await core.unlockDevice(box, allowMacPassword: gate.allowsMacPassword)
@@ -1325,24 +1748,31 @@ struct WorkspaceToast: Identifiable, Equatable {
                 var updated = gate
                 let notice = updated.handle(error, biometricsAvailable: biometricsAvailable())
                 return {
+                    guard self.unlockTarget(origin) == box else { return }
                     updateGate(updated)
                     self.error = notice
                 }
             }
-            return try await self.finishUnlock(session, in: core)
+            return try await self.finishUnlock(session, for: origin, in: core)
         }
     }
-    func unlock(password: String) {
-        guard let box = selected else { return }
+    func unlock(_ origin: UnlockSelection, password: String) {
+        guard let box = unlockTarget(origin) else { return }
         run(activity: .unlocking) { core in
+            guard self.unlockTarget(origin) == box else { return {} }
             let session = try await core.unlock(box, password: password)
-            return try await self.finishUnlock(session, in: core)
+            return try await self.finishUnlock(session, for: origin, in: core)
         }
     }
 
-    private func finishUnlock(_ session: Session, in core: VaultStore) async throws -> @MainActor () -> Void {
+    private func finishUnlock(_ session: Session, for origin: UnlockSelection, in core: VaultStore) async throws -> @MainActor () -> Void {
         do {
+            try Task.checkCancellation()
             let contents = try await core.contents(session)
+            guard !Task.isCancelled, unlockTarget(origin) == session.box else {
+                await core.endSession(session)
+                return {}
+            }
             return { self.show(contents, session: session) }
         } catch {
             await core.endSession(session)
@@ -1390,12 +1820,47 @@ struct WorkspaceToast: Identifiable, Equatable {
     func finishCloudImport(_ box: Box, from source: VaultStore) async throws -> VaultSyncSummary? {
         guard store === source else { return nil }
         recordCommittedBox(box)
+        refreshReplacedVault(box)
+        if session?.box.conflictsInCatalog(with: box) == true { lock() }
         return try await source.syncSummary(box)
     }
 
+    struct CloudCopyTarget: Identifiable {
+        let id = UUID()
+        let session: Session
+        let accountGeneration: UUID
+        let paused: VaultSyncSummary
+    }
+
+    var cloudCopyTarget: CloudCopyTarget? {
+        guard !hasDamagedRevisions, let session, let paused = vaultSyncSummary, paused.canRemoveCloudCopy else { return nil }
+        return CloudCopyTarget(session: session, accountGeneration: accountGeneration(for: .cloudKit), paused: paused)
+    }
+
+    func matchesCloudCopy(_ target: CloudCopyTarget) -> Bool {
+        !hasDamagedRevisions && session == target.session && target.paused == vaultSyncSummary &&
+            accountGeneration(for: .cloudKit) == target.accountGeneration
+    }
+
+    func removeCloudCopy(_ target: CloudCopyTarget, password: String) async throws {
+        guard let cloud, !cloudBusy, matchesCloudCopy(target), recordActivity() else { throw VaultError.changed }
+        runningSync = (target.id, .cloudKit)
+        defer {
+            if runningSync?.id == target.id {
+                runningSync = nil
+                pendingEditSync = nil
+            }
+        }
+        try await cloud.removePersonalCopy(target.session, paused: target.paused, password: password)
+        guard runningSync?.id == target.id, session == target.session else { throw VaultError.changed }
+        syncState = .idle
+        await refreshCloudDomain(target.session)
+        guard runningSync?.id == target.id, vaultSyncSettingsError == nil else { throw VaultError.changed }
+    }
+
     func synchronize(_ active: Session, backend: SyncBackendKind? = nil, enable: Bool = false,
-                     choice: PasswordChoice = .automatic, queueIfBusy: Bool = false) async {
-        guard let store, session == active else { return }
+                     choice: PasswordChoice = .automatic, queueIfBusy: Bool = false, manual: Bool = false) async {
+        guard let store, session == active, !hasDamagedRevisions, manual || syncState.allowsAutomaticSync else { return }
         let target = backend ?? vaultSyncBackend ?? selectedSyncBackend
         let generation = accountGeneration(for: target)
         func isCurrent() -> Bool { session == active && accountGeneration(for: target) == generation }
@@ -1460,35 +1925,126 @@ struct WorkspaceToast: Identifiable, Equatable {
             return Self.lockIntervals.contains(value) ? value : 5
         }
         set {
-            guard let selected, Self.lockIntervals.contains(newValue) else { return }
+            guard let selected, Self.lockIntervals.contains(newValue), recordActivity() else { return }
             objectWillChange.send()
             UserDefaults.standard.set(newValue, forKey: "LockMinutes." + selected.id.uuidString)
-            lastActivity = Date()
         }
     }
-    func toggleFavorite(_ revision: Revision) {
-        guard let session, var entry = revision.value else { return }
+    func showHistory(for item: UUID, session: Session) {
+        guard self.session == session, panel == nil, !busy, recordActivity() else { return }
+        itemID = item
+        historyTarget = VersionHistoryTarget(session: session, item: item)
+    }
+
+    func applyVersion(_ choice: VersionChoice, to target: VersionHistoryTarget) async throws -> Bool {
+        guard let store, historyTarget?.id == target.id, session == target.session,
+              itemID == target.item, canModifyEntries, recordActivity() else { return false }
+        let started = epoch
+        activity = .working
+        defer { if epoch == started { activity = nil } }
+        try await store.restoreVersion(choice.revision.id, of: target.item, currentHeads: choice.heads,
+                                       keepingDeletion: choice.revision.isDeleted, session: target.session)
+        let contents = try? await store.contents(target.session)
+        guard epoch == started, !lockIfExpired(), finishEntryEdit(contents, session: target.session) else { return false }
+        return historyTarget?.id == target.id
+    }
+
+    // A refresh failure after commit must never offer the same write again.
+    func runEntryEdit(session: Session, write: @escaping @MainActor (VaultStore) async throws -> Void,
+                      onSuccess: @escaping @MainActor () -> Void = {}) {
+        guard self.session == session else { return }
+        let origin = presentation?.id
+        run { store in
+            guard self.presentation?.id == origin, self.session == session else { return {} }
+            try await write(store)
+            let contents = try? await store.contents(session)
+            return {
+                if self.finishEntryEdit(contents, session: session), self.presentation?.id == origin { onSuccess() }
+            }
+        }
+    }
+
+    func finishEntryEdit(_ contents: VaultContents?, session: Session) -> Bool {
+        guard self.session == session else { return false }
+        guard let contents else {
+            lock()
+            notify(L("版本已保存。请重新解锁以读取最新条目。"), severity: .warning)
+            return false
+        }
+        show(contents, session: session, afterEdit: true)
+        return true
+    }
+
+    private func currentVersions(_ target: EntryActionTarget) -> [Revision]? {
+        guard session == target.session, panel == nil, historyTarget == nil,
+              var versions = allGroups.first(where: { $0.item == target.item })?.versions,
+              Set(versions.map(\.id)) == target.heads,
+              let index = versions.firstIndex(where: { $0.id == target.revision && $0.value != nil }) else { return nil }
+        if index != 0 { versions.insert(versions.remove(at: index), at: 0) }
+        return versions
+    }
+
+    func canRevealDetail(_ target: EntryActionTarget) -> Bool {
+        itemID == target.item && currentVersions(target) != nil && !lockIfExpired()
+    }
+
+    func editEntry(_ target: EntryActionTarget) {
+        guard canModifyEntries, let versions = currentVersions(target), recordActivity(),
+              let first = versions.first, let entry = first.value else { return }
+        let needsAuthorization = entry.kind == .hardware || (entry.kind == .seed && entry.walletAddresses == nil)
+        guard needsAuthorization else {
+            panel = .edit(target.item, versions)
+            return
+        }
+        let selection = itemID
+        func current() -> [Revision]? {
+            !hasDamagedRevisions && itemID == selection ? currentVersions(target) : nil
+        }
+        run { store in
+            guard current() != nil else { return {} }
+            do { _ = try await store.revealProtected(first, session: target.session) }
+            catch {
+                guard current() != nil else { return {} }
+                throw error
+            }
+            return {
+                guard let versions = current() else { return }
+                self.panel = .edit(target.item, versions)
+            }
+        }
+    }
+
+    func toggleFavorite(_ target: EntryActionTarget) {
+        guard canModifyEntries, target.heads.count == 1, var entry = currentVersions(target)?.first?.value else { return }
         entry.isFavorite.toggle()
         let updated = entry
-        run { store in
-            try await store.save(updated, item: revision.item, parents: [revision.id], session: session)
-            let contents = try await store.contents(session)
-            return { self.show(contents, session: session, afterEdit: true) }
+        runEntryEdit(session: target.session) { store in
+            try await store.save(updated, item: target.item, parents: target.heads, session: target.session)
         }
     }
+
+    #if os(macOS)
+    func deleteEntry(_ target: EntryActionTarget) {
+        guard canModifyEntries, target.heads.count == 1, currentVersions(target) != nil else { return }
+        runEntryEdit(session: target.session) { store in
+            try await store.save(nil, item: target.item, parents: target.heads, session: target.session)
+        }
+    }
+    #endif
+
     // Input may arrive before a delayed timer after the app resumes.
     @discardableResult
-    func recordActivity(at now: Date = Date()) -> Bool {
+    func recordActivity(at now: ContinuousClock.Instant = .now) -> Bool {
         guard !lockIfExpired(at: now) else { return false }
         lastActivity = now
         return true
     }
 
-    func tick() { _ = lockIfExpired(at: Date()) }
+    func tick() { _ = lockIfExpired() }
 
-    private func lockIfExpired(at now: Date) -> Bool {
+    func lockIfExpired(at now: ContinuousClock.Instant = .now) -> Bool {
         guard session != nil || panel != nil || busy,
-              now.timeIntervalSince(lastActivity) >= Double(autoLockMinutes * 60) else { return false }
+              lastActivity.duration(to: now) >= .seconds(autoLockMinutes * 60) else { return false }
         lock()
         return true
     }

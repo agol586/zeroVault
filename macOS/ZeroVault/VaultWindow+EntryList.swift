@@ -1,6 +1,70 @@
 import SwiftUI
 import VaultCore
 
+#if os(macOS)
+private enum LibraryRowID: Hashable {
+    case standard(UUID), recent(UUID)
+}
+
+struct LibraryRecents {
+    private var history: [UUID] = []
+    // Freeze only IDs. Search, edits and deletions still use the current vault contents.
+    private var browsingOrder: [UUID]?
+    var ids: [UUID] { browsingOrder ?? history }
+    var isBrowsing: Bool {
+        get { browsingOrder != nil }
+        set {
+            guard newValue != isBrowsing else { return }
+            browsingOrder = newValue ? history : nil
+        }
+    }
+
+    mutating func record(_ item: UUID) {
+        history.removeAll { $0 == item }
+        history.insert(item, at: 0)
+        if history.count > 20 { history.removeLast() }
+    }
+}
+#endif
+
+enum LibraryCollection: Hashable {
+    case kind(Entry.Kind), enclaveSSH, softwareSSH
+
+    static func choices(includeHardware: Bool) -> [Self] {
+        let options = Entry.Kind.allCases.filter { includeHardware || $0 != .hardware }.map(Self.kind)
+        #if os(macOS)
+        return options + [.enclaveSSH, .softwareSSH]
+        #else
+        return options
+        #endif
+    }
+
+    var appearance: EntryTypeAppearance {
+        switch self {
+        case .kind(let kind): kind.typeAppearance
+        case .enclaveSSH: .enclaveSSH
+        case .softwareSSH: Entry.Kind.ssh.typeAppearance
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .kind(.seed): L("钱包与助记词")
+        case .kind(let kind): kind.localizedLabel
+        case .enclaveSSH: EntryTypeAppearance.enclaveSSH.title
+        case .softwareSSH: L("软件 SSH")
+        }
+    }
+
+    func contains(_ entry: Entry) -> Bool {
+        switch self {
+        case .kind(let kind): entry.kind == kind
+        case .enclaveSSH: entry.kind == .ssh && entry.isDeviceBound
+        case .softwareSSH: entry.kind == .ssh && !entry.isDeviceBound
+        }
+    }
+}
+
 extension VaultWindow {
     // Show the matching branch in the row while keeping every head for conflict resolution.
     static func matchingVersions(_ versions: [Revision], matches: (Revision, Entry) -> Bool) -> [Revision]? {
@@ -15,120 +79,110 @@ extension VaultWindow {
     }
 
     var hasActiveFilters: Bool {
+        hasFilterChips || !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var hasFilterChips: Bool {
         #if os(macOS)
-        if collection != nil || recentOnly { return true }
+        if recents.isBrowsing { return true }
         #endif
-        return !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-            category != nil || tagGroup != .all || domainFilter != nil ||
-            favoritesOnly || conflictsOnly || deletedOnly
+        return collection != nil || tagGroup != .all || domainFilter != nil || favoritesOnly || conflictsOnly || deletedOnly
     }
 
     #if os(macOS)
     @ViewBuilder func entryContextMenu(group: (item: UUID, versions: [Revision])) -> some View {
         let revision = group.versions.count == 1 ? group.versions.first : nil
-        if let revision, let entry = revision.value {
+        let session = model.session
+        let ids = Set(group.versions.map(\.id))
+        let item = group.item
+        // The native menu can outlive a lock, a sync or a change of vault.
+        let perform: (() -> Void) -> Void = { action in
+            guard let session, model.session == session, !model.lockIfExpired(),
+                  let group = model.allGroups.first(where: { $0.item == item }),
+                  Set(group.versions.map(\.id)) == ids else { return }
+            action()
+        }
+        if let revision, let entry = revision.value, let session {
+            let target = EntryActionTarget(revision, session: session)
             switch entry.kind {
-            case .login:
-                if !entry.username.isEmpty {
-                    Button { model.copySecret(entry.username) } label: {
+            case .login, .secret:
+                if entry.kind == .login, !entry.username.isEmpty {
+                    Button { model.copySecret(entry.username, from: revision, session: session) } label: {
                         Label(L("复制用户名"), systemImage: "person")
                     }
                 }
                 if !entry.secret.isEmpty {
-                    Button { model.copySecret(entry.secret) } label: {
-                        Label(L("复制密码"), systemImage: "doc.on.doc")
-                    }
-                }
-                if let token = PasswordAudit.linkedTimeCode(for: revision, in: model.heads) {
-                    Button {
-                        let now = Date()
-                        model.copySecret(token.code(at: now), expiresAt: token.expiration(at: now))
-                    } label: {
-                        Label(L("复制动态验证码"), systemImage: "clock.arrow.circlepath")
-                    }
-                }
-            case .totp:
-                if let token = try? TimeCode(entry.secret) {
-                    Button {
-                        let now = Date()
-                        model.copySecret(token.code(at: now), expiresAt: token.expiration(at: now))
-                    } label: {
-                        Label(L("复制当前验证码"), systemImage: "clock.arrow.circlepath")
-                    }
-                }
-            case .token:
-                if !entry.secret.isEmpty {
-                    Button { model.copySecret(entry.secret) } label: {
-                        Label(L("复制 API Token"), systemImage: "doc.on.doc")
+                    Button { model.copySecret(entry.secret, from: revision, session: session) } label: {
+                        Label(entry.kind == .login ? L("复制密码") : L("复制机密信息"), systemImage: "doc.on.doc")
                     }
                 }
             case .ssh:
                 if let key = try? SSHIdentity(entry.secret) {
                     let publicKey = key.authorizedKey(comment: entry.sshComment ?? key.importedComment)
-                    Button { model.copySecret(publicKey) } label: {
+                    Button { model.copySecret(publicKey, from: revision, session: session) } label: {
                         Label(L("复制公钥"), systemImage: "doc.on.doc")
                     }
-                    Button { model.copySecret(key.fingerprint) } label: {
+                    Button { model.copySecret(key.fingerprint, from: revision, session: session) } label: {
                         Label(L("复制指纹"), systemImage: "number")
                     }
                 }
             case .sshPublic:
                 if let key = try? SSHPublicIdentity(entry.secret) {
-                    Button { model.copySecret(key.authorizedKey) } label: {
+                    Button { model.copySecret(key.authorizedKey, from: revision, session: session) } label: {
                         Label(key.isCertificate ? L("复制证书") : L("复制公钥"), systemImage: "doc.on.doc")
                     }
-                    Button { model.copySecret(key.fingerprint) } label: {
+                    Button { model.copySecret(key.fingerprint, from: revision, session: session) } label: {
                         Label(L("复制指纹"), systemImage: "number")
                     }
                 }
             case .hardware:
                 if let serial = entry.hardware?.serial, !serial.isEmpty {
-                    Button { model.copySecret(serial) } label: {
+                    Button { model.copySecret(serial, from: revision, session: session) } label: {
                         Label(L("复制序列号"), systemImage: "number")
                     }
                 }
             default:
                 EmptyView()
             }
+            if let factor = PasswordAudit.timeCode(for: revision, in: model.heads) {
+                Button {
+                    let now = Date()
+                    model.copyTimeCode(factor.token.code(at: now), expiresAt: factor.token.expiration(at: now),
+                                       session: session, source: revision, factorID: factor.revisionID)
+                } label: {
+                    Label(entry.kind == .login ? L("复制动态验证码") : L("复制当前验证码"), systemImage: "clock.arrow.circlepath")
+                }
+            }
             Divider()
-            Button { model.toggleFavorite(revision) } label: {
+            Button { model.toggleFavorite(target) } label: {
                 Label(entry.isFavorite ? L("取消收藏") : L("收藏"),
                       systemImage: entry.isFavorite ? "star.slash" : "star")
             }
-            .disabled(model.busy)
-            Button { edit(revision, among: group.versions) } label: {
+            .disabled(!model.canModifyEntries)
+            Button { model.editEntry(target) } label: {
                 Label(L("编辑条目…"), systemImage: "pencil")
             }
-            .disabled(model.busy)
+            .disabled(!model.canModifyEntries)
         }
         Button {
-            model.itemID = group.item
-            showingVersions = true
+            if let session { perform { model.showHistory(for: item, session: session) } }
         } label: {
             Label(group.versions.contains { $0.value != nil } ? L("版本历史…") : L("查看历史并恢复…"),
                   systemImage: "clock.arrow.circlepath")
         }
         .disabled(model.busy)
-        if let revision, revision.value != nil {
+        if let revision, revision.value != nil, let session {
             Divider()
-            Button(role: .destructive) { deletingEntry = revision } label: {
+            Button(role: .destructive) { perform { deletingEntry = EntryActionTarget(revision, session: session) } } label: {
                 Label(L("删除条目…"), systemImage: "trash")
             }
-            .disabled(model.busy)
+            .disabled(!model.canModifyEntries)
         }
     }
     #endif
 
     @ViewBuilder private var activeFilterChips: some View {
-        let hasChips = deletedOnly || favoritesOnly || conflictsOnly || domainFilter != nil ||
-            category != nil || tagGroup != .all || {
-                #if os(macOS)
-                return recentOnly
-                #else
-                return false
-                #endif
-            }()
-        if hasChips {
+        if hasFilterChips {
             VaultBadgeFlow {
                 if deletedOnly {
                     VaultFilterChip(title: L("已删除条目"), symbol: "trash") { deletedOnly = false }
@@ -137,8 +191,8 @@ extension VaultWindow {
                     VaultFilterChip(title: L("仅看收藏"), symbol: "star.fill") { favoritesOnly = false }
                 }
                 #if os(macOS)
-                if !deletedOnly && recentOnly {
-                    VaultFilterChip(title: L("最近使用"), symbol: "clock") { recentOnly = false }
+                if !deletedOnly && recents.isBrowsing {
+                    VaultFilterChip(title: L("最近使用"), symbol: "clock") { recents.isBrowsing = false }
                 }
                 #endif
                 if !deletedOnly && conflictsOnly {
@@ -150,12 +204,12 @@ extension VaultWindow {
                         symbol: domainFilter.symbol
                     ) { self.domainFilter = nil }
                 }
-                if !deletedOnly, let category {
+                if !deletedOnly, let collection {
                     VaultFilterChip(
-                        title: category.localizedLabel,
-                        symbol: category.typeAppearance.symbol,
-                        accessibilityRemoveLabel: L("清除%@筛选", category.localizedLabel)
-                    ) { self.category = nil }
+                        title: collection.title,
+                        symbol: collection.appearance.symbol,
+                        accessibilityRemoveLabel: L("清除%@筛选", collection.title)
+                    ) { self.collection = nil }
                 }
                 if !deletedOnly, tagGroup != .all {
                     VaultFilterChip(
@@ -171,8 +225,18 @@ extension VaultWindow {
 
     func entryList(box: Box) -> some View {
         let groups = visibleGroups
-        return List(selection: $model.itemID) {
-            ForEach(groups, id: \.item) { group in
+        #if os(macOS)
+        // AppKit must not move the selected row while it is reconciling two different sort orders.
+        let recent = recents.isBrowsing && !deletedOnly
+        let rows = groups.map { (id: recent ? LibraryRowID.recent($0.item) : .standard($0.item), group: $0) }
+        let selection = $listItemID
+        #else
+        let rows = groups.map { (id: $0.item, group: $0) }
+        let selection = $model.itemID
+        #endif
+        return List(selection: selection) {
+            ForEach(rows, id: \.id) { row in
+                let group = row.group
                 let revision = group.versions.first { $0.value != nil }
                 let value = revision?.value
                 let type = value?.typeAppearance ?? .deleted
@@ -208,6 +272,7 @@ extension VaultWindow {
             }
         }
         #if os(macOS)
+        .focused($libraryFocus, equals: .entries)
         .listStyle(.inset)
         .tint(VaultPalette.accent)
         .alternatingRowBackgrounds(.disabled)
@@ -216,7 +281,15 @@ extension VaultWindow {
         #endif
         .overlay {
             if groups.isEmpty {
-                if model.groups.isEmpty && !hasActiveFilters {
+                if model.groups.isEmpty && model.hasDamagedRevisions && !hasActiveFilters {
+                    ContentUnavailableView {
+                        Label(L("本机历史不完整"), systemImage: "exclamationmark.triangle")
+                    } description: {
+                        Text(L("无法验证条目历史，原箱已保留。若刚升级 Alpha 版本，请用原版本导出加密备份。"))
+                    } actions: {
+                        Button(L("从备份恢复独立副本…")) { openBackup(independent: true) }.disabled(model.busy)
+                    }
+                } else if model.groups.isEmpty && !hasActiveFilters {
                     let hasDeleted = model.allGroups.contains { $0.versions.count == 1 && $0.versions.first?.value == nil }
                     ContentUnavailableView {
                         Label(hasDeleted ? L("所有可见条目均已删除") : L("保险箱还是空的"), systemImage: hasDeleted ? "trash" : "tray")
@@ -254,8 +327,11 @@ extension VaultWindow {
         }
         .safeAreaInset(edge: .top, spacing: 0) {
             VStack(alignment: .leading, spacing: 6) {
-                if model.unreadableRevisions > 0 {
-                    Label(L("有修订未通过验证。可查看完整条目，原库已保留。"), systemImage: "exclamationmark.triangle")
+                if model.unavailableRevisions > 0 {
+                    Label(VaultWorkspace.unavailableNotice, systemImage: "info.circle").font(.callout)
+                }
+                if model.hasDamagedRevisions {
+                    Label(L("已隐藏无法验证完整历史的条目。原保险箱已保留。"), systemImage: "exclamationmark.triangle")
                         .font(.callout)
                     Button(L("重新读取条目"), action: model.reloadEntries).disabled(model.busy)
                 }
@@ -296,6 +372,17 @@ extension VaultWindow {
                 .background(.bar)
                 #endif
         }
+        #if os(macOS)
+        // Publish only after the native selection callback has finished updating the list.
+        .onChange(of: model.itemID, initial: true) { _, id in
+            if listItemID != id { listItemID = id }
+        }
+        .onChange(of: listItemID) { previous, id in
+            guard model.itemID == previous, model.session?.box == box else { return }
+            if let id, !groups.contains(where: { $0.item == id }) { return }
+            model.itemID = id
+        }
+        #endif
         .onChange(of: groups.map(\.item), initial: true) { _, visible in
             #if os(macOS)
             if model.itemID.flatMap({ visible.contains($0) ? $0 : nil }) == nil {
@@ -314,24 +401,19 @@ extension VaultWindow {
 
     private var entryFilterMenu: some View {
         Menu {
-                Picker(L("类型"), selection: Binding(get: { category }, set: { kind in
-                    category = kind
-                    #if os(macOS)
-                    collection = nil
-                    #endif
-                })) {
-                    Text(L("全部类型")).tag(nil as Entry.Kind?)
-                    let filterKinds = Entry.Kind.allCases.filter {
-                        $0 != .hardware || category == .hardware || model.heads.contains { $0.value?.kind == .hardware }
-                    }
-                    ForEach(filterKinds, id: \.self) { Text($0.localizedLabel).tag(Optional($0)) }
-                }.disabled(deletedOnly)
-                Toggle(L("仅看收藏"), isOn: $favoritesOnly).disabled(deletedOnly)
-                Toggle(L("仅看冲突"), isOn: $conflictsOnly).disabled(deletedOnly)
-                Toggle(L("已删除条目"), isOn: $deletedOnly)
-                Button(L("清除筛选和搜索"), action: resetFilters)
+            Picker(L("类型"), selection: $collection) {
+                Text(L("全部类型")).tag(nil as LibraryCollection?)
+                let includeHardware = collection == .kind(.hardware) || model.heads.contains { $0.value?.kind == .hardware }
+                ForEach(LibraryCollection.choices(includeHardware: includeHardware), id: \.self) { option in
+                    Text(option.title).tag(Optional(option))
+                }
+            }.disabled(deletedOnly)
+            Toggle(L("仅看收藏"), isOn: $favoritesOnly).disabled(deletedOnly)
+            Toggle(L("仅看冲突"), isOn: $conflictsOnly).disabled(deletedOnly)
+            Toggle(L("已删除条目"), isOn: $deletedOnly)
+            Button(L("清除筛选和搜索"), action: resetFilters)
         } label: {
-            Label(L("筛选条目"), systemImage: category != nil || tagGroup != .all || domainFilter != nil || favoritesOnly || conflictsOnly || deletedOnly ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+            Label(L("筛选条目"), systemImage: hasFilterChips ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
                 .labelStyle(.iconOnly)
         }
         #if os(macOS)
@@ -353,11 +435,14 @@ extension VaultWindow {
                     .textFieldStyle(.plain)
                     .accessibilityLabel(L("搜索标题、账号、域名、地址或标签"))
                     .accessibilityIdentifier("library.search")
-                    .focused($entrySearchFocused)
+                    .focused($libraryFocus, equals: .search)
+                    .onSubmit {
+                        if !visibleGroups.isEmpty { libraryFocus = .entries }
+                    }
                     .onKeyPress(.escape) {
                         guard !query.isEmpty || entrySearchFocused else { return .ignored }
                         query = ""
-                        entrySearchFocused = false
+                        libraryFocus = nil
                         return .handled
                     }
                 if !query.isEmpty {
@@ -382,7 +467,7 @@ extension VaultWindow {
             .controlSize(.small)
             .help(L("新建条目 ⌘N"))
             .accessibilityIdentifier("library.new")
-            .disabled(model.busy)
+            .disabled(!model.canModifyEntries)
         }
         .padding(.bottom, 4)
     }
@@ -396,8 +481,8 @@ extension VaultWindow {
             return inventory.serial.isEmpty ? inventory.services : "#" + inventory.serial
         case .seed: return ""
         case .environment:
-            guard let variables = try? EnvironmentSet.parse(entry.secret) else { return "" }
-            return L("%d 个变量", variables.count)
+            guard let summary = try? EnvironmentSet.summary(entry.secret) else { return L("请检查变量集配置") }
+            return L("%d 个变量", summary.names.count)
         default:
             let title = entry.title.trimmingCharacters(in: .whitespacesAndNewlines)
             return [entry.username, entry.service ?? ""]

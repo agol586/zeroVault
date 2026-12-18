@@ -117,7 +117,7 @@ final class SharedVaultWorkspaceTests: XCTestCase {
            discard: { id in keys.withLock { $0[id] = nil } })
         let store = try VaultStore(directory: root, directoryKey: .init(size: .bits256), sharedIdentityStore: fixtureKeys)
         let session = try await store.createAndUnlock(name: "Synthetic personal vault", password: "Fixture sharing passphrase")
-        let model = VaultWorkspace(clipboard: NSPasteboard.withUniqueName())
+        let model = makeWorkspace()
         model.ready = true
         model.store = store
         model.sharedCloud = cloud
@@ -164,6 +164,64 @@ final class SharedVaultWorkspaceTests: XCTestCase {
             destination = folder.appendingPathComponent(path.lastPathComponent)
         } else { destination = path }
         try data.write(to: destination)
+    }
+
+    func testIdleDeadlineDiscardsLateSharedAndPersonalResults() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        for shared in [false, true] {
+            let model = try await workspace(root.appendingPathComponent(String(shared)),
+                                            cloud: FixtureCloud(objects: FixtureObjects(), namespace: "mock"))
+            let expired = ContinuousClock.now - .seconds(model.autoLockMinutes * 60)
+            if shared {
+                model.sharedVaults.perform(model) { _ in model.lastActivity = expired }
+                try await settled(model.sharedVaults)
+                XCTAssertTrue(model.sharedVaults.registrations.isEmpty)
+            } else {
+                model.run { _ in
+                    model.lastActivity = expired
+                    return { XCTFail("Late result must not reopen the session") }
+                }
+                let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+                while model.busy && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+            }
+            XCTAssertNil(model.session)
+        }
+    }
+
+    func testSharedRefreshNeverRenewsAnIdleSession() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = try await workspace(root, cloud: FixtureCloud(objects: FixtureObjects(), namespace: "mock-idle"))
+        let shared = model.sharedVaults
+        let previous = ContinuousClock.now - .seconds(30)
+        model.lastActivity = previous
+        shared.load(model)
+        try await settled(shared)
+        XCTAssertEqual(model.lastActivity, previous)
+        model.lastActivity = ContinuousClock.now - .seconds(model.autoLockMinutes * 60)
+        shared.load(model)
+        XCTAssertNil(model.session)
+        XCTAssertFalse(shared.busy)
+    }
+
+    func testExpiredSessionRejectsCopyAndWorkspaceActionsBeforeTimerFires() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        for action in ["copy", "operation"] {
+            let model = try await workspace(root.appendingPathComponent(action),
+                                            cloud: FixtureCloud(objects: FixtureObjects(), namespace: action))
+            model.lastActivity = ContinuousClock.now - .seconds(model.autoLockMinutes * 60)
+            if action == "copy" {
+                model.copySecret("mock secret", session: model.session)
+                XCTAssertEqual(model.clipboardSeconds, 0)
+            } else {
+                model.run { _ in XCTFail("Expired operation ran"); return {} }
+                XCTAssertFalse(model.busy)
+            }
+            XCTAssertNil(model.session)
+            model.lock()
+        }
     }
 
     func testSharedMenuPairingPublicationRemovalAndRetirement() async throws {
@@ -232,7 +290,7 @@ final class SharedVaultWorkspaceTests: XCTestCase {
         XCTAssertTrue(shared.registrations.first?.members.contains(device.device.deviceID) == true, shared.failure ?? "")
         let session = try XCTUnwrap(owner.session), store = try XCTUnwrap(owner.store)
         let item = UUID()
-        try await store.save(Entry(kind: .note, title: "Synthetic note", secret: "fixture text"), item: item, parents: [], session: session)
+        try await store.save(Entry(kind: .sharedNote, title: "Synthetic note", secret: "fixture text"), item: item, parents: [], session: session)
         let contents = try await store.contents(session)
         let note = try XCTUnwrap(contents.heads.first { $0.item == item })
         await objects.interruptNextCreate()
@@ -253,7 +311,7 @@ final class SharedVaultWorkspaceTests: XCTestCase {
         XCTAssertNotEqual(copies.first?.id, note.id)
         let copied = try XCTUnwrap(copies.first?.id)
         reading.copyNote(copied, in: device.id, model: viewer)
-        viewer.copySecret("Synthetic personal copy")
+        viewer.copySecret("mock personal copy", session: viewer.session)
         reading.foreground(false, model: viewer)
         XCTAssertGreaterThan(viewer.clipboardSeconds, 0, "Closing a shared note must preserve a newer personal copy")
         reading.foreground(true, model: viewer)
@@ -415,6 +473,11 @@ final class SharedVaultWorkspaceTests: XCTestCase {
         shared.select(nil, model: model)
         shared.stop(record, model: model)
         XCTAssertFalse(shared.busy, "A dismissed confirmation must not stop a previously selected vault")
+        shared.approve(record, payload: "mock", code: "mock", model: model)
+        XCTAssertFalse(shared.busy, "Dismissed approval must not contact the previous shared vault")
+        shared.publish(record, note: Revision(id: UUID(), item: UUID(), parents: [],
+                                              value: Entry(kind: .sharedNote, title: "Mock", secret: "mock")), model: model)
+        XCTAssertFalse(shared.busy, "Dismissed publication must not contact the previous shared vault")
         let stillShared = await cloud.active
         XCTAssertTrue(stillShared)
         shared.select(record.id, model: model)
@@ -518,13 +581,13 @@ final class SharedVaultWorkspaceTests: XCTestCase {
         let device = try XCTUnwrap(shared.registrations.first)
         let approval = try owner.add(device.device)
         await objects.seed(.external(id: SharedDirectory.objectID(seq: owner.seq)), bytes: try approval.encoded())
-        let note = try owner.copyNote(Entry(kind: .note, title: "Synthetic note", secret: "Note body"))
+        let note = try owner.copyNote(Entry(kind: .sharedNote, title: "Synthetic note", secret: "Note body"))
         let legacy = Revision(id: UUID(), item: UUID(), parents: [], value: Entry(kind: .login, title: "Synthetic login", secret: "Fixture"))
-        var oldToken = Entry(kind: .token, title: "Managed fixture", secret: "Fixture")
+        var oldToken = Entry(kind: .secret, title: "Managed fixture", secret: "Fixture")
         oldToken.service = "zerovault-shared-admin:" + id.uuidString
         let managed = Revision(id: UUID(), item: UUID(), parents: [], value: oldToken)
         let edited = Revision(id: UUID(), item: managed.item, parents: [managed.id],
-                              value: Entry(kind: .note, title: "Legacy management item", secret: "Fixture"))
+                              value: Entry(kind: .sharedNote, title: "Legacy management item", secret: "Fixture"))
         for revision in [note, legacy, managed, edited] {
             let sealed = try owner.seal(revision)
             await objects.seed(.revision(epoch: sealed.epoch, id: revision.id), bytes: sealed.data)
@@ -617,7 +680,7 @@ final class SharedVaultWorkspaceTests: XCTestCase {
         model.lock()
         XCTAssertNil(model.session)
         XCTAssertEqual(panel.pending?.id, updated.id)
-        model.unlock(password: "Fixture sharing passphrase")
+        model.unlock(model.unlockSelection, password: "Fixture sharing passphrase")
         let deadline = ContinuousClock.now.advanced(by: .seconds(5))
         while model.busy && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertNotNil(model.session)

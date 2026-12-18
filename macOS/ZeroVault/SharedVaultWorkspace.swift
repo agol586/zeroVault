@@ -28,7 +28,7 @@ struct SharedActionContext {
 
     func check() throws {
         try Task.checkCancellation()
-        guard model.session == session else { throw VaultError.locked }
+        guard model.session == session, !model.lockIfExpired() else { throw VaultError.locked }
         guard CloudVaultSync.accountGeneration() == generation else { throw VaultSyncError.account }
     }
 
@@ -61,7 +61,7 @@ extension SharedRegistration {
 extension SharedViewerAccess {
     var availableNotes: [Revision] {
         guard case let .available(revisions) = self else { return [] }
-        return revisions.filter { $0.value?.kind == .note }
+        return revisions.filter { $0.value?.kind == .sharedNote }
     }
 }
 
@@ -145,7 +145,8 @@ final class SharedVaultWorkspace: ObservableObject {
         guard !busy, let session = model.session, let store = model.store else { return }
         let generation = CloudVaultSync.accountGeneration()
         if !restoreSelection { interruptedSelection = nil }
-        model.lastActivity = Date()
+        // Foreground and CloudKit callbacks are not user input.
+        guard !model.lockIfExpired() else { return }
         busy = true
         failure = nil
         status = nil
@@ -355,7 +356,7 @@ final class SharedVaultWorkspace: ObservableObject {
         guard model.session != nil, selectedID == vault, isForeground,
               verifiedGeneration == CloudVaultSync.accountGeneration(),
               let note = viewer?.availableNotes.first(where: { $0.id == revision })?.value else { return }
-        model.copySecret(note.secret)
+        guard model.copySecret(note.secret, session: model.session) else { return }
         clipboardOwner = model
         sharedClipboardChange = model.clipboardChange
     }
@@ -449,6 +450,7 @@ final class SharedVaultWorkspace: ObservableObject {
     enum ShareCheck { case inspect, panelChanged, resume }
 
     func reconcile(_ record: SharedRegistration, action: ShareCheck, model: VaultWorkspace) {
+        guard isSelectedOwner(record) else { return }
         perform(model) { context in
             guard let account = context.account, account.account == record.account else { throw VaultSyncError.account }
             // A native panel may finish after the owner explicitly resumed publishing.
@@ -500,6 +502,7 @@ final class SharedVaultWorkspace: ObservableObject {
     }
 
     func approve(_ record: SharedRegistration, payload: String, code: String, model: VaultWorkspace) {
+        guard isSelectedOwner(record) else { return }
         perform(model) { context in
             let link = try await context.connection(record.cloudRef)
             try await context.store.approveSharedViewer(context.session, connection: link, deviceText: payload, code: code)
@@ -520,6 +523,7 @@ final class SharedVaultWorkspace: ObservableObject {
     }
 
     func publish(_ record: SharedRegistration, note: Revision, model: VaultWorkspace) {
+        guard isSelectedOwner(record) else { return }
         perform(model) { context in
             let link = try await context.connection(record.cloudRef)
             try await context.store.copySharedNote(context.session, connection: link, revisionID: note.id)

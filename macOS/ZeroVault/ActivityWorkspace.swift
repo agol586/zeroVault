@@ -1,0 +1,1004 @@
+#if os(macOS)
+import SwiftUI
+import VaultCore
+
+extension CLIAuditEvent.Result {
+    var activityLabel: String {
+        switch self {
+        case .unfinished: L("结果未确认")
+        case .queueFull: L("审批队列已满")
+        case .paused: L("已暂停")
+        case .expired: L("已到期")
+        case .revoked: L("已撤销")
+        case .released: L("已放行")
+        case .denied: L("已拒绝")
+        case .cancelled: L("授权已取消")
+        case .timedOut: L("审批超时")
+        case .httpTimedOut: L("HTTP 请求超时")
+        case .httpOnly: L("仅限 HTTP 代理")
+        case .rateLimited: L("已达请求频率上限")
+        case .locked: L("保险箱已锁定")
+        case .changed: L("授权或条目已变更")
+        case .systemCancelled: L("系统中断了身份验证")
+        case .appCancelled: L("应用中断了身份验证")
+        case .biometryUnavailable: L("Touch ID 当前不可用")
+        case .biometryLocked: L("Touch ID 已锁定")
+        case .biometryNotEnrolled: L("尚未录入 Touch ID")
+        case .enrollmentRequired: L("本箱未启用生物识别")
+        case .authenticationFailed: L("身份验证失败")
+        case .failed: L("请求失败")
+        }
+    }
+}
+
+extension CLIAuditEvent {
+    var blockedAfterAuthorization: Bool {
+        guard result == .denied else { return false }
+        switch trace?.decision {
+        case .approved, .sessionReuse, .ruleReuse, .scope: return true
+        default: return false
+        }
+    }
+
+    var resultExplanation: String? {
+        if result != .released, trace?.httpStatus != nil {
+            return L("已收到服务响应，但未回传给客户端。重试前请核对服务端的执行结果。")
+        }
+        switch result {
+        case .queueFull: return L("本次请求未进入审批。请先处理待审批请求，再重试。")
+        case .httpTimedOut: return L("服务可能已经处理了请求。重试前请核对执行结果。")
+        case .httpOnly: return L("仅限 HTTP 代理，zv run 无法读取变量值。")
+        case .rateLimited: return L("请求过于频繁，请稍后再试。")
+        case .biometryUnavailable: return DeviceBiometricsStatus.unavailable.approvalProblem
+        case .biometryLocked: return DeviceBiometricsStatus.lockedOut.approvalProblem
+        case .biometryNotEnrolled: return DeviceBiometricsStatus.notEnrolled.approvalProblem
+        case .enrollmentRequired: return L("请先为此箱启用设备生物识别。")
+        case .released where trace?.httpStatus == nil: break
+        default: return nil
+        }
+        switch source {
+        case "mcp_ssh", "zv_ssh": return L("已允许选用这把密钥。签名需要单独审批，结果请查看 SSH 签名记录。")
+        case "mcp_pair": return nil
+        case "zv_describe": return L("仅返回名称，未交付凭证。")
+        case "mcp_describe": return L("项目能力可包含服务名、地址、请求规则和 SSH 密钥名，未交付凭证。")
+        default: return L("放行仅表示通过本机检查，命令执行结果未知。")
+        }
+    }
+
+    var pairAction: String? {
+        if source == "mcp_pair", result == .expired { return L("MCP 配对已到期") }
+        if source == "mcp_pair", result == .denied {
+            switch variables.first {
+            case "scope-changed": return L("配对范围已变更，连接已结束")
+            default: return nil
+            }
+        }
+        if source == "mcp_pair", [.released, .revoked, .paused].contains(result) {
+            let action: String
+            switch variables.first {
+            case "revoke": action = L("连接已撤销")
+            case "pause": action = L("已暂停")
+            case "pair-status": action = L("配对") + " · " + L("仅回传状态")
+            case "pair-output": action = L("配对") + " · " + L("允许回传脱敏 HTTP 响应")
+            default: action = L("连接活动")
+            }
+            return action
+        }
+        return nil
+    }
+}
+
+enum ActivitySource: String, CaseIterable {
+    case ssh = "SSH", cli = "CLI", mcp = "MCP"
+
+    init(access source: String) {
+        self = source.hasPrefix("mcp") ? .mcp : .cli
+    }
+
+    static func operationTitle(_ source: String) -> String {
+        switch source {
+        case "mcp_pair": L("配对")
+        case "mcp_describe": L("查看项目能力")
+        case "zv_describe": L("查看可用名称")
+        case "mcp_http": L("HTTP 请求")
+        case "mcp_ssh", "zv_ssh": L("SSH 选钥")
+        default: L("环境变量授权")
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .ssh: "signature"
+        case .cli: "terminal"
+        case .mcp: "point.3.connected.trianglepath.dotted"
+        }
+    }
+
+    var color: Color {
+        switch self {
+        case .ssh: VaultPalette.ssh
+        case .cli: VaultPalette.steel
+        case .mcp: VaultPalette.verification
+        }
+    }
+}
+
+enum ActivityOutcome: CaseIterable {
+    case allowed, denied, cancelled, timeout, failed, revoked, expired, unfinished
+
+    var title: String {
+        switch self {
+        case .revoked: L("撤销或暂停")
+        case .expired: L("已到期")
+        case .unfinished: L("结果未确认")
+        case .allowed: L("已签名或放行")
+        case .denied: L("已拒绝")
+        case .cancelled: L("取消或中断")
+        case .timeout: L("请求超时")
+        case .failed: L("失败")
+        }
+    }
+
+    var color: Color {
+        switch self {
+        case .allowed: VaultPalette.success
+        case .failed: VaultPalette.danger
+        case .denied, .timeout, .unfinished: VaultPalette.warning
+        case .cancelled, .revoked, .expired: .secondary
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .revoked: "hand.raised"
+        case .expired: "clock.badge.checkmark"
+        case .unfinished: "questionmark.circle"
+        case .allowed: "checkmark.circle"
+        case .denied: "nosign"
+        case .cancelled: "minus.circle"
+        case .timeout: "clock"
+        case .failed: "exclamationmark.triangle"
+        }
+    }
+}
+
+struct ActivityNavigation {
+    var scope: ActivityScope?
+    var source: ActivitySource?
+    var outcome: ActivityOutcome?
+    var selection: ActivityRecord.ID?
+}
+
+enum ActivityScope: Hashable {
+    case item(UUID, String)
+    case grant(UUID, connection: UUID?)
+    case connection(UUID)
+    case sshSelection(UUID, item: UUID, connection: UUID?)
+
+    var title: String {
+        switch self {
+        case .item(_, let title): title
+        case .grant(let id, _): AccessTarget.grant(id).label
+        case .connection(let id): AccessTarget.connection(id).label
+        case .sshSelection(let id, _, _): L("SSH 选钥") + " · " + ApprovalReference.short(id)
+        }
+    }
+
+    var backTitle: String {
+        switch self {
+        case .item: L("返回条目")
+        case .sshSelection: L("返回活动记录")
+        case .connection, .grant: L("返回访问管理")
+        }
+    }
+
+    func matches(_ row: ActivityRecord) -> Bool {
+        switch self {
+        case .item(let id, _): return row.itemID == id
+        case .grant(let id, let connection):
+            guard case .access = row else { return false }
+            return row.trace?.grantID == id && row.trace?.connectionID == connection
+        case .connection(let id): return row.trace?.connectionID == id
+        case .sshSelection: return row.selectionScope == self
+        }
+    }
+}
+
+enum ActivityRecord: Identifiable {
+    case signature(SSHSigningEvent)
+    case access(CLIAuditEvent)
+
+    var itemID: UUID? {
+        switch self {
+        case .signature(let event): event.item
+        case .access(let event): event.item
+        }
+    }
+
+    var selectionScope: ActivityScope? {
+        switch self {
+        case .signature(let event):
+            guard let id = event.trace?.sshSelectionID else { return nil }
+            return .sshSelection(id, item: event.item, connection: event.trace?.connectionID)
+        case .access(let event):
+            guard event.result == .released, let item = event.item,
+                  event.source == "zv_ssh" || event.source == "mcp_ssh" else { return nil }
+            return .sshSelection(event.id, item: item, connection: event.trace?.connectionID)
+        }
+    }
+
+    var source: ActivitySource {
+        switch self {
+        case .signature: .ssh
+        case .access(let event): ActivitySource(access: event.source)
+        }
+    }
+
+    var trace: AccessTrace? {
+        switch self {
+        case .signature(let event): event.trace
+        case .access(let event): event.trace
+        }
+    }
+
+    var decisionLabel: String {
+        switch trace?.decision {
+        case .approved: L("已批准")
+        case .denied: L("已拒绝")
+        case .sessionReuse: L("复用会话授权")
+        case .ruleReuse: L("复用长期规则")
+        case .scope: L("范围检查通过")
+        case .revoked: L("已撤销")
+        case .paused: L("已暂停")
+        case nil: L("未记录")
+        }
+    }
+
+    var decisionStep: (symbol: String, label: String, time: Date?) {
+        switch trace?.decision {
+        case .denied: (ActivityOutcome.denied.symbol, L("申请被拒，未放行"), trace?.decided)
+        case nil: ("questionmark.circle", decisionLabel, nil)
+        default: ("checkmark.shield", decisionLabel, trace?.decided)
+        }
+    }
+
+    var showsExecutionResult: Bool {
+        outcome != .unfinished && !(trace?.decision == .denied && outcome == .denied)
+    }
+
+    var eventID: UUID {
+        switch self {
+        case .signature(let event): event.id
+        case .access(let event): event.id
+        }
+    }
+
+    var rowDecision: String? {
+        switch trace?.decision {
+        case .sessionReuse, .ruleReuse: decisionLabel
+        case .approved where outcome != .allowed: decisionLabel
+        default: nil
+        }
+    }
+
+    var spokenSummary: String {
+        [source.rawValue, title, rowDecision, result].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    var id: String { source.rawValue + "/" + eventID.uuidString }
+
+    var time: Date {
+        switch self {
+        case .signature(let event): event.time
+        case .access(let event): event.time
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .signature(let event): return event.purposeLabel
+        case .access(let event):
+            switch event.source {
+            case "mcp_revoke", "zv_session_revoke": return L("撤销会话授权")
+            case "zv_session_expired": return L("CLI 会话授权已到期")
+            case "zv_revoke": return event.trace?.grantID == nil ? L("撤销本箱全部授权") : L("撤销长期规则")
+            default: return event.pairAction ?? ActivitySource.operationTitle(event.source)
+            }
+        }
+    }
+
+    var context: String? {
+        switch self {
+        case .signature(let event): return event.process
+        case .access(let event):
+            switch event.source {
+            case "mcp_pair", "mcp_revoke", "mcp_describe", "zv_describe": return event.cwd
+            case "mcp_http": return event.cwd
+            default: return (event.argv0 as NSString).lastPathComponent
+            }
+        }
+    }
+
+    var result: String {
+        switch self {
+        case .signature(let event): event.result.sshLabel
+        case .access(let event):
+            if failedRuleRemoval { event.trace?.grantID == nil ? L("未能清除全部长期规则") : L("未能撤销长期规则") }
+            else if event.blockedAfterAuthorization { event.trace?.httpStatus == nil ? L("复核未通过") : L("响应未回传") }
+            else if let status = event.trace?.httpStatus, event.result == .released { "HTTP " + String(status) }
+            else { event.result.activityLabel }
+        }
+    }
+
+    var failedRuleRemoval: Bool {
+        guard case .access(let event) = self else { return false }
+        return event.source == "zv_revoke" && event.result == .failed
+    }
+
+    var outcome: ActivityOutcome {
+        switch self {
+        case .signature(let event):
+            switch event.result {
+            case .unfinished: .unfinished
+            case .signed: .allowed
+            case .refused: .denied
+            case .cancelled, .systemCancelled, .appCancelled: .cancelled
+            case .timedOut: .timeout
+            default: .failed
+            }
+        case .access(let event):
+            switch event.result {
+            case .unfinished: .unfinished
+            case .revoked, .paused: .revoked
+            case .expired: .expired
+            case .released:
+                if let status = event.trace?.httpStatus, status >= 400 { .failed }
+                else { .allowed }
+            case .denied where event.blockedAfterAuthorization: .failed
+            case .denied, .rateLimited, .httpOnly: .denied
+            case .cancelled, .systemCancelled, .appCancelled: .cancelled
+            case .timedOut, .httpTimedOut: .timeout
+            default: .failed
+            }
+        }
+    }
+}
+
+struct ActivityLinks {
+    var original: CLIAuditEvent?
+    var grant: UUID?
+    var connection: UUID?
+    var relatedSSH: ActivityScope?
+    var reviewAccess = false
+}
+
+struct ActivitySnapshot {
+    private(set) var grantIssue: GrantReadIssue?
+    private(set) var connectionFailed = false
+    private struct GrantLink: Hashable {
+        let id: UUID
+        let connection: UUID?
+    }
+    private var grants = [GrantLink: Date]()
+    private var connections = [UUID: Date]()
+    private(set) var nextExpiry: Date?
+
+    func links(for row: ActivityRecord, at time: Date = .now) -> ActivityLinks {
+        var links = ActivityLinks()
+        // Failed bulk removal has no grant ID. Never infer that an old rule is still active.
+        links.reviewAccess = row.failedRuleRemoval && (row.trace?.grantID == nil || grantIssue != nil)
+        if let scope = row.selectionScope, records.contains(where: { $0.id != row.id && scope.matches($0) }) {
+            links.relatedSSH = scope
+        }
+        if let id = row.trace?.connectionID, let end = connections[id], end > time { links.connection = id }
+        guard case .access(let event) = row, let trace = event.trace else { return links }
+        guard let id = trace.grantID else { return links }
+        if let end = grants[GrantLink(id: id, connection: trace.connectionID)], end > time,
+           links.connection == trace.connectionID {
+            links.grant = id
+            links.reviewAccess = false
+        }
+        // Resolve against the whole retained log, independently of the visible filters.
+        if id != event.id {
+            for case .access(let candidate) in records where candidate.id == id {
+                guard candidate.box == event.box, ActivityRecord.access(candidate).source == row.source,
+                      candidate.trace?.connectionID == trace.connectionID,
+                      candidate.trace?.grantID == id, candidate.trace?.decision == .approved else { continue }
+                links.original = candidate
+                break
+            }
+        }
+        return links
+    }
+
+    let records: [ActivityRecord]
+    let sshFailed: Bool
+    let accessFailed: Bool
+    private(set) var archived = Set<AuditSource>()
+    private(set) var damage = [AuditSource: DamagedAudit]()
+
+    private mutating func track<Event>(_ history: AuditHistory<Event>?, source: AuditSource) {
+        switch history {
+        case let .damaged(preview): damage[source] = preview
+        case .available(_, true): archived.insert(source)
+        default: break
+        }
+    }
+
+    func visibleLogs(for source: ActivitySource?) -> [AuditSource] {
+        guard let source else { return [.ssh, .access] }
+        return source == .ssh ? [.ssh] : [.access]
+    }
+
+    private let sshFull: Bool
+    private let accessFull: Bool
+
+    // A failed read must never look like an empty log or retain stale rows.
+    init(ssh: [SSHSigningEvent]?, access: [CLIAuditEvent]?) {
+        sshFailed = ssh == nil
+        accessFailed = access == nil
+        sshFull = (ssh?.count ?? 0) >= VaultStore.sshAuditLimit
+        accessFull = (access?.count ?? 0) >= VaultStore.cliAuditLimit
+        let combined = (ssh ?? []).map(ActivityRecord.signature) + (access ?? []).map(ActivityRecord.access)
+        var seen = Set<String>()
+        records = combined.sorted {
+            $0.time == $1.time ? $0.id < $1.id : $0.time > $1.time
+        }.filter { seen.insert($0.id).inserted }
+    }
+
+    func filtered(source: ActivitySource?, outcome: ActivityOutcome?, scope: ActivityScope? = nil) -> [ActivityRecord] {
+        records.filter {
+            (scope?.matches($0) ?? true) &&
+            (source == nil || source == $0.source) &&
+            (outcome == nil || outcome == $0.outcome)
+        }
+    }
+
+    func readWarning(for source: ActivitySource?) -> String? {
+        let ssh = sshFailed && (source == nil || source == .ssh)
+        let access = accessFailed && source != .ssh
+        if ssh && access { return L("无法读取活动记录") }
+        if ssh { return L("暂时无法读取签名历史") }
+        if access { return L("无法读取 CLI 与 MCP 活动") }
+        return nil
+    }
+
+    // The two stores rotate independently. A filter never increases either history window.
+    func retentionNotice(for source: ActivitySource?) -> String? {
+        var lines = [String]()
+        if sshFull && (source == nil || source == .ssh) {
+            lines.append(L("SSH 仅保留最近 %d 条签名记录。", VaultStore.sshAuditLimit))
+        }
+        if accessFull && source != .ssh {
+            lines.append(L("CLI 和 MCP 合计保留最近 %d 条记录。", VaultStore.cliAuditLimit))
+        }
+        return lines.isEmpty ? nil : lines.joined(separator: "\n")
+    }
+
+    mutating func updateLinks(_ state: AccessState) {
+        grantIssue = state.grantIssue
+        connectionFailed = state.connectionFailed
+        nextExpiry = state.nextExpiry
+        grants.removeAll()
+        connections.removeAll()
+        for grant in state.currentGrants {
+            grants[GrantLink(id: grant.id, connection: grant.connectionID)] = grant.expires ?? .distantFuture
+        }
+        for pair in state.currentConnections { connections[pair.id] = pair.expires }
+    }
+
+    static func read(_ store: VaultStore, session: Session,
+                     readSSH: Bool = true, readAccess: Bool = true,
+                     previousDamage: [AuditSource: DamagedAudit] = [:]) async -> ActivitySnapshot {
+        let history = readSSH ? try? await store.sshSigningHistory(session) : nil
+        let access = readAccess ? try? await store.cliAuditHistory(session) : nil
+        var snapshot = ActivitySnapshot(ssh: history?.events, access: access?.events)
+        snapshot.track(history, source: .ssh)
+        snapshot.track(access, source: .access)
+        if !readSSH { snapshot.damage[.ssh] = previousDamage[.ssh] }
+        if !readAccess { snapshot.damage[.access] = previousDamage[.access] }
+        if !Task.isCancelled {
+            var state = AccessState()
+            if snapshot.records.contains(where: { $0.trace?.grantID != nil }) {
+                state.updateGrants(try? await store.grantSnapshot(session))
+            }
+            if snapshot.records.contains(where: { $0.trace?.connectionID != nil }) {
+                state.mcp = try? await store.mcpStatus(session)
+                state.connectionFailed = state.mcp == nil
+            }
+            snapshot.updateLinks(state)
+        }
+        return snapshot
+    }
+}
+
+struct ActivityWorkspace<Sidebar: View>: View {
+    @ObservedObject var model: VaultWorkspace
+    let session: Session
+    let bottomMargin: CGFloat
+    @Binding var state: ActivityNavigation
+    @Binding var cleared: Bool
+    private var scope: ActivityScope? { cleared ? nil : state.scope }
+
+    let back: () -> Void
+    let manage: (AccessTarget) -> Void
+    let history: (ActivityScope) -> Void
+    @ViewBuilder var sidebar: () -> Sidebar
+    @State private var snapshot: ActivitySnapshot?
+    @State private var repair: DamagedAudit?
+    @State private var refresh = UUID()
+    @State private var returningTo: ActivityRecord.ID?
+    @FocusState private var listFocused: Bool
+
+    var body: some View {
+        let rows = snapshot?.filtered(source: state.source, outcome: state.outcome, scope: scope) ?? []
+        NavigationSplitView {
+            sidebar()
+        } content: {
+            VStack(spacing: 0) {
+                header(count: rows.count)
+                Divider()
+                if let snapshot {
+                    if let message = snapshot.readWarning(for: state.source) {
+                        warning(message)
+                    }
+                    if let issue = snapshot.grantIssue, rows.contains(where: { $0.trace?.grantID != nil }) {
+                        warning(issue.message)
+                    }
+                    if snapshot.connectionFailed, rows.contains(where: { $0.trace?.connectionID != nil }) {
+                        warning(L("无法更新 MCP 连接"))
+                    }
+                    ForEach(snapshot.visibleLogs(for: state.source), id: \.self) { log in
+                        if let preview = snapshot.damage[log] {
+                            Button(log == .ssh ? L("修复签名历史…") : L("修复 CLI 与 MCP 活动记录…")) {
+                                repair = preview
+                            }.padding(8)
+                        } else if snapshot.archived.contains(log) {
+                            Label(log == .ssh ? L("较早的签名历史已损坏，原始记录已单独保留。")
+                                              : L("较早的 CLI 与 MCP 活动记录已损坏，原始记录已单独保留。"),
+                                  systemImage: "clock.badge.exclamationmark")
+                                .font(.callout).foregroundStyle(VaultPalette.warning).padding(12)
+                        }
+                    }
+                    if rows.isEmpty {
+                        empty(snapshot)
+                    } else {
+                        activityList(rows)
+                    }
+                } else {
+                    ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+            .background(VaultPalette.library)
+            .navigationSplitViewColumnWidth(min: 280, ideal: 330, max: 460)
+        } detail: {
+            if let snapshot, let row = rows.first(where: { $0.id == state.selection }) {
+                ActivityDetail(row: row, links: snapshot.links(for: row), manage: manage,
+                               history: scope == row.selectionScope ? nil : history)
+                    .id(row.id)
+                    .contentMargins(.bottom, bottomMargin, for: .scrollContent)
+            } else {
+                ContentUnavailableView(L("选择一条活动查看详情"), systemImage: "list.bullet.rectangle")
+            }
+        }
+        .navigationSplitViewStyle(.balanced)
+        .sheet(item: $repair) { preview in
+            AuditRepairSheet(model: model, session: session, preview: preview) {
+                repair = nil
+                refresh = UUID()
+            }
+        }
+        .modifier(RefreshAccessOnExpiry(expiry: snapshot?.nextExpiry, refresh: $refresh))
+        .onChange(of: scope) { selectFirst() }
+        .onChange(of: state.source) { selectFirst() }
+        .onChange(of: state.outcome) { selectFirst() }
+        .task(id: refresh) {
+            guard let store = model.store else {
+                snapshot = ActivitySnapshot(ssh: nil, access: nil)
+                return
+            }
+            // Back off only the damaged log. A manual refresh starts a fresh schedule.
+            var retrySSH = ContinuousClock.now
+            var retryAccess = retrySSH
+            while model.session == session && !Task.isCancelled {
+                let now = ContinuousClock.now
+                let next = await ActivitySnapshot.read(store, session: session,
+                    readSSH: now >= retrySSH, readAccess: now >= retryAccess, previousDamage: snapshot?.damage ?? [:])
+                guard !Task.isCancelled, model.session == session else { return }
+                let filtered = next.filtered(source: state.source, outcome: state.outcome, scope: scope)
+                let retained = filtered.contains { $0.id == state.selection }
+                if snapshot == nil && retained { returningTo = state.selection }
+                snapshot = next
+                if !retained { state.selection = filtered.first?.id }
+                if next.sshFailed && now >= retrySSH { retrySSH = now + .seconds(30) }
+                if next.accessFailed && now >= retryAccess { retryAccess = now + .seconds(30) }
+                let wake = next.sshFailed && next.accessFailed ? min(retrySSH, retryAccess) : .now + .seconds(5)
+                do { try await Task.sleep(until: wake, clock: .continuous) } catch { return }
+            }
+        }
+    }
+
+    private func activityList(_ rows: [ActivityRecord]) -> some View {
+        ScrollViewReader { proxy in
+            List(rows, selection: $state.selection) { row in
+                ActivityRow(row: row, selected: state.selection == row.id)
+                    .tag(row.id)
+            }
+            .listStyle(.inset)
+            .scrollContentBackground(.hidden)
+            .contentMargins(.bottom, bottomMargin, for: .scrollContent)
+            .accessibilityIdentifier("activity.list")
+            .focused($listFocused)
+            .task {
+                guard let id = returningTo else { return }
+                returningTo = nil
+                await Task.yield()
+                guard !Task.isCancelled, state.selection == id, model.session == session else { return }
+                proxy.scrollTo(id, anchor: .center)
+                listFocused = true
+            }
+        }
+    }
+
+    private func clearFilters() {
+        cleared = true
+        state.source = nil
+        state.outcome = nil
+    }
+
+    private func selectFirst() {
+        state.selection = snapshot?.filtered(source: state.source, outcome: state.outcome, scope: scope).first?.id
+    }
+
+    private func header(count: Int) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if let origin = state.scope {
+                HStack {
+                    Button(action: back) {
+                        Label(origin.backTitle, systemImage: "chevron.left")
+                    }
+                    .keyboardShortcut("[", modifiers: .command)
+                    .accessibilityIdentifier("activity.back")
+                    if !cleared {
+                        Spacer()
+                        Button(L("清除筛选")) { clearFilters() }
+                            .accessibilityIdentifier("activity.clear")
+                    }
+                }
+                if !cleared {
+                    Text(verbatim: origin.title).lineLimit(1).truncationMode(.middle)
+                        .font(.callout.weight(.medium)).help(origin.title)
+                }
+            }
+            HStack {
+                Text(L("活动记录")).font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                if snapshot != nil {
+                    Text(count.formatted()).monospacedDigit().foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button(L("刷新"), systemImage: "arrow.clockwise") { refresh = UUID() }
+                    .keyboardShortcut("r", modifiers: .command)
+                    .labelStyle(.iconOnly).buttonStyle(.borderless).help(L("刷新"))
+            }
+            HStack {
+                Picker(L("来源"), selection: $state.source) {
+                    Text(L("全部来源")).tag(ActivitySource?.none)
+                    ForEach(ActivitySource.allCases, id: \.self) { item in
+                        Text(item.rawValue).tag(Optional(item))
+                    }
+                }.accessibilityLabel(L("来源")).accessibilityIdentifier("activity.source")
+                Picker(L("结果"), selection: $state.outcome) {
+                    Text(L("全部结果")).tag(ActivityOutcome?.none)
+                    ForEach(ActivityOutcome.allCases, id: \.self) { item in
+                        Text(item.title).tag(Optional(item))
+                    }
+                }.accessibilityLabel(L("结果")).accessibilityIdentifier("activity.result")
+            }.labelsHidden().pickerStyle(.menu)
+            if let notice = snapshot?.retentionNotice(for: state.source) {
+                Text(verbatim: notice)
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }.padding(14)
+    }
+
+    private func warning(_ text: String) -> some View {
+        HStack {
+            Label(text, systemImage: "exclamationmark.triangle").foregroundStyle(VaultPalette.warning)
+            Spacer()
+            Button(L("重试")) { refresh = UUID() }
+        }.font(.callout).padding(12).background(VaultPalette.warning.opacity(0.08))
+    }
+
+    private func empty(_ snapshot: ActivitySnapshot) -> some View {
+        let unavailable = snapshot.readWarning(for: state.source) != nil
+        return ContentUnavailableView {
+            if unavailable {
+                Label(L("记录读取不完整"), systemImage: "exclamationmark.triangle")
+            } else if scope != nil || state.source != nil || state.outcome != nil {
+                Label(L("没有符合条件的记录"), systemImage: "line.3.horizontal.decrease.circle")
+            } else {
+                Label(L("暂无活动"), systemImage: "clock")
+            }
+        } description: {
+            if !unavailable && scope != nil {
+                Text(L("这里只显示关联记录。清除筛选可查看本箱全部活动。"))
+            } else if !unavailable && state.source == nil && state.outcome == nil {
+                Text(L("本机的 SSH 签名、CLI 和 MCP 活动会显示在这里。"))
+            }
+        } actions: {
+            if scope == nil && (state.source != nil || state.outcome != nil) {
+                Button(L("清除筛选")) { clearFilters() }
+            }
+        }
+    }
+}
+
+struct ActivityRow: View {
+    @Environment(\.locale) private var locale
+    let row: ActivityRecord
+    let selected: Bool
+
+    var body: some View {
+        HStack(spacing: 10) {
+            VaultGlyph(symbol: row.source.symbol, color: row.source.color, size: 32)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(row.title).fontWeight(.semibold).lineLimit(2)
+                    Spacer(minLength: 4)
+                    let stamp: Date.FormatStyle = Calendar.current.isDateInToday(row.time)
+                        ? .dateTime.hour().minute()
+                        : .dateTime.month(.defaultDigits).day().hour().minute()
+                    Text(row.time, format: stamp.locale(locale))
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
+                }
+                HStack(spacing: 5) {
+                    Text(row.source.rawValue).font(.caption.weight(.semibold))
+                    if let context = row.context, !context.isEmpty {
+                        Text("·")
+                        Text(verbatim: context).font(.callout).lineLimit(1).truncationMode(.middle)
+                    }
+                    Spacer(minLength: 0)
+                    ApprovalReference(id: row.eventID)
+                }.foregroundStyle(.secondary)
+                HStack(spacing: 6) {
+                    Label(row.result, systemImage: row.outcome.symbol)
+                        .fontWeight(.medium)
+                        .foregroundStyle(selected ? Color.primary : row.outcome.color)
+                    if let decision = row.rowDecision { Text(decision).foregroundStyle(.secondary) }
+                }
+                .font(.caption)
+            }
+        }
+        .padding(.vertical, 6)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(verbatim: row.spokenSummary))
+        .accessibilityValue(Text(verbatim: [row.time.formatted(Date.FormatStyle(date: .numeric, time: .standard, locale: locale)),
+                                            row.context, ApprovalReference.short(row.eventID)].compactMap { $0 }.joined(separator: " · ")))
+    }
+}
+
+struct ActivityDetail: View {
+    @Environment(\.locale) private var locale
+    let row: ActivityRecord
+    var links = ActivityLinks()
+    var manage: ((AccessTarget) -> Void)? = nil
+    var history: ((ActivityScope) -> Void)? = nil
+
+    var body: some View {
+        VaultDetailSurface {
+            HStack {
+                let date = row.time.formatted(Date.FormatStyle(date: .abbreviated, time: .standard, locale: locale))
+                VaultHeading(title: row.title, subtitle: row.source.rawValue + " · " + date,
+                             symbol: row.source.symbol, color: row.source.color)
+                ApprovalReference(id: row.eventID)
+            }
+            VStack(alignment: .leading, spacing: 10) {
+                Label(row.result, systemImage: row.outcome.symbol)
+                    .font(.headline).foregroundStyle(row.outcome.color)
+                if let explanation {
+                    Text(explanation).font(.callout).foregroundStyle(.secondary)
+                }
+                context
+                actions
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(14).background(VaultPalette.card, in: RoundedRectangle(cornerRadius: 12))
+
+            if row.outcome != .revoked && row.outcome != .expired && !row.failedRuleRemoval {
+                VaultDetailSection(title: L("处理过程")) {
+                    milestone("tray.and.arrow.down", L("收到申请"), row.trace?.started)
+                    let decision = row.decisionStep
+                    milestone(decision.symbol, decision.label, decision.time)
+                    if row.showsExecutionResult {
+                        milestone(row.outcome.symbol, row.result, row.time)
+                    }
+                }
+            }
+            Divider()
+            DisclosureGroup(L("技术详情")) {
+                VStack(alignment: .leading, spacing: 0) {
+                    technicalFields
+                }.textSelection(.enabled)
+            }
+            .accessibilityIdentifier("activity.details")
+            if let id = row.trace?.grantID, id != row.eventID {
+                DisclosureGroup(L("原授权申请")) {
+                    VaultDetailSection {
+                        field(L("原授权申请"), id.uuidString)
+                        if let original = links.original {
+                            milestone("tray.and.arrow.down", L("收到申请"), original.trace?.started)
+                            let approval = ActivityRecord.access(original).decisionStep
+                            milestone(approval.symbol, approval.label, approval.time)
+                            accessFields(original)
+                        } else {
+                            Text(L("当前活动记录中没有原申请。")).font(.callout).foregroundStyle(.secondary)
+                        }
+                    }.textSelection(.enabled)
+                }
+            }
+        }
+        .accessibilityIdentifier("activity.detail")
+    }
+
+    private var explanation: String? {
+        if row.failedRuleRemoval && row.trace?.grantID == nil {
+            return L("当时的会话授权和 MCP 连接已结束。请在访问管理中核对当前规则。")
+        }
+        switch row {
+        case .signature(let event):
+            guard event.result != .signed && event.result != .refused && event.result != .unfinished else { return nil }
+            return event.result.sshFailureMessage
+        case .access(let event): return event.resultExplanation
+        }
+    }
+
+    @ViewBuilder private var context: some View {
+        switch row {
+        case .signature(let event):
+            summary("terminal", L("调用进程"), event.process)
+            summary("key", L("公钥指纹"), event.fingerprint)
+        case .access(let event):
+            if let status = row.trace?.httpStatus, row.result != "HTTP " + String(status) {
+                summary("network", L("HTTP 状态码"), "HTTP " + String(status))
+            }
+            if let pid = event.trace?.bridgePID {
+                summary("point.3.connected.trianglepath.dotted", L("调用进程"), "zv mcp · PID " + String(pid))
+            }
+            if event.source == "mcp_http" {
+                summary("globe", L("服务地址"), event.argv0 + " " + event.cwd)
+                if let output = event.trace?.returnsOutput {
+                    ResponseScope(returnsOutput: output).font(.callout)
+                }
+                if let directory = event.trace?.projectDirectory {
+                    summary("folder", L("工作目录"), directory)
+                }
+            } else {
+                if event.source != "mcp_pair", event.source != "mcp_revoke", !event.argv0.isEmpty {
+                    summary("terminal", L("命令"), event.argv0)
+                }
+                if !event.cwd.isEmpty { summary("folder", L("工作目录"), event.cwd) }
+            }
+            if event.source == "zv", !event.variables.isEmpty {
+                let scope = CLIDeliveryPresentation(event.variables).scopeLabels
+                if !scope.isEmpty { Label(scope, systemImage: "tray").font(.callout) }
+            }
+            if let fingerprint = event.trace?.sshFingerprint {
+                summary("key", L("公钥指纹"), fingerprint)
+            }
+        }
+    }
+
+    private func summary(_ symbol: String, _ label: String, _ value: String) -> some View {
+        Label {
+            Text(verbatim: value).lineLimit(1).truncationMode(.middle)
+        } icon: {
+            Image(systemName: symbol).foregroundStyle(.secondary)
+        }
+        .font(.callout).help(value)
+        .accessibilityLabel(label).accessibilityValue(Text(verbatim: value))
+    }
+
+    @ViewBuilder private var actions: some View {
+        if let history, let related = links.relatedSSH {
+            Button(L("查看选钥与签名")) { history(related) }
+                .keyboardShortcut(.return, modifiers: [.command, .shift])
+                .accessibilityIdentifier("activity.sshSelection")
+        }
+        if let manage, links.reviewAccess {
+            Button(L("核对当前权限")) { manage(.overview) }
+                .keyboardShortcut(.return, modifiers: .command)
+                .accessibilityIdentifier("activity.reviewAccess")
+        }
+        if let manage, links.grant != nil || links.connection != nil {
+            VaultBadgeFlow {
+                if let id = links.grant {
+                    Button(L("查看关联授权")) { manage(.grant(id)) }
+                        .keyboardShortcut(.return, modifiers: .command)
+                        .accessibilityIdentifier("activity.grant")
+                }
+                if let id = links.connection {
+                    Button(L("查看关联连接")) { manage(.connection(id)) }
+                        .keyboardShortcut(links.grant == nil && !links.reviewAccess ? KeyboardShortcut(.return, modifiers: .command) : nil)
+                        .accessibilityIdentifier("activity.connection")
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var technicalFields: some View {
+        switch row {
+        case .signature(let event):
+            field(L("调用进程"), event.process)
+            field(L("密钥算法"), event.keyAlgorithm)
+            field(L("签名策略"), event.enclavePolicy.map { "SEP · " + $0.localizedLabel } ?? L("软件密钥 · 生物识别"))
+            field(L("SSH 证书"), event.usedCertificate ? L("已使用") : L("未使用"))
+            field(L("公钥指纹"), event.fingerprint)
+            field(L("请求"), event.requestReference)
+            if let id = event.trace?.sshSelectionID {
+                field(L("选钥申请编号"), id.uuidString)
+                if let pid = event.trace?.bridgePID { field(L("MCP 连接"), "zv mcp · PID \(pid)") }
+            }
+        case .access(let event):
+            accessFields(event)
+        }
+        if let id = row.trace?.connectionID { field(L("连接标识"), id.uuidString) }
+        field(L("记录编号"), row.eventID.uuidString)
+    }
+
+    @ViewBuilder
+    private func accessFields(_ event: CLIAuditEvent) -> some View {
+        if let pid = event.trace?.bridgePID { field(L("调用进程"), "zv mcp · PID \(pid)") }
+        if let fingerprint = event.trace?.sshFingerprint { field(L("公钥指纹"), fingerprint) }
+        if event.source == "mcp_http" {
+            if let directory = event.trace?.projectDirectory { field(L("工作目录"), directory) }
+            field(L("请求方法"), event.argv0)
+            field(L("服务地址"), event.cwd)
+            if let output = event.trace?.returnsOutput {
+                field(L("回传范围"), ResponseScope.label(output))
+            }
+            field(L("匹配规则"), event.variables.joined(separator: ", "))
+        } else if event.source == "mcp_pair" || event.source == "mcp_revoke" {
+            field(L("工作目录"), event.cwd)
+        } else if event.result != .revoked && event.result != .paused && !ActivityRecord.access(event).failedRuleRemoval {
+            field(L("命令"), event.argv0)
+            if let redact = event.trace?.redact { CLIOutputMode(redact: redact) }
+            if !event.variables.isEmpty {
+                if event.source == "zv" {
+                    CLIDeliveryDetails(scope: event.variables)
+                } else {
+                    field(L("变量名"), event.variables.joined(separator: ", "))
+                }
+            }
+            field(L("工作目录"), event.cwd)
+            if let id = event.trace?.directoryID { field(L("目录标识"), id) }
+        }
+        if let item = event.item { field(L("条目编号"), item.uuidString) }
+        if let tier = event.tier {
+            field(L("授权范围"), tier == .once ? L("仅本次") : tier == .session ? L("本次会话") : L("始终允许"))
+        }
+    }
+
+    private func milestone(_ symbol: String, _ label: String, _ date: Date?) -> some View {
+        HStack(alignment: .firstTextBaseline) {
+            Image(systemName: symbol).frame(width: 18).foregroundStyle(.secondary).accessibilityHidden(true)
+            Text(label)
+            Spacer(minLength: 4)
+            if let date {
+                let sameDay = Calendar.current.isDate(date, inSameDayAs: row.time)
+                Text(date, format: Date.FormatStyle(date: sameDay ? .omitted : .numeric, time: .standard, locale: locale))
+                    .monospacedDigit().foregroundStyle(.secondary)
+            } else {
+                Text(L("未记录")).foregroundStyle(.secondary)
+            }
+        }
+        .font(.callout)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func field(_ title: String, _ value: String) -> some View {
+        LabeledContent(title) { Text(verbatim: value.isEmpty ? L("未记录") : value) }
+    }
+}
+#endif

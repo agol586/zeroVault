@@ -42,6 +42,76 @@ extension SigningDeviceStatus {
     }
 }
 
+struct CredentialReveal: Equatable {
+    let detailID: UUID
+    let revisionID: UUID
+    let window: RevealWindow
+
+    @MainActor
+    init?(revision: Revision, detailID: UUID, model: VaultWorkspace, phase: ScenePhase,
+          now: ContinuousClock.Instant = .now) {
+        guard phase == .active, detailID == model.detailID, model.session != nil,
+              model.itemID == revision.item, model.panel == nil, model.historyTarget == nil,
+              let entry = revision.value, entry.kind.isCredential,
+              !entry.secret.isEmpty, model.heads.contains(revision),
+              model.recordActivity(at: now) else { return nil }
+        self.detailID = detailID
+        revisionID = revision.id
+        window = RevealWindow(at: now)
+    }
+
+    func visible(_ revision: UUID, in detail: UUID, at now: ContinuousClock.Instant = .now) -> Bool {
+        detailID == detail && revisionID == revision && window.valid(at: now)
+    }
+}
+
+struct DetailAccess {
+    private(set) var active = false
+    private var pending: (id: UUID, detail: UUID)?
+    private(set) var window: RevealWindow?
+    private(set) var privateKey: String?
+
+    mutating func transition(to phase: ScenePhase) {
+        active = phase == .active
+        // System authentication can temporarily make the app inactive.
+        if !active { hide() }
+        if phase == .background { pending = nil }
+    }
+
+    mutating func hide() {
+        window = nil
+        privateKey = nil
+    }
+
+    mutating func invalidate() {
+        pending = nil
+        hide()
+    }
+
+    mutating func begin(in detail: UUID) -> UUID? {
+        guard active else { return nil }
+        let id = UUID()
+        pending = (id, detail)
+        return id
+    }
+
+    @MainActor
+    mutating func consume(_ id: UUID, target: EntryActionTarget, model: VaultWorkspace) -> Bool {
+        guard let request = pending, request.id == id else { return false }
+        pending = nil
+        return active && request.detail == model.detailID && model.canRevealDetail(target)
+    }
+
+    mutating func show(privateKey: String? = nil, at now: ContinuousClock.Instant = .now) {
+        self.privateKey = privateKey
+        window = RevealWindow(at: now)
+    }
+
+    func visible(at now: ContinuousClock.Instant = .now) -> Bool {
+        active && window?.valid(at: now) == true
+    }
+}
+
 struct AssetSummary: View {
     let entry: Entry
     let revision: Revision
@@ -50,14 +120,14 @@ struct AssetSummary: View {
     let allowsSSHPrivateKeyPassword: Bool
     let singleVersion: Bool
     private var canAccessSSHPrivateKey: Bool { deviceEnabled || allowsSSHPrivateKeyPassword }
-    @State private var revealed: Entry?
-    @State private var privateKeyPreview: String?
+    @State private var access = DetailAccess()
+    private var revealed: Entry? { phase == .active && access.visible() ? entry : nil }
+    private var privateKeyPreview: String? { phase == .active && access.visible() ? access.privateKey : nil }
     private struct CopiedCodeState: Equatable {
         let identifier: String
         let token = UUID()
     }
 
-    @State private var tokenRevealed = false
     @State private var copiedCodeField: CopiedCodeState?
     @Environment(\.scenePhase) private var phase
     @Environment(\.colorSchemeContrast) private var contrast
@@ -75,38 +145,44 @@ struct AssetSummary: View {
 
     private var reveal: some View {
         Button(revealTitle) {
-            if revealed != nil { revealed = nil; return }
-            guard let session = model.session else { return }
+            if revealed != nil { access.hide(); return }
+            guard let session = model.session, let id = access.begin(in: model.detailID) else { return }
+            let target = EntryActionTarget(revision, session: session, among: model.heads.filter { $0.item == revision.item })
             let operation: (VaultStore) async throws -> (@MainActor () -> Void) = { core in
-                let value = try await core.revealProtected(revision, session: session)
-                return { revealed = value }
+                _ = try await core.revealProtected(revision, session: session)
+                return {
+                    guard access.consume(id, target: target, model: model) else { return }
+                    access.show()
+                }
             }
             if entry.kind == .seed { model.runMnemonicReveal(operation) }
             else { model.run(operation) }
         }
-        .task(id: revealed != nil) {
-            if revealed != nil { try? await Task.sleep(for: .seconds(20)); if !Task.isCancelled { revealed = nil } }
-        }
-        .onChange(of: phase) { _, phase in if phase != .active { revealed = nil } }
+        .disabled(model.busy)
     }
-    private func codeField(_ label: String, value: String, identifier: String) -> some View {
+    private func codeField(_ label: String, copyTitle: String? = nil, value: String, identifier: String) -> some View {
+        let session = model.session
         let isCopied = copiedCodeField?.identifier == identifier
         let copiedColor: Color = contrast == .increased ? .primary : VaultPalette.teal
         return VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 8) {
-                Text(label == L("公钥") ? L("OpenSSH Public Key（公钥）") : label).font(.callout.weight(.semibold))
+                Text(label).font(.callout.weight(.semibold))
                 Spacer(minLength: 0)
                 Button {
-                    model.copySecret(value)
+                    guard model.copySecret(value, from: revision, session: session) else {
+                        copiedCodeField = nil
+                        return
+                    }
                     withAnimation(VaultMotion.snappy(reduceMotion: reduceMotion)) {
                         copiedCodeField = CopiedCodeState(identifier: identifier)
                     }
                 } label: {
-                    Label(isCopied ? L("已复制") : L("复制%@", label),
+                    Label(isCopied ? L("已复制") : (copyTitle ?? L("复制%@", label)),
                           systemImage: isCopied ? "checkmark" : "doc.on.doc")
                         .font(.footnote.weight(.medium))
                 }
                 .buttonStyle(.borderless)
+                .disabled(!singleVersion)
                 .foregroundStyle(isCopied ? copiedColor : Color.accentColor)
             }
             Text(value).font(.callout.monospaced()).textSelection(.enabled)
@@ -131,7 +207,7 @@ struct AssetSummary: View {
         }
     }
 
-    @ViewBuilder private func sshFields(algorithm: String, fingerprint: String, publicLabel: String, publicKey: String,
+    @ViewBuilder private func sshFields(algorithm: String, fingerprint: String, publicKey: String, isCertificate: Bool = false,
                                       signingPolicy: SSHSigningPolicy? = nil) -> some View {
         #if os(macOS)
         VStack(spacing: 0) {
@@ -149,7 +225,11 @@ struct AssetSummary: View {
                     Text(fingerprint).font(.footnote.monospaced()).textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("ssh.fingerprint")
-                    VaultCopyAction(L("复制指纹")) { model.copySecret(fingerprint) }
+                    if singleVersion, let session = model.session {
+                        VaultCopyAction(L("复制指纹")) {
+                            model.copySecret(fingerprint, from: revision, session: session)
+                        }
+                    }
                 }
             }
         }
@@ -161,12 +241,13 @@ struct AssetSummary: View {
         }
         codeField(L("指纹"), value: fingerprint, identifier: "ssh.fingerprint")
         #endif
-        codeField(publicLabel, value: publicKey, identifier: "ssh.publicKey")
+        codeField(isCertificate ? L("证书") : L("OpenSSH Public Key（公钥）"),
+                  copyTitle: isCertificate ? L("复制证书") : L("复制公钥"), value: publicKey, identifier: "ssh.publicKey")
         #if os(macOS)
         if singleVersion, entry.kind == .ssh, let files = model.sshIdentityFiles?[revision.item] {
             if let agent = model.sockets?.agentURL,
                let snippet = SSHAgentSetup.snippet(agent: agent, publicKey: files.publicKey, certificate: files.certificate) {
-                codeField(L("OpenSSH 配置（替换 example.invalid）"), value: snippet, identifier: "ssh.config")
+                codeField(L("OpenSSH 配置（替换 example.invalid）"), copyTitle: L("复制 OpenSSH 配置"), value: snippet, identifier: "ssh.config")
             }
             codeField(L("IdentityFile 路径"), value: files.publicKey.path, identifier: "ssh.identityFile")
             if let certificate = files.certificate {
@@ -184,15 +265,16 @@ struct AssetSummary: View {
             return
         }
         #endif
+        guard let id = access.begin(in: model.detailID) else { return }
+        let target = EntryActionTarget(revision, session: session)
         model.run { core in
             let material = try await core.revealSSHPrivateKey(revision, session: session)
             return {
-                guard canAccessSSHPrivateKey, model.itemID == revision.item,
-                      model.heads.filter({ $0.item == revision.item }) == [revision] else { return }
+                guard access.consume(id, target: target, model: model) else { return }
                 if copy {
-                    model.copySecret(material)
+                    model.copySecret(material, from: revision, session: session)
                 } else {
-                    privateKeyPreview = material
+                    access.show(privateKey: material)
                 }
             }
         }
@@ -212,7 +294,7 @@ struct AssetSummary: View {
                         if privateKeyPreview == nil {
                             accessSSHPrivateKey(copy: false)
                         } else {
-                            privateKeyPreview = nil
+                            access.hide()
                         }
                     }
                     Button(L("验证并复制私钥…")) { accessSSHPrivateKey(copy: true) }
@@ -225,8 +307,8 @@ struct AssetSummary: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 #endif
-                if let privateKeyPreview {
-                    HoldToRevealSecret(secret: privateKeyPreview, title: L("按住查看私钥"), hiddenLabel: L("私钥已隐藏"))
+                if let privateKeyPreview, let window = access.window {
+                    HoldToRevealSecret(secret: privateKeyPreview, window: window, title: L("按住查看私钥"), hiddenLabel: L("私钥已隐藏"))
                 }
             } else if VaultStore.biometricsAvailable {
                 Button(L("启用生物识别以访问私钥…")) { model.panel = .biometrics }
@@ -238,14 +320,6 @@ struct AssetSummary: View {
                 #endif
             }
         }
-        .task(id: privateKeyPreview != nil) {
-            guard privateKeyPreview != nil else { return }
-            do { try await Task.sleep(for: .seconds(20)) } catch { return }
-            privateKeyPreview = nil
-        }
-        .onChange(of: [deviceEnabled, allowsSSHPrivateKeyPassword, singleVersion]) { _, _ in privateKeyPreview = nil }
-        .onChange(of: phase) { _, phase in if phase != .active { privateKeyPreview = nil } }
-        .onDisappear { privateKeyPreview = nil }
         #if os(macOS)
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(12)
@@ -268,8 +342,8 @@ struct AssetSummary: View {
                 HStack { heading.fixedSize(); Spacer(); mnemonicAccess.fixedSize() }
                 VStack(alignment: .leading, spacing: 6) { heading; mnemonicAccess }
             }
-            if let authorizedPhrase, let count {
-                HoldToRevealSecret(secret: authorizedPhrase, wordCount: count)
+            if let authorizedPhrase, let count, let window = access.window {
+                HoldToRevealSecret(secret: authorizedPhrase, window: window, wordCount: count)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading).padding(14)
@@ -289,6 +363,21 @@ struct AssetSummary: View {
         }
     }
 
+    private func hardwareField(_ label: String, value: String, copyTitle: String) -> some View {
+        let window = access.window
+        return LabeledContent(label) {
+            HStack(spacing: 4) {
+                Text(value.isEmpty ? L("未设置") : value).monospaced().textSelection(.disabled).privacySensitive()
+                if singleVersion, !value.isEmpty, let session = model.session {
+                    VaultCopyAction(copyTitle) {
+                        guard window == access.window, revealed?.hardware != nil else { return false }
+                        return model.copySecret(value, from: revision, session: session)
+                    }
+                }
+            }
+        }
+    }
+
     @ViewBuilder private var hardwareDetail: some View {
         let serial = entry.hardware?.serial ?? ""
         let services = entry.hardware?.services ?? ""
@@ -299,8 +388,8 @@ struct AssetSummary: View {
                         .monospaced()
                         .foregroundStyle(serial.isEmpty ? .secondary : .primary)
                         .textSelection(.enabled)
-                    if !serial.isEmpty {
-                        VaultCopyAction(L("复制序列号")) { model.copySecret(serial) }
+                    if singleVersion, !serial.isEmpty, let session = model.session {
+                        VaultCopyAction(L("复制序列号")) { model.copySecret(serial, from: revision, session: session) }
                     }
                 }
             }
@@ -319,82 +408,31 @@ struct AssetSummary: View {
             .padding(.vertical, 10)
             if let h = revealed?.hardware {
                 Divider()
-                LabeledContent("PIN") {
-                    HStack(spacing: 4) {
-                        Text(h.pin.isEmpty ? L("未设置") : h.pin).monospaced().textSelection(.enabled).privacySensitive()
-                        if !h.pin.isEmpty { VaultCopyAction(L("复制 PIN")) { model.copySecret(h.pin) } }
-                    }
-                }
-                LabeledContent("PUK") {
-                    HStack(spacing: 4) {
-                        Text(h.puk.isEmpty ? L("未设置") : h.puk).monospaced().textSelection(.enabled).privacySensitive()
-                        if !h.puk.isEmpty { VaultCopyAction(L("复制 PUK")) { model.copySecret(h.puk) } }
-                    }
-                }
-                LabeledContent(L("恢复码")) {
-                    HStack(spacing: 4) {
-                        Text(h.recovery.isEmpty ? L("未设置") : h.recovery).monospaced().textSelection(.enabled).privacySensitive()
-                        if !h.recovery.isEmpty { VaultCopyAction(L("复制恢复码")) { model.copySecret(h.recovery) } }
-                    }
-                }
+                hardwareField("PIN", value: h.pin, copyTitle: L("复制 PIN"))
+                hardwareField("PUK", value: h.puk, copyTitle: L("复制 PUK"))
+                hardwareField(L("恢复码"), value: h.recovery, copyTitle: L("复制恢复码"))
             }
         }
         #if os(macOS)
         .padding(.horizontal, 12)
         .vaultInsetPanel()
         #endif
-    }
-
-    @ViewBuilder private var tokenDetail: some View {
-        VStack(spacing: 0) {
-            LabeledContent("API Token") {
-                HStack(spacing: 4) {
-                    Group {
-                        if tokenRevealed {
-                            Text(entry.secret).textSelection(.enabled).privacySensitive()
-                                .fixedSize(horizontal: false, vertical: true)
-                        } else {
-                            Text("••••••••••••••••")
-                        }
-                    }
-                    .monospaced()
-                    .padding(.horizontal, 7).padding(.vertical, 3)
-                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 5))
-                    .accessibilityLabel(tokenRevealed ? entry.secret : L("API Token 已隐藏"))
-                    VaultIconAction(tokenRevealed ? L("隐藏 API Token") : L("显示 API Token"),
-                                    systemImage: tokenRevealed ? "eye.slash" : "eye") {
-                        withAnimation(VaultMotion.gentle(reduceMotion: reduceMotion)) {
-                            tokenRevealed.toggle()
-                        }
-                    }
-                    VaultCopyAction(L("复制 API Token")) { model.copySecret(entry.secret) }
-                }
-            }
-        }
-        #if os(macOS)
-        .padding(.horizontal, 12)
-        .vaultInsetPanel()
-        #endif
-        .onChange(of: phase) { _, newPhase in if newPhase != .active { tokenRevealed = false } }
-        .onChange(of: revision.id) { _, _ in tokenRevealed = false }
-        .onDisappear { tokenRevealed = false }
     }
 
     @ViewBuilder private var environmentDetail: some View {
-        let keys = (try? EnvironmentSet.parse(entry.secret).keys.sorted()) ?? []
+        let summary = try? EnvironmentSet.summary(entry.secret)
+        let keys = summary?.names ?? []
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text(L("环境变量名（%d 个）", keys.count)).font(.callout.weight(.semibold))
                 Spacer(minLength: 0)
-                if !keys.isEmpty {
+                if !keys.isEmpty, singleVersion, let session = model.session {
                     VaultCopyAction(L("复制变量名列表")) {
-                        model.copySecret(keys.joined(separator: "\n"))
+                        model.copySecret(keys.joined(separator: "\n"), from: revision, session: session)
                     }
                 }
             }
-            if keys.isEmpty {
-                Text(L("暂无可解析的变量。")).font(.callout).foregroundStyle(.secondary)
-            } else {
+            if !keys.isEmpty {
                 VaultBadgeFlow {
                     ForEach(keys, id: \.self) { key in
                         Text(key)
@@ -406,9 +444,15 @@ struct AssetSummary: View {
                     }
                 }
             }
-            HStack(spacing: 2) {
-                Text(L("变量值默认遮蔽")).font(.footnote).foregroundStyle(.secondary)
-                VaultInfoTip(L("变量值默认遮蔽，可通过本机 CLI（zv run）按作用域安全注入进程。"))
+            if let summary {
+                if let origin = summary.origin {
+                    LabeledContent(L("HTTP 服务"), value: origin).font(.callout)
+                }
+                Text(entry.isHTTPOnly ? L("仅限 HTTP 代理，zv run 无法读取变量值。") : L("获批后，zv run 启动的进程可以读取所选变量的明文。"))
+                    .font(.footnote).foregroundStyle(.secondary)
+            } else {
+                Label(L("无法解析配置，请显示变量值后检查。"), systemImage: "exclamationmark.triangle")
+                    .font(.footnote).foregroundStyle(.secondary)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -418,12 +462,21 @@ struct AssetSummary: View {
         #endif
     }
 
+    private func protectedPanel<Content: View>(_ content: Content) -> some View {
+        content
+            .onRevealExpiry(access.window) { if access.window == $0 { access.hide() } }
+            .onChange(of: phase, initial: true) { _, phase in access.transition(to: phase) }
+            .onChange(of: [deviceEnabled, allowsSSHPrivateKeyPassword, singleVersion]) { _, _ in access.invalidate() }
+            .onChange(of: model.session) { _, _ in access.invalidate() }
+            .onChange(of: model.presentation?.id) { _, _ in access.invalidate() }
+            .onChange(of: model.historyTarget?.id) { _, _ in access.invalidate() }
+            .onDisappear { access.transition(to: .background) }
+    }
+
     var body: some View {
         switch entry.kind {
         case .hardware:
-            hardwareDetail
-        case .token:
-            tokenDetail
+            protectedPanel(hardwareDetail)
         case .totp:
             if let service = entry.service, !service.isEmpty {
                 LabeledContent(L("关联服务"), value: service)
@@ -431,10 +484,14 @@ struct AssetSummary: View {
             if !entry.username.isEmpty {
                 LabeledContent(L("账号"), value: entry.username)
             }
-            if let token = try? TimeCode(entry.secret) {
-                LoginTimeCodeCard(token: token) { code, expiration in
-                    model.copySecret(code, expiresAt: expiration)
+            if !singleVersion {
+                Label(L("请先解决版本冲突，再使用动态验证码。"), systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.secondary)
+            } else if let session = model.session, let factor = PasswordAudit.timeCode(for: revision, in: model.heads) {
+                LoginTimeCodeCard(token: factor.token) { code, expiration in
+                    model.copyTimeCode(code, expiresAt: expiration, session: session, source: revision, factorID: factor.revisionID)
                 }
+                .id(factor.revisionID)
             } else {
                 Label(L(AssetError.seed), systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.secondary)
@@ -442,12 +499,12 @@ struct AssetSummary: View {
         case .sshPublic:
             if let key = try? SSHPublicIdentity(entry.secret) {
                 sshFields(algorithm: key.algorithm, fingerprint: key.fingerprint,
-                          publicLabel: key.isCertificate ? L("证书") : L("公钥"), publicKey: key.authorizedKey)
+                          publicKey: key.authorizedKey, isCertificate: key.isCertificate)
             }
         case .ssh:
             if let key = try? SSHIdentity(entry.secret) {
                 let publicKey = key.authorizedKey(comment: entry.sshComment ?? key.importedComment)
-                sshFields(algorithm: key.algorithm, fingerprint: key.fingerprint, publicLabel: L("公钥"), publicKey: publicKey,
+                sshFields(algorithm: key.algorithm, fingerprint: key.fingerprint, publicKey: publicKey,
                           signingPolicy: key.enclaveSigningPolicy)
                 if key.isDeviceBound {
                     #if !os(macOS)
@@ -458,7 +515,7 @@ struct AssetSummary: View {
                     }
                     #endif
                 } else {
-                    softwareSSHPrivateKey
+                    protectedPanel(softwareSSHPrivateKey)
                 }
             }
         case .environment:
@@ -474,7 +531,10 @@ struct AssetSummary: View {
             #endif
         case .seed:
             let receivingAddresses = model.usesSampleStore ? nil : model.verifiedWalletAddresses[revision.id]
-            if model.usesSampleStore || receivingAddresses != nil {
+            if !singleVersion, entry.walletAddresses != nil {
+                Label(L("请先解决钱包版本冲突，再查看收款地址。"), systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.secondary)
+            } else if model.usesSampleStore || receivingAddresses != nil {
                 HStack {
                     Label(L("离线派生多链收款地址"), systemImage: "point.3.connected.trianglepath.dotted").font(.headline)
                     Spacer()
@@ -486,10 +546,10 @@ struct AssetSummary: View {
                     }
                 }
                 VStack(spacing: 0) {
-                    if let receivingAddresses {
+                    if let receivingAddresses, let session = model.session {
                         WalletAddressRows(addresses: receivingAddresses) { address in
-                            guard model.verifiedWalletAddresses[revision.id] == receivingAddresses else { return }
-                            model.copySecret(address)
+                            guard model.verifiedWalletAddresses[revision.id] == receivingAddresses else { return false }
+                            return model.copySecret(address, from: revision, session: session)
                         }
                     } else if model.usesSampleStore {
                         ForEach(WalletAddresses.Chain.allCases, id: \.self) { chain in
@@ -503,15 +563,17 @@ struct AssetSummary: View {
             } else if model.invalidWalletRevisionIDs.contains(revision.id) {
                 Label(L("收款地址与助记词无法核对，请检查备份来源。"), systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.secondary)
+            } else if entry.hasWalletRecoveryVerification, model.walletIndexFailed {
+                Label(L("无法读取保险箱，收款地址尚未核验。"), systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.secondary)
+                Button(L("重新读取条目"), action: model.reloadEntries).disabled(model.busy)
             } else if entry.hasWalletRecoveryVerification {
-                ProgressView()
+                ProgressView(L("正在核验收款地址…"))
             } else if entry.walletAddresses != nil {
                 if VaultStore.biometricsAvailable, deviceEnabled, let session = model.session {
                     Button(L("验证助记词访问后显示收款地址…")) {
-                        model.run { store in
+                        model.runEntryEdit(session: session) { store in
                             try await store.verifyWalletRecovery(revision, session: session)
-                            let contents = try await store.contents(session)
-                            return { model.show(contents, session: session, afterEdit: true) }
                         }
                     }.disabled(model.busy)
                 } else {
@@ -519,7 +581,7 @@ struct AssetSummary: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            mnemonicPanel
+            protectedPanel(mnemonicPanel)
         default: EmptyView()
         }
     }

@@ -19,7 +19,7 @@
     <key>CFBundleURLSchemes</key><array><string>$(ZV_GOOGLE_DRIVE_CALLBACK_SCHEME)</string></array>
 </dict></array>
 <key>LSMultipleInstancesProhibited</key><true/>
-<key>NSFaceIDUsageDescription</key><string>在此设备上验证身份以解锁你启用了生物识别的保险箱。</string>
+<key>NSFaceIDUsageDescription</key><string>使用面容 ID 解锁保险箱并授权使用已保存的凭据。</string>
 <key>UTExportedTypeDeclarations</key><array><dict>
     <key>UTTypeIdentifier</key><string>local.zerovault.backup</string>
     <key>UTTypeDescription</key><string>ZeroVault 加密备份</string>

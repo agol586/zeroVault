@@ -3,6 +3,17 @@ import LocalAuthentication
 import VaultCore
 
 extension VaultWindow {
+    #if os(macOS)
+    @ViewBuilder private func entryAccessLinks(_ id: UUID, _ entry: Entry) -> some View {
+        Button { desktopNavigation.openAccess(.item(id, entry.title, entry.kind == .ssh)) } label: {
+            Label(L("查看条目权限"), systemImage: "person.badge.key")
+        }.accessibilityIdentifier("entry.access")
+        Button { desktopNavigation.openActivity(.item(id, entry.title)) } label: {
+            Label(L("查看条目活动"), systemImage: "list.bullet.rectangle")
+        }.accessibilityIdentifier("entry.activity")
+    }
+    #endif
+
     var welcome: some View {
         VaultEntryGate(title: L("欢迎使用 ZeroVault"), subtitle: L("创建第一个保险箱，或恢复已有的加密备份。")) {
             Button { model.panel = .create } label: {
@@ -59,6 +70,7 @@ extension VaultWindow {
     }
 
     func lockedVault(_ box: Box) -> some View {
+        let origin = UnlockSelection(box: box.id, epoch: model.epoch, session: nil)
         let shortcut = unlockGate.shortcut(deviceEnabled: deviceEnabled, biometric: Self.biometricLabel)
         let page = unlockGate.page(for: box.id, deviceEnabled: deviceEnabled)
         return VaultEntryGate(title: box.name, subtitle: L("解锁保险箱以访问其中的条目。"), statusSymbol: "lock.fill") {
@@ -66,7 +78,7 @@ extension VaultWindow {
                 ProgressView().accessibilityLabel(L("正在载入解锁方式"))
             } else if page == .shortcut, let shortcut {
                 Button {
-                    model.unlockDevice(box, gate: unlockGate) { unlockGate = $0 }
+                    model.unlockDevice(origin, gate: unlockGate) { unlockGate = $0 }
                 } label: {
                     Label(L("使用 %@ 解锁", shortcut.title), systemImage: shortcut.symbol).frame(maxWidth: .infinity)
                 }.vaultAction(prominent: true)
@@ -83,7 +95,7 @@ extension VaultWindow {
                 }
                 SecureField(L("主密码"), text: $password).vaultPlainTextInput()
                     .textFieldStyle(.roundedBorder).focused($passwordFocused)
-                    .onSubmit(unlock)
+                    .onSubmit { unlock(origin) }
                     .task {
                         #if os(macOS)
                         passwordFocused = true
@@ -91,7 +103,7 @@ extension VaultWindow {
                         if unlockGate.usingPassword { passwordFocused = true }
                         #endif
                     }
-                Button(action: unlock) {
+                Button { unlock(origin) } label: {
                     if model.activity == .unlocking {
                         HStack(spacing: 8) {
                             ProgressView().controlSize(.small)
@@ -149,17 +161,35 @@ extension VaultWindow {
             NavigationStack { welcome.navigationTitle("ZeroVault") }
         } else if let active = model.session {
             #if os(macOS)
-            if let workspaceTool {
+            switch destination {
+            case .activity:
+                ActivityWorkspace(model: model, session: active, bottomMargin: feedbackScrollMargin,
+                                  state: $desktopNavigation.current.activity, cleared: $desktopNavigation.current.cleared,
+                                  back: { desktopNavigation.back() }, manage: { desktopNavigation.openAccess($0) },
+                                  history: { desktopNavigation.openActivity($0) }) { sidebar }
+                    .id(desktopNavigation.current.activity.scope)
+                    .id(active)
+            case .access(let accessTarget):
                 NavigationSplitView {
                     sidebar
                 } detail: {
-                    if workspaceTool == .audit {
+                    AccessWorkspace(model: model, session: active, target: accessTarget,
+                                    cleared: $desktopNavigation.current.cleared, back: { desktopNavigation.back() },
+                                    setup: { showingDeveloper = true }, history: { desktopNavigation.openActivity($0) })
+                    .contentMargins(.bottom, feedbackScrollMargin, for: .scrollContent)
+                }
+                    .id(active)
+            case .audit, .generator:
+                NavigationSplitView {
+                    sidebar
+                } detail: {
+                    if destination == .audit {
                         passwordReview(embedded: true)
                     } else {
                         VaultSecretGenerator(model: model, embedded: true)
                     }
                 }.navigationSplitViewStyle(.balanced)
-            } else {
+            case .vault:
                 unlockedNavigation(active)
             }
             #else
@@ -180,12 +210,19 @@ extension VaultWindow {
                 sidebar
             } detail: {
                 if model.unreadableRevisions > 0 {
-                    VaultEntryGate(title: active.box.name, subtitle: L("当前没有可验证的条目。原保险箱已保留。"),
+                    VaultEntryGate(title: active.box.name, subtitle: model.entryRecoveryNotice,
                                    statusSymbol: "exclamationmark.triangle") {
-                        Button(action: model.reloadEntries) {
-                            Label(L("重新读取条目"), systemImage: "arrow.clockwise").frame(maxWidth: .infinity)
-                        }.buttonStyle(.borderedProminent)
+                        if model.hasDamagedRevisions {
+                            Button { model.panel = .create } label: {
+                                Label(L("新建保险箱…"), systemImage: "plus.circle").frame(maxWidth: .infinity)
+                            }.vaultAction(prominent: true)
+                        } else {
+                            Button(action: newEntry) {
+                                Label(L("新建条目"), systemImage: "plus").frame(maxWidth: .infinity)
+                            }.vaultAction(prominent: true)
+                        }
                         restoreSeparateVault
+                        Button(L("重新读取条目"), action: model.reloadEntries)
                     }.disabled(model.busy).navigationTitle(active.box.name)
                 } else {
                     VaultEntryGate(title: active.box.name, subtitle: L("保险箱已解锁，可以保存第一个条目。"), statusSymbol: "lock.open.fill") {
@@ -216,7 +253,7 @@ extension VaultWindow {
     }
 
     @ViewBuilder var entryDetail: some View {
-        if let group = visibleGroups.first(where: { $0.item == model.itemID }) {
+        if let session = model.session, let group = visibleGroups.first(where: { $0.item == model.itemID }) {
             let singleVersion = group.versions.count == 1
             VaultDetailSurface {
                 if !singleVersion {
@@ -246,39 +283,45 @@ extension VaultWindow {
                                 SigningDeviceLabel(entry: entry, localDeviceName: model.store?.signingDeviceName)
                                     .id(revision.id)
                             }
-                            if entry.kind == .login {
+                            if entry.kind.isCredential {
                                 #if os(macOS)
-                                VStack(spacing: 0) { loginFields(entry, revision: revision) }
+                                VStack(spacing: 0) { credentialFields(entry, revision: revision, singleVersion: singleVersion) }
                                     .padding(.horizontal, 12).vaultInsetPanel()
                                 #else
-                                loginFields(entry, revision: revision)
+                                credentialFields(entry, revision: revision, singleVersion: singleVersion)
                                 #endif
-                            } else if entry.kind == .note {
+                            } else if entry.kind == .sharedNote {
                                 MarkdownNote(entry.secret)
                             } else {
                                 AssetSummary(entry: entry, revision: revision, model: model,
                                              deviceEnabled: deviceEnabled, allowsSSHPrivateKeyPassword: allowsSSHPrivateKeyPassword, singleVersion: singleVersion)
-                                    .id(revision.id)
+                                    .id(model.detailID)
                             }
                             if [.login, .totp, .passkey].contains(entry.kind) {
-                                EntryAutoFillBanner(
-                                    entry: entry,
-                                    hasConflict: !singleVersion,
-                                    environmentConfigured: autoFillEnvironmentConfigured,
-                                    enrolledAlgorithmID: credentialEnvelopeID,
-                                    availableAlgorithms: autoFillAlgorithms,
-                                    busy: model.busy,
-                                    onEditDomain: { edit(revision, among: group.versions) },
-                                    onEnroll: beginAutoFillEnrollment,
-                                    onShowGuide: { showingEnvironmentCheck = true }
-                                )
-                                .id(revision.id)
+                                if let issue = model.autoFillIssue, autoFillEnvironmentConfigured {
+                                    Label(issue, systemImage: "exclamationmark.triangle")
+                                        .font(.callout).foregroundStyle(VaultPalette.warning)
+                                } else {
+                                    EntryAutoFillBanner(
+                                        entry: entry,
+                                        hasConflict: !singleVersion,
+                                        environmentConfigured: autoFillEnvironmentConfigured,
+                                        enrolledAlgorithmID: credentialEnvelopeID,
+                                        availableAlgorithms: autoFillAlgorithms,
+                                        busy: !model.canModifyEntries,
+                                        onEditDomain: { model.editEntry(EntryActionTarget(revision, session: session, among: group.versions)) },
+                                        onEnroll: beginAutoFillEnrollment,
+                                        onShowGuide: { showingEnvironmentCheck = true }
+                                    )
+                                    .id(revision.id)
+                                }
                             }
                             if !singleVersion {
-                                Button { edit(revision, among: group.versions) } label: {
+                                Button { model.editEntry(EntryActionTarget(revision, session: session, among: group.versions)) } label: {
                                     Label(L("选择此版本…"), systemImage: "pencil")
                                 }
                                 .accessibilityIdentifier("entry.edit")
+                                .disabled(!model.canModifyEntries)
                                 #if os(macOS)
                                 .vaultAction()
                                 #else
@@ -286,18 +329,21 @@ extension VaultWindow {
                                 #endif
                             }
                         } else if !singleVersion {
-                            Button(L("选择删除版本…")) { showingVersions = true }
+                            Button(L("选择删除版本…")) { model.showHistory(for: group.item, session: session) }
                         }
                     }
                 }
                 #if os(macOS)
-                if singleVersion, group.versions.first?.value?.kind == .ssh, let session = model.session {
-                    SSHSigningAudit(session: session, item: group.item, model: model).id(group.item)
+                if singleVersion, let entry = group.versions.first?.value, entry.kind == .environment || entry.kind == .ssh {
+                    ViewThatFits(in: .horizontal) {
+                        HStack { entryAccessLinks(group.item, entry) }.fixedSize()
+                        VStack(alignment: .leading) { entryAccessLinks(group.item, entry) }
+                    }
                 }
                 #endif
                 if !singleVersion {
                     VaultDetailSection {
-                        Button { showingVersions = true } label: { Label(L("版本历史"), systemImage: "clock.arrow.circlepath") }
+                        Button { model.showHistory(for: group.item, session: session) } label: { Label(L("版本历史"), systemImage: "clock.arrow.circlepath") }
                             .buttonStyle(.borderless)
                     }
                 }
@@ -321,39 +367,81 @@ extension VaultWindow {
         }
     }
 
-    @ViewBuilder private func loginFields(_ entry: Entry, revision: Revision) -> some View {
-        if !entry.username.isEmpty {
-            LabeledContent(L("用户名 / 邮箱")) {
-                HStack(spacing: 4) {
-                    Text(entry.username).monospaced().textSelection(.enabled)
-                    VaultCopyAction(L("复制用户名")) { model.copySecret(entry.username) }
+    private func credentialValue(_ entry: Entry, revision: Revision, singleVersion: Bool) -> some View {
+        let login = entry.kind == .login
+        let show = login ? L("显示密码") : L("显示机密信息")
+        let hide = login ? L("隐藏密码") : L("隐藏机密信息")
+        let detailID = model.detailID
+        let revealed = phase == .active && revealedCredential?.visible(revision.id, in: detailID) == true
+        return HStack(spacing: 4) {
+            Group {
+                if revealed {
+                    Text(verbatim: entry.secret).textSelection(.disabled).privacySensitive()
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text("••••••••••••••••")
+                }
+            }
+            .monospaced()
+            .padding(.horizontal, 7).padding(.vertical, 3)
+            .background(.quaternary, in: RoundedRectangle(cornerRadius: 5))
+            .accessibilityLabel(revealed ? entry.secret : L("已隐藏"))
+            VaultIconAction(revealed ? hide : show, systemImage: revealed ? "eye.slash" : "eye") {
+                guard model.detailID == detailID else { return }
+                withAnimation(VaultMotion.gentle(reduceMotion: reduceMotion)) {
+                    revealedCredential = revealed ? nil : CredentialReveal(revision: revision, detailID: detailID, model: model, phase: phase)
+                }
+            }
+            .accessibilityHint(L("20 秒后自动隐藏"))
+            if singleVersion, !entry.secret.isEmpty, let session = model.session {
+                VaultCopyAction(login ? L("复制密码") : L("复制机密信息")) {
+                    model.copySecret(entry.secret, from: revision, session: session)
                 }
             }
         }
-        if entry.secret.isEmpty {
+        .onDisappear {
+            if revealedCredential?.revisionID == revision.id { revealedCredential = nil }
+        }
+    }
+
+    @ViewBuilder private func credentialFields(_ entry: Entry, revision: Revision, singleVersion: Bool) -> some View {
+        if let address = entry.credentialAddress {
+            LabeledContent("URI") {
+                HStack(spacing: 6) {
+                    Text(verbatim: address).textSelection(.enabled).privacySensitive()
+                        .fixedSize(horizontal: false, vertical: true)
+                    if entry.kind == .login, let service = entry.service,
+                       let host = try? CredentialDomain.normalize(service), let site = URL(string: "https://" + host) {
+                        Link(destination: site) {
+                            Image(systemName: "arrow.up.right.square")
+                        }
+                        .accessibilityLabel(L("打开 %@", host))
+                        .help(L("打开 %@", host))
+                    }
+                }
+            }
+        }
+        if entry.kind == .login, !entry.username.isEmpty {
+            LabeledContent(L("用户名 / 邮箱")) {
+                HStack(spacing: 4) {
+                    Text(entry.username).monospaced().textSelection(.enabled)
+                    if singleVersion, let session = model.session {
+                        VaultCopyAction(L("复制用户名")) {
+                            model.copySecret(entry.username, from: revision, session: session)
+                        }
+                    }
+                }
+            }
+        }
+        if entry.kind == .secret {
+            LabeledContent(L("机密信息")) {
+                credentialValue(entry, revision: revision, singleVersion: singleVersion)
+            }
+        } else if entry.secret.isEmpty {
             LabeledContent(L("登录密码"), value: L("未保存密码"))
         } else {
             LabeledContent {
-                let revealed = revealedLogin == revision.id
-                HStack(spacing: 4) {
-                    Group {
-                        if revealed {
-                            Text(entry.secret).textSelection(.enabled).privacySensitive()
-                        } else {
-                            Text("••••••••••••••••")
-                        }
-                    }
-                    .monospaced()
-                    .padding(.horizontal, 7).padding(.vertical, 3)
-                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 5))
-                    .accessibilityLabel(revealed ? entry.secret : L("已隐藏"))
-                    VaultIconAction(revealed ? L("隐藏密码") : L("显示密码"), systemImage: revealed ? "eye.slash" : "eye") {
-                        withAnimation(VaultMotion.gentle(reduceMotion: reduceMotion)) {
-                            revealedLogin = revealed ? nil : revision.id
-                        }
-                    }
-                    VaultCopyAction(L("复制密码")) { model.copySecret(entry.secret) }
-                }
+                credentialValue(entry, revision: revision, singleVersion: singleVersion)
             } label: {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(L("登录密码"))
@@ -364,21 +452,16 @@ extension VaultWindow {
                     }
                 }
             }
-            .onDisappear {
-                if revealedLogin == revision.id { revealedLogin = nil }
-            }
         }
-        if let token = PasswordAudit.linkedTimeCode(for: revision, in: model.heads) {
-            LoginTimeCodeCard(token: token) { code, expiration in
-                model.copySecret(code, expiresAt: expiration)
+        if entry.kind == .login, let session = model.session, let linked = PasswordAudit.timeCode(for: revision, in: model.heads) {
+            LoginTimeCodeCard(token: linked.token) { code, expiration in
+                model.copyTimeCode(code, expiresAt: expiration, session: session, source: revision, factorID: linked.revisionID)
             }
+            .id(linked.revisionID)
         }
-        if let service = entry.service, !service.isEmpty {
-            LabeledContent(L("关联域名（AutoFill）")) {
-                if let host = try? CredentialDomain.normalize(service), let url = URL(string: "https://" + host) {
-                    Link(destination: url) { Label(host, systemImage: "arrow.up.right.square") }
-                        .tint(VaultPalette.login)
-                } else { Text(service) }
+        if let note = entry.note {
+            LabeledContent(L("备注")) {
+                Text(verbatim: note).privacySensitive().fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -399,7 +482,7 @@ extension VaultWindow {
         let entry = revision.value
         let type = entry?.typeAppearance ?? .deleted
         #if os(macOS)
-        let subtitle = revision.createdAt.map { L("%@ · 更新于 %@", type.title, $0.formatted(date: .abbreviated, time: .shortened)) } ?? type.title
+        let subtitle = revision.createdAt.map { L("%@ · 更新于 %@", type.title, L10n.timestamp($0)) } ?? type.title
         let badgeDomain = entry.map { domain(for: $0) }
         #else
         let subtitle = (model.selected?.name ?? "") + " · " + type.title
@@ -434,38 +517,27 @@ extension VaultWindow {
         }
     }
 
-    private func entryHeadingActions(_ revision: Revision) -> some View {
-        HStack(spacing: 4) {
-            if let entry = revision.value {
-                VaultIconAction(L("编辑条目"), systemImage: "pencil") { edit(revision, among: [revision]) }
-                    .accessibilityIdentifier("entry.edit")
+    @ViewBuilder private func entryHeadingActions(_ revision: Revision) -> some View {
+        if let session = model.session {
+            let target = EntryActionTarget(revision, session: session)
+            HStack(spacing: 4) {
+                if let entry = revision.value {
+                    VaultIconAction(L("编辑条目"), systemImage: "pencil") { model.editEntry(target) }
+                        .accessibilityIdentifier("entry.edit")
+                        .disabled(!model.canModifyEntries)
+                    VaultIconAction(entry.isFavorite ? L("取消收藏") : L("收藏"),
+                                    systemImage: entry.isFavorite ? "star.fill" : "star",
+                                    color: entry.isFavorite ? VaultPalette.brass : .secondary) {
+                        model.toggleFavorite(target)
+                    }
+                    .disabled(!model.canModifyEntries)
                     #if os(macOS)
-                    .disabled(model.busy)
+                    VaultIconAction(L("删除条目…"), systemImage: "trash") { deletingEntry = target }
+                        .disabled(!model.canModifyEntries)
                     #endif
-                VaultIconAction(entry.isFavorite ? L("取消收藏") : L("收藏"),
-                                systemImage: entry.isFavorite ? "star.fill" : "star",
-                                color: entry.isFavorite ? VaultPalette.brass : .secondary) {
-                    model.toggleFavorite(revision)
                 }
-                .disabled(model.busy)
-                #if os(macOS)
-                VaultIconAction(L("删除条目…"), systemImage: "trash") { deletingEntry = revision }
-                    .disabled(model.busy)
-                #endif
+                VaultIconAction(L("版本历史"), systemImage: "clock.arrow.circlepath") { model.showHistory(for: revision.item, session: session) }
             }
-            VaultIconAction(L("版本历史"), systemImage: "clock.arrow.circlepath") { showingVersions = true }
         }
-    }
-
-    func edit(_ revision: Revision, among versions: [Revision]) {
-        let panel = VaultPanel.edit(revision.item, [revision] + versions.filter { $0.id != revision.id })
-        let entry = revision.value
-        let needsAuthorization = entry?.kind == .hardware || (entry?.kind == .seed && entry?.walletAddresses == nil)
-        if needsAuthorization, let session = model.session {
-            model.run { core in
-                _ = try await core.revealProtected(revision, session: session)
-                return { model.panel = panel }
-            }
-        } else { model.panel = panel }
     }
 }

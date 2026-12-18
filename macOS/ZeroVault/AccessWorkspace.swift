@@ -1,0 +1,467 @@
+#if os(macOS)
+import SwiftUI
+import VaultCore
+
+enum AccessTarget: Equatable {
+    case item(UUID, String, Bool)
+    case grant(UUID)
+    case connection(UUID)
+    case overview
+
+    var filter: AccessTarget? { self == .overview ? nil : self }
+
+    var fromActivity: Bool {
+        if case .item = self { return false }
+        return true
+    }
+
+    var label: String {
+        switch self {
+        case .overview: L("访问管理")
+        case .item(_, let title, _): title
+        case .grant(let id): L("关联授权") + " · " + id.uuidString.prefix(8)
+        case .connection(let id): L("MCP 连接") + " · " + id.uuidString.prefix(8)
+        }
+    }
+
+    func matches(_ grant: ActiveGrant) -> Bool {
+        switch self {
+        case .overview: true
+        case .item(let id, _, _): grant.item == id
+        case .grant(let id): grant.id == id
+        case .connection(let id): grant.connectionID == id
+        }
+    }
+}
+
+struct CLIDeliveryPresentation {
+    struct Row {
+        let label: String
+        let value: String
+    }
+    let rows: [Row]
+    let scopeLabels: String
+
+    init(_ scope: [String]) {
+        var variables = [String](), pipes = [String]()
+        var clean = false
+        for item in scope {
+            switch CLIDeliveryField(item) {
+            case .environment(let source, let target):
+                variables.append(source == target ? source : source + " → " + target)
+            case .pipe(let source, let target):
+                pipes.append(source + " → " + target)
+            case .clean: clean = true
+            case nil:
+                scopeLabels = L("未记录")
+                rows = [Row(label: L("变量交付"), value: L("未记录"))]
+                return
+            }
+        }
+        var fields = [Row]()
+        if !variables.isEmpty {
+            fields.append(Row(label: L("环境变量（%d 个）", variables.count), value: variables.joined(separator: ", ")))
+        }
+        if !pipes.isEmpty {
+            fields.append(Row(label: L("管道路径变量（%d 个）", pipes.count), value: pipes.joined(separator: ", ")))
+        }
+        scopeLabels = fields.map(\.label).joined(separator: " · ")
+        fields.append(Row(label: L("继承范围"), value: clean ? L("仅基础环境") : L("父进程环境")))
+        rows = fields
+    }
+
+    var summary: String {
+        rows.map { row in
+            let value = row.value.count > 96 ? String(row.value.prefix(96)) + "…" : row.value
+            return row.label + " " + value
+        }.joined(separator: " · ")
+    }
+}
+
+struct CLIDeliveryDetails: View {
+    let scope: [String]
+
+    var body: some View {
+        ForEach(CLIDeliveryPresentation(scope).rows, id: \.label) { row in
+            LabeledContent(row.label) {
+                Text(verbatim: row.value)
+            }
+            .accessibilityElement(children: .combine)
+        }
+    }
+}
+
+extension ActiveGrant {
+    var scopeSummary: String {
+        connectionID == nil ? CLIDeliveryPresentation(scope).summary : scope.joined(separator: ", ")
+    }
+
+    var revocationSummary: String {
+        var parts = [expires == nil ? L("长期规则") : L("本次会话"), location, scopeSummary]
+        if let directoryID { parts.append(L("目录标识") + " " + directoryID) }
+        if let redact { parts.append(CLIOutputMode.label(redact)) }
+        if let sshKey { parts.append(L("SSH 密钥") + " " + sshKey) }
+        if let connection { parts.append(connection.revocationSummary) }
+        parts.append(AccessTarget.grant(id).label)
+        return parts.joined(separator: " · ")
+    }
+}
+
+enum GrantReadIssue {
+    case rules, all
+    var message: String {
+        switch self {
+        case .rules: L("无法读取长期规则。仍可查看和撤销已核实的会话授权。")
+        case .all: L("暂时无法读取 zv 授权记录")
+        }
+    }
+}
+
+struct AccessState {
+    var grants: [ActiveGrant]?
+    private(set) var grantIssue: GrantReadIssue?
+
+    mutating func updateGrants(_ snapshot: GrantSnapshot?) {
+        guard let snapshot else {
+            grants = nil
+            grantIssue = .all
+            return
+        }
+        let issue: GrantReadIssue? = snapshot.rulesUnavailable ? .rules : nil
+        if grants != snapshot.grants { grants = snapshot.grants }
+        if grantIssue != issue { grantIssue = issue }
+    }
+
+    var mcp: MCPStatus?
+    var connectionFailed = false
+
+    var currentConnections: [MCPConnectionInfo] {
+        guard let mcp, !mcp.paused, !connectionFailed else { return [] }
+        let now = Date.now
+        return mcp.connections.filter { $0.expires > now }
+    }
+
+    var nextExpiry: Date? {
+        (currentConnections.map(\.expires) + currentGrants.compactMap(\.expires)).min()
+    }
+
+    // Connections refresh more frequently than grants. A later pairing in the
+    // same directory must never make a disconnected grant look active again.
+    var currentGrants: [ActiveGrant] {
+        guard let grants else { return [] }
+        let connected = Set(currentConnections.map(\.id))
+        let now = Date.now
+        return grants.filter { grant in
+            if let expires = grant.expires, expires <= now { return false }
+            guard let id = grant.connectionID else { return true }
+            return connected.contains(id)
+        }
+    }
+
+    var canRevokeAll: Bool {
+        grantIssue != nil || connectionFailed || !currentConnections.isEmpty || !currentGrants.isEmpty
+    }
+}
+
+// Known deadlines should not wait for the next poll, especially during error backoff.
+struct RefreshAccessOnExpiry: ViewModifier {
+    let expiry: Date?
+    @Binding var refresh: UUID
+
+    func body(content: Content) -> some View {
+        content.task(id: expiry) { @MainActor in
+            guard let expiry else { return }
+            do { try await Task.sleep(for: .seconds(max(0, expiry.timeIntervalSinceNow))) }
+            catch { return }
+            guard !Task.isCancelled else { return }
+            refresh = UUID()
+        }
+    }
+}
+
+struct AccessCard<Summary: View, Details: View, Revoke: View>: View {
+    @Environment(\.locale) private var locale
+    @State private var expanded = false
+    let title: String
+    let source: ActivitySource
+    let directory: String
+    let expires: Date?
+    let connection: Bool
+    let history: () -> Void
+    @ViewBuilder let summary: () -> Summary
+    @ViewBuilder let details: () -> Details
+    @ViewBuilder let revoke: () -> Revoke
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                VaultGlyph(symbol: source.symbol, color: source.color, size: 34)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(verbatim: title).font(.headline).lineLimit(expanded ? nil : 2).help(title)
+                    Text(verbatim: source.rawValue + " · " + directory)
+                        .font(.callout).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle).help(directory)
+                }
+                Spacer(minLength: 0)
+                if let expires {
+                    let time = expires.formatted(Date.FormatStyle(
+                        date: Calendar.current.isDateInToday(expires) ? .omitted : .numeric,
+                        time: .standard, locale: locale))
+                    Label(connection ? L("%@ 到期", time) : L("本次会话 · %@ 到期", time), systemImage: "clock")
+                        .font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+                } else {
+                    VaultBadge(title: L("长期规则"), symbol: "infinity", foreground: VaultPalette.brass, tint: VaultPalette.brass)
+                }
+            }
+            VStack(alignment: .leading, spacing: 6) { summary() }
+                .font(.callout).textSelection(.enabled)
+            Divider()
+            HStack(spacing: 14) {
+                Button {
+                    expanded.toggle()
+                } label: {
+                    Label(connection ? L("连接详情") : L("授权详情"),
+                          systemImage: expanded ? "chevron.down" : "chevron.right")
+                }
+                .buttonStyle(.borderless).foregroundStyle(.secondary)
+                .accessibilityValue(expanded ? L("已展开") : L("已收起"))
+                .accessibilityIdentifier(connection ? "access.connection.details" : "access.grant.details")
+                Spacer(minLength: 0)
+                Button(L("查看关联活动"), action: history)
+                    .buttonStyle(.link)
+                    .accessibilityIdentifier(connection ? "access.connection.activity" : "access.grant.activity")
+                revoke()
+            }
+            if expanded {
+                VStack(alignment: .leading, spacing: 0) {
+                    LabeledContent(L("工作目录"), value: directory)
+                    details()
+                }
+                .textSelection(.enabled)
+            }
+        }
+        .padding(14)
+        .background(VaultPalette.card, in: RoundedRectangle(cornerRadius: 12))
+    }
+}
+
+struct AccessWorkspace: View {
+    @ObservedObject var model: VaultWorkspace
+    let session: Session
+    let target: AccessTarget?
+    @Binding var cleared: Bool
+    let back: () -> Void
+    let setup: () -> Void
+    let history: (ActivityScope) -> Void
+
+    @State private var access = AccessState()
+    @State private var revocationWarning: String?
+    @State private var confirmation: Revocation?
+    @State private var busy = false
+    @State private var refresh = UUID()
+
+    private enum Revocation: Identifiable {
+        case one(ActiveGrant), all
+        var removalFailure: String {
+            switch self {
+            case .one: L("长期规则可能仍有效，请核对后重试撤销。")
+            case .all: L("本箱的会话授权和 MCP 连接已结束。长期规则可能仍有效，请重试全部撤销。")
+            }
+        }
+        var id: String {
+            if case .one(let grant) = self { return grant.id.uuidString }
+            return "all"
+        }
+    }
+
+    private var filter: AccessTarget? { cleared ? nil : target?.filter }
+
+    var body: some View {
+        VaultDetailSurface {
+            if let target {
+                HStack {
+                    Button(action: back) {
+                        Label(target.fromActivity ? L("返回活动记录") : L("返回条目"), systemImage: "chevron.left")
+                    }
+                    .keyboardShortcut("[", modifiers: .command)
+                    .accessibilityIdentifier("access.back")
+                    if let filter {
+                        Text(verbatim: filter.label).lineLimit(1).truncationMode(.middle)
+                        Spacer()
+                        Button(L("清除筛选")) { cleared = true }
+                    }
+                }
+            }
+            HStack {
+                VaultHeading(title: L("访问管理"), subtitle: session.box.name, symbol: "person.badge.key", color: VaultPalette.teal)
+                Spacer()
+                Button(L("刷新"), systemImage: "arrow.clockwise") { refresh = UUID() }
+                    .keyboardShortcut("r", modifiers: .command)
+                    .labelStyle(.iconOnly).help(L("刷新"))
+                Button(L("接入方式"), systemImage: "terminal", action: setup)
+            }
+            if filter == nil && model.pendingApprovalCount > 0 {
+                ApprovalInbox(model: model, expanded: true, embedded: true)
+                    .padding(14).background(VaultPalette.card, in: RoundedRectangle(cornerRadius: 12))
+            }
+            if case .item(_, _, true) = filter {
+                Label(L("SSH 签名逐次验证，不保留可复用的签名授权。"), systemImage: "signature")
+            } else {
+                permissions
+            }
+            if case .connection(let id) = filter {
+                AgentSessionsView(session: session, model: model, access: access, connectionID: id, history: history) { refresh = UUID() }
+            } else if filter == nil {
+                AgentSessionsView(session: session, model: model, access: access, history: history) { refresh = UUID() }
+            } else if access.connectionFailed {
+                Button(L("无法更新 MCP 连接"), systemImage: "arrow.clockwise") { refresh = UUID() }
+            }
+        }
+        .accessibilityIdentifier("access.workspace")
+        .modifier(RefreshAccessOnExpiry(expiry: access.nextExpiry, refresh: $refresh))
+        .onChange(of: target) { confirmation = nil; revocationWarning = nil }
+        .task(id: refresh) {
+            guard let store = model.store else { access.updateGrants(nil); return }
+            while model.session == session && !Task.isCancelled {
+                let next = try? await store.grantSnapshot(session)
+                guard !Task.isCancelled, model.session == session else { return }
+                access.updateGrants(next)
+                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            }
+        }
+        .task(id: refresh) {
+            guard let store = model.store else { access.connectionFailed = true; return }
+            while model.session == session && !Task.isCancelled {
+                let status = try? await store.mcpStatus(session)
+                guard !Task.isCancelled, model.session == session else { return }
+                if access.mcp != status { access.mcp = status }
+                if access.connectionFailed != (status == nil) { access.connectionFailed = status == nil }
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            }
+        }
+        .alert(item: $confirmation) { action in
+            let title: String
+            let scope: String
+            switch action {
+            case .one(let grant):
+                title = L("撤销「%@」的授权？", grant.title)
+                scope = grant.revocationSummary
+            case .all:
+                title = L("撤销本箱全部授权和 MCP 连接？")
+                scope = session.box.name
+            }
+            let warning = L("撤销会停止后续授权，无法撤回已发送的请求。")
+            return Alert(title: Text(title), message: Text(verbatim: scope + "\n\n" + warning),
+                         primaryButton: .destructive(Text(L("撤销"))) { revoke(action) },
+                         secondaryButton: .cancel(Text(L("取消"))))
+        }
+    }
+
+    @ViewBuilder private var permissions: some View {
+        let visible = access.currentGrants.filter { filter?.matches($0) ?? true }
+        VaultDetailSection {
+            HStack {
+                Label(L("有效权限"), systemImage: "checkmark.shield").font(.headline).accessibilityAddTraits(.isHeader)
+                if !visible.isEmpty { Text(visible.count.formatted()).foregroundStyle(.secondary) }
+                Spacer()
+                if filter == nil, access.canRevokeAll || model.cliPrompt != nil {
+                    Button(L("全部撤销")) { confirmation = .all }.disabled(busy)
+                }
+            }
+            if visible.contains(where: { $0.originalCommand != nil }) {
+                Text(L("相同范围内的其他命令也能复用 CLI 授权。"))
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            if let revocationWarning {
+                Label(revocationWarning, systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(VaultPalette.warning)
+            }
+            if let issue = access.grantIssue {
+                Label(issue.message, systemImage: "exclamationmark.triangle").foregroundStyle(VaultPalette.warning)
+                Button(L("重试"), systemImage: "arrow.clockwise") { refresh = UUID() }
+            } else if access.grants == nil || (visible.isEmpty && access.mcp == nil && !access.connectionFailed) {
+                ProgressView().controlSize(.small)
+            } else if visible.isEmpty && !access.connectionFailed {
+                Text(filter == nil ? L("暂无有效权限") : L("没有匹配的有效权限"))
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(visible) { grant in grantRow(grant) }
+        }
+    }
+
+    private func grantRow(_ grant: ActiveGrant) -> some View {
+        AccessCard(title: grant.title, source: grant.connectionID == nil ? .cli : .mcp,
+                   directory: grant.connection?.directory ?? grant.location,
+                   expires: grant.expires, connection: false,
+                   history: { history(.grant(grant.id, connection: grant.connectionID)) }) {
+            if let connection = grant.connection {
+                Label(grant.location, systemImage: "globe").fontWeight(.medium)
+                Text(verbatim: grant.scopeSummary).font(.callout.monospaced()).lineLimit(2)
+                Label(connection.displayName, systemImage: "link")
+                    .foregroundStyle(.secondary).help(connection.id.uuidString)
+                ResponseScope(returnsOutput: connection.returnsOutput)
+            } else {
+                let delivery = CLIDeliveryPresentation(grant.scope)
+                if !delivery.scopeLabels.isEmpty { Label(delivery.scopeLabels, systemImage: "tray") }
+                if let command = grant.originalCommand, VaultStore.isInterpreter(command) {
+                    Label(L("解释器命令") + " · " + command, systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(VaultPalette.warning).lineLimit(2).truncationMode(.middle)
+                }
+                if let redact = grant.redact {
+                    Label(redact ? L("尽量隐藏输出中的敏感值") : L("输出中的敏感值不会隐藏"),
+                          systemImage: redact ? "eye.slash" : "eye")
+                        .foregroundStyle(redact ? Color.secondary : VaultPalette.warning)
+                }
+            }
+            if let key = grant.sshKey { Label(key, systemImage: "key").lineLimit(1).truncationMode(.middle) }
+            if let reads = grant.remainingReads {
+                if reads == 0 {
+                    Label(L("读取次数已用完，仍可撤销进行中的请求"), systemImage: "hourglass")
+                } else {
+                    Label(L("剩余读取次数") + " · " + String(reads), systemImage: "number")
+                }
+            }
+        } details: {
+            if let connection = grant.connection {
+                LabeledContent(L("匹配规则"), value: grant.scopeSummary)
+                LabeledContent(L("连接标识"), value: connection.id.uuidString)
+            } else {
+                if let command = grant.originalCommand { LabeledContent(L("首次申请命令"), value: command) }
+                CLIDeliveryDetails(scope: grant.scope)
+                if let redact = grant.redact { CLIOutputMode(redact: redact) }
+                if let key = grant.sshKey { LabeledContent(L("SSH 密钥"), value: key) }
+            }
+            if let id = grant.directoryID { LabeledContent(L("目录标识"), value: id) }
+            LabeledContent(L("授权编号"), value: grant.id.uuidString)
+        } revoke: {
+            Button(L("撤销")) { confirmation = .one(grant) }.disabled(busy)
+                .help(L("撤销「%@」的授权", grant.title))
+                .keyboardShortcut(filter == .grant(grant.id) ? KeyboardShortcut("r", modifiers: [.command, .option]) : nil)
+                .accessibilityLabel(Text(verbatim: L("撤销「%@」的授权", grant.title) + " · " + grant.revocationSummary))
+        }
+    }
+
+    private func revoke(_ action: Revocation) {
+        guard let store = model.store, session == model.session, !busy, model.recordActivity() else { return }
+        busy = true
+        if case .all = action, let pending = model.cliPrompt { model.cancelCLI(pending) }
+        Task {
+            defer { busy = false; refresh = UUID() }
+            do {
+                switch action {
+                case .one(let grant): try await store.revokeGrant(grant.id, session: session)
+                case .all:
+                    try await store.revokeAllCLIAuthorizations(session)
+                }
+                revocationWarning = nil
+            } catch AccessRevocationError.ruleRemovalFailed {
+                revocationWarning = action.removalFailure
+            } catch AccessRevocationError.auditFailed {
+                revocationWarning = L("权限已撤销，但未能写入活动记录。")
+            } catch {
+                revocationWarning = L("撤销失败，请刷新并核对当前权限。")
+            }
+        }
+    }
+}
+#endif

@@ -13,9 +13,9 @@ final class SharedVaultViewTests: XCTestCase {
     func testOwnerCanDistinguishAndSelectSameTitleNotesInEitherLanguage() throws {
         _ = NSApplication.shared
         defer { L10n.setOverride(.system) }
-        let first = revision(.note, title: "Fixture")
-        let second = revision(.note, title: "Fixture")
-        let other = revision(.note, title: "Distinct")
+        let first = revision(.sharedNote, title: "Fixture")
+        let second = revision(.sharedNote, title: "Fixture")
+        let other = revision(.sharedNote, title: "Distinct")
         for language in [AppLanguage.zhHans, .en] {
             L10n.setOverride(language)
             var selected: UUID?
@@ -35,7 +35,7 @@ final class SharedVaultViewTests: XCTestCase {
     }
 
     func testViewerShowsOnlyNoteBodiesAmongVerifiedHeads() {
-        let note = revision(.note, title: "Shared note")
+        let note = revision(.sharedNote, title: "Shared note")
         let credential = revision(.login, title: "Fixture login")
         let deleted = Revision(id: UUID(), item: UUID(), parents: [], value: nil)
         XCTAssertEqual(SharedViewerAccess.available([credential, deleted, note]).availableNotes, [note])

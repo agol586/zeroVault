@@ -15,9 +15,7 @@ struct SharedPairingCodeView: View {
                     .accessibilityHidden(true)
             }
             Button(L("复制配对文本")) {
-                let board = NSPasteboard.general
-                board.clearContents()
-                board.setString(payload, forType: .string)
+                _ = NSPasteboard.general.writeLocalText(payload)
             }
             DisclosureGroup(L("二维码内容")) {
                 ScrollView {

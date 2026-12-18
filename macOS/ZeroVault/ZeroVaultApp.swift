@@ -1,5 +1,7 @@
 #if os(macOS)
 import AppKit
+#else
+import UIKit
 #endif
 import SwiftUI
 import CloudKit
@@ -217,8 +219,50 @@ final class SingleInstanceGuard {
     }
 }
 #else
+/// SwiftUI overlays sit below presented alerts and context menus. Cover the
+/// entire scene synchronously before UIKit takes its app switcher snapshot.
+@MainActor private final class PrivacyWindow: UIWindow {
+    override var canBecomeKey: Bool { false }
+
+    static func show(in scene: UIWindowScene) -> PrivacyWindow {
+        let cover = PrivacyWindow(windowScene: scene)
+        let controller = UIViewController()
+        controller.view.backgroundColor = .systemBackground
+        let icon = UIImageView(image: UIImage(systemName: "lock.fill"))
+        icon.contentMode = .center
+        icon.frame = controller.view.bounds
+        icon.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        controller.view.addSubview(icon)
+        cover.rootViewController = controller
+        cover.windowLevel = .alert + 1
+        cover.isUserInteractionEnabled = false
+        cover.isHidden = false
+        return cover
+    }
+}
+
 @MainActor final class VaultAppDelegate: NSObject, UIApplicationDelegate {
+    private var covers: [ObjectIdentifier: PrivacyWindow] = [:]
+
+    @objc private func conceal(_ notification: Notification) {
+        guard let scene = notification.object as? UIWindowScene else { return }
+        let id = ObjectIdentifier(scene)
+        if covers[id] == nil { covers[id] = PrivacyWindow.show(in: scene) }
+    }
+
+    @objc private func uncover(_ notification: Notification) {
+        guard let scene = notification.object as? UIWindowScene else { return }
+        covers.removeValue(forKey: ObjectIdentifier(scene))?.isHidden = true
+    }
+
     func application(_ application: UIApplication, didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        let center = NotificationCenter.default
+        for name in [UIScene.willDeactivateNotification, UIScene.didEnterBackgroundNotification] {
+            center.addObserver(self, selector: #selector(conceal(_:)), name: name, object: nil)
+        }
+        for name in [UIScene.didActivateNotification, UIScene.didDisconnectNotification] {
+            center.addObserver(self, selector: #selector(uncover(_:)), name: name, object: nil)
+        }
         if UserDefaults.standard.bool(forKey: "CloudNotificationsEnabled") { registerCloudNotifications() }
         return true
     }
@@ -229,7 +273,9 @@ final class SingleInstanceGuard {
 }
 #endif
 
+#if !(os(macOS) && DEBUG && ZV_ACCESS_ACCEPTANCE)
 @main
+#endif
 struct ZeroVaultApp: App {
     #if os(macOS)
     @NSApplicationDelegateAdaptor(VaultAppDelegate.self) private var appDelegate
@@ -297,7 +343,7 @@ private struct VaultCommands: Commands {
         let _ = L10n.setOverride(AppLanguage(rawValue: languageRaw) ?? .system)
         CommandGroup(replacing: .newItem) {
             Button(L("新建条目…")) { actions?.create() }
-                .keyboardShortcut("n").disabled(actions?.model.session == nil)
+                .keyboardShortcut("n").disabled(actions?.model.canModifyEntries != true)
             Button(L("新建保险箱…")) { actions?.model.panel = .create }
                 .keyboardShortcut("n", modifiers: [.command, .shift]).disabled(actions == nil)
         }

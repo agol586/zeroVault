@@ -142,12 +142,12 @@ struct EntryTypeAppearance {
 extension Entry.Kind {
     var typeAppearance: EntryTypeAppearance {
         let (symbol, color) = switch self {
-        case .note: ("doc.text", VaultPalette.steel)
+        case .sharedNote: ("doc.text", VaultPalette.steel)
         case .login: ("person.crop.rectangle", VaultPalette.login)
         case .ssh: ("terminal", VaultPalette.ssh)
         case .sshPublic: ("key.viewfinder", VaultPalette.ssh)
         case .environment: ("curlybraces", VaultPalette.environment)
-        case .token: ("chevron.left.forwardslash.chevron.right", VaultPalette.token)
+        case .secret: ("lock.doc", VaultPalette.teal)
         case .seed: ("wallet.bifold", VaultPalette.wallet)
         case .hardware: ("key.horizontal", VaultPalette.brass)
         case .totp: ("timer", VaultPalette.verification)
@@ -156,66 +156,15 @@ extension Entry.Kind {
         return EntryTypeAppearance(title: localizedLabel, symbol: symbol, color: color)
     }
 
-    var textAssetSubtypeLabel: String {
+    static let creatable: [Self] = [.secret, .login, .ssh, .environment, .totp, .seed]
+
+    var creationKind: Self { self == .sshPublic ? .ssh : self }
+
+    var creationLabel: String {
         switch self {
-        case .note: L("安全笔记")
-        case .token: L("API Token")
-        case .sshPublic: L("SSH 公钥 / 证书")
+        case .ssh: L("SSH 密钥")
+        case .seed: L("离线 BIP-39 钱包")
         default: localizedLabel
-        }
-    }
-}
-
-enum EntryCategory: Hashable {
-    case textAsset, login, totp, environment, ssh, seed, passkey, hardware
-
-    static let textAssetSubtypes: [Entry.Kind] = [.note, .token, .sshPublic]
-
-    static func availableCases(forEditing existing: Entry.Kind?) -> [Self] {
-        var cases: [Self] = [.textAsset, .login, .totp, .environment, .ssh, .seed]
-        if existing == .passkey { cases.append(.passkey) }
-        if existing == .hardware { cases.append(.hardware) }
-        return cases
-    }
-
-    init(_ kind: Entry.Kind) {
-        switch kind {
-        case .note, .token, .sshPublic: self = .textAsset
-        case .login: self = .login
-        case .totp: self = .totp
-        case .environment: self = .environment
-        case .ssh: self = .ssh
-        case .seed: self = .seed
-        case .passkey: self = .passkey
-        case .hardware: self = .hardware
-        }
-    }
-
-    var defaultKind: Entry.Kind {
-        switch self {
-        case .textAsset: .note
-        case .login: .login
-        case .totp: .totp
-        case .environment: .environment
-        case .ssh: .ssh
-        case .seed: .seed
-        case .passkey: .passkey
-        case .hardware: .hardware
-        }
-    }
-
-    var symbol: String {
-        switch self {
-        case .textAsset: "doc.text"
-        default: defaultKind.typeAppearance.symbol
-        }
-    }
-
-    func title(isNew: Bool) -> String {
-        switch self {
-        case .textAsset: L("文本与令牌")
-        case .seed where isNew: L("离线 BIP-39 钱包")
-        default: defaultKind.localizedLabel
         }
     }
 }
@@ -232,8 +181,8 @@ extension Entry {
         case .passkey: 5
         case .seed: 6
         case .hardware: 7
-        case .environment, .token: 8
-        case .note: 9
+        case .environment, .secret: 8
+        case .sharedNote: 9
         }
     }
 
@@ -278,6 +227,27 @@ struct VaultGlyph: View {
             .background(foreground.opacity(0.16), in: tile)
             .overlay { tile.strokeBorder(foreground.opacity(0.3)).allowsHitTesting(false) }
             .accessibilityHidden(true)
+    }
+}
+
+struct VaultIdentifier: View {
+    let label: String
+    let id: UUID
+
+    init(_ label: String, _ id: UUID) {
+        self.label = label
+        self.id = id
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label).font(.footnote).foregroundStyle(.secondary)
+            Text(verbatim: id.uuidString)
+                .font(.footnote.monospaced())
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+                .speechSpellsOutCharacters()
+        }
     }
 }
 
@@ -358,7 +328,9 @@ struct VaultDetailSection<Content: View>: View {
 }
 
 #if os(macOS)
-private struct VaultDetailFieldStyle: LabeledContentStyle {
+struct VaultDetailFieldStyle: LabeledContentStyle {
+    var verticalPadding: CGFloat = 8
+
     func makeBody(configuration: Configuration) -> some View {
         let label = configuration.label.font(.callout).foregroundStyle(.secondary)
         let value = configuration.content
@@ -375,7 +347,7 @@ private struct VaultDetailFieldStyle: LabeledContentStyle {
         }
         .font(.body)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.vertical, 8)
+        .padding(.vertical, verticalPadding)
         .overlay(alignment: .bottom) { Divider() }
     }
 }
@@ -472,7 +444,16 @@ enum VaultFormFieldKind: Equatable {
     }
 }
 
-/// Deep shared form input module for grouped SwiftUI `Form`s across macOS and iOS.
+extension View {
+    func resetRevealOnExit(_ requested: Binding<Bool>, phase: ScenePhase) -> some View {
+        onChange(of: phase, initial: true) { _, next in
+            if next != .active { requested.wrappedValue = false }
+        }
+        .onDisappear { requested.wrappedValue = false }
+    }
+}
+
+/// Shared form input module for grouped SwiftUI `Form`s across macOS and iOS.
 /// Follows macOS HIG grouped-Form conventions: leading label, trailing rounded-border control
 /// column with consistent width so controls align with Pickers/Toggles, leading text alignment
 /// inside the input box (keeping trailing spaces visible), Password AutoFill isolation,
@@ -492,8 +473,9 @@ struct VaultFormField<Trailing: View>: View {
     private let hasTrailing: Bool
     @ViewBuilder let trailing: () -> Trailing
 
-    @State private var revealed = false
+    @State private var revealRequested = false
     @Environment(\.scenePhase) private var phase
+    private var revealed: Bool { phase == .active && revealRequested }
 
     init(
         _ label: String,
@@ -590,7 +572,7 @@ struct VaultFormField<Trailing: View>: View {
                 revealed ? L("隐藏%@", revealLabel) : L("显示%@", revealLabel),
                 systemImage: revealed ? "eye.slash" : "eye"
             ) {
-                revealed.toggle()
+                revealRequested.toggle()
             }
             .disabled(text.isEmpty)
         }
@@ -638,13 +620,10 @@ struct VaultFormField<Trailing: View>: View {
                 inputControl
             }
         }
-        .onChange(of: phase) { _, value in
-            if value != .active { revealed = false }
-        }
+        .resetRevealOnExit($revealRequested, phase: phase)
         .onChange(of: text) { _, value in
-            if value.isEmpty { revealed = false }
+            if value.isEmpty { revealRequested = false }
         }
-        .onDisappear { revealed = false }
     }
 }
 
@@ -790,12 +769,12 @@ struct VaultInfoTip: View {
 struct VaultCopyAction: View {
     let title: String
     var color: Color = .secondary
-    let action: () -> Void
+    let action: () -> Bool
     @State private var copiedToken: UUID?
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    init(_ title: String, color: Color = .secondary, action: @escaping () -> Void) {
+    init(_ title: String, color: Color = .secondary, action: @escaping () -> Bool) {
         self.title = title
         self.color = color
         self.action = action
@@ -810,7 +789,7 @@ struct VaultCopyAction: View {
             systemImage: copied ? "checkmark" : "doc.on.doc",
             color: copied ? feedbackColor : color
         ) {
-            action()
+            guard action() else { copiedToken = nil; return }
             withAnimation(VaultMotion.snappy(reduceMotion: reduceMotion)) {
                 copiedToken = UUID()
             }

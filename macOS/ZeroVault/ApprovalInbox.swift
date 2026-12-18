@@ -5,16 +5,17 @@ import VaultCore
 struct ApprovalCountdown: View {
     let deadline: ContinuousClock.Instant?
 
-    static func seconds(until deadline: ContinuousClock.Instant, now: ContinuousClock.Instant) -> Int {
-        let remaining = now.duration(to: deadline).components
-        return max(0, Int(remaining.seconds) + (remaining.attoseconds > 0 ? 1 : 0))
+    static func spokenTime(_ seconds: Int) -> String {
+        guard seconds > 0 else { return L("审批超时") }
+        return L("审批剩余 %d 秒", seconds)
     }
 
     var body: some View {
         if let deadline {
             TimelineView(.periodic(from: .now, by: 1)) { _ in
-                let seconds = Self.seconds(until: deadline, now: .now)
-                Label(L("剩余 %d 秒", seconds), systemImage: "timer")
+                let seconds = deadline.secondsRemaining(at: .now)
+                Label(seconds > 0 ? L("剩余 %d 秒", seconds) : L("审批超时"), systemImage: "timer")
+                    .accessibilityLabel(Text(verbatim: Self.spokenTime(seconds)))
                     .font(.caption.weight(.medium)).monospacedDigit()
                     .foregroundStyle(seconds <= 10 ? VaultPalette.warning : Color.secondary)
                     .fixedSize()
@@ -23,7 +24,24 @@ struct ApprovalCountdown: View {
     }
 }
 
+extension SSHSigningEvent {
+    var purposeLabel: String {
+        switch purpose {
+        case .login: L("SSH 登录")
+        case .git: L("Git 签名")
+        case .sshsig: L("SSHSIG 签名")
+        case nil: L("SSH 签名 · 用途未知")
+        }
+    }
+}
+
 extension SSHAgentRequest {
+    var selectionSummary: String? {
+        guard let selection else { return nil }
+        let source = selection.bridgePID.map { "zv mcp · PID " + String($0) } ?? "zv"
+        return source + " · " + ApprovalReference.short(selection.id)
+    }
+
     var approvalPurpose: String {
         switch purpose {
         case .login(let user, let host): L("SSH 登录 · %@", user) + (host.map { "@" + $0 } ?? "")
@@ -33,11 +51,26 @@ extension SSHAgentRequest {
     }
 }
 
+struct ApprovalReference: View {
+    let id: UUID
+
+    static func short(_ id: UUID) -> String { "#" + id.uuidString.prefix(8) }
+
+    var body: some View {
+        Text(verbatim: Self.short(id))
+            .font(.caption.monospaced()).foregroundStyle(.secondary).fixedSize()
+            .help(id.uuidString)
+            .accessibilityLabel(Text(L("记录编号")))
+            .accessibilityValue(Text(verbatim: String(id.uuidString.prefix(8))))
+    }
+}
+
 struct ApprovalHeading: View {
     let title: String
     let subtitle: String
     let symbol: String
     let deadline: ContinuousClock.Instant?
+    var recordID: UUID? = nil
 
     var body: some View {
         HStack(spacing: 12) {
@@ -47,8 +80,46 @@ struct ApprovalHeading: View {
                 Text(subtitle).font(.callout).foregroundStyle(.secondary).lineLimit(2)
             }
             Spacer(minLength: 0)
-            ApprovalCountdown(deadline: deadline)
+            VStack(alignment: .trailing, spacing: 3) {
+                if let recordID { ApprovalReference(id: recordID) }
+                ApprovalCountdown(deadline: deadline)
+            }
         }
+    }
+}
+
+/// The workspace owns the decision and deadline. This presenter owns only the visible card.
+@MainActor
+final class CLIApprovalPresenter {
+    private let reveal: @MainActor (NSPanel) -> Void
+    private var panel: NSPanel?
+
+    init(reveal: @escaping @MainActor (NSPanel) -> Void = { window in
+        if !NSApp.isActive { NSApp.requestUserAttention(.informationalRequest) }
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+    }) {
+        self.reveal = reveal
+    }
+
+    func show(model: VaultWorkspace, prompt: CLIPrompt) {
+        if let panel { reveal(panel); return }
+        let window = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 460, height: 360),
+                             styleMask: [.titled], backing: .buffered, defer: false)
+        window.title = prompt.isMCP ? L("MCP 请求") : L("zv 请求")
+        window.contentViewController = NSHostingController(rootView: CLIPromptView(model: model, prompt: prompt))
+        if let view = window.contentView { window.setContentSize(view.fittingSize) }
+        window.isReleasedWhenClosed = false
+        window.hidesOnDeactivate = false
+        window.center()
+        panel = window
+        reveal(window)
+    }
+
+    func hide() {
+        panel?.orderOut(nil)
+        panel?.contentViewController = nil
+        panel = nil
     }
 }
 
@@ -64,8 +135,13 @@ final class ApprovalInboxPresenter {
 
     func show(model: VaultWorkspace, expanded: Bool) {
         guard let screen = NSScreen.main else { return }
-        if !expanded, let panel, panel.isVisible {
-            panel.orderFrontRegardless()
+        if let panel, panel.isVisible, !expanded || panel.styleMask.contains(.titled) {
+            if expanded {
+                NSApp.activate(ignoringOtherApps: true)
+                panel.makeKeyAndOrderFront(nil)
+            } else {
+                panel.orderFrontRegardless()
+            }
             return
         }
         hide()
@@ -99,25 +175,20 @@ final class ApprovalInboxPresenter {
 struct ApprovalInbox: View {
     @ObservedObject var model: VaultWorkspace
     let expanded: Bool
+    var embedded = false
 
     var body: some View {
         if expanded {
             VStack(alignment: .leading, spacing: 10) {
                 Text(L("待审批（%d）", model.pendingApprovalCount)).font(.title3.bold())
-                Text(L("选择请求查看详情。超时后将自动拒绝。")).font(.callout).foregroundStyle(.secondary)
+                Text(L("选择请求查看详情。超时后请重新发起请求。")).font(.callout).foregroundStyle(.secondary)
                 if let prompt = model.cliPrompt {
-                    switch prompt {
-                    case .unlock(let request, _):
-                        row(prompt.isMCP ? L("MCP 请求") : L("zv 请求"), L("解锁") + " · " + request.vault,
-                            "lock.open", prompt.id) { model.focusCLI(prompt) }
-                    case .approve(let request):
-                        row(prompt.isMCP ? L("MCP 请求") : L("zv 请求"), request.box.name + " · " + request.source,
-                            "terminal", prompt.id) { model.focusCLI(prompt) }
-                    }
+                    let summary = prompt.inboxSummary
+                    row(summary.title, summary.subtitle, summary.symbol, prompt.id) { model.focusCLI(prompt) }
                 }
                 ForEach(model.sshRequests) { request in
                     let blocked = model.sshSigningID != nil || (model.sshPresentedID != nil && model.sshPresentedID != request.id)
-                    row(request.approvalPurpose, [request.applicationName, request.process, request.requestID]
+                    row(request.approvalPurpose, [request.requestReference, request.selectionSummary, request.applicationName, request.process]
                         .compactMap { $0 }.joined(separator: " · "), "signature", request.id) {
                             model.presentSSHRequest(request)
                         }.disabled(blocked)
@@ -125,7 +196,7 @@ struct ApprovalInbox: View {
                 if model.sshSigningID != nil || model.sshPresentedID != nil {
                     Text(L("请先完成当前 SSH 请求。")).font(.caption).foregroundStyle(.secondary)
                 }
-            }.padding(18).frame(width: 460).fixedSize(horizontal: false, vertical: true)
+            }.padding(embedded ? 0 : 18).frame(width: embedded ? nil : 460).fixedSize(horizontal: false, vertical: true)
         } else {
             HStack(spacing: 12) {
                 Button(action: model.showApprovalInbox) {
@@ -154,13 +225,13 @@ struct ApprovalInbox: View {
             HStack {
                 ApprovalHeading(title: title, subtitle: subtitle, symbol: symbol, deadline: model.approvalDeadlines[id])
                     .lineLimit(2)
-                Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                Image(systemName: "chevron.right").foregroundStyle(.secondary).accessibilityHidden(true)
             }.padding(12).background(VaultPalette.card, in: RoundedRectangle(cornerRadius: 10))
         }.buttonStyle(.plain)
     }
 }
 extension DeviceBiometricsStatus {
-    var sshProblem: String? {
+    var approvalProblem: String? {
         switch self {
         case .available: nil
         case .unavailable: L("Touch ID 当前不可用。请打开 Mac 上盖或连接已配对的 Touch ID 键盘。")
@@ -173,6 +244,8 @@ extension DeviceBiometricsStatus {
 extension SSHSigningEvent.Result {
     var sshLabel: String {
         switch self {
+        case .unfinished: L("结果未确认")
+        case .queueFull: L("审批队列已满")
         case .signed: L("签名成功")
         case .refused: L("已拒绝")
         case .timedOut: L("请求超时")
@@ -191,6 +264,7 @@ extension SSHSigningEvent.Result {
 
     var sshFailureMessage: String {
         switch self {
+        case .queueFull: return L("本次请求未进入审批。请先处理待审批请求，再重试。")
         case .systemCancelled, .biometryUnavailable:
             return L("%@。如果 Mac 已合盖，请打开上盖或连接已配对的 Touch ID 键盘，然后重新运行命令。", sshLabel)
         case .biometryLocked:

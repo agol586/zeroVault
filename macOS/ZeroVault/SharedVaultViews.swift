@@ -20,7 +20,7 @@ struct SharedVaultViews: View {
     }
     private var notes: [Revision] {
         model.groups.compactMap { group in
-            guard group.versions.count == 1, let head = group.versions.first, head.value?.kind == .note else { return nil }
+            guard group.versions.count == 1, let head = group.versions.first, head.value?.kind == .sharedNote else { return nil }
             return head
         }
     }
@@ -55,15 +55,15 @@ struct SharedVaultViews: View {
                     }
                     if let record {
                         Section {
-                            identifier(L("共享箱 ID"), record.id)
+                            VaultIdentifier(L("共享箱 ID"), record.id)
                             if record.role == .viewer {
-                                identifier(L("这台 Mac 的设备 ID"), record.device.deviceID)
+                                VaultIdentifier(L("这台 Mac 的设备 ID"), record.device.deviceID)
                             }
                         }
                         if record.role == .owner { owner(record) } else { viewer(record) }
                     } else if let ref = joining.first(where: { $0.id == shared.selectedID }) {
                         Section(L("核对所有者身份")) {
-                            identifier(L("共享箱 ID"), ref.id)
+                            VaultIdentifier(L("共享箱 ID"), ref.id)
                             Text(L("获批后，这台 Mac 可以读取已有共享历史。请粘贴所有者提供的邀请，并通过可信通话核对 20 位码。"))
                             SharedPairingEntryView(title: L("所有者的配对邀请"), submitTitle: L("核验并登记这台 Mac")) { payload, code in
                                 _ = try SharedPairing.acceptInvite(payload, code: code)
@@ -105,7 +105,7 @@ struct SharedVaultViews: View {
                 }
             }
             .formStyle(.grouped)
-            .disabled(shared.busy)
+            .disabled(shared.busy || model.busy)
             if let failure = shared.failure ?? (record?.id == panel.managedVaultID ? panel.panelError : nil) {
                 HStack {
                     Label(failure, systemImage: "exclamationmark.triangle").foregroundStyle(VaultPalette.danger)
@@ -183,7 +183,7 @@ struct SharedVaultViews: View {
             Section(action.title) {
                 switch action {
                 case .approval(let device), .removal(let device):
-                    identifier(L("只读设备"), device)
+                    VaultIdentifier(L("只读设备"), device)
                 case .creation, .note:
                     EmptyView()
                 }
@@ -205,7 +205,7 @@ struct SharedVaultViews: View {
             Section(L("已授权设备")) {
                 ForEach(entry.members, id: \.self) { device in
                     HStack {
-                        identifier(device == entry.device.deviceID ? L("本机（所有者）") : L("只读设备"), device)
+                        VaultIdentifier(device == entry.device.deviceID ? L("本机（所有者）") : L("只读设备"), device)
                         Spacer()
                         if device != entry.device.deviceID {
                             Button(L("移出设备…"), role: .destructive) { confirmDevice = (entry, device) }
@@ -223,8 +223,8 @@ struct SharedVaultViews: View {
             }
             Section(L("从个人箱复制安全笔记")) {
                 Text(L("原件保留在个人箱。此后对原件的编辑不会自动发布。"))
-                if notes.isEmpty { Text(L("当前个人箱没有可复制的安全笔记。")) }
-                else {
+                SharedNoteDraft(model: model) { selectedNote = $0 }
+                if !notes.isEmpty {
                     SharedNotePicker(notes: notes, selection: $selectedNote)
                     if let note = notes.first(where: { $0.id == selectedNote }), let value = note.value {
                         DisclosureGroup(L("预览要发布的正文")) {
@@ -285,16 +285,6 @@ struct SharedVaultViews: View {
         }
     }
 
-    private func identifier(_ label: String, _ id: UUID) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(label)
-            Text(verbatim: id.uuidString)
-                .font(.caption.monospaced())
-                .textSelection(.enabled)
-                .speechSpellsOutCharacters()
-        }
-    }
-
     private func short(_ id: UUID) -> String { String(id.uuidString.prefix(8)) }
 }
 
@@ -306,6 +296,38 @@ private extension SharedPendingAction {
         case .removal: L("等待确认设备移出")
         case .note: L("等待确认笔记发布")
         }
+    }
+}
+
+private struct SharedNoteDraft: View {
+    @ObservedObject var model: VaultWorkspace
+    let saved: (UUID) -> Void
+    @State private var expanded = false
+    @State private var name = ""
+    @State private var bodyText = ""
+
+    var body: some View {
+        DisclosureGroup(L("新建共享笔记草稿"), isExpanded: $expanded) {
+            TextField(L("名称"), text: $name).vaultPlainTextInput()
+            TextField(L("正文"), text: $bodyText, axis: .vertical)
+                .lineLimit(3...8).vaultPlainTextInput().privacySensitive()
+            Button(L("保存到个人箱")) {
+                guard model.canModifyEntries, let session = model.session, model.recordActivity() else { return }
+                let draft = Entry(kind: .sharedNote, title: name, secret: bodyText)
+                let item = UUID()
+                model.runEntryEdit(session: session) { store in
+                    try await store.save(draft, item: item, parents: [], session: session)
+                } onSuccess: {
+                    expanded = false
+                    name = ""
+                    bodyText = ""
+                    if let row = model.heads.first(where: { $0.item == item }) { saved(row.id) }
+                }
+            }
+            .disabled(!model.canModifyEntries || [name, bodyText].contains { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+            if let error = model.error { Text(error).foregroundStyle(VaultPalette.danger) }
+        }
+        .onChange(of: [name, bodyText]) { _, _ in _ = model.recordActivity() }
     }
 }
 

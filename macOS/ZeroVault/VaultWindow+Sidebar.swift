@@ -13,10 +13,9 @@ extension VaultWindow {
         if favoritesOnly { return L("个人收藏") }
         if let domainFilter { return domainFilter == .enclave ? L("硬件隔区") : domainFilter.localizedTitle }
         #if os(macOS)
-        if recentOnly { return L("最近使用") }
-        if let collection { return collection.title }
+        if recents.isBrowsing { return L("最近使用") }
         #endif
-        if let category { return category.localizedLabel }
+        if let collection { return collection.title }
         return tagGroup == .all ? L("全部项目") : tagGroupTitle
     }
     var tagGroupTitle: String {
@@ -27,7 +26,11 @@ extension VaultWindow {
         }
     }
     private func tagGroupButton(_ title: String, _ group: TagGroup) -> some View {
+        #if os(macOS)
+        let selected = destination == .vault && tagGroup.identifier == group.identifier && !deletedOnly
+        #else
         let selected = tagGroup.identifier == group.identifier && !deletedOnly
+        #endif
         return Button {
             resetFilters()
             tagGroup = group
@@ -82,35 +85,60 @@ extension VaultWindow {
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
+    private var workspaceNavigation: some View {
+        VStack(spacing: 2) {
+            sidebarFilter(L("保险箱"), symbol: "lock.square.stack", color: VaultPalette.steel,
+                          selected: destination == .vault) {
+                desktopNavigation.select(.vault)
+            }
+            .keyboardShortcut("1", modifiers: .command)
+            .accessibilityIdentifier("sidebar.vault")
+            sidebarFilter(L("访问管理"), symbol: "person.badge.key", color: VaultPalette.teal,
+                          count: model.pendingApprovalCount == 0 ? nil : model.pendingApprovalCount,
+                          selected: destination.isAccess) {
+                desktopNavigation.select(.access(nil))
+            }
+            .keyboardShortcut("2", modifiers: .command)
+            .accessibilityIdentifier("sidebar.access")
+            sidebarFilter(L("活动记录"), symbol: "list.bullet.rectangle", color: VaultPalette.verification,
+                          selected: destination == .activity) {
+                desktopNavigation.select(.activity)
+            }
+            .keyboardShortcut("3", modifiers: .command)
+            .accessibilityIdentifier("sidebar.activity")
+        }
+        .padding(.horizontal, 10).padding(.bottom, 8)
+    }
+
     private var workspaceSidebarSections: some View {
         let groups = model.groups
         let sections: [(String, [LibraryCollection])] = [
-            (L("身份"), [.kind(.login), .kind(.passkey), .kind(.totp)]),
-            (L("开发"), [.enclaveSSH, .softwareSSH, .developerSecrets]),
+            (L("身份"), [.kind(.login), .kind(.secret), .kind(.passkey), .kind(.totp)]),
+            (L("开发"), [.enclaveSSH, .softwareSSH, .kind(.environment)]),
             (L("数字资产"), [.kind(.seed)])
         ]
         return Group {
             sidebarGroup(L("常用")) {
                 sidebarFilter(L("全部"), symbol: "square.stack", color: VaultPalette.steel, count: groups.count,
-                              selected: workspaceTool == nil && collection == nil && tagGroup == .all && category == nil && domainFilter == nil
-                                && !favoritesOnly && !recentOnly && !conflictsOnly && !deletedOnly) {
+                              selected: destination == .vault && collection == nil && tagGroup == .all && domainFilter == nil
+                                && !favoritesOnly && !recents.isBrowsing && !conflictsOnly && !deletedOnly) {
                     resetFilters()
                     libraryColumn = .content
                 }.accessibilityIdentifier("library.all")
-                sidebarFilter(L("收藏"), symbol: "star.fill", color: VaultPalette.brass,
+                sidebarFilter(L("个人收藏"), symbol: "star.fill", color: VaultPalette.brass,
                               count: groups.count { $0.versions.contains { $0.value?.isFavorite == true } },
-                              selected: workspaceTool == nil && favoritesOnly) {
+                              selected: destination == .vault && favoritesOnly) {
                     resetFilters()
                     favoritesOnly = true
                     libraryColumn = .content
                 }
                 sidebarFilter(L("最近"), symbol: "clock", color: VaultPalette.steel,
-                              count: groups.count { recentItems.contains($0.item) },
-                              selected: workspaceTool == nil && recentOnly && !deletedOnly) {
+                              count: groups.count { recents.ids.contains($0.item) },
+                              selected: destination == .vault && recents.isBrowsing && !deletedOnly) {
                     resetFilters()
-                    recentOnly = true
+                    recents.isBrowsing = true
                     libraryColumn = .content
-                }
+                }.accessibilityIdentifier("library.recent")
             }
             sidebarFilter(L("共享保险箱"), symbol: "person.2", color: VaultPalette.steel, selected: false) {
                 model.showingSharedVaults = true
@@ -125,9 +153,9 @@ extension VaultWindow {
 
     private func collectionButton(_ item: LibraryCollection) -> some View {
         let count = model.groups.count { group in group.versions.contains { $0.value.map(item.contains) == true } }
-        let type: EntryTypeAppearance = item == .enclaveSSH ? .enclaveSSH : item.kind.typeAppearance
+        let type = item.appearance
         return sidebarFilter(item.title, symbol: type.symbol, color: type.color, count: count,
-                             selected: workspaceTool == nil && collection == item) {
+                             selected: destination == .vault && collection == item) {
             resetFilters()
             collection = item
             libraryColumn = .content
@@ -149,7 +177,7 @@ extension VaultWindow {
 
     private var syncSymbol: String {
         switch model.syncState {
-        case .passwordConflict, .remoteMissing, .error: "exclamationmark.icloud.fill"
+        case .passwordConflict, .remoteMissing, .unsupportedFormat, .error: "exclamationmark.icloud.fill"
         case .synced: "checkmark.icloud.fill"
         default: "icloud"
         }
@@ -157,7 +185,7 @@ extension VaultWindow {
 
     private var syncColor: Color {
         switch model.syncState {
-        case .passwordConflict, .remoteMissing, .error: VaultPalette.danger
+        case .passwordConflict, .remoteMissing, .unsupportedFormat, .error: VaultPalette.danger
         case .syncing: VaultPalette.info
         case .synced: VaultPalette.success
         case .paused: VaultPalette.warning
@@ -320,6 +348,10 @@ extension VaultWindow {
         VStack(spacing: 0) {
             workspaceSidebarHeader
             sidebarBoxMenu.padding(.horizontal, 12).padding(.bottom, 6)
+            if model.session != nil {
+                workspaceNavigation
+                Divider()
+            }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 15) {
                     if model.directoryNeedsAttention { directoryDiagnostics }
@@ -327,15 +359,15 @@ extension VaultWindow {
                         workspaceSidebarSections
                         sidebarGroup(L("安全工具")) {
                             sidebarFilter(L("凭据生成器"), symbol: "wand.and.stars", color: VaultPalette.steel,
-                                          selected: workspaceTool == .generator) { openTool(.generator) }
+                                          selected: destination == .generator) { openTool(.generator) }
                             sidebarFilter(L("安全健康度"), symbol: "checkmark.shield", color: VaultPalette.teal,
-                                          selected: workspaceTool == .audit) { openTool(.audit) }
+                                          selected: destination == .audit) { openTool(.audit) }
                         }
                         sidebarGroup(L("安全域")) {
                             domainButton(.enclave)
                             domainButton(model.cloudDomainEnabled ? .cloud : .local)
                         }
-                        let extraKinds: [Entry.Kind] = [.note, .sshPublic, .hardware]
+                        let extraKinds: [Entry.Kind] = [.sharedNote, .sshPublic, .hardware]
                         let present = extraKinds.filter { kind in model.heads.contains { $0.value?.kind == kind } }
                         if !present.isEmpty {
                             sidebarGroup(L("其他条目")) {
@@ -361,7 +393,7 @@ extension VaultWindow {
             if model.session != nil || model.sockets != nil {
                 HStack(spacing: 4) {
                     Button { showingDeveloper = true } label: {
-                        connectionLabel(L("本机 SSH、CLI 与 MCP"), status: model.sockets == nil ? L("代理未启动") : L("代理运行中"),
+                        connectionLabel(L("接入方式"), status: model.sockets == nil ? L("代理未启动") : L("代理运行中"),
                                         symbol: "terminal", color: VaultPalette.teal)
                     }
                     Toggle(L("本机 SSH、CLI 与 MCP 代理"), isOn: Binding(
@@ -375,7 +407,7 @@ extension VaultWindow {
                 .padding(8)
                 .background(.quaternary.opacity(0.65), in: RoundedRectangle(cornerRadius: 10))
                 if model.pendingApprovalCount > 0 {
-                    Button(action: model.showApprovalInbox) {
+                    Button { if model.session == nil { model.showApprovalInbox() } else { desktopNavigation.select(.access(nil)) } } label: {
                         Label(L("待审批（%d）", model.pendingApprovalCount), systemImage: "bell.badge.fill")
                     }
                 }
@@ -389,12 +421,12 @@ extension VaultWindow {
                                     status: model.cloudConnectionStatus,
                                     symbol: syncSymbol, color: syncColor)
                 }.disabled(model.session == nil)
-                if let session = model.session, model.cloudDomainEnabled {
+                if let session = model.session, model.cloudDomainEnabled, !model.hasDamagedRevisions {
                     if model.cloudBusy {
                         ProgressView().controlSize(.small).accessibilityLabel(L("正在同步"))
                     } else {
                         VaultIconAction(L("立即同步"), systemImage: "arrow.triangle.2.circlepath") {
-                            Task { await model.synchronize(session) }
+                            Task { await model.synchronize(session, manual: true) }
                         }
                     }
                 }

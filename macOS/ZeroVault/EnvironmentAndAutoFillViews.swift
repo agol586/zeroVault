@@ -11,7 +11,7 @@ enum EntryAutoFillStatus: Equatable {
     case missingDomain
     case boxNotEnrolled(hasSupportedAlgorithm: Bool)
     case enrolledAlgorithmUnavailable(String)
-    case ready(algorithmName: String, domain: String)
+    case enrolled(algorithmName: String, domain: String)
 
     static func evaluate(entry: Entry,
                          hasConflict: Bool,
@@ -36,7 +36,7 @@ enum EntryAutoFillStatus: Equatable {
         guard availableAlgorithms.contains(where: { $0.rawValue == enrolledAlgorithmID }) else {
             return .enrolledAlgorithmUnavailable(algorithmName)
         }
-        return .ready(algorithmName: algorithmName, domain: domain)
+        return .enrolled(algorithmName: algorithmName, domain: domain)
     }
 
     var title: String {
@@ -48,7 +48,7 @@ enum EntryAutoFillStatus: Equatable {
         case .boxNotEnrolled(true): return L("本箱尚未启用系统自动填充")
         case .boxNotEnrolled(false): return L("当前设备不支持系统填充设备信封")
         case .enrolledAlgorithmUnavailable(let name): return L("本箱系统填充算法（%@）本机不可用", name)
-        case .ready(let algorithmName, _): return L("已就绪 · 系统自动填充（%@）", algorithmName)
+        case .enrolled(let algorithmName, _): return L("本箱已登记自动填充（%@）", algorithmName)
         }
     }
 
@@ -68,8 +68,8 @@ enum EntryAutoFillStatus: Equatable {
             return L("当前设备无法创建 Secure Enclave 设备信封，因此无法开启本箱系统填充。")
         case .enrolledAlgorithmUnavailable:
             return L("请在本机使用可用算法重新登记本箱系统填充。")
-        case .ready(_, let domain):
-            return L("已关联域名 %@。在系统设置中开启 ZeroVault 自动填充后即可使用。", domain)
+        case .enrolled(_, let domain):
+            return L("已关联域名 %@。自动填充需要在系统设置中启用 ZeroVault。", domain)
         }
     }
 
@@ -79,14 +79,14 @@ enum EntryAutoFillStatus: Equatable {
         case .conflict, .enrolledAlgorithmUnavailable: return "exclamationmark.triangle"
         case .missingDomain: return "globe"
         case .boxNotEnrolled(true): return "key.viewfinder"
-        case .ready: return "checkmark.shield"
+        case .enrolled: return "checkmark.shield"
         }
     }
 
     var isMuted: Bool {
         switch self {
         case .unavailableBuild, .unavailablePasskey, .boxNotEnrolled(false), .missingDomain: return true
-        case .conflict, .boxNotEnrolled(true), .enrolledAlgorithmUnavailable, .ready: return false
+        case .conflict, .boxNotEnrolled(true), .enrolledAlgorithmUnavailable, .enrolled: return false
         }
     }
 }
@@ -116,7 +116,7 @@ struct EntryAutoFillBanner: View {
 
     @ViewBuilder private func action(for status: EntryAutoFillStatus) -> some View {
         switch status {
-        case .unavailableBuild:
+        case .unavailableBuild, .enrolled:
             Button(L("查看环境检测…"), action: onShowGuide)
                 .buttonStyle(.bordered)
                 .disabled(busy)
@@ -151,7 +151,7 @@ struct EntryAutoFillBanner: View {
     var body: some View {
         if let status {
             let tint: Color? = switch status {
-            case .ready: VaultPalette.teal
+            case .enrolled: VaultPalette.teal
             case .conflict, .enrolledAlgorithmUnavailable: .orange
             default: nil
             }
@@ -194,7 +194,7 @@ struct EntryAutoFillBanner: View {
 struct SystemEnvironmentCheckItem: Identifiable, Equatable {
     let id: String
     let title: String
-    let supported: Bool
+    let supported: Bool?
     let summary: String
 }
 
@@ -210,9 +210,10 @@ struct SystemEnvironmentReport: Equatable {
     static func evaluate(
         appGroup: String?,
         keychainGroup: String?,
-        systemAutoFillEnabled: Bool,
+        systemAutoFillEnabled: Bool?,
         hasUnlockedBox: Bool,
         enrolledAutoFillAlgorithmID: String?,
+        autoFillIssue: String? = nil,
         cloudContainerID: String?,
         cloudConnected: Bool,
         cloudConfigurationInvalid: Bool,
@@ -230,21 +231,31 @@ struct SystemEnvironmentReport: Equatable {
             L("未配置 ZV_APP_GROUP 或 ZV_KEYCHAIN_GROUP，开发构建默认不启用共享扩展。")
         }
 
-        let autoFillSupported = groupsConfigured && systemAutoFillEnabled
-        let autoFillSummary: String = {
+        let (autoFillSupported, autoFillSummary): (Bool?, String) = {
             guard groupsConfigured else {
-                return L("需先配置 App Group 与签名，再在系统设置中开启 ZeroVault 自动填充。")
+                return (false, L("需先配置 App Group 与签名，再在系统设置中开启 ZeroVault 自动填充。"))
             }
+            if let autoFillIssue { return (false, autoFillIssue) }
+            guard let systemAutoFillEnabled else { return (nil, L("正在检查系统自动填充…")) }
             guard systemAutoFillEnabled else {
-                return L("应用已具备扩展配置，请在系统设置中开启 ZeroVault 自动填充。")
+                return (false, L("应用已具备扩展配置，请在系统设置中开启 ZeroVault 自动填充。"))
             }
-            if let enrolledAutoFillAlgorithmID {
-                let name = DeviceEnvelopeAlgorithm(rawValue: enrolledAutoFillAlgorithmID)?.displayName ?? enrolledAutoFillAlgorithmID
-                return L("系统设置已开启，当前箱已登记（%@）。", name)
+            guard hasUnlockedBox else {
+                return (false, L("系统设置已开启，解锁保险箱后可配置本箱填充。"))
             }
-            return hasUnlockedBox
-                ? L("系统设置已开启，可为当前保险箱登记系统填充。")
-                : L("系统设置已开启，解锁保险箱后可配置本箱填充。")
+            guard !availableEnvelopeAlgorithms.isEmpty else {
+                return (false, L("当前设备无法创建 Secure Enclave 设备信封，因此无法开启本箱系统填充。"))
+            }
+            guard let enrolledAutoFillAlgorithmID else {
+                return (false, L("系统设置已开启，可为当前保险箱登记系统填充。"))
+            }
+            guard let algorithm = availableEnvelopeAlgorithms.first(where: { $0.rawValue == enrolledAutoFillAlgorithmID }) else {
+                return (false, L("请在本机使用可用算法重新登记本箱系统填充。"))
+            }
+            guard biometricsAvailable else {
+                return (false, L("此保险箱已授权。自动填充需要生物识别，请在 Touch ID 或 Face ID 可用时重新检测。"))
+            }
+            return (true, L("系统设置已开启，当前箱已登记（%@）。", algorithm.displayName))
         }()
 
         let validCloudContainer = cloudContainerID.flatMap { !$0.isEmpty && !$0.contains("$") ? $0 : nil }
@@ -276,7 +287,7 @@ struct SystemEnvironmentReport: Equatable {
         }
 
         let passkeyAlgorithmsAvailable = es256PasskeyAvailable || mldsa65PasskeyAvailable
-        let passkeyRegistrationSupported = autoFillSupported && passkeyAlgorithmsAvailable
+        let passkeyRegistrationSupported = passkeyAlgorithmsAvailable ? autoFillSupported : false
         let passkeyRegistrationSummary: String = {
             guard passkeyAlgorithmsAvailable else {
                 return L("当前运行环境不支持通行密钥注册。")
@@ -284,9 +295,7 @@ struct SystemEnvironmentReport: Equatable {
             guard groupsConfigured else {
                 return L("需由网站或其它 App 通过系统凭据扩展发起注册（不可手动新建）；请先配置 App Group 与签名。")
             }
-            guard systemAutoFillEnabled else {
-                return L("需由网站或其它 App 通过系统凭据扩展发起注册（不可手动新建）；请在系统设置中开启 ZeroVault 自动填充。")
-            }
+            guard autoFillSupported == true else { return autoFillSummary }
             return L("可由网站或其它 App 通过系统凭据扩展注册通行密钥（不可在应用内手动新建）。")
         }()
 
@@ -376,8 +385,10 @@ struct SystemEnvironmentSheet: View {
     let availableAlgorithms: [DeviceEnvelopeAlgorithm]
     let onEnrollAutoFill: (DeviceEnvelopeAlgorithm) -> Void
     let onDisableAutoFill: () -> Void
+    var readAutoFillEnabled: @MainActor () async -> Bool = { await ASCredentialIdentityStore.shared.state().isEnabled }
     @Environment(\.dismiss) private var dismiss
-    @State private var systemAutoFillEnabled = false
+    @Environment(\.scenePhase) private var phase
+    @State private var systemAutoFillEnabled: Bool?
     @State private var biometricsAvailable = VaultStore.biometricsAvailable
     @State private var refreshToken = UUID()
 
@@ -390,6 +401,7 @@ struct SystemEnvironmentSheet: View {
             systemAutoFillEnabled: systemAutoFillEnabled,
             hasUnlockedBox: model.session != nil,
             enrolledAutoFillAlgorithmID: enrolledAlgorithmID,
+            autoFillIssue: model.autoFillIssue,
             cloudContainerID: cloudContainer,
             cloudConnected: model.cloud != nil,
             cloudConfigurationInvalid: model.cloudConfigurationInvalid,
@@ -409,11 +421,15 @@ struct SystemEnvironmentSheet: View {
                     Section(section.title) {
                         ForEach(section.items) { item in
                             HStack(alignment: .top, spacing: 10) {
-                                Image(systemName: item.supported ? "checkmark.circle.fill" : "minus.circle")
-                                    .foregroundStyle(item.supported ? Color.green : Color.secondary)
-                                    .imageScale(.medium)
-                                    .padding(.top, 2)
-                                    .accessibilityLabel(item.supported ? L("支持") : L("不支持"))
+                                if let supported = item.supported {
+                                    Image(systemName: supported ? "checkmark.circle.fill" : "minus.circle")
+                                        .foregroundStyle(supported ? Color.green : Color.secondary)
+                                        .imageScale(.medium)
+                                        .padding(.top, 2)
+                                        .accessibilityLabel(supported ? L("支持") : L("不支持"))
+                                } else {
+                                    ProgressView().controlSize(.small).accessibilityHidden(true)
+                                }
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(item.title).font(.body.weight(.medium))
                                     Text(item.summary)
@@ -445,20 +461,24 @@ struct SystemEnvironmentSheet: View {
         .frame(width: 520, height: 520)
         #endif
         .navigationTitle(L("系统环境检测"))
-        .task(id: refreshToken) {
+        .task(id: phase == .active ? refreshToken : nil) {
+            guard phase == .active else { return }
             biometricsAvailable = VaultStore.biometricsAvailable
-            guard environmentConfigured else {
-                systemAutoFillEnabled = false
-                return
-            }
-            let enabled = await ASCredentialIdentityStore.shared.state().isEnabled
+            guard environmentConfigured else { return }
+            systemAutoFillEnabled = nil
+            let enabled = await readAutoFillEnabled()
             guard !Task.isCancelled else { return }
+            // The system may have been disabled when this vault was enrolled.
+            if enabled && (model.suggestionsFailed || enrolledAlgorithmID != nil) {
+                await model.refreshSystemIdentities()?.value
+                guard !Task.isCancelled else { return }
+            }
             systemAutoFillEnabled = enabled
         }
     }
 
     @ViewBuilder private var autoFillControl: some View {
-        if availableAlgorithms.isEmpty {
+        if availableAlgorithms.isEmpty || model.hasDamagedRevisions {
             if enrolledAlgorithmID != nil {
                 Button(L("停用"), role: .destructive, action: onDisableAutoFill)
                     .disabled(model.busy)

@@ -10,16 +10,47 @@ struct SheetPrivacy: ViewModifier {
     }
 }
 
+extension RevisionSummary {
+    var historyLabel: String {
+        let time = createdAt.map { L10n.timestamp($0, time: .standard) } ?? L("时间未记录")
+        return time + " · " + id.uuidString.prefix(8)
+    }
+}
+
+extension EnvironmentRestrictions {
+    func warning(replacing current: [Self]) -> String? {
+        let removed = current.reduce(Self()) { $0.union($1) }.subtracting(self)
+        var warnings = [String]()
+        if removed.contains(.httpOnly) {
+            warnings.append(L("此版本不限于 HTTP 代理。获批的进程可以读取所选变量的明文。"))
+        }
+        if removed.contains(.highRisk) {
+            warnings.append(L("此版本没有高风险标签。符合条件的 zv run 请求可设为「始终允许」，MCP 只读请求也可能复用授权。"))
+        }
+        return warnings.isEmpty ? nil : warnings.joined(separator: "\n")
+    }
+}
+
+extension VersionChoice {
+    var confirmationMessage: String {
+        let effect = heads.count > 1
+            ? L("将以所选版本解决当前冲突。所有分支都会保留在历史中。")
+            : L("历史版本会保留。")
+        let warning = revision.environmentRestrictions?.warning(replacing: currentRestrictions)
+        return [revision.title + "\n" + revision.historyLabel, effect, warning]
+            .compactMap { $0 }.joined(separator: "\n\n")
+    }
+}
+
 struct VersionHistory: View {
     @ObservedObject var model: VaultWorkspace
-    let session: Session
-    let item: UUID
+    let target: VersionHistoryTarget
     let didRestore: () -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var rows: [RevisionSummary] = []
     @State private var loading = true
     @State private var loadError: String?
-    @State private var selected: RevisionSummary?
+    @State private var selected: VersionChoice?
     @State private var problem: String?
     @State private var confirming = false
     @State private var working = false
@@ -29,7 +60,9 @@ struct VersionHistory: View {
         defer { loading = false }
         do {
             guard let store = model.store else { throw VaultError.locked }
-            rows = try await store.versions(of: item, session: session)
+            let history = try await store.versions(of: target.item, session: target.session)
+            guard !Task.isCancelled, model.historyTarget?.id == target.id else { return }
+            rows = history
         } catch {
             rows = []
             loadError = L(error)
@@ -37,7 +70,7 @@ struct VersionHistory: View {
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            VaultHeading(title: L("版本历史"), subtitle: session.box.name, symbol: "clock.arrow.circlepath")
+            VaultHeading(title: L("版本历史"), subtitle: target.session.box.name, symbol: "clock.arrow.circlepath")
             let hasConflict = rows.filter(\.isHead).count > 1
             List(rows) { row in
                 VStack(alignment: .leading, spacing: 4) {
@@ -46,11 +79,14 @@ struct VersionHistory: View {
                         if row.isHead { Text(L("当前版本")).font(.footnote).foregroundStyle(.secondary) }
                         if row.isDeleted { Image(systemName: "trash").accessibilityLabel(L("已删除")) }
                     }
-                    Text((row.createdAt?.formatted() ?? L("时间未记录")) + " · " + row.id.uuidString.prefix(8)).font(.footnote).foregroundStyle(.secondary)
-                    if !row.isDeleted && (!row.isHead || hasConflict) {
-                        Button(L("恢复此版本…")) { selected = row; confirming = true }
-                    } else if row.isDeleted && row.isHead && hasConflict {
-                        Button(L("保留删除…")) { selected = row; confirming = true }
+                    Text(verbatim: row.historyLabel).font(.footnote).foregroundStyle(.secondary)
+                    if row.isDeleted ? row.isHead && hasConflict : !row.isHead || hasConflict {
+                        Button(row.isDeleted ? L("保留删除…") : L("恢复此版本…")) {
+                            selected = VersionChoice(row, in: rows)
+                            confirming = true
+                        }
+                        .disabled(!model.canModifyEntries)
+                        .accessibilityValue(Text(verbatim: row.title + " · " + row.historyLabel))
                     }
                 }
             }
@@ -71,38 +107,31 @@ struct VersionHistory: View {
             HStack { Spacer(); Button(L("完成")) { dismiss() }.keyboardShortcut(.cancelAction) }
         }
         .padding().frame(minWidth: 300, minHeight: 320)
-        .disabled(working).interactiveDismissDisabled(working)
+        .disabled(working || model.busy).interactiveDismissDisabled(working)
         .task { await reload() }
-        .confirmationDialog(selected?.isDeleted == true ? L("移到已删除条目？") : L("将所选版本保存为当前版本？"),
+        .confirmationDialog(selected?.revision.isDeleted == true ? L("移到已删除条目？") : L("将所选版本保存为当前版本？"),
                             isPresented: $confirming, titleVisibility: .visible, presenting: selected) { selected in
-            Button(selected.isDeleted ? L("确认删除") : L("恢复版本"), role: selected.isDeleted ? .destructive : nil) {
-                guard let store = model.store else { return }
-                let parents = Set(rows.filter(\.isHead).map(\.id))
+            Button(selected.revision.isDeleted ? L("确认删除") : L("恢复版本"),
+                   role: selected.revision.isDeleted ? .destructive : nil) {
                 working = true
+                problem = nil
                 Task {
                     defer { working = false }
                     do {
-                        if selected.isDeleted { try await store.save(nil, item: item, parents: parents, session: session) }
-                        else { try await store.restoreVersion(selected.id, of: item, currentHeads: parents, session: session) }
+                        if try await model.applyVersion(selected, to: target) {
+                            didRestore()
+                            dismiss()
+                        }
                     } catch {
+                        guard model.historyTarget?.id == target.id else { return }
                         problem = L(error)
                         await reload()
-                        return
-                    }
-                    do {
-                        let contents = try await store.contents(session)
-                        guard model.session == session else { return }
-                        model.show(contents, session: session, afterEdit: true); didRestore(); dismiss()
-                    } catch {
-                        guard model.session == session else { return }
-                        model.lock()
-                        model.notify(L("版本已保存。请重新解锁以读取最新条目。"), severity: .warning)
                     }
                 }
             }
             Button(L("取消"), role: .cancel) {}
         } message: { selected in
-            Text(selected.title + " · " + selected.id.uuidString.prefix(8) + "\n" + L("历史版本会保留。"))
+            Text(verbatim: selected.confirmationMessage)
         }
     }
 }
@@ -156,9 +185,12 @@ struct PasswordStrengthAssessment: Equatable {
     }
 }
 
-struct LoginPasswordField: View {
+struct CredentialValueField: View {
+    let isLogin: Bool
+    let isNew: Bool
     @Binding var password: String
-    let copy: (String) -> Void
+    let feedbackID: UUID
+    let copy: (String) -> Bool
     @State private var replacing = false
     @State private var includeSymbols = true
     @Environment(\.colorSchemeContrast) private var contrast
@@ -169,12 +201,22 @@ struct LoginPasswordField: View {
         else { replacing = true }
     }
 
+    private var copyButton: some View {
+        VaultCopyAction(isLogin ? L("复制当前输入的密码") : L("复制机密信息")) { copy(password) }
+            .id(feedbackID)
+            .disabled(password.isEmpty)
+    }
+
     var body: some View {
-        VaultFormField(L("密码"), text: $password, prompt: L("输入密码"), kind: .newPassword, revealable: true, revealLabel: L("密码")) {
-            VaultCopyAction(L("复制当前输入的密码")) { copy(password) }
-                .disabled(password.isEmpty)
+        if isLogin {
+            VaultFormField(L("密码"), text: $password, prompt: L("输入密码"), kind: .newPassword,
+                           revealable: true, revealLabel: L("密码"), fieldIdentifier: "entry.password") {
+                copyButton
+            }
+        } else {
+            SensitiveTextEditor(.secret, text: $password, isNew: isNew) { copyButton }
         }
-        if let assessment = PasswordStrengthAssessment.evaluate(password) {
+        if isLogin, let assessment = PasswordStrengthAssessment.evaluate(password) {
             let tint = contrast == .increased ? Color.primary : assessment.level.color
             HStack(spacing: 8) {
                 HStack(spacing: 3) {
@@ -192,14 +234,14 @@ struct LoginPasswordField: View {
             .accessibilityElement(children: .combine)
             .accessibilityLabel(L("密码强度：%@，%@", assessment.level.label, assessment.summary))
         }
-        Menu(L("生成随机密码")) {
+        Menu(isLogin ? L("生成随机密码") : L("生成随机值")) {
             Button(L("24 位字母、数字和符号")) { requestPassword(symbols: true) }
             Button(L("24 位字母和数字")) { requestPassword(symbols: false) }
         }
-        .confirmationDialog(L("替换编辑框中的密码？"), isPresented: $replacing) {
+        .confirmationDialog(isLogin ? L("替换编辑框中的密码？") : L("替换当前机密信息？"), isPresented: $replacing) {
             Button(L("生成并替换")) { password = LoginPasswordGenerator.generate(includingSymbols: includeSymbols) }
             Button(L("取消"), role: .cancel) {}
-        } message: { Text(L("保存更改后才会更新保险箱条目。网站密码需在对应服务中修改。")) }
+        } message: { Text(isLogin ? L("保存更改后才会更新保险箱条目。网站密码需在对应服务中修改。") : L("生成的随机值不会更新外部服务的密钥。")) }
     }
 }
 
@@ -223,16 +265,80 @@ extension PasswordFinding {
     }
 }
 
-struct BreachCheckTarget: Equatable {
+struct BreachCheckTarget: Hashable {
     let session: Session
     let revisionID: UUID
 
+    static func candidate(_ versions: [Revision]) -> Revision? {
+        guard versions.count == 1, let row = versions.first,
+              let entry = row.value, entry.kind == .login, !entry.secret.isEmpty else { return nil }
+        return row
+    }
+
     @MainActor
     func login(in model: VaultWorkspace) -> Entry? {
-        guard model.session == session,
-              let entry = model.heads.first(where: { $0.id == revisionID })?.value,
-              entry.kind == .login, !entry.secret.isEmpty else { return nil }
-        return entry
+        guard model.session == session else { return nil }
+        return model.groups.lazy.compactMap { Self.candidate($0.versions) }
+            .first { $0.id == revisionID }?.value
+    }
+}
+
+/// One review per set of heads. Retain display metadata only, never credential material.
+final class PasswordReviewIndex {
+    struct Login: Identifiable {
+        let id: UUID
+        let title: String
+        var account: String
+        let conflict: Bool
+        let canLink: Bool
+        var label: String { account.isEmpty ? title : title + " · " + account }
+    }
+
+    let logins: [UUID: Login]
+    let missingMFA: [Login]
+    let breachCandidates: [Login]
+    let hasConflicts: Bool
+    let hardwareCount: Int
+    let softwareCount: Int
+
+    @MainActor init(model: VaultWorkspace) {
+        var rows: [UUID: Login] = [:]
+        var matchingIDs: [String: [UUID]] = [:]
+        var conflicts = false
+        var hardware = 0
+        var software = 0
+        for group in model.groups {
+            let conflict = group.versions.count > 1
+            for row in group.versions {
+                guard let entry = row.value else { continue }
+                if conflict {
+                    if [.login, .totp, .passkey].contains(entry.kind) { conflicts = true }
+                } else if entry.isDeviceBound { hardware += 1 }
+                else { software += 1 }
+                guard entry.kind == .login else { continue }
+                let account = [entry.service ?? "", entry.username]
+                    .filter { !$0.isEmpty }.joined(separator: " · ")
+                let login = Login(id: row.id, title: entry.title, account: account, conflict: conflict,
+                                  canLink: PasswordAudit.mfaAccount(for: entry) != nil)
+                rows[row.id] = login
+                matchingIDs[login.label, default: []].append(row.id)
+            }
+        }
+        for ids in matchingIDs.values where ids.count > 1 {
+            for id in ids {
+                guard var login = rows[id] else { continue }
+                login.account = [login.account, String(id.uuidString.prefix(8))].filter { !$0.isEmpty }.joined(separator: " · ")
+                rows[id] = login
+            }
+        }
+        logins = rows
+        breachCandidates = model.groups.compactMap { group in
+            BreachCheckTarget.candidate(group.versions).flatMap { rows[$0.id] }
+        }
+        missingMFA = PasswordAudit.loginsWithoutSavedMFA(model.heads).compactMap { rows[$0.id] }
+        hasConflicts = conflicts
+        hardwareCount = hardware
+        softwareCount = software
     }
 }
 
@@ -243,14 +349,13 @@ struct PasswordReview: View {
     let addMFA: (UUID) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var result: String?
-    @State private var selected: UUID?
+    @State private var selected: BreachCheckTarget?
     @State private var pickingDirectory = false
     @State private var directoryTarget: BreachCheckTarget?
 
     private var target: BreachCheckTarget? {
-        guard let selected, let session = model.session else { return nil }
-        let target = BreachCheckTarget(session: session, revisionID: selected)
-        return target.login(in: model) == nil ? nil : target
+        guard let selected, selected.login(in: model) != nil else { return nil }
+        return selected
     }
     @State private var job: Task<Void, Never>?
     @State private var requestID = UUID()
@@ -265,7 +370,7 @@ struct PasswordReview: View {
         let token = requestID
         job = Task {
             defer { if requestID == token { job = nil } }
-            guard !Task.isCancelled, let entry = target.login(in: model) else { return }
+            guard !Task.isCancelled, !model.lockIfExpired(), let entry = target.login(in: model) else { return }
             let scoped = directory?.startAccessingSecurityScopedResource() == true
             defer { if scoped { directory?.stopAccessingSecurityScopedResource() } }
             let message: String
@@ -276,81 +381,87 @@ struct PasswordReview: View {
                 let source = directory == nil ? L("联网查询") : L("本地哈希库")
                 message = count == 0
                     ? L("%@未收录此密码。", source)
-                    : L("%@记录此密码出现 %d 次。", source, count)
+                    : L("%@记录此密码出现 %@ 次。", source, count.formatted())
             } catch { message = L(error) }
-            guard !Task.isCancelled, requestID == token, self.target == target else { return }
+            guard !Task.isCancelled, requestID == token, !model.lockIfExpired(), self.target == target else { return }
             result = message
         }
     }
 
+    private var review: PasswordReviewIndex { model.passwordReview }
+
+    @ViewBuilder private var coverageNotice: some View {
+        if model.unreadableRevisions > 0 {
+            Label(L("部分修订无法读取，检查结果不完整。"), systemImage: "exclamationmark.triangle")
+        }
+        if review.hasConflicts {
+            Label(L("MFA 和泄露检查已跳过有冲突的条目，请先解决版本冲突。"), systemImage: "exclamationmark.triangle")
+        }
+    }
+
     @ViewBuilder private func passwordRows(_ findings: [PasswordFinding]) -> some View {
-        if findings.isEmpty { Label(L("未发现弱密码或跨条目复用"), systemImage: "checkmark.circle") }
+        if findings.isEmpty, model.unreadableRevisions == 0 { Label(L("未发现弱密码或跨条目复用"), systemImage: "checkmark.circle") }
         ForEach(findings) { finding in
-            if embedded {
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(finding.title).font(.callout.weight(.medium))
-                        Text(finding.reasons).font(.footnote).foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 0)
-                    Button(L("前往修复")) { repairPassword(finding.id) }.buttonStyle(.bordered)
-                }.padding(.vertical, 6)
-            } else {
-                Button {
-                    dismiss()
-                    repairPassword(finding.id)
-                } label: {
-                    LabeledContent(finding.title, value: finding.reasons)
-                }.accessibilityHint(L("前往编辑或处理冲突"))
+            if let login = review.logins[finding.id] {
+                reviewRow(login, reason: finding.reasons, action: login.conflict ? L("解决冲突") : L("前往修复")) {
+                    repairPassword(login.id)
+                }
             }
         }
     }
 
-    @ViewBuilder private func mfaRows(_ missing: [Revision]) -> some View {
-        if missing.isEmpty { Label(L("未发现缺少 MFA 记录的登录条目"), systemImage: "checkmark.circle") }
-        ForEach(missing) { row in
-            if let entry = row.value {
-                let canLink = PasswordAudit.mfaAccount(for: entry) != nil
-                let account = [entry.service ?? "", entry.username].filter { !$0.isEmpty }.joined(separator: " · ")
-                let action = canLink ? L("添加动态验证码") : L("补全域名和账号")
-                let perform = {
-                    if !embedded { dismiss() }
-                    if canLink { addMFA(row.id) } else { repairPassword(row.id) }
-                }
-                if embedded {
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Label(entry.title, systemImage: "shield")
-                            if !account.isEmpty { Text(account).font(.footnote).foregroundStyle(.secondary) }
-                        }
-                        Spacer(minLength: 0)
-                        Button(action, action: perform).buttonStyle(.bordered)
-                    }.padding(.vertical, 6)
-                } else {
-                    Button(action: perform) {
-                        LabeledContent {
-                            Text(action)
-                        } label: {
-                            Text(entry.title)
-                            if !account.isEmpty { Text(account) }
-                        }
-                    }
-                }
+    @ViewBuilder private func mfaRows(_ missing: [PasswordReviewIndex.Login]) -> some View {
+        if missing.isEmpty, model.unreadableRevisions == 0, !review.hasConflicts {
+            Label(L("未发现缺少 MFA 记录的登录条目"), systemImage: "checkmark.circle")
+        }
+        ForEach(missing) { login in
+            reviewRow(login, action: login.canLink ? L("添加动态验证码") : L("补全域名和账号")) {
+                if login.canLink { addMFA(login.id) } else { repairPassword(login.id) }
+            }
+        }
+    }
+
+    @ViewBuilder func reviewRow(_ login: PasswordReviewIndex.Login, reason: String? = nil,
+                                action: String, perform: @escaping () -> Void) -> some View {
+        let identity = VStack(alignment: .leading, spacing: 3) {
+            Text(verbatim: login.title).font(.callout.weight(.medium))
+            if !login.account.isEmpty { Text(verbatim: login.account).font(.footnote).foregroundStyle(.secondary) }
+            if let reason { Text(reason).font(.footnote).foregroundStyle(.secondary) }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        if embedded {
+            let button = Button(action, action: perform).buttonStyle(.bordered)
+                .accessibilityLabel([action, login.label].joined(separator: " · "))
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) { identity.fixedSize(); Spacer(minLength: 0); button.fixedSize() }
+                VStack(alignment: .leading, spacing: 8) { identity; button }
+            }.padding(.vertical, 6)
+        } else {
+            Button {
+                dismiss()
+                perform()
+            } label: {
+                VStack(alignment: .leading, spacing: 5) {
+                    identity
+                    Text(action).font(.callout).foregroundStyle(Color.accentColor)
+                }.frame(maxWidth: .infinity, alignment: .leading)
             }
         }
     }
 
     private var breachLookup: some View {
-        let logins = model.heads.filter { $0.value?.kind == .login && $0.value?.secret.isEmpty == false }
+        let logins = review.breachCandidates
         return VStack(alignment: .leading, spacing: 8) {
             Picker(L("检查泄露记录"), selection: $selected) {
-                Text(L("选择登录条目")).tag(nil as UUID?)
+                Text(L("选择登录条目")).tag(nil as BreachCheckTarget?)
                 ForEach(logins) { row in
-                    if let entry = row.value {
-                        Text(Self.loginLabel(entry, id: row.id)).tag(Optional(row.id))
+                    if let session = model.session {
+                        Text(verbatim: row.label)
+                            .tag(Optional(BreachCheckTarget(session: session, revisionID: row.id)))
                     }
                 }
             }
+            .disabled(logins.isEmpty)
             .onChange(of: target) { _, current in
                 cancelQuery()
                 directoryTarget = nil
@@ -372,11 +483,6 @@ struct PasswordReview: View {
         }
     }
 
-    static func loginLabel(_ entry: Entry, id: UUID) -> String {
-        [entry.title, entry.service ?? "", entry.username, String(id.uuidString.prefix(8))]
-            .filter { !$0.isEmpty }.joined(separator: " · ")
-    }
-
     #if os(macOS)
     private func auditMetric(_ title: String, count: Int, symbol: String, tint: Color) -> some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -390,20 +496,19 @@ struct PasswordReview: View {
 
     var body: some View {
         let findings = model.orderedPasswordFindings
-        let missingMFA = PasswordAudit.loginsWithoutSavedMFA(model.heads)
+        let missingMFA = review.missingMFA
         let heading = VaultHeading(title: L("安全健康度"), subtitle: model.selected?.name ?? "", symbol: "checkmark.shield")
         return Group {
             #if os(macOS)
             if embedded {
-                let entries = model.groups.compactMap { $0.versions.compactMap(\.value).first }
-                let sepCount = entries.count(where: \.isDeviceBound)
                 let softwareDomain: AssetDomainBadge.Domain = model.cloudDomainEnabled ? .cloud : .local
                 VaultDetailSurface {
+                    coverageNotice
                     HStack(alignment: .top, spacing: 10) {
                         auditMetric(L("待处理问题"), count: findings.count + missingMFA.count, symbol: "exclamationmark.shield", tint: .teal)
-                        auditMetric(L("SEP 硬件密钥"), count: sepCount, symbol: "cpu", tint: .orange)
+                        auditMetric(L("SEP 硬件密钥"), count: review.hardwareCount, symbol: "cpu", tint: .orange)
                         auditMetric(softwareDomain == .cloud ? model.activeSyncBackend.shortE2EETitle : softwareDomain.localizedTitle,
-                                    count: entries.count - sepCount,
+                                    count: review.softwareCount,
                                     symbol: softwareDomain == .cloud ? model.activeSyncBackend.symbol : softwareDomain.symbol, tint: .blue)
                     }
                     VaultDetailSection(title: L("密码风险 · %d", findings.count)) {
@@ -441,10 +546,11 @@ struct PasswordReview: View {
         .onDisappear { directoryTarget = nil; cancelQuery() }
     }
 
-    private func reviewSheet(heading: VaultHeading, findings: [PasswordFinding], missingMFA: [Revision]) -> some View {
+    private func reviewSheet(heading: VaultHeading, findings: [PasswordFinding], missingMFA: [PasswordReviewIndex.Login]) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             heading
             List {
+                coverageNotice
                 Section(L("密码风险 · %d", findings.count)) { passwordRows(findings) }
                 Section {
                     mfaRows(missingMFA)
@@ -481,6 +587,7 @@ struct VaultSecretGenerator: View {
     @Environment(\.scenePhase) private var phase
     @State private var options = Options()
     @State private var output = ""
+    @State private var draftClipboard = DraftClipboard()
     @State private var error: String?
 
     private var entropy: Double {
@@ -492,6 +599,7 @@ struct VaultSecretGenerator: View {
     }
 
     private func regenerate() {
+        draftClipboard.invalidate(in: model)
         do {
             switch options.mode {
             case .password: output = LoginPasswordGenerator.generate(includingSymbols: options.symbols, length: options.length)
@@ -533,12 +641,15 @@ struct VaultSecretGenerator: View {
             HStack(alignment: .top, spacing: 8) {
                 Text(output.isEmpty ? L("点击重新生成") : output)
                     .font(embedded ? .title3.monospaced().weight(.medium) : .body.monospaced())
-                    .textSelection(.enabled)
+                    .textSelection(.disabled).privacySensitive()
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
                 VaultIconAction(L("重新生成"), systemImage: "arrow.clockwise") { regenerate() }
-                VaultCopyAction(L("复制生成结果")) { model.copySecret(output) }
-                    .disabled(output.isEmpty)
+                VaultCopyAction(L("复制生成结果")) { [session = model.session] in
+                    draftClipboard.copy(output, in: model, session: session)
+                }
+                .id(output.isEmpty ? nil : draftClipboard.feedbackID)
+                .disabled(output.isEmpty)
             }
             if let error { Text(error).foregroundStyle(.red) }
         }
@@ -601,28 +712,70 @@ struct VaultSecretGenerator: View {
 }
 
 struct VaultCommandPalette: View {
-    struct Command {
+    enum Action: Hashable {
+        case create, generator, audit, lock, entry(UUID)
+        #if os(macOS)
+        case vault, access, activity
+        #endif
+    }
+
+    struct Choice {
+        let action: Action
+        let session: Session
+
+        @MainActor func isCurrent(in model: VaultWorkspace) -> Bool {
+            guard model.session == session, !model.lockIfExpired() else { return false }
+            if case .entry(let item) = action {
+                return model.heads.contains { $0.item == item && $0.value != nil }
+            }
+            return true
+        }
+    }
+
+    struct Command: Identifiable {
+        let id: Action
         let title: String
         let symbol: String
         var keywords = ""
         var subtitle = ""
         var shortcut: String? = nil
-        var isEntry = false
         var tint: Color? = nil
-        let call: () -> Void
+        var spokenLabel: String {
+            [title, subtitle].filter { !$0.isEmpty }.joined(separator: " · ")
+        }
+
+        // Prefer the command being named over another action that mentions it.
+        func matchRank(for query: String) -> Int? {
+            guard !query.isEmpty else { return 0 }
+            let fields = [title, keywords]
+            if fields.contains(where: { $0.localizedCaseInsensitiveCompare(query) == .orderedSame }) { return 0 }
+            if fields.contains(where: {
+                $0.range(of: query, options: [.anchored, .caseInsensitive], locale: .current) != nil
+            }) { return 1 }
+            return (title + " " + keywords).localizedCaseInsensitiveContains(query) ? 2 : nil
+        }
+
+        var isEntry: Bool {
+            if case .entry = id { return true }
+            return false
+        }
     }
 
-    let commands: [Command]
-    let entries: [Revision]
-    let verifiedWalletAddresses: [UUID: WalletAddresses]
-    let open: (UUID) -> Void
+    @ObservedObject var model: VaultWorkspace
+    @State private var origin: Session
+    let select: (Choice) -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var searchFocused: Bool
     @State private var query = ""
-    @State private var highlighted = 0
+    @State private var highlighted: Action?
+    @State private var hovered: Action?
 
-    private var results: [Command] { results(for: query) }
+    init(model: VaultWorkspace, session: Session, select: @escaping (Choice) -> Void) {
+        self.model = model
+        _origin = State(initialValue: session)
+        self.select = select
+    }
 
     private static func entrySubtitle(_ entry: Entry) -> String {
         let secondary: String = switch entry.kind {
@@ -633,55 +786,87 @@ struct VaultCommandPalette: View {
         return secondary.isEmpty ? entry.typeAppearance.title : entry.typeAppearance.title + " · " + secondary
     }
 
-    func results(for query: String) -> [Command] {
+    static func results(for query: String, entries: [Revision],
+                        verifiedWalletAddresses: [UUID: WalletAddresses] = [:]) -> [Command] {
+        var commands: [Command] = [
+            .init(id: .create, title: L("新建条目"), symbol: "plus", keywords: L("new 钱包 wallet SSH"), shortcut: "⌘N", tint: VaultPalette.accent),
+            .init(id: .generator, title: L("密码与密钥生成器"), symbol: "wand.and.stars", keywords: "generate password token", tint: VaultPalette.steel),
+            .init(id: .audit, title: L("安全健康度"), symbol: "checkmark.shield", keywords: "audit mfa", tint: VaultPalette.teal),
+            .init(id: .lock, title: L("立即锁定保险箱"), symbol: "lock", keywords: "lock", shortcut: "⌘L", tint: VaultPalette.brass)
+        ]
+        #if os(macOS)
+        commands += [
+            .init(id: .vault, title: L("保险箱"), symbol: "lock.square.stack", keywords: "Vault", shortcut: "⌘1"),
+            .init(id: .access, title: L("访问管理"), symbol: "person.badge.key", keywords: "Access", shortcut: "⌘2", tint: VaultPalette.teal),
+            .init(id: .activity, title: L("活动记录"), symbol: "list.bullet.rectangle", keywords: "Activity", shortcut: "⌘3", tint: VaultPalette.verification)
+        ]
+        #endif
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let actions = commands.filter {
-            needle.isEmpty || ($0.title + " " + $0.keywords).localizedCaseInsensitiveContains(needle)
-        }
+        var matches = commands.compactMap { command in
+            command.matchRank(for: needle).map { (rank: $0, command: command) }
+        }.sorted { $0.rank < $1.rank }.map(\.command)
         var seen = Set<UUID>()
-        let matching = entries.compactMap { row -> Command? in
-            guard let entry = row.value,
-                  entry.matchesLibrarySearch(needle, verifiedAddresses: verifiedWalletAddresses[row.id]),
-                  seen.insert(row.item).inserted else { return nil }
+        for row in entries {
+            guard let entry = row.value, !seen.contains(row.item),
+                  entry.matchesLibrarySearch(needle, verifiedAddresses: verifiedWalletAddresses[row.id]) else { continue }
             let appearance = entry.typeAppearance
-            return Command(
-                title: entry.title,
-                symbol: appearance.symbol,
-                keywords: row.item.uuidString,
-                subtitle: Self.entrySubtitle(entry),
-                isEntry: true,
-                tint: appearance.color
-            ) { open(row.item) }
+            matches.append(Command(id: .entry(row.item), title: entry.title, symbol: appearance.symbol,
+                                   subtitle: entrySubtitle(entry), tint: appearance.color))
+            seen.insert(row.item)
+            if seen.count == 12 { break }
         }
-        return actions + matching.prefix(12)
+        return matches
+    }
+
+    static func move(_ selection: Action?, by step: Int, in matches: [Command]) -> Action? {
+        guard let index = matches.firstIndex(where: { $0.id == selection }) else {
+            return step > 0 ? matches.first?.id : matches.last?.id
+        }
+        let next = index + step
+        return matches.indices.contains(next) ? matches[next].id : selection
     }
 
     private func run(_ command: Command) {
+        let choice = Choice(action: command.id, session: origin)
+        guard choice.isCurrent(in: model) else { return }
         dismiss()
-        command.call()
+        select(choice)
     }
 
-    private var commandSearch: some View {
-        TextField(L("搜索条目或输入命令"), text: $query)
+    private func commandSearch(_ matches: [Command]) -> some View {
+        #if os(macOS)
+        let selected = matches.first { $0.id == highlighted }
+        let hint = selected?.spokenLabel ?? (matches.isEmpty ? "" : L("结果已更新，请用 ↑↓ 重新选择"))
+        #endif
+        return TextField(L("搜索条目或输入命令"), text: $query)
             .focused($searchFocused)
             .accessibilityIdentifier("commands.search")
-            .onChange(of: query) { _, _ in highlighted = 0 }
+            #if os(macOS)
+            .accessibilityHint(Text(verbatim: hint))
+            .onChange(of: highlighted) { _, _ in
+                guard searchFocused, model.session == origin, !hint.isEmpty else { return }
+                AccessibilityNotification.Announcement(hint).post()
+            }
+            #endif
+            .onChange(of: query, initial: true) { _, _ in highlighted = matches.first?.id }
+            .onChange(of: matches.map(\.id)) { _, ids in
+                if let highlighted, !ids.contains(highlighted) { self.highlighted = nil }
+            }
             .onKeyPress(.downArrow) {
-                if highlighted + 1 < results.count { highlighted += 1 }
+                highlighted = Self.move(highlighted, by: 1, in: matches)
                 return .handled
             }
             .onKeyPress(.upArrow) {
-                if highlighted > 0 { highlighted -= 1 }
+                highlighted = Self.move(highlighted, by: -1, in: matches)
                 return .handled
             }
             .onSubmit {
-                let matches = results
-                if matches.indices.contains(highlighted) { run(matches[highlighted]) }
+                if let command = matches.first(where: { $0.id == highlighted }) { run(command) }
             }
     }
 
-    @ViewBuilder private func paletteRow(index: Int, command: Command) -> some View {
-        let isHighlighted = highlighted == index
+    @ViewBuilder private func paletteRow(_ command: Command) -> some View {
+        let isHighlighted = highlighted == command.id
         Button { run(command) } label: {
             HStack(spacing: 10) {
                 Image(systemName: command.symbol)
@@ -713,32 +898,36 @@ struct VaultCommandPalette: View {
             .frame(maxWidth: .infinity, minHeight: command.subtitle.isEmpty ? 32 : 40, alignment: .leading)
             .padding(.horizontal, 9)
             .padding(.vertical, 3)
-            .background(isHighlighted ? Color.accentColor.opacity(0.14) : .clear,
+            .background(isHighlighted ? Color.accentColor.opacity(0.14) : (hovered == command.id ? Color.secondary.opacity(0.08) : .clear),
                         in: RoundedRectangle(cornerRadius: 7))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         #if os(macOS)
         .onHover { over in
-            if over && highlighted != index {
-                withAnimation(VaultMotion.gentle(reduceMotion: reduceMotion)) { highlighted = index }
+            withAnimation(VaultMotion.gentle(reduceMotion: reduceMotion)) {
+                if over { hovered = command.id }
+                else if hovered == command.id { hovered = nil }
             }
         }
         #endif
+        .accessibilityLabel(Text(verbatim: command.spokenLabel))
+        .accessibilityValue(Text(verbatim: command.shortcut ?? ""))
         .accessibilityAddTraits(isHighlighted ? .isSelected : [])
-        .id(index)
     }
 
     var body: some View {
-        let matches = results
-        let firstEntryIndex = matches.firstIndex { $0.isEntry }
+        let matches = model.session == origin
+            ? Self.results(for: query, entries: model.heads, verifiedWalletAddresses: model.verifiedWalletAddresses)
+                .filter { $0.id != .create || model.canModifyEntries } : []
+        let firstEntry = matches.first(where: \.isEntry)?.id
         let hasActions = matches.first?.isEntry == false
         VStack(alignment: .leading, spacing: 12) {
             #if os(macOS)
             Text(L("命令面板")).font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
             HStack(spacing: 9) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
-                commandSearch.textFieldStyle(.plain)
+                commandSearch(matches).textFieldStyle(.plain)
                 if !query.isEmpty {
                     VaultIconAction(L("清除搜索"), systemImage: "xmark.circle.fill") { query = "" }
                 }
@@ -751,7 +940,7 @@ struct VaultCommandPalette: View {
             }
             #else
             VaultHeading(title: L("命令面板"), subtitle: "", symbol: "command", color: VaultPalette.steel)
-            commandSearch.textFieldStyle(.roundedBorder)
+            commandSearch(matches).textFieldStyle(.roundedBorder)
             #endif
             if matches.isEmpty {
                 ContentUnavailableView.search(text: query)
@@ -759,31 +948,34 @@ struct VaultCommandPalette: View {
                 ScrollViewReader { proxy in
                     ScrollView {
                         VStack(alignment: .leading, spacing: 3) {
-                            ForEach(Array(matches.enumerated()), id: \.offset) { index, command in
-                                if index == 0 && hasActions {
+                            ForEach(matches) { command in
+                                if command.id == matches.first?.id && hasActions {
                                     Text(L("快捷操作"))
                                         .font(.footnote.weight(.semibold))
                                         .foregroundStyle(.secondary)
                                         .padding(.horizontal, 8).padding(.top, 2).padding(.bottom, 1)
                                 }
-                                if index == firstEntryIndex {
+                                if command.id == firstEntry {
                                     Text(L("保险箱条目"))
                                         .font(.footnote.weight(.semibold))
                                         .foregroundStyle(.secondary)
                                         .padding(.horizontal, 8)
-                                        .padding(.top, index > 0 ? 8 : 2)
+                                        .padding(.top, hasActions ? 8 : 2)
                                         .padding(.bottom, 1)
                                 }
-                                paletteRow(index: index, command: command)
+                                paletteRow(command).id(command.id)
                             }
                         }
                     }
-                    .onChange(of: highlighted) { _, index in proxy.scrollTo(index) }
+                    .onChange(of: matches.firstIndex { $0.id == highlighted }) { _, index in
+                        if let index { proxy.scrollTo(matches[index].id) }
+                    }
                 }
             }
             HStack {
                 #if os(macOS)
-                Text(L("↑↓ 选择 · ⏎ 执行 · Esc 关闭"))
+                Text(highlighted == nil && !matches.isEmpty
+                     ? L("结果已更新，请用 ↑↓ 重新选择") : L("↑↓ 选择 · ⏎ 执行 · Esc 关闭"))
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                 #endif
@@ -858,7 +1050,7 @@ extension TimelineSchedule where Self == PeriodicTimelineSchedule {
 
 struct LoginTimeCodeCard: View {
     let token: TimeCode
-    let copy: (String, Date) -> Void
+    let copy: (String, Date) -> Bool
     struct CopyReceipt: Equatable {
         let id = UUID()
         let expiration: Date
@@ -877,9 +1069,9 @@ struct LoginTimeCodeCard: View {
     }
 
     @discardableResult
-    func copyCurrent(at date: Date = Date()) -> CopyReceipt {
+    func copyCurrent(at date: Date = Date()) -> CopyReceipt? {
         let receipt = CopyReceipt(expiration: token.expiration(at: date))
-        copy(token.code(at: date), receipt.expiration)
+        guard copy(token.code(at: date), receipt.expiration) else { return nil }
         return receipt
     }
 
@@ -954,13 +1146,40 @@ struct LoginTimeCodeCard: View {
     }
 }
 
+// The timer removes expired UI. Every display decision also checks the clock,
+// including a new press before a delayed timer has run.
+struct RevealWindow: Equatable {
+    let deadline: ContinuousClock.Instant
+
+    init(at now: ContinuousClock.Instant = .now) {
+        deadline = now + .seconds(20)
+    }
+
+    func valid(at now: ContinuousClock.Instant = .now) -> Bool { now < deadline }
+
+    func whileHeld(_ secret: String, pressing: Bool, phase: ScenePhase,
+                   at now: ContinuousClock.Instant = .now) -> String? {
+        pressing && phase == .active && valid(at: now) ? secret : nil
+    }
+}
+
+extension View {
+    func onRevealExpiry(_ window: RevealWindow?, perform: @escaping @MainActor (RevealWindow) -> Void) -> some View {
+        task(id: window) { @MainActor in
+            guard let window else { return }
+            do { try await Task.sleep(until: window.deadline, clock: .continuous) } catch { return }
+            if !Task.isCancelled { perform(window) }
+        }
+    }
+}
+
 struct MnemonicGrid: View {
     let count: Int
     let words: [Substring]
 
-    init(count: Int, secret: String = "", pressing: Bool = false, phase: ScenePhase = .inactive) {
+    init(count: Int, revealed: String?) {
         self.count = count
-        words = pressing && phase == .active ? secret.split(whereSeparator: \.isWhitespace) : []
+        words = revealed?.split(whereSeparator: \.isWhitespace) ?? []
     }
 
     var body: some View {
@@ -983,6 +1202,7 @@ struct MnemonicGrid: View {
 
 struct HoldToRevealSecret: View {
     let secret: String
+    let window: RevealWindow
     var title = L("按住查看明文")
     var hiddenLabel = L("助记词已隐藏")
     var wordCount: Int? = nil
@@ -991,7 +1211,8 @@ struct HoldToRevealSecret: View {
     @Environment(\.scenePhase) private var phase
 
     var body: some View {
-        let activeReveal = pressing && phase == .active
+        let revealed = window.whileHeld(secret, pressing: pressing, phase: phase)
+        let activeReveal = revealed != nil
         let releaseTitle = L("正在显示明文（松开隐藏）")
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
@@ -1035,9 +1256,9 @@ struct HoldToRevealSecret: View {
                 #endif
             }
             if let wordCount {
-                MnemonicGrid(count: wordCount, secret: secret, pressing: pressing, phase: phase)
-            } else if activeReveal {
-                Text(secret).monospaced().privacySensitive()
+                MnemonicGrid(count: wordCount, revealed: revealed)
+            } else if let revealed {
+                Text(revealed).monospaced().privacySensitive()
                     .fixedSize(horizontal: false, vertical: true)
             } else {
                 Text("•••• •••• •••• ••••").monospaced().foregroundStyle(.secondary)
@@ -1052,7 +1273,7 @@ struct HoldToRevealSecret: View {
 struct WalletAddressRow: View {
     let chain: WalletAddresses.Chain
     let address: String
-    var copy: (() -> Void)? = nil
+    var copy: (() -> Bool)? = nil
 
     private var network: String {
         switch chain {
@@ -1098,7 +1319,7 @@ struct WalletAddressRow: View {
 
 struct WalletAddressRows: View {
     let addresses: WalletAddresses
-    var copy: ((String) -> Void)? = nil
+    var copy: ((String) -> Bool)? = nil
 
     var body: some View {
         ForEach(WalletAddresses.Chain.allCases, id: \.self) { chain in

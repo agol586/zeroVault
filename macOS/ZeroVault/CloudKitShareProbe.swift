@@ -163,7 +163,7 @@ struct CloudKitShareProbeView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             VaultHeading(title: L("CloudKit 共享验收"), subtitle: "", symbol: "person.2")
-            Text(L("仅使用合成标记。")).font(.footnote).foregroundStyle(.secondary)
+            Text(L("仅使用 mock 标记。")).font(.footnote).foregroundStyle(.secondary)
             Form {
                 if let cloud = model.cloud {
                     owner(cloud.shareProbeTransport())

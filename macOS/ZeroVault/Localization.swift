@@ -16,22 +16,13 @@ enum AppLanguage: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .system:
             return Self.preferredSupportedIdentifier(from: Locale.preferredLanguages)
-        case .zhHans:
-            return "zh-Hans"
-        case .en:
-            return "en"
+        case .zhHans, .en:
+            return rawValue
         }
     }
 
     var locale: Locale {
-        switch self {
-        case .system:
-            return Locale(identifier: localeIdentifier)
-        case .zhHans:
-            return Locale(identifier: "zh-Hans")
-        case .en:
-            return Locale(identifier: "en")
-        }
+        Locale(identifier: localeIdentifier)
     }
 
     var menuTitle: String {
@@ -51,11 +42,13 @@ enum AppLanguage: String, CaseIterable, Identifiable, Sendable {
 
     static func preferredSupportedIdentifier(from preferredLanguages: [String]) -> String {
         for identifier in preferredLanguages {
-            let normalized = identifier.lowercased()
-            if normalized.hasPrefix("zh") { return "zh-Hans" }
-            if normalized.hasPrefix("en") { return "en" }
+            switch Locale.Language(identifier: identifier).languageCode {
+            case .chinese: return zhHans.rawValue
+            case .english: return en.rawValue
+            default: continue
+            }
         }
-        return "zh-Hans"
+        return zhHans.rawValue
     }
 }
 
@@ -66,6 +59,10 @@ enum L10n {
 
     static var activeLanguage: AppLanguage {
         lock.withLock { overrideLanguage } ?? AppLanguage.current()
+    }
+
+    static func timestamp(_ date: Date, time: Date.FormatStyle.TimeStyle = .shortened) -> String {
+        date.formatted(Date.FormatStyle(date: .abbreviated, time: time, locale: activeLanguage.locale))
     }
 
     static func setOverride(_ language: AppLanguage?) {
@@ -105,12 +102,6 @@ enum L10n {
         bundle(for: language).localizedString(forKey: key, value: key, table: nil)
     }
 
-    static func tr(_ key: String, _ args: CVarArg..., language: AppLanguage? = nil) -> String {
-        let format = tr(key, language: language)
-        guard !args.isEmpty else { return format }
-        return String(format: format, locale: (language ?? activeLanguage).locale, arguments: args)
-    }
-
     static func tr(_ key: String, arguments: [CVarArg], language: AppLanguage? = nil) -> String {
         let format = tr(key, language: language)
         guard !arguments.isEmpty else { return format }
@@ -137,6 +128,9 @@ func L(_ error: Error) -> String {
             return L("请在系统设置中登录 iCloud，再重试同步。")
         default: break
         }
+    }
+    if (error as? CocoaError)?.code == .fileWriteOutOfSpace || (error as? POSIXError)?.code == .ENOSPC {
+        return L("存储空间不足。请释放空间后重试。")
     }
     if error as? VaultError == .weakPassword {
         return L("请使用至少 %d 个字符，避开常见口令、简单重复和连续序列。", VaultPasswordPolicy.minimumLength)

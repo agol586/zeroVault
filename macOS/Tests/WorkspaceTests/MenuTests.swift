@@ -12,16 +12,284 @@ final class MenuTests: XCTestCase {
         return NSHostingMenu(rootView: view)
     }
 
-    func testConflictedRowOffersHistoryWithoutPickingASecretFromOneBranch() throws {
+    private func unlockedMenuModel(clipboard: NSPasteboard? = nil) async throws -> VaultWorkspace {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let store = try VaultStore(directory: root, directoryKey: .init(size: .bits256))
+        let model = makeWorkspace(clipboard: clipboard)
+        model.store = store
+        model.session = try await store.createAndUnlock(name: "Mock", password: "mock menu vault passphrase")
+        model.selected = model.session?.box
+        return model
+    }
+
+    private func waitForClipboardCleanup(_ model: VaultWorkspace) async throws {
+        // The assertion timeout measures awake time. The clipboard itself expires during sleep.
+        let deadline = SuspendingClock.now + .seconds(3)
+        while model.clipboardChange != nil && SuspendingClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertNil(model.clipboardChange)
+        XCTAssertEqual(model.clipboardSeconds, 0)
+    }
+
+    func testDraftClipboardInvalidatesOnlyItsOwnWrite() async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let model = try await unlockedMenuModel(clipboard: board)
+        defer { model.lock() }
+        var password = DraftClipboard()
+        var generator = DraftClipboard()
+
+        var value = "mock-caf\u{e9}"
+        XCTAssertTrue(password.copy(value, in: model, session: model.session))
+        password.replace(&value, with: "mock-caf\u{e9}", in: model)
+        XCTAssertGreaterThan(password.remaining(in: model), 0)
+        XCTAssertEqual(generator.remaining(in: model), 0)
+        let feedback = password.feedbackID
+        password.replace(&value, with: "mock-cafe\u{301}", in: model)
+        XCTAssertEqual(Array(value.utf8), Array("mock-cafe\u{301}".utf8))
+        XCTAssertNotEqual(password.feedbackID, feedback)
+        XCTAssertNil(board.string(forType: .string))
+        XCTAssertEqual(model.clipboardSeconds, 0)
+
+        XCTAssertTrue(password.copy("mock-password", in: model, session: model.session))
+        XCTAssertTrue(generator.copy("mock-key", in: model, session: model.session))
+        XCTAssertEqual(password.remaining(in: model), 0)
+        password.invalidate(in: model)
+        XCTAssertGreaterThan(generator.remaining(in: model), 0)
+        XCTAssertEqual(board.string(forType: .string), "mock-key")
+
+        board.clearContents()
+        XCTAssertTrue(board.setString("mock-external", forType: .string))
+        generator.invalidate(in: model)
+        XCTAssertEqual(board.string(forType: .string), "mock-external")
+        XCTAssertEqual(generator.remaining(in: model), 0)
+    }
+
+    func testLocalClipboardNeverClaimsAnInterleavedWrite() async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let original = try XCTUnwrap(board.writeLocalText("mock original"))
+        XCTAssertEqual(original, board.changeCount)
+        XCTAssertNil(board.writeLocalText(""))
+        XCTAssertEqual(board.string(forType: .string), "mock original")
+        let stale = board.replaceLocalContents {
+            let written = board.setString("mock secret", forType: .string)
+            XCTAssertTrue(written)
+            board.clearContents()
+            XCTAssertTrue(board.setString("mock external", forType: .string))
+            return written
+        }
+        XCTAssertNil(stale)
+        XCTAssertEqual(board.string(forType: .string), "mock external")
+        XCTAssertNil(board.replaceLocalContents { false })
+    }
+
+    func testClipboardClearsAnExpiringCodeAndPreservesNewerContents() async throws {
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        let model = try await unlockedMenuModel(clipboard: pasteboard)
+        defer { model.lock() }
+
+        model.copySecret("123456", session: model.session, expiresAt: Date().addingTimeInterval(0.25))
+        XCTAssertEqual(pasteboard.string(forType: .string), "123456")
+        XCTAssertTrue(pasteboard.types?.contains(.init("org.nspasteboard.ConcealedType")) == true)
+        try await waitForClipboardCleanup(model)
+        XCTAssertNil(pasteboard.string(forType: .string))
+
+        model.copySecret("234567", session: model.session, expiresAt: Date().addingTimeInterval(0.25))
+        pasteboard.clearContents()
+        XCTAssertTrue(pasteboard.setString("newer fixture", forType: .string))
+        try await waitForClipboardCleanup(model)
+        XCTAssertEqual(pasteboard.string(forType: .string), "newer fixture")
+    }
+
+    func testReplacingClipboardEndsCountdownBeforeOriginalDeadline() async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let model = try await unlockedMenuModel(clipboard: board)
+        model.copySecret("fixture", session: model.session)
+        board.clearContents()
+        XCTAssertTrue(board.setString("replacement", forType: .string))
+        try await waitForClipboardCleanup(model)
+        model.lock()
+        XCTAssertEqual(board.string(forType: .string), "replacement")
+    }
+
+    func testClipboardRejectsStaleSessionEvenWithMatchingRevision() async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let model = try await unlockedMenuModel(clipboard: board)
+        defer { model.lock() }
+        let original = try XCTUnwrap(model.session)
+        let store = try XCTUnwrap(model.store)
+        let entry = Entry(kind: .login, title: "Mock", secret: "mock password")
+        let row = Revision(id: UUID(), item: UUID(), parents: [], value: entry)
+        XCTAssertTrue(model.copySecret("mock draft", session: original))
+        model.session = try await store.createAndUnlock(name: "Second", password: "mock second passphrase")
+        XCTAssertNil(board.string(forType: .string))
+        model.heads = [row]
+        board.clearContents()
+        XCTAssertTrue(board.setString("existing", forType: .string))
+        XCTAssertFalse(model.copySecret(entry.secret, from: row, session: original))
+        XCTAssertFalse(model.copySecret("mock draft", session: original))
+        XCTAssertFalse(model.copySecret("", session: model.session))
+        XCTAssertFalse(model.copySecret("expired", session: model.session, expiresAt: .distantPast))
+        XCTAssertEqual(board.string(forType: .string), "existing")
+        XCTAssertTrue(model.copySecret(entry.secret, from: row, session: model.session))
+        model.lock()
+        XCTAssertFalse(model.copySecret("mock draft", session: model.session))
+        XCTAssertNil(board.string(forType: .string))
+    }
+
+    func testEntryMenuRejectsChangedConflictedAndLockedSelections() async throws {
+        let model = try await unlockedMenuModel()
+        let item = UUID()
+        let first = Revision(id: UUID(), item: item, parents: [], value: Entry(kind: .secret, title: "Mock", secret: "mock-token"))
+        let other = Revision(id: UUID(), item: item, parents: [], value: nil)
+        model.heads = [first]
+        let actions = menu(VaultWindow(model: model).entryContextMenu(group: (item, [first])))
+        let index = actions.indexOfItem(withTitle: L("复制机密信息"))
+        XCTAssertGreaterThanOrEqual(index, 0)
+        guard index >= 0 else { return }
+        actions.performActionForItem(at: index)
+        XCTAssertGreaterThan(model.clipboardSeconds, 0)
+        model.clearClipboard()
+        for rows in [[first, other], [other]] {
+            model.heads = rows
+            actions.performActionForItem(at: index)
+            XCTAssertEqual(model.clipboardSeconds, 0)
+        }
+        model.heads = [first]
+        model.lock()
+        actions.performActionForItem(at: index)
+        XCTAssertEqual(model.clipboardSeconds, 0)
+    }
+
+    func testClipboardTracksOnlyTheCopiedEntryAndPreservesExternalWrites() async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let model = try await unlockedMenuModel(clipboard: board)
+        defer { model.lock() }
+        let token = Entry(kind: .secret, title: "Mock", secret: "mock token")
+        let row = Revision(id: UUID(), item: UUID(), parents: [], value: token)
+        let other = Revision(id: UUID(), item: UUID(), parents: [], value: token)
+        let changed = Revision(id: UUID(), item: row.item, parents: [row.id], value: token)
+        let replaced = Revision(id: row.id, item: row.item, parents: [], value: nil)
+        for rows in [[changed], [row, changed], [replaced], []] {
+            model.heads = [row]
+            XCTAssertTrue(model.copySecret(token.secret, from: row, session: model.session))
+            model.heads = [other, row]
+            XCTAssertEqual(board.string(forType: .string), token.secret)
+            model.heads = rows
+            XCTAssertNil(board.string(forType: .string))
+            XCTAssertEqual(model.clipboardSeconds, 0)
+        }
+        model.heads = [row]
+        XCTAssertTrue(model.copySecret(token.secret, from: row, session: model.session))
+        board.clearContents()
+        XCTAssertTrue(board.setString("external", forType: .string))
+        model.heads = []
+        XCTAssertEqual(board.string(forType: .string), "external")
+        XCTAssertNil(model.clipboardChange)
+    }
+
+    func testTokenDetailCannotCopyAfterRevisionOrSessionChanges() async throws {
+        let model = try await unlockedMenuModel()
+        defer { model.lock() }
+        let session = try XCTUnwrap(model.session)
+        let token = Entry(kind: .secret, title: "Mock", secret: "mock token")
+        let original = Revision(id: UUID(), item: UUID(), parents: [], value: token)
+        let changed = Revision(id: UUID(), item: original.item, parents: [original.id], value: token)
+        model.heads = [original]
+        XCTAssertTrue(model.copySecret(token.secret, from: original, session: session))
+        model.clearClipboard()
+        let replaced = Revision(id: original.id, item: original.item, parents: [],
+                                value: Entry(kind: .secret, title: "Mock", secret: "different mock token"))
+        for rows in [[original, changed], [changed], [replaced], []] {
+            model.heads = rows
+            XCTAssertFalse(model.copySecret(token.secret, from: original, session: session))
+        }
+        model.heads = [original]
+        model.lock()
+        XCTAssertFalse(model.copySecret(token.secret, from: original, session: session))
+        XCTAssertEqual(model.clipboardSeconds, 0)
+    }
+
+    func testTimeCodeCopyRequiresCurrentPeriodAndValueForBothEntryPoints() async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let model = try await unlockedMenuModel(clipboard: board)
+        defer { model.lock() }
+        let session = try XCTUnwrap(model.session)
+        func row(_ kind: Entry.Kind, _ value: String) -> Revision {
+            var entry = Entry(kind: kind, title: "Mock", username: "alex", secret: value)
+            entry.service = "mock.example"
+            return Revision(id: UUID(), item: UUID(), parents: [], value: entry)
+        }
+        let seed = "JBSWY3DPEHPK3PXP"
+        let login = row(.login, "mock")
+        let factor = row(.totp, seed)
+        model.heads = [login, factor]
+        let token = try TimeCode(seed)
+        let next = token.expiration(at: .now.addingTimeInterval(Double(token.period)))
+        XCTAssertTrue(board.setString("existing", forType: .string))
+        for source in [factor, login] {
+            XCTAssertFalse(model.copyTimeCode(token.code(at: next), expiresAt: token.expiration(at: next),
+                                               session: session, source: source, factorID: factor.id))
+            XCTAssertFalse(model.copyTimeCode("invalid", expiresAt: token.expiration(at: .now),
+                                               session: session, source: source, factorID: factor.id))
+            XCTAssertEqual(board.string(forType: .string), "existing")
+            XCTAssertNil(model.clipboardChange)
+        }
+    }
+
+    func testOpenMenuCannotCopyAReplacedAuthenticator() async throws {
+        let model = try await unlockedMenuModel()
+        defer { model.lock() }
+        let item = UUID()
+        func row(_ kind: Entry.Kind, item: UUID, secret: String) -> Revision {
+            var entry = Entry(kind: kind, title: "Mock", username: "alex", secret: secret)
+            entry.service = "mock.example"
+            return Revision(id: UUID(), item: item, parents: [], value: entry)
+        }
+        let login = row(.login, item: UUID(), secret: "mock")
+        let original = row(.totp, item: item, secret: "JBSWY3DPEHPK3PXP")
+        let replacement = row(.totp, item: item, secret: "otpauth://totp/mock?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=8")
+        model.heads = [login, original]
+        let actions = menu(VaultWindow(model: model).entryContextMenu(group: (login.item, [login])))
+        let index = try XCTUnwrap(actions.items.firstIndex { $0.title == L("复制动态验证码") })
+        let session = try XCTUnwrap(model.session)
+        let overwritten = Revision(id: original.id, item: item, parents: [], value: replacement.value)
+        model.heads = [login, overwritten]
+        actions.performActionForItem(at: index)
+        XCTAssertEqual(model.clipboardSeconds, 0)
+        model.heads = [login, replacement]
+        XCTAssertFalse(model.copyTimeCode("000000", expiresAt: Date().addingTimeInterval(30), session: session,
+                                          source: login, factorID: original.id))
+        XCTAssertFalse(model.copyTimeCode("000000", expiresAt: Date().addingTimeInterval(30), session: session,
+                                          source: original, factorID: original.id))
+        actions.performActionForItem(at: index)
+        XCTAssertEqual(model.clipboardSeconds, 0)
+        model.heads = [login, original]
+        actions.performActionForItem(at: index)
+        XCTAssertGreaterThan(model.clipboardSeconds, 0)
+        model.heads = [login, original, replacement]
+        XCTAssertEqual(model.clipboardSeconds, 0)
+    }
+
+    func testConflictedRowOffersHistoryWithoutPickingASecretFromOneBranch() async throws {
         guard #available(macOS 14.4, *) else { throw XCTSkip("NSHostingMenu requires macOS 14.4") }
-        let model = VaultWorkspace()
+        let model = try await unlockedMenuModel()
         let item = UUID()
         let versions = ["fixture-a", "fixture-b"].map {
-            Revision(id: UUID(), item: item, parents: [], value: Entry(kind: .token, title: "Fixture", secret: $0))
+            Revision(id: UUID(), item: item, parents: [], value: Entry(kind: .secret, title: "Fixture", secret: $0))
         }
+        model.heads = versions
         let window = VaultWindow(model: model)
         let single = menu(window.entryContextMenu(group: (item, [versions[0]])))
-        XCTAssertNotNil(single.item(withTitle: L("复制 API Token")))
+        XCTAssertNotNil(single.item(withTitle: L("复制机密信息")))
         let conflict = menu(window.entryContextMenu(group: (item, versions)))
         XCTAssertEqual(conflict.items.map(\.title), [L("版本历史…")])
         conflict.performActionForItem(at: 0)
@@ -33,9 +301,9 @@ final class MenuTests: XCTestCase {
         var hardware = false
         let root = menu(SSHStoragePicker(hardware: Binding(get: { hardware }, set: { hardware = $0 })))
         let choices = try XCTUnwrap(root.items.first?.submenu)
-        XCTAssertEqual(choices.items.map(\.title), ["软件密钥", "SEP 硬件密钥"])
-        let index = choices.indexOfItem(withTitle: "SEP 硬件密钥")
-        let item = try XCTUnwrap(choices.item(withTitle: "SEP 硬件密钥"))
+        XCTAssertEqual(choices.items.map(\.title), ["软件密钥", "安全隔区密钥"])
+        let index = choices.indexOfItem(withTitle: "安全隔区密钥")
+        let item = try XCTUnwrap(choices.item(withTitle: "安全隔区密钥"))
         XCTAssertTrue(item.isEnabled)
         choices.performActionForItem(at: index)
         XCTAssertTrue(hardware)
@@ -43,7 +311,7 @@ final class MenuTests: XCTestCase {
 
     func testOperationsAreGroupedAndReflectTheSession() async throws {
         guard #available(macOS 14.4, *) else { throw XCTSkip("NSHostingMenu requires macOS 14.4") }
-        let model = VaultWorkspace()
+        let model = makeWorkspace()
         model.ready = true
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: url) }
@@ -56,7 +324,7 @@ final class MenuTests: XCTestCase {
             let entries = try XCTUnwrap(root.items.first?.submenu)
             let header = try XCTUnwrap(entries.items.firstIndex { $0.title == "备份与恢复" && $0.isSectionHeader })
             let backup = Array(entries.items.dropFirst(header + 1).filter { !$0.isSeparatorItem })
-            XCTAssertEqual(backup.map(\.title), ["导出当前箱备份…", "从备份恢复…"])
+            XCTAssertEqual(backup.map(\.title), ["导出当前保险箱的备份…", "从备份恢复…"])
             XCTAssertEqual(backup.first?.isEnabled, unlocked)
             XCTAssertEqual(backup.last?.isEnabled, true)
             XCTAssertEqual(entries.item(withTitle: "本机解锁设置…")?.isEnabled, unlocked)
@@ -64,9 +332,13 @@ final class MenuTests: XCTestCase {
             XCTAssertEqual(entries.item(withTitle: "重新载入保险箱目录")?.isEnabled, true)
             XCTAssertEqual(entries.item(withTitle: "云账号…")?.isEnabled, true)
             XCTAssertEqual(entries.item(withTitle: "从云端添加保险箱…")?.isEnabled, true)
-            XCTAssertEqual(entries.item(withTitle: "当前箱同步…")?.isEnabled, unlocked)
+            XCTAssertEqual(entries.item(withTitle: "保险箱同步…")?.isEnabled, unlocked)
             if unlocked {
-                entries.performActionForItem(at: entries.indexOfItem(withTitle: "导出当前箱备份…"))
+                let repair = VaultWindow(model: model).hostedOperationsMenu(needsRepair: true)
+                let actions = try XCTUnwrap(repair.items.first?.submenu)
+                XCTAssertNil(actions.item(withTitle: "本机解锁设置…"))
+                XCTAssertEqual(actions.item(withTitle: "修复本机解锁设置…")?.isEnabled, true)
+                entries.performActionForItem(at: entries.indexOfItem(withTitle: "导出当前保险箱的备份…"))
                 guard case .backup = model.panel else { return XCTFail("Export must open the backup form") }
             }
         }
@@ -74,7 +346,7 @@ final class MenuTests: XCTestCase {
 
     func testVaultSwitcherOnlyListsVaultsAndSelectsTheTarget() throws {
         guard #available(macOS 14.4, *) else { throw XCTSkip("NSHostingMenu requires macOS 14.4") }
-        let model = VaultWorkspace()
+        let model = makeWorkspace()
         let a = Box(id: UUID(), name: "First"), b = Box(id: UUID(), name: "Second")
         model.boxes = [a, b]
         model.selected = a
@@ -90,7 +362,7 @@ final class MenuTests: XCTestCase {
         let suite = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        let model = VaultWorkspace()
+        let model = makeWorkspace()
         let box = Box(id: UUID(), name: "Locked")
         model.ready = true
         for selected in [nil, box] {
@@ -117,7 +389,7 @@ final class MenuTests: XCTestCase {
 
     func testQuitIsAvailableWithNoOpenVaultEvenWhenBusy() throws {
         guard #available(macOS 14.4, *) else { throw XCTSkip("NSHostingMenu requires macOS 14.4") }
-        let model = VaultWorkspace()
+        let model = makeWorkspace()
         model.activity = .working
         var calls = 0
         let root = menu(VaultMenu(model: model, quit: { calls += 1 }))
@@ -129,7 +401,7 @@ final class MenuTests: XCTestCase {
 
     func testOperationsMenuReplacesBoxAutoFillWithSystemEnvironmentCheck() async throws {
         guard #available(macOS 14.4, *) else { throw XCTSkip("NSHostingMenu requires macOS 14.4") }
-        let model = VaultWorkspace()
+        let model = makeWorkspace()
         model.ready = true
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: url) }
@@ -142,7 +414,7 @@ final class MenuTests: XCTestCase {
             let root = window.hostedOperationsMenu()
             let entries = try XCTUnwrap(root.items.first?.submenu)
             XCTAssertNil(entries.item(withTitle: "本箱系统填充"))
-            let envItem = try XCTUnwrap(entries.item(withTitle: "系统环境检测…"))
+            let envItem = try XCTUnwrap(entries.item(withTitle: "系统支持情况…"))
             XCTAssertNil(envItem.submenu)
             XCTAssertTrue(envItem.isEnabled)
         }
@@ -177,29 +449,87 @@ final class MenuTests: XCTestCase {
         XCTAssertEqual(localItems["ssh-algorithms"]?.supported, true)
         XCTAssertEqual(localItems["passkey-algorithms"]?.supported, true)
 
-        let signed = SystemEnvironmentReport.evaluate(
-            appGroup: "group.com.agol586.zerovault",
-            keychainGroup: "TEAMID.com.agol586.zerovault",
-            systemAutoFillEnabled: true,
-            hasUnlockedBox: true,
-            enrolledAutoFillAlgorithmID: DeviceEnvelopeAlgorithm.mlkem768.rawValue,
-            cloudContainerID: "iCloud.com.agol586.zerovault",
-            cloudConnected: true,
-            cloudConfigurationInvalid: false,
-            secureEnclaveAvailable: true,
-            biometricsAvailable: false,
-            availableEnvelopeAlgorithms: [.p256, .mlkem768],
-            es256PasskeyAvailable: true,
-            mldsa65PasskeyAvailable: false
-        )
-        let signedItems = Dictionary(uniqueKeysWithValues: signed.sections.flatMap(\.items).map { ($0.id, $0) })
+        func configured(_ enabled: Bool?, issue: String? = nil, enrolled: String? = DeviceEnvelopeAlgorithm.mlkem768.rawValue,
+                        biometrics: Bool = true) -> [String: SystemEnvironmentCheckItem] {
+            let signed = SystemEnvironmentReport.evaluate(
+                appGroup: "group.com.agol586.zerovault",
+                keychainGroup: "TEAMID.com.agol586.zerovault",
+                systemAutoFillEnabled: enabled,
+                hasUnlockedBox: true,
+                enrolledAutoFillAlgorithmID: enrolled,
+                autoFillIssue: issue,
+                cloudContainerID: "iCloud.com.agol586.zerovault",
+                cloudConnected: true,
+                cloudConfigurationInvalid: false,
+                secureEnclaveAvailable: true,
+                biometricsAvailable: biometrics,
+                availableEnvelopeAlgorithms: [.p256, .mlkem768],
+                es256PasskeyAvailable: true,
+                mldsa65PasskeyAvailable: false
+            )
+            return Dictionary(uniqueKeysWithValues: signed.sections.flatMap(\.items).map { ($0.id, $0) })
+        }
+        let pending = configured(nil)
+        let disabled = configured(false)
+        let paused = configured(true, issue: "mock paused")
+        for id in ["autofill", "passkey-registration"] {
+            XCTAssertEqual(paused[id]?.supported, false)
+            XCTAssertEqual(paused[id]?.summary, "mock paused")
+            XCTAssertNil(pending[id]?.supported)
+            XCTAssertEqual(pending[id]?.summary, L("正在检查系统自动填充…"))
+            XCTAssertEqual(disabled[id]?.supported, false)
+        }
+        XCTAssertEqual(pending["group"]?.supported, true)
+        let notEnrolled = configured(true, enrolled: nil)
+        let unsupported = configured(true, enrolled: "mock-unavailable")
+        for id in ["autofill", "passkey-registration"] {
+            XCTAssertEqual(notEnrolled[id]?.supported, false)
+            XCTAssertEqual(notEnrolled[id]?.summary, L("系统设置已开启，可为当前保险箱登记系统填充。"))
+            XCTAssertEqual(unsupported[id]?.supported, false)
+            XCTAssertEqual(unsupported[id]?.summary, L("请在本机使用可用算法重新登记本箱系统填充。"))
+        }
+        let signedItems = configured(true)
         XCTAssertEqual(signedItems["group"]?.supported, true)
         XCTAssertEqual(signedItems["autofill"]?.supported, true)
         XCTAssertEqual(signedItems["passkey-registration"]?.supported, true)
         XCTAssertTrue(signedItems["autofill"]?.summary.contains("ML-KEM-768") == true)
         XCTAssertEqual(signedItems["icloud"]?.supported, true)
-        XCTAssertEqual(signedItems["biometrics"]?.supported, false)
+        XCTAssertEqual(signedItems["biometrics"]?.supported, true)
+        let interrupted = configured(true, biometrics: false)
+        for id in ["autofill", "passkey-registration", "biometrics"] {
+            XCTAssertEqual(interrupted[id]?.supported, false)
+        }
         XCTAssertEqual(signedItems["passkey-algorithms"]?.supported, true)
+    }
+
+    func testEnvironmentSheetRechecksAutoFillAfterReturningFromSettings() async {
+        let model = makeWorkspace()
+        let initial = expectation(description: "Initial state")
+        let refreshed = expectation(description: "State after returning from settings")
+        var reads = 0
+        func sheet(_ phase: ScenePhase) -> some View {
+            SystemEnvironmentSheet(model: model, environmentConfigured: true, enrolledAlgorithmID: nil,
+                                   availableAlgorithms: [.p256], onEnrollAutoFill: { _ in }, onDisableAutoFill: {},
+                                   readAutoFillEnabled: {
+                                       reads += 1
+                                       if reads == 1 { initial.fulfill() } else { refreshed.fulfill() }
+                                       return reads > 1
+                                   })
+                .environment(\.scenePhase, phase)
+        }
+        let host = NSHostingView(rootView: sheet(.active))
+        let window = NSWindow(contentViewController: NSViewController())
+        window.contentView = host
+        window.layoutIfNeeded()
+        await fulfillment(of: [initial], timeout: 3)
+        host.rootView = sheet(.inactive)
+        window.layoutIfNeeded()
+        await Task.yield()
+        XCTAssertEqual(reads, 1)
+        host.rootView = sheet(.active)
+        window.layoutIfNeeded()
+        await fulfillment(of: [refreshed], timeout: 3)
+        XCTAssertEqual(reads, 2)
     }
 
     func testEntryAutoFillStatusCoversGuidanceAndEligibilityStates() {
@@ -256,7 +586,7 @@ final class MenuTests: XCTestCase {
             EntryAutoFillStatus.evaluate(entry: login, hasConflict: false, environmentConfigured: true,
                                          enrolledAlgorithmID: DeviceEnvelopeAlgorithm.mlkem768.rawValue,
                                          availableAlgorithms: [.p256, .mlkem768]),
-            .ready(algorithmName: "ML-KEM-768", domain: "example.com")
+            .enrolled(algorithmName: "ML-KEM-768", domain: "example.com")
         )
 
         var passkey = Entry(kind: .passkey, title: "Passkey", username: "user@example.com", secret: "synthetic")
@@ -268,5 +598,45 @@ final class MenuTests: XCTestCase {
                                          isPasskeyAvailableOnThisDevice: false),
             .unavailablePasskey
         )
+    }
+}
+
+extension MenuTests {
+    func testSecretAndLoginUseMaskedEditorsForSavedValues() async throws {
+        let model = try await unlockedMenuModel()
+        defer { model.lock(); L10n.setOverride(nil) }
+
+        func descendants(_ view: NSView) -> [NSView] {
+            [view] + view.subviews.flatMap(descendants)
+        }
+
+        for language in [AppLanguage.zhHans, .en] {
+            L10n.setOverride(language)
+            for kind in [Entry.Kind.secret, .login] {
+                var entry = Entry(kind: kind, title: "Mock project", username: kind == .login ? "mock-user" : "",
+                                  secret: kind == .login ? "mock-password" : "mock-secret\nmock-second")
+                try entry.setCredentialDetails(uri: "https://mock.example/teams/development/project/portal",
+                                               note: "Mock project\nDevelopment only")
+                let row = Revision(id: UUID(), item: UUID(), parents: [], value: entry)
+                model.heads = [row]
+                model.itemID = row.item
+                model.panel = .edit(row.item, [row])
+                let form = VaultForm(presentation: try XCTUnwrap(model.presentation), model: model,
+                                     biometricEnrollment: .constant(nil), suggestedTag: nil, mfaContext: nil, onSave: { _ in })
+                let controller = NSHostingController(rootView: form.environment(\.scenePhase, .active))
+                let window = NSWindow(contentViewController: controller)
+                window.setContentSize(NSSize(width: 490, height: 570))
+                await Task.yield()
+                window.layoutIfNeeded()
+                let views = descendants(controller.view)
+                let inputs = views.compactMap { $0 as? NSTextField }
+                XCTAssertTrue(inputs.contains { $0.stringValue == entry.title })
+                XCTAssertTrue(inputs.contains { $0.stringValue == entry.uri })
+                XCTAssertEqual(inputs.filter { $0 is NSSecureTextField }.count, kind == .login ? 1 : 0)
+                XCTAssertFalse(inputs.contains { !($0 is NSSecureTextField) && $0.stringValue.contains(entry.secret) })
+                XCTAssertFalse(views.compactMap { $0 as? NSTextView }.contains { $0.string.contains(entry.secret) })
+                model.panel = nil
+            }
+        }
     }
 }
