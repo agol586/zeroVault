@@ -156,6 +156,8 @@ API_TOKEN = "TOKEN"
 2. 在[项目配置](#项目声明文件变量与-ssh-密钥)中声明保险箱及所需的 `services` 或 `ssh_key`。若没有出现配对窗口，先将 `.zv.toml` 的 `vault` 与「访问管理」顶部的保险箱名称逐字核对，再确认 MCP 未暂停。
 3. 核对配对窗口中的进程、目录、箱名和申请范围。配对仅验证本机 zv 进程，无法识别上游模型。
 
+**为什么还会有两次确认？** 客户端决定能否调用工具，ZeroVault 决定能否连接保险箱或使用指定凭证。复用配对或读取授权可以减少 ZeroVault 弹窗，客户端仍可能逐次询问。Activity 记录到达本机代理的申请，客户端在交给代理前拦下的调用不会出现在这里。
+
 | 工具 | 操作 | 返回给 Agent |
 | --- | --- | --- |
 | `list_capabilities` | 查看可用服务和密钥 | 服务名、地址、规则及 SSH 密钥名 |
@@ -227,9 +229,9 @@ HTTP 联调用 mock DNS 和上游，验证凭证注入、响应头过滤和正�
 | 命令 | 取消方式与范围 |
 | --- | --- |
 | `python3 scripts/test-signed-access.py --mcp-sdk` | Python MCP SDK 2.3.0 取消调用任务，由 SDK 发送通知 |
-| `python3 scripts/test-signed-access.py --codex` | Codex app-server 触发工具超时，宿主重启后同一线程重新配对。使用临时 `CODEX_HOME` 和只读线程，不发起模型对话。3 秒超时仅用于测试 |
+| `python3 -B scripts/test-signed-access.py --codex` | 先用 3 秒工具超时验证清理与重试，再通过本机 [mock 模型](../scripts/codex_turns.py) 发起对话，在配对、SSH 选钥和 HTTP 审批期间调用 `turn/interrupt`，逐次核对回传内容 |
 
-Codex 使用实验性接口，本机验证版本为 `0.179.0-alpha.5.1`。
+Codex 联调使用临时 `CODEX_HOME`、只读线程和回环地址，测试模型只返回预定的工具调用。每次客户端确认只对本轮指定工具和完整 mock 参数生效，不记住许可。工具超时和主动停止分别验收，主动停止须收到中断应答和对话中断事件，重试不等待旧卡关闭。客户端实际点击仍需单独验证。实验性接口验证版本为 `0.179.0-alpha.5.1`。
 
 #### HTTP 代理服务
 
