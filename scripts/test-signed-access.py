@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run a signed, disposable macOS Access fixture. No network or user vault required."""
+"""Run a signed disposable Access fixture. Codex turns use a loopback-only mock model."""
 import argparse
 import asyncio
 import json
@@ -224,18 +224,20 @@ def cancellation_cases(project):
 
 
 @contextmanager
-def codex_client(project, env):
-    # No user config, login, model turns or real credentials. Codex writes its own MCP configuration.
+def codex_client(project, env, model=None):
+    # No user config, login, remote models or real credentials. Codex writes its own MCP configuration.
     codex = shutil.which("codex")
     check(codex, "Codex CLI is required for --codex")
     home = Path(tempfile.mkdtemp(prefix="codex-", dir=project.parent))
     local = {"HOME": str(home), "CODEX_HOME": str(home), "PATH": "/usr/bin:/bin"}
-    (home / "config.toml").write_text("""cli_auth_credentials_store = "file"
+    port = model.server_port if model else 1
+    timeout = 45 if model else 3
+    (home / "config.toml").write_text(f"""cli_auth_credentials_store = "file"
 mcp_oauth_credentials_store = "file"
 model_provider = "localmock"
 [model_providers.localmock]
 name = "Local mock"
-base_url = "http://127.0.0.1:1/v1"
+base_url = "http://127.0.0.1:{port}/v1"
 wire_api = "responses"
 [analytics]
 enabled = false
@@ -243,7 +245,7 @@ enabled = false
     subprocess.run([codex, "mcp", "add", "zerovault", "--env", "ZV_SOCKET=" + env["ZV_SOCKET"],
                     "--env", "SSH_AUTH_SOCK=" + env["SSH_AUTH_SOCK"], "--", ZV, "mcp"],
                    env=local, cwd=project, check=True, timeout=10, stdout=subprocess.DEVNULL)
-    with child([codex, "app-server", "--stdio", "-c", "mcp_servers.zerovault.tool_timeout_sec=3"],
+    with child([codex, "app-server", "--stdio", "-c", f"mcp_servers.zerovault.tool_timeout_sec={timeout}"],
                env=local, cwd=project, stderr=subprocess.DEVNULL) as client:
         def call(method, params, *, expect_error=False, wait=True):
             request_id = str(uuid.uuid4())
@@ -263,16 +265,19 @@ enabled = false
                                     "capabilities": {"experimentalApi": True}})
         check(Path(hello["codexHome"]).samefile(home), "Codex did not use the isolated configuration")
         send_json(client, {"method": "initialized", "params": {}})
-        session = call("thread/start", {"cwd": str(project), "ephemeral": True, "sandbox": "read-only"})
+        settings = {"cwd": str(project), "ephemeral": True, "sandbox": "read-only"}
+        if model:
+            settings.update(modelProvider="localmock", model="gpt-5.4")
+        session = call("thread/start", settings)
         thread = session["thread"]["id"]
         status = call("mcpServerStatus/list", {"threadId": thread, "serverName": "zerovault"})
         check(any(s["name"] == "zerovault" and sorted(s["tools"]) == MCP_TOOLS for s in status["data"]),
               "Codex did not discover the expected tools")
-        yield call, thread
+        yield call, thread, client
 
 
 def exercise_codex(project, host, env, bootstrap):
-    with codex_client(project, env) as (call, thread):
+    with codex_client(project, env) as (call, thread, _):
         for name, arguments, retry, expected in cancellation_cases(project):
             codex_tool(call, thread, host, name, arguments, cancel=True)
             check(codex_tool(call, thread, host, name, retry) == expected, f"Codex retry failed for {name}")
@@ -317,10 +322,78 @@ def codex_tool(call, thread, host, name, arguments, cancel=False):
         return tool_payload(result)
 
 
+def codex_turn(call, thread, client, model, host, name, arguments, cancel):
+    turn = call("turn/start", {"threadId": thread, "input": [{"type": "text", "text": "Run the mock request"}]})
+    turn_id = turn["turn"]["id"]
+    call_id = model.request_tool(name, arguments)
+    deadline = time.monotonic() + 15
+    approved = False
+    output = None
+    acknowledged = interrupted = False
+    interrupt_id = str(uuid.uuid4())
+    while not (acknowledged and interrupted):
+        message = json.loads(exchange(client, timeout=deadline - time.monotonic()))
+        if message.get("id") == interrupt_id:
+            check(cancel and "result" in message, "Codex failed to interrupt the turn")
+            acknowledged = True
+            continue
+        method = message.get("method")
+        params = message.get("params", {})
+        if "id" in message:
+            # Only the exact, one-time mock invocation may receive a simulated decision.
+            meta = params.get("_meta", {})
+            check(not approved and method == "mcpServer/elicitation/request" and
+                  params.get("threadId") == thread and params.get("turnId") == turn_id and
+                  params.get("serverName") == "zerovault" and meta.get("codex_approval_kind") == "mcp_tool_call" and
+                  meta.get("tool_name") == name and meta.get("tool_params") == arguments,
+                  "Unexpected Codex approval request")
+            send_json(client, {"id": message["id"], "result": {"action": "accept", "content": {}}})
+            approved = True
+            if cancel:
+                check(exchange(host, timeout=5) == b"awaiting-cancel", "Missing approval before turn interruption")
+                send_json(client, {"id": interrupt_id, "method": "turn/interrupt",
+                                   "params": {"threadId": thread, "turnId": turn_id}})
+        elif method == "item/completed" and params["item"]["type"] == "mcpToolCall":
+            item = params["item"]
+            check(item["id"] == call_id and item["tool"] == name, "Unexpected Codex tool invocation")
+            if cancel:
+                check(item.get("result") is None, "Interrupted tool returned a result")
+            else:
+                check(item["status"] == "completed" and output is None, "Codex tool failed or repeated")
+                output = tool_payload(item["result"])
+                check(model.model_output(call_id) == item["result"]["content"][0]["text"],
+                      "Model-visible output differs from the approved result")
+        elif method == "turn/completed" and params["turn"]["id"] == turn_id:
+            status = params["turn"]["status"]
+            if cancel:
+                check(approved and status == "interrupted", "Codex did not interrupt the pending turn")
+                interrupted = True
+                continue
+            check(approved and status == "completed" and output is not None, "Missing approved Codex output")
+            return output
+
+
 @asynccontextmanager
 async def tool_client(mode, project, host, env):
+    if mode == "turn":
+        from codex_turns import MockResponses
+        with MockResponses(contains_marker) as model, codex_client(project, env, model) as (call, thread, client):
+            approvals = interruptions = 0
+
+            async def request_turn(name, arguments, cancel=False):
+                nonlocal approvals, interruptions
+                result = codex_turn(call, thread, client, model, host, name, arguments, cancel)
+                approvals += 1  # codex_turn verifies exactly one matching client approval.
+                interruptions += int(cancel)
+                return result
+
+            yield request_turn
+            print(f"PASS Codex turns: {approvals} one-time mock client approvals, {interruptions} interrupted, "
+                  f"{approvals - interruptions} model-visible outputs verified")
+        return
+
     if mode == "codex":
-        with codex_client(project, env) as (call, thread):
+        with codex_client(project, env) as (call, thread, _):
             async def codex_request(name, arguments, cancel=False):
                 return codex_tool(call, thread, host, name, arguments, cancel)
             yield codex_request
@@ -587,7 +660,7 @@ if __name__ == "__main__":
     modes.add_argument("--mcp-sdk", dest="client", action="store_const",
                        const="sdk", default="stdio", help="Test with Python MCP SDK 2.x")
     modes.add_argument("--codex", dest="client", action="store_const", const="codex",
-                       help="Test timeouts with an isolated Codex app-server and no model turns")
+                       help="Test timeouts and interrupted turns with an isolated Codex app-server and local mock model")
     modes.add_argument("--bundled", nargs=2, metavar=("APP", "BUNDLE_ID"),
                         help="Test an existing regular app's helper without starting the mock host")
     args = parser.parse_args()
@@ -605,3 +678,5 @@ if __name__ == "__main__":
             run_fixture(Path(folder), args.client, "restart")
         for scenario in ("panels", "http"):
             run_fixture(Path(folder) / scenario, args.client, scenario)
+            if args.client == "codex":
+                run_fixture(Path(folder) / ("turn-" + scenario), "turn", scenario)
