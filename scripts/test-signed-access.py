@@ -21,6 +21,7 @@ APP = BUILD / "Build/Products/Debug/ZeroVault Dev.app"
 HOST = APP / "Contents/MacOS/ZeroVault Dev"
 ZV = APP / "Contents/Helpers/zv"
 MCP_TOOLS = ["http_request", "list_capabilities", "run_ssh"]
+REFUSED = object()
 MARKERS = (b"mock-delivery-marker", b"mock-pipe-marker", b"mock-unused-marker", b"mock-http-marker")
 
 
@@ -154,7 +155,7 @@ def check_tools(call):
     check(sorted(t["name"] for t in tools) == MCP_TOOLS, "MCP tools")
 
 
-async def exercise_http(project, host, env, mode):
+async def exercise_http(project, host, env, mode, bootstrap):
     check(exchange(host, b"http") == b"ready", "HTTP service setup failed")
     args = {"cwd": str(project)}
     request = dict(args, service="mock-api", method="GET", path="/items")
@@ -181,9 +182,19 @@ async def exercise_http(project, host, env, mode):
             check(caps == {"services": [{"name": "mock-api", "base": "https://api.example.com",
                                          "allow": ["GET /items"]}], "ssh_keys": []},
                   "Unexpected HTTP project capabilities")
-        check(exchange(host, b"check-http") == b"verified", "HTTP audit mismatch")
+        check(exchange(host, b"revoke-in-flight") == b"ready", "HTTP audit mismatch")
+        check(await full("http_request", request) is REFUSED, "Revoked transfer returned a result")
+        await check_full(full)
+        digest = exchange(host, b"finish-http")
+        check(host.wait(timeout=5) == 0, "HTTP host did not exit with active grants")
+        with resume_host(project, bootstrap, digest, "--resume-http"):
+            # Keep the original output-enabled client alive. New approval is status-only.
+            for _ in range(2):
+                check(await full("http_request", request) == withheld, "Stale HTTP output scope after restart")
     print(f"PASS signed MCP HTTP output isolation, mock credential injection, redaction and audit ({mode})")
     print(f"PASS {mode} HTTP cancellation, retry, scoped reuse, single-grant revocation and fresh approval")
+    print(f"PASS {mode} in-flight grant revocation, late response discarded and new approval on retry")
+    print(f"PASS {mode} HTTP restart, fresh status-only grant, reuse and Activity links")
 
 
 def run_fixture(folder, mode, scenario):
@@ -201,7 +212,7 @@ def run_fixture(folder, mode, scenario):
         env = {"PATH": "/usr/bin:/bin", "HOME": str(project),
                "ZV_SOCKET": str(sockets / "cli.sock"), "SSH_AUTH_SOCK": str(sockets / "agent.sock")}
         if scenario == "http":
-            asyncio.run(exercise_http(project, host, env, mode))
+            asyncio.run(exercise_http(project, host, env, mode, bootstrap))
         elif scenario == "panels":
             asyncio.run(exercise_panels(project, host, env, mode))
             check(host.wait(timeout=5) == 0, "Workspace did not stop")
@@ -298,11 +309,16 @@ def exercise_codex(project, host, env, bootstrap):
         print("PASS same Codex thread re-pairs after host restart with a fresh audited connection")
 
 
-def tool_payload(result):
-    check(not result.get("isError") and not contains_marker(json.dumps(result).encode()), "Unexpected tool output")
+def tool_payload(result, *, failed=False):
+    check(not contains_marker(json.dumps(result).encode()), "Unexpected tool output")
     content = result["content"]
     check(len(content) == 1 and content[0]["type"] == "text" and result.get("structuredContent") is None,
           "Unexpected MCP response format")
+    # Codex turn events report failure on the item, direct MCP replies use isError.
+    if failed or result.get("isError"):
+        check(content[0]["text"] == "未取得结果，请检查 ZeroVault 授权和远端状态，避免重复执行。更换项目后请重新连接。",
+              "Unexpected MCP error or data in refusal")
+        return REFUSED
     return json.loads(content[0]["text"])
 
 
@@ -359,10 +375,11 @@ def codex_turn(call, thread, client, model, host, name, arguments, cancel):
             if cancel:
                 check(item.get("result") is None, "Interrupted tool returned a result")
             else:
-                check(item["status"] == "completed" and output is None, "Codex tool failed or repeated")
-                output = tool_payload(item["result"])
+                check(item.get("result") is not None and output is None, "Missing or repeated Codex result")
+                output = tool_payload(item["result"], failed=item["status"] == "failed")
+                check(item["status"] == ("failed" if output is REFUSED else "completed"), "Unexpected Codex tool status")
                 check(model.model_output(call_id) == item["result"]["content"][0]["text"],
-                      "Model-visible output differs from the approved result")
+                      "Model-visible output differs from the tool result")
         elif method == "turn/completed" and params["turn"]["id"] == turn_id:
             status = params["turn"]["status"]
             if cancel:
@@ -647,7 +664,13 @@ def restart_host(project, host, env, bootstrap):
         check(host.wait(timeout=5) == 0, "Host did not exit")
         check(client.wait(timeout=5) != 0, "Pending request succeeded")
         check(not contains_marker(client.stdout.read() + client.stderr.read()), "Plaintext after disconnect")
-    with child([HOST, "--resume"], cwd=project) as restarted:
+    with resume_host(project, bootstrap, digest, "--resume") as restarted:
+        yield restarted
+
+
+@contextmanager
+def resume_host(project, bootstrap, digest, mode):
+    with child([HOST, mode], cwd=project) as restarted:
         check(exchange(restarted, bootstrap) == digest, "Audit changed across process restart")
         yield restarted
         check(exchange(restarted, b"verify") == b"verified", "New MCP connection not audited")
