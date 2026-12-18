@@ -16,7 +16,7 @@ for arch in $ARCHS; do
     case "$arch" in arm64) goarch=arm64;; x86_64) goarch=amd64;; *) exit 1;; esac
     out="$DERIVED_FILE_DIR/zv-$arch"
     GOOS=darwin GOARCH="$goarch" CGO_ENABLED=1 CC="/usr/bin/clang -arch $arch" \
-        go build -trimpath -buildvcs=false -ldflags "-X main.hostBundleIdentifier=$PRODUCT_BUNDLE_IDENTIFIER" -o "$out" .
+        go build -trimpath -buildvcs=false -ldflags "-X main.hostBundleIdentifier=$PRODUCT_BUNDLE_IDENTIFIER -X main.hostVersion=${MARKETING_VERSION:?}" -o "$out" .
     set -- "$@" "$out"
 done
 /usr/bin/lipo -create "$@" -output "$dir/zv"

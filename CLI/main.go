@@ -3,23 +3,37 @@
 package main
 
 import (
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"syscall"
 )
 
+// Xcode supplies both values when embedding zv in the host app.
 var hostBundleIdentifier = "agol586.zerovault"
+var hostVersion = "dev"
 
-const usage = "用法：zv run --vault 箱名 --set 变量集 [--vars A,B] [--map SRC=DST] [--file-var ENV=KEY] [--ssh-key 名称] [--clean-env] [--redact] -- 命令 [参数]\n      zv vars --names-only [--vault 箱名] [--set 变量集]\n      zv ssh [--vault 箱名] --key 密钥名 [--] [SSH 选项] 目标 [命令]\n      zv doctor\n      zv mcp"
+//go:embed THIRD_PARTY_NOTICES.txt
+var thirdPartyNotices string
+
+const usage = `用法：zv run [--vault 箱名] [--set 变量集] [--vars A,B] [--map SRC=DST] [--file-var ENV=KEY]
+             [--ssh-key 名称] [--clean-env] [--redact] -- 命令 [参数]
+      zv vars --names-only [--vault 箱名] [--set 变量集]
+      zv ssh [--vault 箱名] --key 密钥名 [--] [SSH 选项] 目标 [命令]
+      zv doctor
+      zv mcp
+      zv --licenses`
 
 var varName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
@@ -34,13 +48,11 @@ type mappings struct {
 	pairs [][2]string
 }
 
-func (m *mappings) String() string { return "" }
-
 func (m *mappings) Set(value string) error {
-	for _, item := range strings.Split(value, ",") {
+	for i, item := range strings.Split(value, ",") {
 		src, dst, ok := strings.Cut(item, "=")
 		if !ok || !varName.MatchString(src) || !varName.MatchString(dst) {
-			return fmt.Errorf("无效的 --map：%q，应为 SRC=DST", item)
+			return fmt.Errorf("--map 第 %d 项应为 SRC=DST，两端都须是变量名", i+1)
 		}
 		m.pairs = append(m.pairs, [2]string{src, dst})
 	}
@@ -50,9 +62,9 @@ func (m *mappings) Set(value string) error {
 func parseVars(value string) ([]string, error) {
 	seen := map[string]bool{}
 	var names []string
-	for _, name := range strings.Split(value, ",") {
+	for i, name := range strings.Split(value, ",") {
 		if !varName.MatchString(name) {
-			return nil, fmt.Errorf("无效的变量名：%q", name)
+			return nil, fmt.Errorf("--vars 第 %d 项应为变量名，请勿传入变量值", i+1)
 		}
 		if !seen[name] {
 			seen[name] = true
@@ -62,25 +74,36 @@ func parseVars(value string) ([]string, error) {
 	return names, nil
 }
 
-// applyMap 重命名已授权的变量，不会覆盖其他已授权变量。
-func applyMap(values map[string]string, m mappings) (map[string]string, error) {
-	out := make(map[string]string, len(values))
-	for k, v := range values {
-		out[k] = v
+func (p runPlan) delivery() (*environmentDelivery, error) {
+	d := &environmentDelivery{Renames: map[string]string{}, Files: map[string]string{}, Clean: p.CleanEnv}
+	for i, pair := range p.Map.pairs {
+		if _, exists := d.Renames[pair[0]]; exists {
+			return nil, fmt.Errorf("--map 第 %d 项重复使用来源变量", i+1)
+		}
+		d.Renames[pair[0]] = pair[1]
 	}
-	for _, pair := range m.pairs {
-		v, ok := out[pair[0]]
-		if !ok {
-			return nil, fmt.Errorf("--map 的来源变量 %s 未被授权注入", pair[0])
+	for _, pair := range p.FileVars {
+		d.Files[pair[0]] = pair[1]
+	}
+	return d, nil
+}
+
+func (d environmentDelivery) environment(values map[string]string) (map[string]string, error) {
+	for src := range d.Renames {
+		if _, ok := values[src]; !ok {
+			return nil, errors.New("--map 的来源变量未被授权注入，请检查 --vars")
 		}
-		if pair[0] == pair[1] {
-			continue
+	}
+	out := make(map[string]string, len(values))
+	for src, v := range values {
+		dest := src
+		if mapped, ok := d.Renames[src]; ok {
+			dest = mapped
 		}
-		if _, exists := out[pair[1]]; exists {
-			return nil, fmt.Errorf("--map 的目标变量 %s 已存在", pair[1])
+		if _, exists := out[dest]; exists {
+			return nil, errors.New("--map 的目标变量与其他变量重名")
 		}
-		delete(out, pair[0])
-		out[pair[1]] = v
+		out[dest] = v
 	}
 	return out, nil
 }
@@ -98,19 +121,17 @@ func buildEnv(current []string, values map[string]string, clean bool) []string {
 		}
 		env = append(env, pair)
 	}
-	keys := make([]string, 0, len(values))
-	for k := range values {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
+	for _, k := range slices.Sorted(maps.Keys(values)) {
 		env = append(env, k+"="+values[k])
 	}
 	return env
 }
 
 func printUsage(output io.Writer) error {
-	_, err := fmt.Fprintln(output, usage+"\n也可以用 ZV_VAULT 和 ZV_SET 或仓库内的 .zv.toml 指定箱名和变量集。")
+	_, err := fmt.Fprintln(output, usage+`
+箱名和变量集优先使用命令行参数，其次是 .zv.toml，最后是 ZV_VAULT 和 ZV_SET。显式指定的名称不能为空。
+单独指定 --ssh-key 时不读取默认变量集。使用 --file-var 时默认只交付管道，同时注入普通变量需指定 --vars。
+zv doctor 只检查本机代理路径和 SSH 配置。zv ssh 只为本次连接选择代理。`)
 	return err
 }
 
@@ -118,16 +139,14 @@ type fileVars struct {
 	pairs [][2]string // ENV_NAME, KEY_NAME
 }
 
-func (f *fileVars) String() string { return "" }
-
 func (f *fileVars) Set(value string) error {
 	env, key, ok := strings.Cut(value, "=")
 	if !ok || !varName.MatchString(env) || !varName.MatchString(key) {
-		return fmt.Errorf("无效的 --file-var：%q，应为 ENV_NAME=KEY_NAME", value)
+		return errors.New("--file-var 应为 ENV_NAME=KEY_NAME，两端都须是变量名")
 	}
-	for _, pair := range f.pairs {
+	for i, pair := range f.pairs {
 		if pair[0] == env {
-			return fmt.Errorf("--file-var 的环境变量 %s 重复", env)
+			return fmt.Errorf("--file-var 的目标与第 %d 项重复", i+1)
 		}
 	}
 	f.pairs = append(f.pairs, [2]string{env, key})
@@ -142,6 +161,7 @@ type runPlan struct {
 	FileVars   [][2]string
 	SSHKey     string
 	CleanEnv   bool
+	Redact     bool
 	Argv       []string
 	Cwd        string
 }
@@ -204,7 +224,7 @@ func (p runPlan) checkDestinations(plain map[string]string) error {
 	for _, pair := range p.FileVars {
 		name := pair[0]
 		if _, exists := plain[name]; exists || reserved(name) {
-			return fmt.Errorf("--file-var 的目标变量 %s 已被占用", name)
+			return errors.New("--file-var 的目标已被环境变量或 SSH 代理占用")
 		}
 	}
 	return nil
@@ -219,26 +239,35 @@ func scopedEnv(env []string, path, socket string) []string {
 	return env
 }
 
-func prepare(b broker, p runPlan) (*prepared, error) {
-	if p.Vault == "" || len(p.Argv) == 0 {
-		return nil, errors.New("请指定保险箱、变量集与命令")
+func (cfg projectSnapshot) prepare(b broker, p runPlan) (*prepared, error) {
+	if !validScope(p.Vault, p.Set, p.SSHKey) {
+		return nil, errScope
 	}
-	if p.Set == "" && (p.Vars != nil || len(p.FileVars) > 0) {
-		return nil, errors.New("请指定保险箱、变量集与命令")
-	}
-	if p.Set == "" && p.SSHKey == "" {
+	if len(p.Argv) == 0 || p.Set == "" && (p.SSHKey == "" || p.Vars != nil || len(p.FileVars) > 0) {
 		return nil, errors.New("请指定保险箱、变量集与命令")
 	}
 	if p.Vars != nil && len(p.Vars) == 0 && len(p.FileVars) == 0 {
 		return nil, errors.New("未选择要注入的变量")
 	}
-	// Explicit selections can be checked before prompting. Whole sets are only known after approval.
+	delivery, err := p.delivery()
+	if err != nil {
+		return nil, err
+	}
+	// Resolve aliases before deciding which destinations belong to Git.
+	argv := append([]string(nil), p.Argv...)
+	path, target, err := resolveCommand(argv[0], p.Cwd)
+	if err != nil {
+		return nil, errors.New("无法定位可执行命令，请检查命令路径和执行权限")
+	}
+	argv[0] = path
+	p.Argv = argv
+	// The host also checks whole sets before approval.
 	if p.Vars != nil || len(p.FileVars) > 0 {
 		selected := make(map[string]string, len(p.Vars))
 		for _, name := range p.Vars {
 			selected[name] = ""
 		}
-		mapped, err := applyMap(selected, p.Map)
+		mapped, err := delivery.environment(selected)
 		if err != nil {
 			return nil, err
 		}
@@ -246,55 +275,37 @@ func prepare(b broker, p runPlan) (*prepared, error) {
 			return nil, err
 		}
 	}
-	argv := append([]string(nil), p.Argv...)
-	path, target, err := resolveCommand(argv[0], p.Cwd)
-	if err != nil {
-		return nil, err
-	}
-	argv[0] = path
-	p.Argv = argv
 	if p.SSHKey != "" && path == systemSSH {
 		argv = append(append([]string{path}, agentOptions()...), argv[1:]...)
 	}
 	out := &prepared{path: path, argv: argv, secrets: map[string]string{}, release: func() {}}
 	plain := map[string]string{}
 	if p.Set != "" {
-		var requested []string
-		if p.Vars != nil || len(p.FileVars) > 0 {
-			requested = []string{}
-			for _, name := range p.Vars {
-				requested = append(requested, name)
-			}
-			for _, pair := range p.FileVars {
-				if !containsString(requested, pair[1]) {
-					requested = append(requested, pair[1])
-				}
-			}
-		}
-		released, err := b.values(request{Version: localProtocol, Source: "zv", SSHKey: p.SSHKey,
-			Vault: p.Vault, Set: p.Set, Argv: argv, Cwd: p.Cwd, Vars: requested})
+		released, err := b.values(request{Version: localProtocol, Source: "zv", DirectoryID: cfg.directory, Redact: p.Redact, SSHKey: p.SSHKey,
+			Vault: p.Vault, Set: p.Set, Argv: argv, Cwd: p.Cwd, Vars: p.Vars, Delivery: delivery})
 		if err != nil {
+			return nil, err
+		}
+		if err = cfg.verify(p.Cwd); err != nil {
 			return nil, err
 		}
 		for _, pair := range p.FileVars {
 			value, ok := released[pair[1]]
 			if !ok {
-				return nil, fmt.Errorf("--file-var 的变量 %s 未被授权", pair[1])
+				return nil, errors.New("--file-var 的来源变量未被授权")
 			}
 			out.files = append(out.files, fileInject{Env: pair[0], Value: value})
-			out.secrets[pair[1]] = value
 		}
 		for k, v := range released {
-			if p.Vars != nil && containsString(p.Vars, k) || p.Vars == nil && len(p.FileVars) == 0 {
+			if p.Vars != nil && slices.Contains(p.Vars, k) || p.Vars == nil && len(p.FileVars) == 0 {
 				plain[k] = v
 			}
 		}
-		if plain, err = applyMap(plain, p.Map); err != nil {
+		if plain, err = delivery.environment(plain); err != nil {
 			return nil, err
 		}
-		for k, v := range plain {
-			out.secrets[k] = v
-		}
+		// Index by the source name. A mapped destination may equal another pipe's source.
+		out.secrets = released
 	}
 	if err := p.checkDestinations(plain); err != nil {
 		return nil, err
@@ -304,6 +315,10 @@ func prepare(b broker, p runPlan) (*prepared, error) {
 		scope, err := b.scope(request{Version: localProtocol, Source: "zv", SSHKey: p.SSHKey,
 			Vault: p.Vault, Argv: argv, Cwd: p.Cwd})
 		if err != nil {
+			return nil, err
+		}
+		if err = cfg.verify(p.Cwd); err != nil {
+			scope.release()
 			return nil, err
 		}
 		out.release = scope.release
@@ -316,101 +331,148 @@ func prepare(b broker, p runPlan) (*prepared, error) {
 	return out, nil
 }
 
-func resolveText(explicit bool, flagValue, configValue, envValue string) string {
-	switch {
-	case explicit:
-		return flagValue
-	case configValue != "":
-		return configValue
+// flag's default errors may include user input. All subcommands use the
+// same parser and only return diagnostics authored by this CLI.
+type commandFlags struct {
+	*flag.FlagSet
+	validationErr error
+}
+
+func newCommandFlags(name string) *commandFlags {
+	flags := flag.NewFlagSet(name, flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	return &commandFlags{FlagSet: flags}
+}
+
+func (f *commandFlags) validated(name, usage string, set func(string) error) {
+	f.Func(name, usage, func(value string) error {
+		f.validationErr = set(value)
+		return f.validationErr
+	})
+}
+
+func (f *commandFlags) scope(name, usage string) *string {
+	var value string
+	f.validated(name, usage, func(text string) error {
+		if !validScopeName(text) {
+			return fmt.Errorf("--%s 需要非空的 UTF-8 名称，最多 256 字节，不能包含控制字符或换行", name)
+		}
+		value = text
+		return nil
+	})
+	return &value
+}
+
+func (f *commandFlags) parse(args []string) error {
+	err := f.Parse(args)
+	if err == nil || errors.Is(err, flag.ErrHelp) {
+		return err
 	}
-	return envValue
+	if f.validationErr != nil {
+		return f.validationErr
+	}
+	return fmt.Errorf("zv %[1]s 选项无效或缺少参数，请运行 zv %[1]s --help 查看用法", f.Name())
 }
 
 func run(args []string, output io.Writer) error {
-	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
+	err := dispatch(args, output)
+	if errors.Is(err, flag.ErrHelp) {
 		return printUsage(output)
 	}
-	if len(args) > 0 && (args[0] == "ssh" || args[0] == "doctor") {
-		if len(args) == 2 && (args[1] == "-h" || args[1] == "--help") {
-			return printUsage(output)
+	return err
+}
+
+func dispatch(args []string, output io.Writer) error {
+	if len(args) == 0 {
+		return errors.New(usage)
+	}
+	switch args[0] {
+	case "--licenses":
+		if len(args) != 1 {
+			return errors.New(usage)
 		}
-		if args[0] == "doctor" {
-			if len(args) != 1 {
-				return errors.New("用法：zv doctor")
-			}
-			return doctor(output)
-		}
+		_, err := io.WriteString(output, thirdPartyNotices)
+		return err
+	case "--help", "-h":
+		return flag.ErrHelp
+	case "ssh":
 		translated, err := sshRunArgs(args[1:])
 		if err != nil {
 			return err
 		}
 		args = translated
-	}
-	if len(args) >= 1 && args[0] == "vars" {
+	case "vars":
 		return runVars(args[1:], output, newSocketBroker())
-	}
-	if len(args) >= 1 && args[0] == "mcp" {
-		if len(args) == 2 && (args[1] == "--help" || args[1] == "-h") {
-			return printUsage(output)
+	case "doctor", "mcp":
+		flags := newCommandFlags(args[0])
+		if err := flags.parse(args[1:]); err != nil {
+			return err
 		}
-		if len(args) != 1 {
-			return errors.New("用法：zv mcp")
+		if flags.NArg() != 0 {
+			return fmt.Errorf("用法：zv %s", flags.Name())
 		}
+		if args[0] == "doctor" {
+			return doctor(output)
+		}
+		// A closed stdout must return EPIPE through the dispatcher so it
+		// can cancel active approvals and reap the scoped child before exit.
+		broken := make(chan os.Signal, 1)
+		signal.Notify(broken, syscall.SIGPIPE)
+		defer signal.Stop(broken)
 		return runMCP(os.Stdin, output, newSocketBroker())
-	}
-	if len(args) < 1 || args[0] != "run" {
+	case "run":
+	default:
 		return errors.New(usage)
 	}
-	flags := flag.NewFlagSet("run", flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
+	flags := newCommandFlags("run")
 	varsFlag := flags.String("vars", "", "仅注入的变量子集，逗号分隔")
 	redact := flags.Bool("redact", false, "脱敏子进程输出中的注入密钥")
 	cleanEnv := flags.Bool("clean-env", false, "仅保留基础环境与授权变量")
 	var mapped mappings
-	flags.Var(&mapped, "map", "变量名重映射 SRC=DST")
+	flags.validated("map", "变量名重映射 SRC=DST", mapped.Set)
 	var files fileVars
-	flags.Var(&files, "file-var", "经匿名管道注入：ENV_NAME=KEY_NAME")
-	sshKey := flags.String("ssh-key", "", "仅暴露指定 SSH 密钥的代理")
-	vault := flags.String("vault", "", "目标保险箱")
-	set := flags.String("set", "", "环境变量集")
-	if err := flags.Parse(args[1:]); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return printUsage(output)
-		}
+	flags.validated("file-var", "经匿名管道注入：ENV_NAME=KEY_NAME", files.Set)
+	sshKey := flags.scope("ssh-key", "仅暴露指定 SSH 密钥的代理")
+	vault := flags.scope("vault", "目标保险箱")
+	set := flags.scope("set", "环境变量集")
+	if err := flags.parse(args[1:]); err != nil {
 		return err
 	}
 	explicit := map[string]bool{}
 	flags.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
-	cwd, err := os.Getwd()
+	cwd, err := absoluteDir("")
 	if err != nil {
 		return err
 	}
-	cfg, err := findProjectConfig(cwd)
+	cfg, err := readProject(cwd)
 	if err != nil {
 		return err
 	}
-	if cfg == nil {
-		cfg = &projectConfig{}
+	if cfg.directory != directoryID(".") {
+		return errors.New("当前目录与项目路径不匹配")
 	}
-	plan := runPlan{Argv: flags.Args(), Cwd: cwd, CleanEnv: *cleanEnv, FileVars: files.pairs}
-	plan.Vault = resolveText(explicit["vault"], *vault, cfg.Vault, os.Getenv("ZV_VAULT"))
-	plan.Set = resolveText(explicit["set"], *set, cfg.Set, os.Getenv("ZV_SET"))
+	plan := runPlan{Argv: flags.Args(), Cwd: cwd, CleanEnv: *cleanEnv, Redact: *redact, FileVars: files.pairs}
+	plan.Vault = cfg.vaultName(*vault)
+	plan.Set = cfg.setName(*set)
 	if explicit["vars"] {
 		if plan.Vars, err = parseVars(*varsFlag); err != nil {
 			return err
 		}
+	} else if len(plan.FileVars) != 0 {
+		// File-only delivery must not inherit plaintext project defaults.
+		plan.Vars = []string{}
 	} else {
 		plan.Vars = cfg.Vars
 	}
 	plan.setMappings(cfg.Map, mapped)
-	for _, pair := range mapped.pairs {
-		if plan.Vars != nil && !containsString(plan.Vars, pair[0]) {
-			return fmt.Errorf("--map 的来源变量 %s 不在 --vars 中", pair[0])
+	for i, pair := range mapped.pairs {
+		if plan.Vars != nil && !slices.Contains(plan.Vars, pair[0]) {
+			return fmt.Errorf("--map 第 %d 项的来源不在 --vars 中", i+1)
 		}
 	}
 	switch {
 	case explicit["ssh-key"]:
-		if strings.TrimSpace(*sshKey) == "" || (cfg.SSHKeys != nil && !containsString(cfg.SSHKeys, *sshKey)) {
+		if cfg.SSHKeys != nil && !slices.Contains(cfg.SSHKeys, *sshKey) {
 			return errors.New("--ssh-key 不在 .zv.toml 声明的 ssh_key 中")
 		}
 		plan.SSHKey = *sshKey
@@ -421,13 +483,18 @@ func run(args []string, output io.Writer) error {
 	case len(cfg.SSHKeys) == 1:
 		plan.SSHKey = cfg.SSHKeys[0]
 	}
-	prep, err := prepare(newSocketBroker(), plan)
+	if plan.Set == "" && explicit["map"] {
+		return errors.New("使用 --map 时请用 --set 明确指定变量集")
+	}
+	prep, err := cfg.prepare(newSocketBroker(), plan)
 	if err != nil {
 		return err
 	}
 	defer prep.release()
+	if cfg.directory != directoryID(".") {
+		return errors.New("当前目录已变化，已停止执行")
+	}
 	if !*redact && len(prep.files) == 0 && plan.SSHKey == "" {
-		prep.release()
 		return syscall.Exec(prep.path, prep.argv, prep.env)
 	}
 	opts := childOptions{Path: prep.path, Argv: prep.argv, Env: prep.env, Files: prep.files,
@@ -443,7 +510,7 @@ func (p *runPlan) setMappings(defaults [][2]string, explicit mappings) {
 	var merged [][2]string
 	allVars := p.Vars == nil && len(p.FileVars) == 0
 	for _, pair := range defaults {
-		if (allVars || containsString(p.Vars, pair[0])) && !containsMapSource(explicit.pairs, pair[0]) {
+		if (allVars || slices.Contains(p.Vars, pair[0])) && !containsMapSource(explicit.pairs, pair[0]) {
 			merged = append(merged, pair)
 		}
 	}
@@ -461,21 +528,17 @@ func containsMapSource(pairs [][2]string, src string) bool {
 
 // runVars 只输出可用的变量名、服务名与 SSH 密钥名，绝不输出任何值。
 func runVars(args []string, output io.Writer, b broker) error {
-	flags := flag.NewFlagSet("vars", flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
+	flags := newCommandFlags("vars")
 	namesOnly := flags.Bool("names-only", false, "仅输出名称（必需）")
-	vault := flags.String("vault", "", "目标保险箱")
-	set := flags.String("set", "", "环境变量集")
-	if err := flags.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return printUsage(output)
-		}
+	vault := flags.scope("vault", "目标保险箱")
+	set := flags.scope("set", "环境变量集")
+	if err := flags.parse(args); err != nil {
 		return err
 	}
 	if !*namesOnly || flags.NArg() != 0 {
 		return errors.New("用法：zv vars --names-only [--vault 箱名] [--set 变量集]")
 	}
-	cwd, err := os.Getwd()
+	cwd, err := absoluteDir("")
 	if err != nil {
 		return err
 	}
@@ -489,10 +552,10 @@ func runVars(args []string, output io.Writer, b broker) error {
 }
 
 type capabilityView struct {
-	Vault     string        `json:"vault"`
-	Variables []namedItems  `json:"sets"`
-	Services  []serviceView `json:"services"`
-	SSHKeys   []sshKeyView  `json:"ssh_keys"`
+	Vault     string           `json:"vault"`
+	Variables []namedItems     `json:"sets"`
+	Services  []capabilityName `json:"services"`
+	SSHKeys   []capabilityName `json:"ssh_keys"`
 }
 
 type namedItems struct {
@@ -500,63 +563,45 @@ type namedItems struct {
 	Variables []string `json:"variables"`
 }
 
-type sshKeyView struct {
-	Name        string `json:"name"`
-	Description string `json:"description"`
-}
-
 // describeFor 合并服务端的名称清单与 .zv.toml 的声明；声明存在时只显示其允许的变量与 SSH 密钥。
 func describeFor(b broker, cwd, vault, set string) (*capabilityView, error) {
-	cfg, err := findProjectConfig(cwd)
+	cfg, err := readProject(cwd)
 	if err != nil {
 		return nil, err
 	}
-	if cfg == nil {
-		cfg = &projectConfig{}
-	}
-	if vault == "" {
-		vault = resolveText(false, "", cfg.Vault, os.Getenv("ZV_VAULT"))
-	}
-	if set == "" {
-		set = resolveText(false, "", cfg.Set, os.Getenv("ZV_SET"))
-	}
-	if vault == "" {
-		return nil, errors.New("请指定保险箱")
+	vault = cfg.vaultName(vault)
+	set = cfg.setName(set)
+	if !validScope(vault, set, "") {
+		return nil, errScope
 	}
 	caps, err := b.describe(request{Version: localProtocol, Vault: vault, Set: set, Argv: []string{}, Cwd: cwd, Source: "zv"})
 	if err != nil {
 		return nil, err
 	}
-	view := &capabilityView{Vault: vault, Variables: []namedItems{}, Services: []serviceView{}, SSHKeys: []sshKeyView{}}
+	if err = cfg.verify(cwd); err != nil {
+		return nil, err
+	}
+	view := &capabilityView{Vault: vault, Variables: []namedItems{}, Services: []capabilityName{}, SSHKeys: []capabilityName{}}
 	for _, s := range caps.Sets {
 		item := namedItems{Name: s.Name, Variables: []string{}}
 		for _, v := range s.Variables {
-			if cfg.Vars == nil || containsString(cfg.Vars, v) {
+			if cfg.Vars == nil || slices.Contains(cfg.Vars, v) {
 				item.Variables = append(item.Variables, v)
 			}
 		}
 		view.Variables = append(view.Variables, item)
 	}
 	for _, s := range caps.Services {
-		if cfg.Services == nil || containsString(cfg.Services, s.Name) {
-			view.Services = append(view.Services, s)
+		if cfg.Services == nil || slices.Contains(cfg.Services, s.Name) {
+			view.Services = append(view.Services, capabilityName{Name: s.Name})
 		}
 	}
 	for _, k := range caps.SSHKeys {
-		if cfg.SSHKeys == nil || containsString(cfg.SSHKeys, k.Name) {
-			view.SSHKeys = append(view.SSHKeys, sshKeyView{Name: k.Name, Description: k.Description})
+		if cfg.SSHKeys == nil || slices.Contains(cfg.SSHKeys, k.Name) {
+			view.SSHKeys = append(view.SSHKeys, k)
 		}
 	}
 	return view, nil
-}
-
-func containsString(list []string, item string) bool {
-	for _, v := range list {
-		if v == item {
-			return true
-		}
-	}
-	return false
 }
 
 func runRedacted(path string, argv, env []string, values map[string]string) error {

@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -85,17 +86,82 @@ func TestScopedSSHOverridesHostAgentWithoutChangingConfig(t *testing.T) {
 
 func TestScopedGitUsesSystemSSHOnlyInChild(t *testing.T) {
 	t.Setenv("GIT_SSH_COMMAND", "fixture")
-	plan := runPlan{Vault: "fixture", SSHKey: "deploy", Argv: []string{"/usr/bin/git", "status"}}
+	plan := runPlan{Vault: "fixture", SSHKey: "deploy", Argv: []string{"/usr/bin/git", "status"}, Cwd: t.TempDir()}
 	p, err := prepare(newFake(), plan)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer p.release()
-	if !containsString(p.env, "GIT_SSH_COMMAND="+systemSSH+" "+strings.Join(agentOptions(), " ")) || os.Getenv("GIT_SSH_COMMAND") != "fixture" {
+	if !slices.Contains(p.env, "GIT_SSH_COMMAND="+systemSSH+" "+strings.Join(agentOptions(), " ")) || os.Getenv("GIT_SSH_COMMAND") != "fixture" {
 		t.Fatal("git agent override")
 	}
 	if plan.checkDestinations(map[string]string{"GIT_SSH_COMMAND": "fixture"}) == nil {
 		t.Fatal("overwrote mapped command")
+	}
+}
+
+func TestDoctorMatchesSocketAliasesWithoutDisclosingPaths(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	dir, err := os.MkdirTemp("/private/tmp", "mock-agent-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	cli, ssh := filepath.Join(dir, "cli.sock"), filepath.Join(dir, "agent.sock")
+	t.Setenv("ZV_SOCKET", cli)
+	other := filepath.Join(dir, "mock-other.sock")
+	for _, path := range []string{cli, ssh, other} {
+		l, err := net.Listen("unix", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.Close()
+	}
+	alias := filepath.Join(home, ".1password", "agent.sock")
+	if err := os.MkdirAll(filepath.Dir(alias), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, alias); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ socket, hint string }{
+		{other, "与 1Password (~/.1password) 指向同一套接字"},
+		{ssh, "与 ZeroVault SSH 指向同一套接字"},
+		{cli, "请将 SSH_AUTH_SOCK 指向 agent.sock"},
+		{"", "SSH_AUTH_SOCK  未设置"},
+	} {
+		t.Setenv("SSH_AUTH_SOCK", tc.socket)
+		var out bytes.Buffer
+		if err := doctor(&out); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out.String(), tc.hint) || strings.Contains(out.String(), dir) || strings.Contains(out.String(), home) {
+			t.Errorf("expected %q without disclosing local paths", tc.hint)
+		}
+	}
+	t.Setenv("ZV_SOCKET", ssh)
+	t.Setenv("SSH_AUTH_SOCK", cli)
+	var swapped bytes.Buffer
+	if err := doctor(&swapped); err != nil || !strings.Contains(swapped.String(), "请检查 ZV_SOCKET") ||
+		!strings.Contains(swapped.String(), "请将 SSH_AUTH_SOCK 指向 agent.sock") {
+		t.Fatal("missed reversed socket configuration")
+	}
+}
+
+func TestDoctorDistinguishesDisabledAgentAndConnectionReuse(t *testing.T) {
+	config := "# IdentityAgent mock\n IdentityAgent = none\n IdentityAgent SSH_AUTH_SOCK\n ControlPath none\n ControlPath \"mock name\"\n IdentityFile none\n IdentityFile mock-key\n"
+	var out bytes.Buffer
+	if err := inspectSSHConfig(&out, strings.NewReader(config)); err != nil {
+		t.Fatal(err)
+	}
+	for _, hint := range []string{"第 2 行 IdentityAgent none", "第 5 行 ControlPath", "第 7 行 IdentityFile"} {
+		if !strings.Contains(out.String(), hint) {
+			t.Errorf("missing %s", hint)
+		}
+	}
+	if strings.Contains(out.String(), "mock") || strings.Count(out.String(), "第 ") != 3 {
+		t.Fatal("unexpected diagnostic or unfiltered input")
 	}
 }
 

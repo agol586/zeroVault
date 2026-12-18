@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"os/signal"
 	"strconv"
-	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -40,7 +39,8 @@ func runChild(o childOptions) (int, error) {
 	cmd := exec.Command(o.Path, o.Argv[1:]...)
 	cmd.Args[0] = o.Argv[0]
 	cmd.Dir = o.Dir
-	cmd.Env = append([]string(nil), o.Env...)
+	// A nil exec.Cmd.Env would silently inherit the parent environment.
+	cmd.Env = append([]string{}, o.Env...)
 	cmd.Stdin = o.Stdin
 	// 有超时（非交互）时使用独立进程组，可整组终止；交互运行保持前台进程组以便读取终端。
 	group := o.Timeout > 0
@@ -59,7 +59,7 @@ func runChild(o childOptions) (int, error) {
 			f.Close()
 		}
 	}
-	defer closeAll(writers)
+	defer func() { closeAll(writers) }()
 	for i, f := range o.Files {
 		r, w, err := os.Pipe()
 		if err != nil {
@@ -72,7 +72,8 @@ func runChild(o childOptions) (int, error) {
 	}
 	var stdout, stderr *redactor
 	if o.Redact != nil {
-		stdout, stderr = newRedactor(o.Stdout, o.Redact), newRedactor(o.Stderr, o.Redact)
+		rules := compileRedactions(o.Redact)
+		stdout, stderr = rules.writer(o.Stdout), rules.writer(o.Stderr)
 		cmd.Stdout, cmd.Stderr = stdout, stderr
 	} else {
 		cmd.Stdout, cmd.Stderr = o.Stdout, o.Stderr
@@ -92,34 +93,12 @@ func runChild(o childOptions) (int, error) {
 		// 管道容量有限：写入在子进程读取前阻塞，子进程退出后得到 EPIPE。
 		go func(w *os.File, value string) { _, _ = w.WriteString(value); w.Close() }(writers[i], f.Value)
 	}
-	signals := make(chan os.Signal, 4)
-	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
-	go func() {
-		for sig := range signals {
-			if s, ok := sig.(syscall.Signal); ok {
-				kill(s)
-			}
+	waitErr := waitChild(cmd, o.Timeout, o.Revoked, kill)
+	if group {
+		if err := finishChildGroup(cmd.Process.Pid); err != nil {
+			waitErr = err
 		}
-	}()
-	var timedOut atomic.Bool
-	if o.Timeout > 0 {
-		timer := time.AfterFunc(o.Timeout, func() { timedOut.Store(true); kill(syscall.SIGKILL) })
-		defer timer.Stop()
 	}
-	finished := make(chan struct{})
-	if o.Revoked != nil {
-		go func() {
-			select {
-			case <-o.Revoked:
-				kill(syscall.SIGKILL)
-			case <-finished:
-			}
-		}()
-	}
-	waitErr := cmd.Wait()
-	close(finished)
-	signal.Stop(signals)
-	close(signals)
 	count := 0
 	var flushErr error
 	if stdout != nil {
@@ -130,9 +109,6 @@ func runChild(o childOptions) (int, error) {
 		var exit *exec.ExitError
 		if errors.As(waitErr, &exit) {
 			if status, ok := exit.Sys().(syscall.WaitStatus); ok && status.Signaled() {
-				if timedOut.Load() {
-					return count, errors.New("子进程运行超时")
-				}
 				return count, exitError(128 + int(status.Signal()))
 			}
 			return count, exitError(exit.ExitCode())
@@ -140,4 +116,70 @@ func runChild(o childOptions) (int, error) {
 		return count, waitErr
 	}
 	return count, flushErr
+}
+
+// Wait reaps only the command leader. A background helper may still exist,
+// including a child forked during cancellation. Stop at the first ESRCH.
+func finishChildGroup(pgid int) error {
+	if pgid <= 1 || pgid == syscall.Getpgrp() {
+		return errors.New("子进程组无效")
+	}
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for {
+		err := syscall.Kill(-pgid, syscall.SIGKILL)
+		if err == syscall.ESRCH {
+			return nil
+		}
+		if err != nil && err != syscall.EINTR {
+			return err
+		}
+		if time.Now().After(deadline) {
+			return errors.New("子进程组未能及时退出")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// One owner handles signals, deadlines and revocation until the child is reaped.
+// A forced stop is not a command result that the MCP client can consume.
+func waitChild(cmd *exec.Cmd, timeout time.Duration, revoked <-chan struct{}, kill func(syscall.Signal)) error {
+	// Only interactive CLI commands forward terminal signals. MCP owns its
+	// signals and closes the revocation channel on shutdown.
+	var signals chan os.Signal
+	if revoked == nil {
+		signals = make(chan os.Signal, 4)
+		signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+		defer signal.Stop(signals)
+	}
+	var deadline <-chan time.Time
+	if timeout > 0 {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		deadline = timer.C
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	for {
+		select {
+		case sig := <-signals:
+			if s, ok := sig.(syscall.Signal); ok {
+				kill(s)
+			}
+		case <-revoked:
+			kill(syscall.SIGKILL)
+			<-done
+			return errors.New("授权已撤销")
+		case <-deadline:
+			kill(syscall.SIGKILL)
+			<-done
+			return errors.New("子进程运行超时")
+		case err := <-done:
+			select {
+			case <-revoked:
+				return errors.New("授权已撤销")
+			default:
+				return err
+			}
+		}
+	}
 }

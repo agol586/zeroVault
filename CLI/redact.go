@@ -4,10 +4,15 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/base64"
+	"encoding/json/jsontext"
+	json "encoding/json/v2"
 	"io"
+	"maps"
 	"net/url"
-	"sort"
+	"slices"
+	"strings"
 )
 
 type redactPattern struct {
@@ -15,56 +20,75 @@ type redactPattern struct {
 	replacement []byte
 }
 
-// redactor 是流式脱敏写入器：为跨写入块的匹配保留最长模式长度减一的尾部。
-type redactor struct {
-	out      io.Writer
-	patterns []redactPattern
+// Both streams use the same immutable patterns, but buffer partial matches independently.
+type redactionRules struct {
+	patterns map[byte][]redactPattern
 	hold     int
-	buf      []byte
-	count    int
 }
 
-func newRedactor(out io.Writer, values map[string]string) *redactor {
-	r := &redactor{out: out}
+type redactor struct {
+	*redactionRules
+	out     io.Writer
+	covered int
+	buf     []byte
+	count   int
+}
+
+func (rules *redactionRules) writer(out io.Writer) *redactor {
+	return &redactor{redactionRules: rules, out: out}
+}
+
+func compileRedactions(values map[string]string) *redactionRules {
+	r := &redactionRules{patterns: make(map[byte][]redactPattern)}
 	seen := map[string]bool{}
-	names := make([]string, 0, len(values))
-	for name := range values {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	for _, name := range names {
+	for _, name := range slices.Sorted(maps.Keys(values)) {
 		value := values[name]
 		if value == "" {
 			continue
 		}
 		replacement := []byte("[REDACTED:" + name + "]")
 		raw := []byte(value)
+		query := url.QueryEscape(value)
 		forms := [][]byte{
 			raw,
 			[]byte(base64.StdEncoding.EncodeToString(raw)),
 			[]byte(base64.RawStdEncoding.EncodeToString(raw)),
 			[]byte(base64.URLEncoding.EncodeToString(raw)),
 			[]byte(base64.RawURLEncoding.EncodeToString(raw)),
-			[]byte(url.QueryEscape(value)),
+			[]byte(query),
+			[]byte(strings.ReplaceAll(query, "+", "%20")),
 			[]byte(url.PathEscape(value)),
+		}
+		// JSON producers differ on HTML escaping and escaping forward slashes.
+		for _, profile := range []json.Options{json.DefaultOptionsV2(), jsontext.EscapeForJS(true),
+			json.JoinOptions(jsontext.EscapeForHTML(true), jsontext.EscapeForJS(true))} {
+			quoted, err := json.Marshal(value, profile)
+			if err != nil {
+				continue
+			}
+			content := quoted[1 : len(quoted)-1]
+			forms = append(forms, content, bytes.ReplaceAll(content, []byte("/"), []byte("\\/")))
 		}
 		for _, form := range forms {
 			if len(form) == 0 || seen[string(form)] {
 				continue
 			}
 			seen[string(form)] = true
-			r.patterns = append(r.patterns, redactPattern{form, replacement})
+			r.patterns[form[0]] = append(r.patterns[form[0]], redactPattern{form, replacement})
 			if len(form) > r.hold {
 				r.hold = len(form)
 			}
 		}
 	}
-	sort.SliceStable(r.patterns, func(i, j int) bool { return len(r.patterns[i].match) > len(r.patterns[j].match) })
+	for _, group := range r.patterns {
+		slices.SortStableFunc(group, func(a, b redactPattern) int { return cmp.Compare(len(b.match), len(a.match)) })
+	}
 	return r
 }
 
 func (r *redactor) Write(p []byte) (int, error) {
 	r.buf = append(r.buf, p...)
+	// Keep hold-1 bytes so matches can span writes.
 	limit := len(r.buf) - (r.hold - 1)
 	if limit < 0 {
 		limit = 0
@@ -81,25 +105,35 @@ func (r *redactor) scan(limit int) error {
 	var out []byte
 	i := 0
 	for i < len(r.buf) && i < limit {
-		matched := false
-		for _, pattern := range r.patterns {
+		// Continue checking starts inside a match. A second credential may
+		// extend the covered span, even across the next Write.
+		for _, pattern := range r.patterns[r.buf[i]] {
+			if len(pattern.match) <= r.covered {
+				break
+			}
 			if bytes.HasPrefix(r.buf[i:], pattern.match) {
-				out = append(out, pattern.replacement...)
-				r.count++
-				i += len(pattern.match)
-				matched = true
+				if r.covered == 0 {
+					out = append(out, pattern.replacement...)
+					r.count++
+				}
+				r.covered = len(pattern.match)
 				break
 			}
 		}
-		if !matched {
+		if r.covered > 0 {
+			r.covered--
+		} else {
 			out = append(out, r.buf[i])
-			i++
 		}
+		i++
 	}
 	r.buf = append(r.buf[:0], r.buf[i:]...)
 	if len(out) == 0 {
 		return nil
 	}
-	_, err := r.out.Write(out)
+	n, err := r.out.Write(out)
+	if err == nil && n != len(out) {
+		return io.ErrShortWrite
+	}
 	return err
 }

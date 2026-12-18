@@ -37,13 +37,51 @@ func TestHelpPrintsUsageWithoutConnectingOrReadingScopeIntoOutput(t *testing.T) 
 	t.Setenv("ZV_SOCKET", "/missing/zerovault.sock")
 	t.Setenv("ZV_VAULT", "synthetic-vault-name")
 	t.Setenv("ZV_SET", "synthetic-set-name")
-	for _, args := range [][]string{{"--help"}, {"-h"}, {"run", "--help"}, {"run", "-h"}, {"vars", "--help"}, {"vars", "-h"}, {"mcp", "--help"}, {"mcp", "-h"}} {
+	for _, args := range [][]string{{"--help"}, {"-h"}, {"run", "--help"}, {"run", "-h"}, {"vars", "--help"}, {"vars", "-h"}, {"mcp", "--help"}, {"mcp", "-h"}, {"ssh", "--key", "mock", "--help"}, {"doctor", "-h"}} {
 		var output bytes.Buffer
 		if err := run(args, &output); err != nil {
 			t.Fatalf("%v: %v", args, err)
 		}
 		if text := output.String(); !strings.Contains(text, usage) || strings.Contains(text, "synthetic-") {
 			t.Fatalf("%v: unexpected help output %q", args, text)
+		}
+	}
+}
+
+func TestInvalidArgumentsNeverEchoInput(t *testing.T) {
+	const marker = "MOCK_PRIVATE_MARKER"
+	t.Setenv("ZV_SOCKET", "/missing/zerovault.sock")
+	for _, tc := range []struct {
+		args []string
+		hint string
+	}{
+		{[]string{"run", "--vars", "A,KEY=" + marker}, "--vars"},
+		{[]string{"run", "--map", "A=B,KEY=" + marker + "!"}, "--map"},
+		{[]string{"run", "--file-var=FILE=" + marker + "!"}, "--file-var"},
+		{[]string{"run", "--file-var", marker + "=A", "--file-var", marker + "=B"}, "--file-var"},
+		{[]string{"run", "--vars", "A", "--map", marker + "=B"}, "--map"},
+		{[]string{"run", "--redact=" + marker}, "run"},
+		{[]string{"vars", "--names-only=" + marker}, "vars"},
+		{[]string{"ssh", "--" + marker}, "SSH"},
+		{[]string{"run", "--" + marker}, "run"},
+		{[]string{"doctor", "--" + marker}, "doctor"},
+		{[]string{"mcp", "--" + marker}, "mcp"},
+		{[]string{"run", "--vault", "mock", "--set", "mock", "--", "/missing/" + marker}, "命令"},
+	} {
+		var output bytes.Buffer
+		err := run(tc.args, &output)
+		if err == nil || strings.Contains(err.Error(), marker) || !strings.Contains(err.Error(), tc.hint) || output.Len() != 0 {
+			t.Errorf("%s: expected a useful error without the supplied input", tc.hint)
+		}
+	}
+}
+
+func TestSSHOnlyRejectsExplicitMappingInsteadOfIgnoringIt(t *testing.T) {
+	for _, set := range []string{"", "default"} {
+		t.Setenv("ZV_SET", set)
+		args := []string{"run", "--vault", "fixture", "--ssh-key", "deploy", "--map", "KEY=TARGET", "--", "/nonexistent/mock"}
+		if err := run(args, io.Discard); err == nil || !strings.Contains(err.Error(), "--map") {
+			t.Fatalf("expected a mapping error before command lookup, got %v", err)
 		}
 	}
 }
@@ -109,15 +147,34 @@ func TestVerifyExecutableRejectsChangedFile(t *testing.T) {
 	}
 }
 
+func TestRedactorJSONVariantsAcrossEverySplit(t *testing.T) {
+	values := map[string]string{"TOKEN": `mock/"<&>\tail`}
+	for _, form := range []string{
+		`mock/\"<&>\\tail`, `mock\/\"<&>\\tail`,
+		`mock/\"\u003c\u0026\u003e\\tail`, `mock\/\"\u003c\u0026\u003e\\tail`,
+	} {
+		input := []byte(`{"key":"` + form + `"}`)
+		for split := 0; split <= len(input); split++ {
+			var out bytes.Buffer
+			r := compileRedactions(values).writer(&out)
+			r.Write(input[:split])
+			r.Write(input[split:])
+			if err := r.Flush(); err != nil || out.String() != `{"key":"[REDACTED:TOKEN]"}` {
+				t.Fatalf("JSON variant %q at split %d not redacted: %v", form, split, err)
+			}
+		}
+	}
+}
+
 func TestRedactorHandlesEncodingsAndSplitChunks(t *testing.T) {
 	secret := "synthetic secret/value+1"
 	values := map[string]string{"API_TOKEN": secret}
-	forms := []string{secret, base64.StdEncoding.EncodeToString([]byte(secret)), url.QueryEscape(secret)}
+	forms := []string{secret, base64.StdEncoding.EncodeToString([]byte(secret)), url.QueryEscape(secret), strings.ReplaceAll(url.QueryEscape(secret), "+", "%20")}
 	for _, form := range forms {
 		input := "before " + form + " after"
 		for split := 0; split <= len(input); split++ {
 			var out bytes.Buffer
-			r := newRedactor(&out, values)
+			r := compileRedactions(values).writer(&out)
 			r.Write([]byte(input[:split]))
 			r.Write([]byte(input[split:]))
 			if err := r.Flush(); err != nil {
@@ -126,6 +183,26 @@ func TestRedactorHandlesEncodingsAndSplitChunks(t *testing.T) {
 			if got := out.String(); got != "before [REDACTED:API_TOKEN] after" {
 				t.Fatalf("split %d of %q: %q", split, form, got)
 			}
+		}
+	}
+}
+
+func TestRedactorCoversOverlappingSecretsAcrossEverySplit(t *testing.T) {
+	values := map[string]string{"A": "mock-abc", "B": "abc-middle", "C": "dle-tail"}
+	input := "before mock-abc-middle-tailmock-abc after"
+	for split := 0; split <= len(input); split++ {
+		var out bytes.Buffer
+		r := compileRedactions(values).writer(&out)
+		for _, part := range []string{input[:split], input[split:]} {
+			if _, err := r.Write([]byte(part)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := r.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		if got := out.String(); got != "before [REDACTED:A][REDACTED:A] after" {
+			t.Fatalf("split %d: %q", split, got)
 		}
 	}
 }
@@ -145,13 +222,21 @@ func TestParseVarsAndMap(t *testing.T) {
 	if m.Set("A=X") != nil || m.Set("bad") == nil {
 		t.Fatal("map parsing")
 	}
-	out, err := applyMap(map[string]string{"A": "1", "B": "2"}, m)
+	delivery, err := (runPlan{Map: m}).delivery()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := delivery.environment(map[string]string{"A": "1", "B": "2"})
 	if err != nil || !reflect.DeepEqual(out, map[string]string{"X": "1", "B": "2"}) {
 		t.Fatalf("%v %v", out, err)
 	}
 	var clash mappings
 	clash.Set("A=B")
-	if _, err = applyMap(map[string]string{"A": "1", "B": "2"}, clash); err == nil {
+	delivery, err = (runPlan{Map: clash}).delivery()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = delivery.environment(map[string]string{"A": "1", "B": "2"}); err == nil {
 		t.Fatal("overwrote an authorized variable")
 	}
 }

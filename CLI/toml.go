@@ -3,15 +3,26 @@
 package main
 
 import (
+	"cmp"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"os"
 	"path/filepath"
-	"strconv"
+	"reflect"
+	"slices"
 	"strings"
+	"syscall"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/pelletier/go-toml/v2"
 )
 
 const projectConfigName = ".zv.toml"
+const projectConfigLimit = 64 * 1024
 
 // projectConfig 是仓库级零明文声明：只含名称，不含任何密钥值。
 type projectConfig struct {
@@ -24,177 +35,192 @@ type projectConfig struct {
 	SSHKeys  []string
 }
 
-// parseProjectConfig 解析 .zv.toml 的受限子集：字符串、字符串数组与 [map] 表。未知键一律拒绝。
+// Resolve links before cleaning ".." so the declaration matches the actual directory.
+func absoluteDir(path string) (string, error) {
+	if path == "" {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		path = cwd
+	}
+	if !filepath.IsAbs(path) {
+		return "", errors.New("cwd 必须是绝对路径")
+	}
+	return filepath.EvalSymlinks(path)
+}
+
+func directoryID(path string) string {
+	var stat syscall.Stat_t
+	if syscall.Stat(path, &stat) != nil || stat.Mode&syscall.S_IFMT != syscall.S_IFDIR {
+		return ""
+	}
+	// Include creation time and generation to distinguish recycled file numbers.
+	identity := fmt.Sprintf("%d:%d:%d:%d:%d", stat.Dev, stat.Ino, stat.Gen, stat.Birthtimespec.Sec, stat.Birthtimespec.Nsec)
+	digest := sha256.Sum256([]byte(identity))
+	return fmt.Sprintf("%x", digest[:16])
+}
+
+// Include the file path and directory identity. Explicit empty lists restrict
+// access, so comparison must distinguish them from omitted lists.
+type projectSnapshot struct {
+	projectConfig
+	directory string
+}
+
+func readProject(cwd string) (projectSnapshot, error) {
+	project := projectSnapshot{directory: directoryID(cwd)}
+	if project.directory == "" || !utf8.ValidString(cwd) {
+		return projectSnapshot{}, errors.New("工作目录不可用")
+	}
+	cfg, err := findProjectConfig(cwd)
+	if err != nil {
+		return projectSnapshot{}, err
+	}
+	if cfg != nil {
+		project.projectConfig = *cfg
+	}
+	return project, nil
+}
+
+func (project projectSnapshot) verify(cwd string) error {
+	current, err := readProject(cwd)
+	if err != nil || !reflect.DeepEqual(current, project) {
+		return errors.New("工作目录或项目声明已变化，已停止交付。请检查配置后重试")
+	}
+	return nil
+}
+
+// TOML owns syntax and escaping. Validate the decoded schema with exact key
+// matching, and never include untrusted names or decoder excerpts in errors.
 func parseProjectConfig(text string) (*projectConfig, error) {
-	if len(text) > 64*1024 {
+	if len(text) > projectConfigLimit {
 		return nil, errors.New(".zv.toml 过大")
 	}
+	if !utf8.ValidString(text) {
+		return nil, errors.New(".zv.toml 必须使用 UTF-8")
+	}
+	var fields map[string]any
+	if err := toml.Unmarshal([]byte(text), &fields); err != nil {
+		var syntax *toml.DecodeError
+		if errors.As(err, &syntax) {
+			row, col := syntax.Position()
+			return nil, fmt.Errorf(".zv.toml 第 %d 行第 %d 列语法错误", row, col)
+		}
+		return nil, errors.New(".zv.toml 格式错误")
+	}
+
 	cfg := &projectConfig{}
-	inMap := false
-	seen := map[string]bool{}
-	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
-	for n := 0; n < len(lines); n++ {
-		line := strings.TrimSpace(stripComment(lines[n]))
-		if line == "" {
-			continue
-		}
-		fail := func(reason string) error { return fmt.Errorf(".zv.toml 第 %d 行：%s", n+1, reason) }
-		if line == "[map]" {
-			if inMap {
-				return nil, fail("重复的 [map] 表")
-			}
-			inMap = true
-			continue
-		}
-		if strings.HasPrefix(line, "[") {
-			return nil, fail("不支持的表")
-		}
-		key, value, ok := strings.Cut(line, "=")
-		key, value = strings.TrimSpace(key), strings.TrimSpace(value)
-		if !ok || key == "" {
-			return nil, fail("应为 键 = 值")
-		}
-		if strings.HasPrefix(value, "[") {
-			for !strings.HasSuffix(value, "]") {
-				if n+1 >= len(lines) {
-					return nil, fail("数组未闭合")
-				}
-				n++
-				value += " " + strings.TrimSpace(stripComment(lines[n]))
-			}
-		}
-		if inMap {
-			dst, err := parseString(value)
-			if err != nil || !varName.MatchString(key) || !varName.MatchString(dst) {
-				return nil, fail("[map] 应为 SRC = \"DST\"，且均为变量名")
-			}
-			cfg.Map = append(cfg.Map, [2]string{key, dst})
-			continue
-		}
-		if seen[key] {
-			return nil, fail("重复的键 " + key)
-		}
-		seen[key] = true
+	for _, key := range slices.Sorted(maps.Keys(fields)) {
+		value := fields[key]
 		switch key {
 		case "vault", "set":
-			s, err := parseString(value)
-			if err != nil || s == "" {
-				return nil, fail(key + " 应为非空字符串")
+			name, ok := projectName(value)
+			if !ok {
+				return nil, fmt.Errorf(".zv.toml 的 %s 名称无效", key)
 			}
 			if key == "vault" {
-				cfg.Vault = s
+				cfg.Vault = name
 			} else {
-				cfg.Set = s
+				cfg.Set = name
 			}
 		case "vars", "services", "ssh_key":
-			list, err := parseStringList(value)
-			if err != nil {
-				return nil, fail(key + " 应为字符串或字符串数组")
+			items, ok := value.([]any)
+			if !ok {
+				items = []any{value}
 			}
-			for _, item := range list {
-				if item == "" || len(item) > 256 || strings.ContainsAny(item, "\x00\n") || (key == "vars" && !varName.MatchString(item)) {
-					return nil, fail(key + " 含无效的值")
+			// Explicit [] denies access. Keep it distinct from an absent field.
+			names := make([]string, len(items))
+			for i, item := range items {
+				name, ok := projectName(item)
+				if !ok || (key == "vars" && !varName.MatchString(name)) {
+					return nil, fmt.Errorf(".zv.toml 的 %s 第 %d 项无效", key, i+1)
 				}
+				names[i] = name
 			}
 			switch key {
 			case "vars":
-				cfg.Vars = list
+				cfg.Vars = names
 			case "services":
-				cfg.Services = list
-			default:
-				cfg.SSHKeys = list
+				cfg.Services = names
+			case "ssh_key":
+				cfg.SSHKeys = names
+			}
+		case "map":
+			table, ok := value.(map[string]any)
+			if !ok {
+				return nil, errors.New(".zv.toml 的 map 应为变量名映射表")
+			}
+			// Project snapshots must compare equal across independent reads.
+			for i, src := range slices.Sorted(maps.Keys(table)) {
+				dst, ok := table[src].(string)
+				if !ok || !varName.MatchString(src) || !varName.MatchString(dst) {
+					return nil, fmt.Errorf(".zv.toml 的 [map] 第 %d 项应为变量名映射", i+1)
+				}
+				cfg.Map = append(cfg.Map, [2]string{src, dst})
 			}
 		default:
-			return nil, fail("未知的键 " + key + "（.zv.toml 只能声明名称，不能含密钥值）")
+			return nil, errors.New(".zv.toml 含未知字段，只能声明名称")
 		}
 	}
-	for _, pair := range cfg.Map {
-		if cfg.Vars != nil && !containsString(cfg.Vars, pair[0]) {
-			return nil, fmt.Errorf(".zv.toml 的 [map] 来源变量 %s 不在 vars 中", pair[0])
+	for i, pair := range cfg.Map {
+		if cfg.Vars != nil && !slices.Contains(cfg.Vars, pair[0]) {
+			return nil, fmt.Errorf(".zv.toml 的 [map] 第 %d 项来源不在 vars 中", i+1)
 		}
 	}
 	return cfg, nil
 }
 
-func stripComment(line string) string {
-	quote := byte(0)
-	for i := 0; i < len(line); i++ {
-		switch c := line[i]; {
-		case quote != 0:
-			if c == '\\' && quote == '"' {
-				i++
-			} else if c == quote {
-				quote = 0
-			}
-		case c == '"' || c == '\'':
-			quote = c
-		case c == '#':
-			return line[:i]
-		}
-	}
-	return line
+func validScopeText(text string) bool {
+	return utf8.ValidString(text) && strings.TrimSpace(text) != "" && strings.IndexFunc(text, func(r rune) bool {
+		return unicode.In(r, unicode.Cc, unicode.Cf, unicode.Zl, unicode.Zp)
+	}) < 0
 }
 
-func parseString(value string) (string, error) {
-	if len(value) >= 2 && value[0] == '\'' && value[len(value)-1] == '\'' {
-		return value[1 : len(value)-1], nil
-	}
-	if len(value) >= 2 && value[0] == '"' && value[len(value)-1] == '"' {
-		return strconv.Unquote(value)
-	}
-	return "", errors.New("不是字符串")
+func validScopeName(name string) bool {
+	return len(name) <= 256 && validScopeText(name)
 }
 
-func parseStringList(value string) ([]string, error) {
-	if !strings.HasPrefix(value, "[") {
-		s, err := parseString(value)
-		return []string{s}, err
-	}
-	inner := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(value, "["), "]"))
-	list := []string{}
-	for inner != "" {
-		if inner[0] != '"' && inner[0] != '\'' {
-			return nil, errors.New("数组元素应为字符串")
-		}
-		end := -1
-		for i := 1; i < len(inner); i++ {
-			if inner[0] == '"' && inner[i] == '\\' {
-				i++
-			} else if inner[i] == inner[0] {
-				end = i
-				break
-			}
-		}
-		if end < 0 {
-			return nil, errors.New("字符串未闭合")
-		}
-		s, err := parseString(inner[:end+1])
-		if err != nil {
-			return nil, err
-		}
-		list = append(list, s)
-		inner = strings.TrimSpace(inner[end+1:])
-		if inner == "" {
-			break
-		}
-		if inner[0] != ',' {
-			return nil, errors.New("缺少逗号")
-		}
-		inner = strings.TrimSpace(inner[1:])
-	}
-	return list, nil
+var errScope = errors.New("请检查保险箱、变量集和 SSH 密钥名称。名称须为非空单行文本，最多 256 字节，不能包含控制或格式字符")
+
+// Validate the effective scope after flags, project settings and environment defaults.
+func validScope(vault, set, key string) bool {
+	return validScopeName(vault) && (set == "" || validScopeName(set)) && (key == "" || validScopeName(key))
+}
+
+func (cfg projectConfig) vaultName(explicit string) string {
+	return cmp.Or(explicit, cfg.Vault, os.Getenv("ZV_VAULT"))
+}
+
+func (cfg projectConfig) setName(explicit string) string {
+	return cmp.Or(explicit, cfg.Set, os.Getenv("ZV_SET"))
+}
+
+func projectName(value any) (string, bool) {
+	name, ok := value.(string)
+	return name, ok && validScopeName(name)
 }
 
 // findProjectConfig 自 dir 向上查找 .zv.toml，止于主目录或根目录；未找到返回 nil。
 func findProjectConfig(dir string) (*projectConfig, error) {
 	home, _ := os.UserHomeDir()
+	homeInfo, _ := os.Stat(home)
 	for {
 		path := filepath.Join(dir, projectConfigName)
 		if info, err := os.Lstat(path); err == nil {
 			if !info.Mode().IsRegular() {
 				return nil, errors.New(path + " 必须是普通文件")
 			}
-			data, err := os.ReadFile(path)
+			file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+			if err != nil {
+				return nil, err
+			}
+			defer file.Close()
+			opened, err := file.Stat()
+			if err != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
+				return nil, errors.New(path + " 已变更，请重试")
+			}
+			data, err := io.ReadAll(io.LimitReader(file, projectConfigLimit+1))
 			if err != nil {
 				return nil, err
 			}
@@ -210,6 +236,15 @@ func findProjectConfig(dir string) (*projectConfig, error) {
 		parent := filepath.Dir(dir)
 		if parent == dir || dir == home {
 			return nil, nil
+		}
+		if homeInfo != nil {
+			current, err := os.Stat(dir)
+			if err != nil {
+				return nil, err
+			}
+			if os.SameFile(current, homeInfo) {
+				return nil, nil
+			}
 		}
 		dir = parent
 	}

@@ -4,40 +4,55 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
 
-const localProtocol = 2
+const localProtocol = 6
 
 type mcpProject struct {
 	DirectoryID string   `json:"directoryID"`
 	Services    []string `json:"services"`
 	Keys        []string `json:"keys"`
+	// Local checks only. The wire request carries the resolved vault.
+	configPath, declaredVault string
+}
+
+// Names only. The host resolves whole-set requests before asking for approval.
+type environmentDelivery struct {
+	Renames map[string]string `json:"renames"` // source -> environment name
+	Files   map[string]string `json:"files"`   // descriptor variable -> source
+	Clean   bool              `json:"clean"`
 }
 
 type request struct {
-	Project *mcpProject `json:"project,omitempty"`
-	Version int         `json:"version"`
-	Op      string      `json:"op"`
-	Source  string      `json:"source"`
-	Lease   string      `json:"lease,omitempty"`
-	SSHKey  string      `json:"ssh_key,omitempty"`
-	Vault   string      `json:"vault"`
-	Set     string      `json:"set"`
-	Argv    []string    `json:"argv"`
-	Cwd     string      `json:"cwd"`
-	Vars    []string    `json:"vars,omitempty"`
-	HTTP    *httpCall   `json:"http,omitempty"`
+	ctx         context.Context      // local cancellation only, never serialized
+	Delivery    *environmentDelivery `json:"delivery,omitzero"`
+	DirectoryID string               `json:"directoryID,omitempty"`
+	Redact      bool                 `json:"redact,omitzero"`
+	Project     *mcpProject          `json:"project,omitzero"`
+	Version     int                  `json:"version"`
+	Op          string               `json:"op"`
+	Source      string               `json:"source"`
+	Lease       string               `json:"lease,omitempty"`
+	SSHKey      string               `json:"ssh_key,omitempty"`
+	Vault       string               `json:"vault"`
+	Set         string               `json:"set"`
+	Argv        []string             `json:"argv"`
+	Cwd         string               `json:"cwd"`
+	// Only omission without pipes selects the entire set. Preserve explicit [].
+	Vars []string  `json:"vars,omitzero"`
+	HTTP *httpCall `json:"http,omitzero"`
 }
 
 // httpCall 是 http_request 的调用描述；认证头由服务端注入，这里没有任何凭证。
@@ -47,15 +62,17 @@ type httpCall struct {
 	Path    string            `json:"path"`
 	Query   map[string]string `json:"query,omitempty"`
 	Headers map[string]string `json:"headers,omitempty"`
-	Body    string            `json:"body,omitempty"`
+	// An explicitly empty body still disqualifies a GET or HEAD from reuse.
+	Body *string `json:"body,omitzero"`
 }
 
 type httpReply struct {
-	Status    int               `json:"status"`
-	Headers   map[string]string `json:"headers"`
-	Body      string            `json:"body"`
-	Truncated bool              `json:"truncated"`
-	Redacted  int               `json:"redacted"`
+	Status        int               `json:"status"`
+	Headers       map[string]string `json:"headers"`
+	Body          *string           `json:"body"`
+	Truncated     *bool             `json:"truncated"`
+	Redacted      *int              `json:"redacted"`
+	returnsOutput bool
 }
 
 type serviceView struct {
@@ -64,17 +81,50 @@ type serviceView struct {
 	Allow []string `json:"allow"`
 }
 
-// capabilities 只含名称与说明，不含任何密钥值。
+type capabilityName struct {
+	Name string `json:"name"`
+}
+
+// Only paired MCP requests include service origins and rules.
 type capabilities struct {
 	Sets []struct {
 		Name      string   `json:"name"`
 		Variables []string `json:"variables"`
 	} `json:"sets"`
-	SSHKeys []struct {
-		Name        string `json:"name"`
-		Description string `json:"description"`
-	} `json:"ssh_keys"`
-	Services []serviceView `json:"services"`
+	SSHKeys  []capabilityName `json:"ssh_keys"`
+	Services []serviceView    `json:"services"`
+}
+
+func validSourceName(name string) bool {
+	return varName.MatchString(name) && !strings.HasPrefix(name, "ZV_HTTP_")
+}
+
+func (caps capabilities) valid(paired bool) bool {
+	if caps.Sets == nil || caps.SSHKeys == nil || caps.Services == nil || paired && len(caps.Sets) != 0 {
+		return false
+	}
+	for _, set := range caps.Sets {
+		if !validScopeName(set.Name) || len(set.Variables) == 0 {
+			return false
+		}
+		for _, name := range set.Variables {
+			if !validSourceName(name) {
+				return false
+			}
+		}
+	}
+	for _, key := range caps.SSHKeys {
+		if !validScopeName(key.Name) {
+			return false
+		}
+	}
+	for _, service := range caps.Services {
+		if !validScopeName(service.Name) || paired && (service.Base == "" || len(service.Allow) == 0) ||
+			!paired && (service.Base != "" || service.Allow != nil) {
+			return false
+		}
+	}
+	return true
 }
 
 type localBroker interface {
@@ -92,16 +142,17 @@ type mcpBroker interface {
 	localBroker
 	http(request) (*httpReply, error)
 	lease(request) string
-	activeLease(string) bool
+	currentLease() string
 }
 
 func newSocketBroker() *socketBroker { return &socketBroker{open: openSocket} }
 
 type socketBroker struct {
-	open    func(request, time.Duration) (net.Conn, error)
-	mu      sync.Mutex
-	leaseID string
-	leaseC  net.Conn
+	open          func(request, time.Duration) (net.Conn, error)
+	mu            sync.Mutex
+	leaseID       string
+	leaseC        net.Conn
+	returnsOutput bool
 }
 
 func hostEndpoint() (string, error) {
@@ -117,7 +168,7 @@ func hostEndpoint() (string, error) {
 
 // openSocket 连接并校验服务端，随后发送一帧请求。
 func openSocket(req request, deadline time.Duration) (net.Conn, error) {
-	payload, err := json.Marshal(req)
+	payload, err := req.encode()
 	if err != nil {
 		return nil, err
 	}
@@ -141,12 +192,15 @@ func openSocket(req request, deadline time.Duration) (net.Conn, error) {
 			return fail(err)
 		}
 	}
-	w := bufio.NewWriter(conn)
+	w := bufio.NewWriterSize(conn, len(payload)+4)
 	if err = binary.Write(w, binary.BigEndian, uint32(len(payload))); err != nil {
 		return fail(err)
 	}
 	if _, err = w.Write(payload); err != nil {
 		return fail(err)
+	}
+	if req.ctx != nil && req.ctx.Err() != nil {
+		return fail(req.ctx.Err())
 	}
 	if err = w.Flush(); err != nil {
 		return fail(err)
@@ -173,12 +227,29 @@ func readLimitedFrame(conn net.Conn, limit uint32) ([]byte, error) {
 	return data, nil
 }
 
+// Closing the operation socket interrupts readFrame and signals the host.
+// Detach an acknowledged pairing so later calls can still use it.
+func (b *socketBroker) openCall(req request, timeout time.Duration) (net.Conn, func() bool, error) {
+	if req.ctx != nil && req.ctx.Err() != nil {
+		return nil, nil, req.ctx.Err()
+	}
+	conn, err := b.open(req, timeout)
+	if err != nil {
+		return nil, nil, err
+	}
+	if req.ctx == nil {
+		return conn, func() bool { return true }, nil
+	}
+	return conn, context.AfterFunc(req.ctx, func() { conn.Close() }), nil
+}
+
 func (b *socketBroker) roundTrip(req request) ([]byte, error) {
-	conn, err := b.open(req, 150*time.Second)
+	conn, detach, err := b.openCall(req, 150*time.Second)
 	if err != nil {
 		return nil, err
 	}
 	defer conn.Close()
+	defer detach()
 	if req.Op == "http" {
 		// Swift bounds the raw body to 1 MiB. A JSON escape can occupy six bytes.
 		return readLimitedFrame(conn, 7<<20)
@@ -193,7 +264,7 @@ func (b *socketBroker) describe(req request) (*capabilities, error) {
 		return nil, err
 	}
 	var caps capabilities
-	if json.Unmarshal(data, &caps) != nil || (caps.Sets == nil && caps.SSHKeys == nil) {
+	if decodeWire(data, &caps) != nil || !caps.valid(req.Source == "mcp") {
 		return nil, errors.New("请求未获授权")
 	}
 	return &caps, nil
@@ -205,9 +276,43 @@ func (b *socketBroker) http(req request) (*httpReply, error) {
 	if err != nil {
 		return nil, err
 	}
-	var reply httpReply
-	if json.Unmarshal(data, &reply) != nil || reply.Status == 0 {
+	b.mu.Lock()
+	active := b.leaseC != nil && b.leaseID == req.Lease
+	output := b.returnsOutput
+	b.mu.Unlock()
+	if !active {
 		return nil, errors.New("请求未获授权")
+	}
+	return decodeHTTPReply(data, output)
+}
+
+func decodeHTTPReply(data []byte, output bool) (*httpReply, error) {
+	refused := errors.New("请求未获授权")
+	var reply httpReply
+	if output {
+		if decodeWire(data, &reply) != nil || reply.Headers == nil || reply.Body == nil ||
+			reply.Truncated == nil || reply.Redacted == nil || *reply.Redacted < 0 {
+			return nil, refused
+		}
+		for name := range reply.Headers {
+			switch strings.ToLower(name) {
+			case "content-type", "retry-after":
+			default:
+				return nil, refused
+			}
+		}
+		reply.returnsOutput = true
+	} else {
+		var status struct {
+			Status int `json:"status"`
+		}
+		if decodeWire(data, &status) != nil {
+			return nil, refused
+		}
+		reply.Status = status.Status
+	}
+	if reply.Status < 200 || reply.Status > 599 {
+		return nil, refused
 	}
 	return &reply, nil
 }
@@ -218,15 +323,34 @@ func (b *socketBroker) values(req request) (map[string]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	return req.decodeValues(data)
+}
+
+// The host returns source names. File inputs can overlap ordinary ones or be
+// the only requested values. Only an omitted selection without pipes means all.
+func (req request) decodeValues(data []byte) (map[string]string, error) {
+	refused := errors.New("请求未获授权或返回的变量与申请不符")
+	if req.Delivery == nil {
+		return nil, refused
+	}
+	expected := make(map[string]bool)
+	for _, name := range req.Vars {
+		expected[name] = true
+	}
+	for _, name := range req.Delivery.Files {
+		expected[name] = true
+	}
+	whole := req.Vars == nil && len(req.Delivery.Files) == 0
+
 	var response struct {
 		Values map[string]string `json:"values"`
 	}
-	if json.Unmarshal(data, &response) != nil || len(response.Values) == 0 {
-		return nil, errors.New("请求未获授权")
+	if decodeWire(data, &response) != nil || len(response.Values) == 0 || (!whole && len(response.Values) != len(expected)) {
+		return nil, refused
 	}
-	for k := range response.Values {
-		if req.Vars != nil && !containsString(req.Vars, k) {
-			return nil, errors.New("响应包含未请求的变量")
+	for name, value := range response.Values {
+		if !validSourceName(name) || (!whole && !expected[name]) || strings.IndexByte(value, 0) >= 0 {
+			return nil, refused
 		}
 	}
 	return response.Values, nil
@@ -240,25 +364,27 @@ type sshScope struct {
 
 func (b *socketBroker) scope(req request) (sshScope, error) {
 	req.Op = "ssh"
-	conn, err := b.open(req, 150*time.Second)
+	conn, detach, err := b.openCall(req, 150*time.Second)
 	if err != nil {
 		return sshScope{}, err
 	}
 	data, err := readFrame(conn)
 	if err != nil {
+		detach()
 		conn.Close()
 		return sshScope{}, err
 	}
 	var response struct {
 		Socket string `json:"socket"`
 	}
-	if json.Unmarshal(data, &response) != nil || !filepath.IsAbs(response.Socket) {
+	if decodeWire(data, &response) != nil || !filepath.IsAbs(response.Socket) {
+		detach()
 		conn.Close()
 		return sshScope{}, errors.New("请求未获授权")
 	}
 	_ = conn.SetDeadline(time.Time{})
 	// 服务端在连接关闭时撤销该套接字。
-	scope := sshScope{socket: response.Socket, release: func() { conn.Close() }}
+	scope := sshScope{socket: response.Socket, release: func() { detach(); conn.Close() }}
 	if req.Source == "mcp" {
 		revoked := make(chan struct{})
 		scope.revoked = revoked
@@ -271,10 +397,10 @@ func (b *socketBroker) scope(req request) (sshScope, error) {
 	return scope, nil
 }
 
-func (b *socketBroker) activeLease(id string) bool {
+func (b *socketBroker) currentLease() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.leaseC != nil && id == b.leaseID
+	return b.leaseID
 }
 
 func (b *socketBroker) lease(req request) string {
@@ -294,27 +420,28 @@ func (b *socketBroker) lease(req request) string {
 	// Unlock and pairing each have a 45s prompt. Only cache an approved lease.
 	// The operation then starts on its own socket with a fresh deadline.
 	req.Lease = id
-	conn, err := b.open(req, 2*time.Minute)
+	conn, detach, err := b.openCall(req, 2*time.Minute)
 	if err != nil {
 		return ""
 	}
 	data, err := readFrame(conn)
 	var ack struct {
-		OK      bool
-		Version int
+		OK            bool  `json:"ok"`
+		Version       int   `json:"version"`
+		ReturnsOutput *bool `json:"returnsOutput"`
 	}
-	if err != nil || json.Unmarshal(data, &ack) != nil || !ack.OK || ack.Version != localProtocol {
+	if !detach() || err != nil || decodeWire(data, &ack) != nil || !ack.OK || ack.Version != localProtocol || ack.ReturnsOutput == nil {
 		conn.Close()
 		return ""
 	}
 	_ = conn.SetDeadline(time.Time{})
-	b.leaseID, b.leaseC = id, conn
+	b.leaseID, b.leaseC, b.returnsOutput = id, conn, *ack.ReturnsOutput
 	go func() {
 		var one [1]byte
 		_, _ = conn.Read(one[:]) // 服务端断开后下一次请求会重建租约
 		b.mu.Lock()
 		if b.leaseC == conn {
-			b.leaseC, b.leaseID = nil, ""
+			b.leaseC, b.leaseID, b.returnsOutput = nil, "", false
 		}
 		b.mu.Unlock()
 		conn.Close()

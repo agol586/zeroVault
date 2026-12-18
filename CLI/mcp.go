@@ -4,22 +4,39 @@ package main
 
 import (
 	"bufio"
-	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"regexp"
+	"strconv"
+	"unicode/utf8"
 )
 
-const (
-	mcpVersion  = "0.3.0"
-	mcpProtocol = "2025-06-18"
-)
+const mcpProtocol = "2025-06-18"
 
 var integerID = regexp.MustCompile(`^-?[0-9]+$`)
 
+// The envelope has already validated the JSON. Compare IDs by type and
+// value, while preserving the original token for the response.
+func rpcID(raw json.RawMessage) string {
+	if integerID.Match(raw) {
+		n, err := strconv.ParseInt(string(raw), 10, 64)
+		if err != nil {
+			// Out-of-range JSON integers already have unique decimal spellings.
+			return string(raw)
+		}
+		return strconv.FormatInt(n, 10)
+	}
+	var id string
+	if len(raw) > 0 && raw[0] == '"' && decodeWire(raw, &id) == nil {
+		return "s:" + id
+	}
+	return ""
+}
+
 type rpcRequest struct {
+	key     string
 	JSONRPC string          `json:"jsonrpc"`
 	ID      json.RawMessage `json:"id"`
 	Method  string          `json:"method"`
@@ -41,6 +58,7 @@ type rpcResponse struct {
 type toolResult struct {
 	Content []map[string]string `json:"content"`
 	IsError bool                `json:"isError,omitempty"`
+	current func() bool         // Local delivery check. Never part of the wire result.
 }
 
 func textResult(text string, isError bool) toolResult {
@@ -62,10 +80,10 @@ func mcpTools() []map[string]any {
 	return []map[string]any{
 		{
 			"name":        "list_capabilities",
-			"description": "列出配对项目可申请的服务和 SSH 密钥名称。只返回名称，不返回任何密钥值。",
+			"description": "列出配对项目的服务名、服务地址、允许的请求规则和 SSH 密钥名。不会返回凭证值。",
 			"inputSchema": objectSchema(map[string]any{
-				"cwd":   map[string]any{"type": "string", "description": "项目目录（绝对路径），用于查找 .zv.toml"},
-				"vault": map[string]any{"type": "string"},
+				"cwd":   map[string]any{"type": "string", "minLength": 1, "description": "项目目录（绝对路径），用于查找 .zv.toml"},
+				"vault": map[string]any{"type": "string", "minLength": 1},
 			}),
 		},
 		{
@@ -74,7 +92,7 @@ func mcpTools() []map[string]any {
 			"inputSchema": objectSchema(map[string]any{
 				"argv":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "minItems": 2, "description": "命令及参数数组"},
 				"ssh_key": map[string]any{"type": "string", "description": "仅暴露该名称的 SSH 密钥"},
-				"cwd":     map[string]any{"type": "string", "description": "工作目录（绝对路径）"},
+				"cwd":     map[string]any{"type": "string", "minLength": 1, "description": "工作目录（绝对路径）"},
 			}, "argv", "cwd", "ssh_key"),
 		},
 		{
@@ -88,14 +106,16 @@ func mcpTools() []map[string]any {
 				"query":   stringMap,
 				"headers": stringMap,
 				"body":    map[string]any{"type": "string"},
-				"cwd":     map[string]any{"type": "string", "description": "项目目录（绝对路径），用于读取 .zv.toml"},
+				"cwd":     map[string]any{"type": "string", "minLength": 1, "description": "项目目录（绝对路径），用于读取 .zv.toml"},
 			}, "service", "method", "path"),
 		},
 	}
 }
 
 type mcpServer struct {
-	b mcpBroker
+	ctx    context.Context
+	b      mcpBroker
+	queued bool
 }
 
 const maxMCPFrameBytes = 1 << 20
@@ -117,36 +137,20 @@ func readLineLimited(r *bufio.Reader, limit int) ([]byte, error) {
 	}
 }
 
-func runMCP(in io.Reader, out io.Writer, b mcpBroker) error {
-	s := &mcpServer{b: b}
-	reader := bufio.NewReaderSize(in, 64<<10)
-	encoder := json.NewEncoder(out)
-	for {
-		line, err := readLineLimited(reader, maxMCPFrameBytes)
-		if len(bytes.TrimSpace(line)) > 0 {
-			if resp := s.handle(line); resp != nil {
-				if encErr := encoder.Encode(resp); encErr != nil {
-					return encErr
-				}
-			}
-		}
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return nil
-			}
-			return err
-		}
-	}
-}
-
-func (s *mcpServer) handle(line []byte) *rpcResponse {
+func decodeRPC(line []byte, req *rpcRequest) *rpcResponse {
 	invalid := func(code int, message string) *rpcResponse {
 		return &rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{code, message}}
 	}
-	var req rpcRequest
-	if err := json.Unmarshal(line, &req); err != nil {
-		if !json.Valid(line) {
+	if decodeWire(line, req) != nil {
+		// Never dispatch a partially decoded frame. Inspect only its envelope
+		// to classify protocol errors and avoid replying to notifications.
+		*req = rpcRequest{}
+		if !utf8.Valid(line) || !json.Valid(line) {
 			return invalid(-32700, "无法解析 JSON")
+		}
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(line, &fields) == nil && fields["id"] == nil && fields["method"] != nil {
+			return nil
 		}
 		return invalid(-32600, "请求无效")
 	}
@@ -156,9 +160,14 @@ func (s *mcpServer) handle(line []byte) *rpcResponse {
 	if len(req.ID) == 0 { // 通知不需要回复
 		return nil
 	}
-	if req.ID[0] != '"' && !integerID.Match(req.ID) {
+	req.key = rpcID(req.ID)
+	if req.key == "" {
 		return invalid(-32600, "请求 ID 必须是字符串或整数")
 	}
+	return nil
+}
+
+func (s *mcpServer) handle(req rpcRequest) *rpcResponse {
 	reply := func(result any) *rpcResponse { return &rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: result} }
 	fail := func(code int, message string) *rpcResponse {
 		return &rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{code, message}}
@@ -168,7 +177,7 @@ func (s *mcpServer) handle(line []byte) *rpcResponse {
 		return reply(map[string]any{
 			"protocolVersion": mcpProtocol,
 			"capabilities":    map[string]any{"tools": map[string]any{}},
-			"serverInfo":      map[string]any{"name": "zv", "version": mcpVersion},
+			"serverInfo":      map[string]any{"name": "zv", "version": hostVersion},
 			"instructions":    "用 list_capabilities 查看项目能力，用 run_ssh 或 http_request 申请操作。",
 		})
 	case "ping":
@@ -179,8 +188,9 @@ func (s *mcpServer) handle(line []byte) *rpcResponse {
 		var params struct {
 			Name      string          `json:"name"`
 			Arguments json.RawMessage `json:"arguments"`
+			Meta      json.RawMessage `json:"_meta"`
 		}
-		if json.Unmarshal(req.Params, &params) != nil {
+		if decodeWire(req.Params, &params) != nil {
 			return fail(-32602, "参数无效")
 		}
 		switch params.Name {
@@ -194,13 +204,4 @@ func (s *mcpServer) handle(line []byte) *rpcResponse {
 		return fail(-32602, "未知工具")
 	}
 	return fail(-32601, "未知方法")
-}
-
-func strictDecode(data json.RawMessage, into any) error {
-	if len(data) == 0 {
-		data = json.RawMessage("{}")
-	}
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
-	return decoder.Decode(into)
 }
