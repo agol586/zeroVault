@@ -35,105 +35,17 @@ public struct HTTPTransport: Sendable {
         self.resolve = resolve; self.send = send
     }
 
-    private final class BoundedDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-        private let limit: Int
-        private var continuation: CheckedContinuation<(HTTPURLResponse, Data, Bool), Error>?
-        private var response: HTTPURLResponse?
-        private var data = Data()
-        private var truncated = false
-
-        init(limit: Int, continuation: CheckedContinuation<(HTTPURLResponse, Data, Bool), Error>) {
-            self.limit = max(0, limit)
-            self.continuation = continuation
-        }
-
-        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-            completionHandler(nil)
-        }
-
-        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
-                        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-            guard let http = response as? HTTPURLResponse else {
-                completionHandler(.cancel)
-                return
-            }
-            self.response = http
-            completionHandler(.allow)
-        }
-
-        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
-            let remaining = limit - data.count
-            if chunk.count > remaining {
-                if remaining > 0 { data.append(chunk.prefix(remaining)) }
-                truncated = true
-                dataTask.cancel()
-            } else {
-                data.append(chunk)
-            }
-        }
-
-        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-            defer { continuation = nil }
-            guard let continuation else { return }
-            if let http = response, truncated, (error as? URLError)?.code == .cancelled {
-                continuation.resume(returning: (http, data, true))
-            } else if let error {
-                continuation.resume(throwing: error)
-            } else if let http = response {
-                continuation.resume(returning: (http, data, truncated))
-            } else {
-                continuation.resume(throwing: URLError(.badServerResponse))
-            }
-        }
+    func requirePublicDestination(_ host: String) async throws {
+        try Task.checkCancellation()
+        let addresses = await resolve(host)
+        try Task.checkCancellation()
+        guard !addresses.isEmpty, !addresses.contains(where: HTTPGuard.isPrivate) else { throw CLIError.refused }
     }
 
-    // Cancellation may arrive before the delegate has installed its continuation.
-    private final class Transfer: @unchecked Sendable {
-        private let lock = NSLock()
-        private var task: URLSessionDataTask?
-        private var cancelled = false
-
-        func start(_ task: URLSessionDataTask) {
-            let stopped = lock.withLock {
-                self.task = task
-                return cancelled
-            }
-            if stopped { task.cancel() } else { task.resume() }
-        }
-
-        func cancel() {
-            let current = lock.withLock {
-                cancelled = true
-                return task
-            }
-            current?.cancel()
-        }
-    }
-
-    /// System TLS validation, no cookies, no cache and no redirects.
     public static func live(protocolClasses: [AnyClass]? = nil) -> HTTPTransport {
-        HTTPTransport(resolve: { host in await Task.detached { HTTPGuard.addresses(of: host) }.value }, send: { request, limit in
-            let configuration = URLSessionConfiguration.ephemeral
-            configuration.urlCache = nil
-            configuration.httpCookieStorage = nil
-            configuration.httpShouldSetCookies = false
-            configuration.timeoutIntervalForRequest = 30
-            configuration.timeoutIntervalForResource = 60
-            if let protocolClasses { configuration.protocolClasses = protocolClasses }
-            let transfer = Transfer()
-            return try await withTaskCancellationHandler {
-                try Task.checkCancellation()
-                return try await withCheckedThrowingContinuation { continuation in
-                    let queue = OperationQueue()
-                    queue.maxConcurrentOperationCount = 1
-                    let delegate = BoundedDelegate(limit: limit, continuation: continuation)
-                    let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: queue)
-                    transfer.start(session.dataTask(with: request))
-                    session.finishTasksAndInvalidate()
-                }
-            } onCancel: { transfer.cancel() }
-        })
+        let client = BoundedHTTPClient(protocolClasses: protocolClasses)
+        return HTTPTransport(resolve: { await HTTPGuard.resolve($0) },
+                             send: { try await client.send($0, limit: $1) })
     }
 }
 
@@ -146,7 +58,8 @@ enum HTTPGuard {
         "x-http-method-override", "x-method-override"
     ]
     private static let blockedSuffixes = [".local", ".internal", ".localhost", ".localdomain", ".lan", ".home", ".corp", ".intranet"]
-    private static let pathCharacters = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~!$&'()*+,;=:@%/")
+    // A decoded path cannot introduce another escape layer or change URL components.
+    private static let pathDelimiters = CharacterSet(charactersIn: "%\\?#")
     static let unreserved = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
 
     static func isToken(_ text: String) -> Bool {
@@ -157,20 +70,13 @@ enum HTTPGuard {
         !text.unicodeScalars.contains { $0.properties.generalCategory == .control }
     }
 
-    /// Syntax only. The path must already be percent-encoded and may not climb out of the allowed prefix.
+    /// Validate the encoded path without rewriting the bytes used for matching and transport.
     static func validPath(_ path: String) -> Bool {
-        guard path.hasPrefix("/"), path.utf8.count <= 2048, path.unicodeScalars.allSatisfy({ pathCharacters.contains($0) }),
-              path.range(of: #"%(?![0-9A-Fa-f]{2})"#, options: .regularExpression) == nil else { return false }
-        var current = path
-        for _ in 0..<3 {
-            guard let decoded = current.removingPercentEncoding else { return false }
-            guard isPlain(decoded), !decoded.contains("\\"), !decoded.contains("?"), !decoded.contains("#"),
-                  !decoded.split(separator: "/", omittingEmptySubsequences: false).contains(where: { $0 == "." || $0 == ".." })
-            else { return false }
-            if decoded == current { break }
-            current = decoded
-        }
-        return true
+        guard path.hasPrefix("/"), path.utf8.count <= 2048,
+              let parts = URLComponents(string: path, encodingInvalidCharacters: false),
+              parts.percentEncodedPath == path, let decoded = path.removingPercentEncoding,
+              isPlain(decoded), decoded.rangeOfCharacter(from: pathDelimiters) == nil else { return false }
+        return !decoded.components(separatedBy: "/").contains { $0 == "." || $0 == ".." }
     }
 
     static func validHost(_ host: String) -> Bool {
@@ -189,14 +95,16 @@ enum HTTPGuard {
         return nil
     }
 
+    // IPv4-mapped IPv6 and the well-known NAT64 prefix both carry IPv4 in the last 32 bits.
+    private static let embeddedIPv4Prefixes = ["::ffff:0:0", "64:ff9b::"].map { parse($0)!.prefix(12) }
+
     /// Loopback, private, link-local, CGNAT, multicast, reserved and mapped forms of them.
     static func isPrivate(_ address: String) -> Bool {
         guard let raw = parse(address.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))) else { return true }
         let bytes = Array(raw)
         if bytes.count == 4 { return isPrivateV4(bytes) }
         if bytes.dropLast(4).allSatisfy({ $0 == 0 }) { return true } // ::, ::1 and IPv4-compatible
-        if bytes[0..<10].allSatisfy({ $0 == 0 }), bytes[10] == 0xff, bytes[11] == 0xff { return isPrivateV4(Array(bytes[12...])) }
-        if bytes[0] == 0x64, bytes[1] == 0xff, bytes[2] == 0x9b { return isPrivateV4(Array(bytes[12...])) } // NAT64
+        if embeddedIPv4Prefixes.contains(raw.prefix(12)) { return isPrivateV4(Array(bytes.suffix(4))) }
         return bytes[0] & 0xfe == 0xfc || (bytes[0] == 0xfe && bytes[1] & 0xc0 == 0x80) || bytes[0] == 0xff
             || (bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x0d && bytes[3] == 0xb8)
     }
@@ -208,7 +116,30 @@ enum HTTPGuard {
             || (b[0] == 192 && b[1] == 0 && b[2] == 0) || (b[0] == 198 && (18...19).contains(b[1]))
     }
 
-    static func addresses(of host: String) -> [String] {
+    // getaddrinfo is blocking. Bound outstanding system calls independently of
+    // socket lifetimes so a canceled request can release its socket immediately.
+    private static let resolverQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "ZeroVault.HTTPResolver"
+        queue.maxConcurrentOperationCount = 4
+        return queue
+    }()
+
+    static func resolve(_ host: String,
+                        lookup: @escaping @Sendable (String) -> [String] = { addresses(of: $0) }) async -> [String] {
+        guard !Task.isCancelled else { return [] }
+        let (results, continuation) = AsyncStream<[String]>.makeStream()
+        let operation = BlockOperation {
+            continuation.yield(lookup(host))
+            continuation.finish()
+        }
+        continuation.onTermination = { _ in operation.cancel() }
+        resolverQueue.addOperation(operation)
+        var iterator = results.makeAsyncIterator()
+        return await iterator.next() ?? []
+    }
+
+    private static func addresses(of host: String) -> [String] {
         var hints = addrinfo(), result: UnsafeMutablePointer<addrinfo>?
         hints.ai_socktype = SOCK_STREAM
         guard getaddrinfo(host, "443", &hints, &result) == 0, let first = result else { return [] }
@@ -216,9 +147,9 @@ enum HTTPGuard {
         var found: [String] = []
         for pointer in sequence(first: first, next: { $0.pointee.ai_next }) {
             var buffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-            if getnameinfo(pointer.pointee.ai_addr, pointer.pointee.ai_addrlen, &buffer, socklen_t(buffer.count), nil, 0, NI_NUMERICHOST) == 0 {
-                found.append(String(cString: buffer))
-            }
+            guard getnameinfo(pointer.pointee.ai_addr, pointer.pointee.ai_addrlen, &buffer,
+                              socklen_t(buffer.count), nil, 0, NI_NUMERICHOST) == 0 else { return [] }
+            found.append(String(cString: buffer))
         }
         return found
     }
@@ -244,6 +175,59 @@ enum HTTPGuard {
 }
 
 /// A service is an environment set whose reserved `ZV_HTTP_*` variables describe one fixed HTTPS upstream.
+/// Compile only the original placeholders. A credential is never interpreted as template text.
+private struct CredentialTemplate {
+    private enum Part {
+        case literal(String)
+        case field(String)
+    }
+
+    private let parts: [Part]
+    let references: Set<String>
+
+    init(_ source: String, fields: [String: String]) throws {
+        guard source.utf8.count <= 4096, HTTPGuard.isPlain(source) else { throw AssetError.environment }
+        var parts: [Part] = []
+        var names = Set<String>()
+        var remaining = 4096
+        func literal(_ text: Substring) throws {
+            guard !text.contains("{"), !text.contains("}"), text.utf8.count <= remaining else { throw AssetError.environment }
+            remaining -= text.utf8.count
+            if !text.isEmpty { parts.append(.literal(String(text))) }
+        }
+        var start = source.startIndex
+        for match in source.matches(of: #/\{([A-Za-z_][A-Za-z_0-9]*)\}/#) {
+            try literal(source[start..<match.range.lowerBound])
+            let name = String(match.output.1)
+            guard !name.hasPrefix(HTTPService.prefix), let value = fields[name], !value.isEmpty,
+                  value.utf8.count <= remaining, HTTPGuard.isPlain(value) else { throw AssetError.environment }
+            remaining -= value.utf8.count
+            names.insert(name)
+            parts.append(.field(name))
+            start = match.range.upperBound
+        }
+        try literal(source[start...])
+        guard !names.isEmpty else { throw AssetError.environment }
+        self.parts = parts
+        references = names
+    }
+
+    func render(_ fields: [String: String]) throws -> String {
+        var header = ""
+        for part in parts {
+            switch part {
+            case .literal(let text): header += text
+            case .field(let name):
+                guard let value = fields[name], !value.isEmpty, value.utf8.count <= 4096 - header.utf8.count,
+                      HTTPGuard.isPlain(value) else { throw AssetError.environment }
+                header += value
+            }
+        }
+        guard header.utf8.count <= 4096 else { throw AssetError.environment }
+        return header
+    }
+}
+
 struct HTTPService {
     static let prefix = "ZV_HTTP_"
     struct Rule: Equatable {
@@ -259,27 +243,31 @@ struct HTTPService {
     let host: String
     let basePath: String
     let authName: String
-    let authTemplate: String
+    private let authTemplate: CredentialTemplate
     let allow: [Rule]
     let rate: Int
-    let references: [String]
+    var references: Set<String> { authTemplate.references }
     var origin: String { "https://" + host }
 
     /// Nil when the set declares no upstream. Throws when it declares one that is unsafe or malformed.
     static func parse(_ fields: [String:String]) throws -> HTTPService? {
-        guard let base = fields[prefix + "BASE"] else { return nil }
-        guard let components = URLComponents(string: base), components.scheme == "https", components.user == nil,
+        let configuration = fields.keys.filter { $0.hasPrefix(prefix) }
+        guard !configuration.isEmpty else { return nil }
+        guard configuration.allSatisfy({ ["ZV_HTTP_BASE", "ZV_HTTP_AUTH", "ZV_HTTP_ALLOW", "ZV_HTTP_RATE"].contains($0) }),
+              let base = fields[prefix + "BASE"] else { throw AssetError.environment }
+        guard let components = URLComponents(string: base, encodingInvalidCharacters: false), components.scheme == "https", components.user == nil,
               components.password == nil, components.query == nil, components.fragment == nil,
               components.port == nil || components.port == 443, let host = components.host?.lowercased(),
-              HTTPGuard.validHost(host), components.path.isEmpty || HTTPGuard.validPath(components.path) else { throw AssetError.environment }
-        let basePath = components.path.hasSuffix("/") ? String(components.path.dropLast()) : components.path
+              HTTPGuard.validHost(host) else { throw AssetError.environment }
+        let path = components.percentEncodedPath
+        guard path.isEmpty || HTTPGuard.validPath(path) else { throw AssetError.environment }
+        let basePath = path.hasSuffix("/") ? String(path.dropLast()) : path
         guard let auth = fields[prefix + "AUTH"], let colon = auth.firstIndex(of: ":") else { throw AssetError.environment }
         let name = String(auth[..<colon]).trimmingCharacters(in: .whitespaces)
         let template = String(auth[auth.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
-        guard HTTPGuard.isToken(name), !["host", "content-length", "transfer-encoding", "connection", "cookie"].contains(name.lowercased()),
-              !template.isEmpty else { throw AssetError.environment }
-        let references = template.matches(of: #/\{([A-Za-z_][A-Za-z_0-9]*)\}/#).map { String($0.output.1) }
-        guard !references.isEmpty, references.allSatisfy({ !$0.hasPrefix(prefix) && fields[$0] != nil }) else { throw AssetError.environment }
+        guard HTTPGuard.isToken(name), name.lowercased() == "authorization" || !HTTPGuard.reserved.contains(name.lowercased())
+        else { throw AssetError.environment }
+        let credential = try CredentialTemplate(template, fields: fields)
         let rules = try (fields[prefix + "ALLOW"] ?? "").split(separator: ",").map { item -> Rule in
             let parts = item.split(separator: " ", omittingEmptySubsequences: true)
             guard parts.count == 2, HTTPGuard.methods.contains(String(parts[0])), parts[1].hasPrefix("/") else { throw AssetError.environment }
@@ -292,15 +280,11 @@ struct HTTPService {
             guard let value = Int(text), (1...600).contains(value) else { throw AssetError.environment }
             return value
         } ?? 30
-        return HTTPService(host: host, basePath: basePath, authName: name, authTemplate: template, allow: rules,
-                           rate: rate, references: Array(Set(references)))
+        return HTTPService(host: host, basePath: basePath, authName: name, authTemplate: credential, allow: rules, rate: rate)
     }
 
     func header(_ fields: [String:String]) throws -> String {
-        var value = authTemplate
-        for name in references { value = value.replacingOccurrences(of: "{" + name + "}", with: fields[name] ?? "") }
-        guard HTTPGuard.isPlain(value), value.utf8.count <= 4096 else { throw AssetError.environment }
-        return value
+        try authTemplate.render(fields)
     }
 
     func url(for call: HTTPCall) throws -> URL {
@@ -317,35 +301,78 @@ struct HTTPService {
     }
 }
 
-/// Replaces secret values, and their Base64 and URL-encoded forms, with `[REDACTED:NAME]`.
+/// Replaces secret values and common Base64, URL and JSON encodings with `[REDACTED:NAME]`.
 struct HTTPRedactor {
-    private let forms: [(form: String, name: String)]
-    /// The longest form, in bytes. A response is read this far past its limit so no form is cut in half.
+    private struct Pattern {
+        let bytes: [UInt8]
+        let replacement: [UInt8]
+    }
+    private let byFirstByte: [UInt8: [Pattern]]
     let reach: Int
 
-    init(secrets: [(name: String, value: String)]) {
-        var found: [(String, String)] = []
+    init(secrets: [(name: String, value: String)]) throws {
+        var patterns: [Pattern] = []
         for (name, value) in secrets where !value.isEmpty {
-            let data = Data(value.utf8)
-            let standard = data.base64EncodedString()
+            let standard = Data(value.utf8).base64EncodedString()
             let url = standard.replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
-            for form in Set([value, standard, standard.trimmingCharacters(in: CharacterSet(charactersIn: "=")), url,
-                             url.trimmingCharacters(in: CharacterSet(charactersIn: "=")), HTTPGuard.encode(value)]) {
-                found.append((form, name))
+            let encoded = HTTPGuard.encode(value)
+            var forms: Set<String> = [value, standard, url, encoded, encoded.replacingOccurrences(of: "%20", with: "+")]
+            for form in [standard, url] {
+                forms.insert(form.trimmingCharacters(in: CharacterSet(charactersIn: "=")))
+            }
+            forms.formUnion(try AccessJSON.credentialForms(value))
+            let replacement = Array(("[REDACTED:" + name + "]").utf8)
+            for form in forms where !form.isEmpty {
+                patterns.append(Pattern(bytes: Array(form.utf8), replacement: replacement))
             }
         }
-        forms = found.sorted { $0.0.utf8.count > $1.0.utf8.count }
-        reach = forms.first?.form.utf8.count ?? 0
+        patterns.sort { $0.bytes.count > $1.bytes.count }
+        reach = patterns.first?.bytes.count ?? 0
+        byFirstByte = Dictionary(grouping: patterns) { $0.bytes[0] }
     }
 
-    func apply(_ text: String) -> (String, Int) {
-        var text = text, count = 0
-        for (form, name) in forms {
-            let pieces = text.components(separatedBy: form)
-            guard pieces.count > 1 else { continue }
-            count += pieces.count - 1
-            text = pieces.joined(separator: "[REDACTED:" + name + "]")
+    // Match original bytes only. Read-ahead can finish a match but cannot refill
+    // the output after a shortening replacement, even if the transfer ended there.
+    func apply(_ data: Data, more: Bool = false, limit: Int = .max) -> (text: String, hits: Int, truncated: Bool) {
+        let bytes = Array(data)
+        let end = more ? max(0, bytes.count - reach) : bytes.count
+        let inputLimit = min(end, limit)
+        var result: [UInt8] = []
+        var cursor = 0, coveredUntil = 0, hits = 0
+        scan: while cursor < end {
+            // A second credential can start inside the first and extend beyond it.
+            let covered = cursor < coveredUntil
+            if !covered && (cursor >= inputLimit || result.count >= limit) { break }
+            if let match = byFirstByte[bytes[cursor]]?.first(where: {
+                cursor + $0.bytes.count > coveredUntil && bytes[cursor...].starts(with: $0.bytes)
+            }) {
+                if !covered {
+                    hits += 1
+                    guard match.replacement.count <= limit - result.count else { break }
+                    result += match.replacement
+                }
+                coveredUntil = cursor + match.bytes.count
+            } else if !covered && bytes[cursor] >= 0x80 {
+                // A malformed sequence can expand to U+FFFD. Charge the encoded
+                // scalar to the output budget and its original width to the input.
+                var parser = UTF8.ForwardParser()
+                var input = bytes[cursor...].makeIterator()
+                let scalar: UTF8.EncodedScalar
+                let width: Int
+                switch parser.parseScalar(from: &input) {
+                case .valid(let value): (scalar, width) = (value, value.count)
+                case .error(let length): (scalar, width) = (UTF8.encodedReplacementCharacter, length)
+                case .emptyInput: break scan
+                }
+                guard width <= inputLimit - cursor, scalar.count <= limit - result.count else { break }
+                result.append(contentsOf: scalar)
+                cursor += width
+                continue
+            } else if !covered {
+                result.append(bytes[cursor])
+            }
+            cursor += 1
         }
-        return (text, count)
+        return (String(decoding: result, as: UTF8.self), hits, more || cursor < end)
     }
 }

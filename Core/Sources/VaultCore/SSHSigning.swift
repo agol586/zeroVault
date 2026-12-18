@@ -52,7 +52,6 @@ public enum HardwareSSHAlgorithm: String, CaseIterable, Sendable {
 protocol HardwareSSHKeyFormat: SSHSigningKey {
     static var storagePrefix: String { get }
     static var wireName: String { get }
-    static var inventoryPrefix: String { get }
     static var isSupported: Bool { get }
     static func generate(deviceName: String, policy: SSHSigningPolicy, context: LAContext) throws -> String
     static func decode(_ payload: Data) throws -> any SSHSigningKey
@@ -180,7 +179,6 @@ protocol SSHEnclaveSpec {
     associatedtype Primitive: EnclaveSigningPrimitive
     static var storagePrefix: String { get }
     static var wireName: String { get }
-    static var inventoryPrefix: String { get }
     static func publicFields(from publicPoint: Data) throws -> Data
     static func validatePublicFields(_ reader: inout SSHReader) throws
     static func sshSignature(from signature: Primitive.Signature) -> SSHSignature
@@ -190,7 +188,6 @@ enum SSHEnclaveP256Spec: SSHEnclaveSpec {
     typealias Primitive = EnclaveP256Primitive
     static let storagePrefix = "sep-p256:"
     static let wireName = SSHECDSAKey.wireName
-    static let inventoryPrefix = "zerovault-sep-v1:"
 
     static func publicFields(from publicPoint: Data) throws -> Data {
         let key = try P256.Signing.PublicKey(x963Representation: publicPoint)
@@ -210,7 +207,6 @@ enum SSHEnclaveP384Spec: SSHEnclaveSpec {
     typealias Primitive = EnclaveP384Primitive
     static let storagePrefix = "sep-p384:"
     static let wireName = "ecdsa-sha2-nistp384"
-    static let inventoryPrefix = "zerovault-sep-v2:"
     private static let curveName = "nistp384"
 
     static func publicFields(from publicPoint: Data) throws -> Data {
@@ -231,7 +227,6 @@ enum SSHEnclaveP384Spec: SSHEnclaveSpec {
 struct SSHEnclaveKey<Spec: SSHEnclaveSpec>: HardwareSSHKeyFormat {
     static var storagePrefix: String { Spec.storagePrefix }
     static var wireName: String { Spec.wireName }
-    static var inventoryPrefix: String { Spec.inventoryPrefix }
     static var isSupported: Bool { Spec.Primitive.isSupported }
 
     static func generate(deviceName: String, policy: SSHSigningPolicy, context: LAContext) throws -> String {

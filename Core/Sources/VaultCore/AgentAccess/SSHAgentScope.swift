@@ -1,0 +1,76 @@
+import Foundation
+
+/// Local audit reference. Contains neither a grant nor the socket lease.
+public struct SSHSelectionReference: Sendable {
+    public let id: UUID
+    public let connectionID: UUID?
+    public let bridgePID: Int32?
+    let box: UUID
+    let item: UUID
+    let revision: UUID
+}
+
+/// A command may keep its agent socket open, but never transfer it to a new session or revision.
+struct SSHAgentScope: Sendable {
+    let selectionID: UUID
+    let session: Session
+    let pair: MCPPairing?
+    let item: UUID
+    let revision: UUID
+    let blobs: [Data]
+    let keyRevisions: Set<UUID>
+
+    var selection: SSHSelectionReference {
+        SSHSelectionReference(id: selectionID, connectionID: pair?.id, bridgePID: pair?.info.pid,
+                              box: session.box.id, item: item, revision: revision)
+    }
+}
+
+extension VaultStore {
+    /// The CLI selects a name, but OpenSSH selects a blob. Both must identify the same entry.
+    static func sshScopes(_ keys: [Revision]) -> [String: [SSHAgentIdentity]] {
+        let identities = sshAgentIdentities(keys, includeComments: false).filter(\.available)
+        let byItem = Dictionary(grouping: identities, by: \.item)
+        return keys.named.compactMapValues { byItem[$0.item] }
+    }
+
+    func isActiveSSHScope(_ scope: SSHAgentScope) -> Bool {
+        isCurrentSession(scope.session) && (scope.pair.map(isActiveMCP) ?? true)
+    }
+
+    func matchesSSHScope(_ scope: SSHAgentScope) throws -> Bool {
+        guard isActiveSSHScope(scope) else { throw CLIError.refused }
+        let keys = try usable(.ssh, scope.session)
+        // Unchanged immutable revisions need no further private key parsing.
+        if Set(keys.map(\.id)) == scope.keyRevisions { return true }
+        guard let selected = keys.first(where: { $0.item == scope.item && $0.id == scope.revision }),
+              let name = selected.value?.title, let current = Self.sshScopes(keys)[name] else { return false }
+        return current.map(\.blob) == scope.blobs
+    }
+
+    func scopedAgentReply(_ packet: Data, scope: SSHAgentScope,
+                          sign: @Sendable () async throws -> Data) async throws -> Data {
+        try Task.checkCancellation()
+        guard try matchesSSHScope(scope) else { throw VaultError.changed }
+        switch packet.first {
+        case 11:
+            guard packet.count == 1 else { throw AssetError.key }
+            // Never forward the full agent listing or its private comments to a scoped client.
+            var reply = Data([12]) + SSHWire.word(scope.blobs.count)
+            for blob in scope.blobs {
+                reply.append(SSHWire.field(blob))
+                reply.append(SSHWire.text(""))
+            }
+            return reply
+        case 13:
+            var reader = SSHReader(data: packet, offset: 1)
+            guard scope.blobs.contains(try reader.field()) else { throw AssetError.key }
+            let signature = try await sign()
+            try Task.checkCancellation()
+            guard try matchesSSHScope(scope) else { throw VaultError.changed }
+            return signature
+        default:
+            throw AssetError.key
+        }
+    }
+}

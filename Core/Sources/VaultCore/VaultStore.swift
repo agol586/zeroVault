@@ -69,9 +69,11 @@ public actor VaultStore {
     private var authentication: [UUID: LAContext] = [:]
     var cliGrants: [Session: [CLISessionGrant]] = [:]
     var mcpPairs: [UUID: MCPPairing] = [:]
-    var agentGeneration = UUID()
-    var agentTransfers: [UUID: [UUID: Task<(HTTPURLResponse, Data, Bool), Error>]] = [:]
-    public internal(set) var agentsPaused = false
+    var pendingPairings: [UUID: String] = [:]
+    var agentTransfers: [UUID: [UUID: AgentTransfer]] = [:]
+    var pendingGrants: [Session: Set<UUID>] = [:]
+    var removingCloudCopies = Set<UUID>()
+    var agentsPaused = false
     var httpCalls: [UUID: [Date]] = [:]
     private var pending: (id: UUID, archive: Archive, history: History, asCopy: Bool)?
     private var restoreAuthorization: Session?

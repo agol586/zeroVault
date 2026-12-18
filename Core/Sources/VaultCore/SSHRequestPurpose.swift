@@ -7,6 +7,19 @@ public enum SSHRequestPurpose: Equatable, Sendable {
     case login(user: String, knownHost: String?)
     case signature(namespace: String)
 
+    // Keep client-provided names and host hints out of persisted signing history.
+    public enum Category: String, Codable, Sendable {
+        case login, git, sshsig
+    }
+
+    var category: Category {
+        switch self {
+        case .login: .login
+        case .signature(namespace: "git"): .git
+        case .signature: .sshsig
+        }
+    }
+
     // The client supplies these bytes. A recognized format is only an approval hint.
     static func parse(_ message: Data, signingKey: Data, hostName: (Data) -> String? = knownHostName) -> Self? {
         var reader = SSHReader(data: message)
@@ -20,7 +33,7 @@ public enum SSHRequestPurpose: Equatable, Sendable {
                 let digest = try reader.field()
                 guard reader.offset == message.count,
                       (hashName == "sha256" && digest.count == 32) || (hashName == "sha512" && digest.count == 64),
-                      let label = sshApprovalLabel(namespace) else { return nil }
+                      let label = sshApprovalLabel(namespace), label == namespace else { return nil }
                 return .signature(namespace: label)
             }
 

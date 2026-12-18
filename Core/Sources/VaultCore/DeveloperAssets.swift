@@ -9,17 +9,25 @@ public struct HardwareInventory: Codable, Equatable, Sendable {
     public var recovery = ""
     public var services = ""
     public init() {}
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.serial == rhs.serial && lhs.services == rhs.services &&
+        lhs.pin.utf8.elementsEqual(rhs.pin.utf8) && lhs.puk.utf8.elementsEqual(rhs.puk.utf8) &&
+        lhs.recovery.utf8.elementsEqual(rhs.recovery.utf8)
+    }
 }
 
 public enum AssetError: LocalizedError {
-    case seed, environment, key, service, breach, sshComment, signatureTest
+    case seed, environment, httpService, key, service, uri, breach, sshComment, signatureTest
     public var errorDescription: String? {
         switch self {
         case .signatureTest: "签名验证未完成。请检查本机代理、密钥的签名授权方式和本次系统认证。"
         case .sshComment: "公钥注释请填写一行文字，避免使用控制字符。"
         case .seed: "请输入有效的 Base32 密钥或 otpauth://totp 地址。"
+        case .httpService: "请检查 HTTP 服务地址、授权头、变量引用、允许的路径和频率限制。"
         case .environment: "请每行输入唯一的 NAME=value；变量名仅使用 ASCII 字母、数字和下划线，首字符不能是数字。"
         case .key: "无法识别私钥格式或签名算法。"
+        case .uri: "请输入有效域名或完整的 URI，不要包含用户名或密码。"
         case .service: "请输入服务的有效域名。"
         case .breach: "泄露查询未成功。"
         }
@@ -87,21 +95,6 @@ public struct TimeCode {
         let offset = Int(mac[mac.count-1] & 15)
         let number = mac[offset..<offset+4].reduce(UInt32(0)) { ($0 << 8) | UInt32($1) } & 0x7fffffff
         return String(format: "%0*u", digits, number % UInt32(pow(10.0, Double(digits))))
-    }
-}
-
-public enum EnvironmentSet {
-    public static func parse(_ source: String) throws -> [String:String] {
-        var values: [String:String] = [:]
-        for line in source.components(separatedBy: .newlines) where !line.isEmpty && !line.hasPrefix("#") {
-            guard let separator = line.firstIndex(of: "="), !line.contains("\0") else { throw AssetError.environment }
-            let name = String(line[..<separator])
-            guard name.range(of: #"^[A-Za-z_][A-Za-z_0-9]*$"#, options: .regularExpression) != nil,
-                  values[name] == nil else { throw AssetError.environment }
-            values[name] = String(line[line.index(after: separator)...])
-        }
-        guard !values.isEmpty else { throw AssetError.environment }
-        return values
     }
 }
 

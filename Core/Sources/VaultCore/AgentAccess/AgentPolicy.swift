@@ -9,37 +9,52 @@ public struct MCPProject: Codable, Equatable, Sendable {
     var valid: Bool {
         let names = services + keys
         return !directoryID.isEmpty && directoryID.utf8.count <= 80 && (1...32).contains(names.count)
-            && names.allSatisfy { $0 != "*" && AgentPolicy.displayable($0, limit: 128) }
+            && names.allSatisfy { $0 != "*" && AgentPolicy.scopeName($0, limit: 128) }
     }
 }
 
-public struct MCPPairing: Identifiable, Equatable, Sendable {
+/// The UI can identify and revoke a connection without receiving a lease or session.
+public struct MCPConnectionInfo: Identifiable, Equatable, Sendable {
     public let id: UUID
     public let pid: Int32
     public let directory: String
     public let project: MCPProject
     public let expires: Date
     public let returnsOutput: Bool
+}
+
+struct MCPPairing: Identifiable, Equatable, Sendable {
+    let info: MCPConnectionInfo
+    var id: UUID { info.id }
     let session: Session
     let lease: UUID
     let deadline: ContinuousClock.Instant
+
+    func matchesScope(of request: RunRequest) -> Bool {
+        request.op != "lease" && request.lease.flatMap(UUID.init(uuidString:)) == lease
+            && VaultName.key(request.vault) == VaultName.key(session.box.name)
+            && info.project == request.project && info.directory.utf8.elementsEqual(request.cwd.utf8)
+    }
 }
 
 enum AgentPolicy {
     static let lifetime: TimeInterval = 1800
     static let readLimit = 10
 
+    static let nonPrinting = CharacterSet.controlCharacters.union(.newlines)
+
     static func displayable(_ value: String, limit: Int) -> Bool {
-        !value.isEmpty && value.utf8.count <= limit && !value.unicodeScalars.contains {
-            $0.properties.generalCategory == .control || $0.properties.generalCategory == .format
-                || $0.properties.generalCategory == .lineSeparator || $0.properties.generalCategory == .paragraphSeparator
-        }
+        !value.isEmpty && value.utf8.count <= limit && value.rangeOfCharacter(from: nonPrinting) == nil
+    }
+
+    static func scopeName(_ value: String, limit: Int = 256) -> Bool {
+        displayable(value, limit: limit) && !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     static func accepts(_ request: RunRequest) -> Bool {
-        guard request.version == RunRequest.protocolVersion, request.source == "mcp", let project = request.project, project.valid,
+        guard request.version == RunRequest.protocolVersion, request.source == "mcp", request.directoryID == nil, request.delivery == nil, let project = request.project, project.valid,
               request.cwd.hasPrefix("/"), request.cwd != "/", displayable(request.cwd, limit: 2048),
-              displayable(request.vault, limit: 256), request.vars == nil, request.set.isEmpty else { return false }
+              scopeName(request.vault), request.vars == nil, request.redact == nil, request.set.isEmpty else { return false }
         switch request.op {
         case "lease", "describe": return request.argv.isEmpty && request.http == nil && request.sshKey == nil
         case "http":
@@ -58,5 +73,37 @@ enum AgentPolicy {
         !highRisk && ["GET", "HEAD"].contains(call.method) && rule.method == call.method &&
             rule.path == call.path && !rule.path.hasSuffix("*") && call.body == nil &&
             (call.query ?? [:]).isEmpty && (call.headers ?? [:]).isEmpty
+    }
+}
+
+/// Encode the original value once per output format. ICU handles Unicode
+/// escape sequences, including surrogate pairs, without editing JSON fields.
+enum AccessJSON {
+    // Preserve structural whitespace emitted by the pretty printer.
+    private static let preview = StringTransform(#"[[[:Cc:][:Cf:][:Zl:][:Zp:]]-[\t\r\n]] Any-Hex/Java"#)
+    // Match the HTML/JavaScript-safe JSON profile used by Go's encoding/json.
+    private static let web = StringTransform(#"[\<\>\&[:Zl:][:Zp:]]; Any-Hex/Java; Lower"#)
+
+    static func approval(_ value: some Encodable, pretty: Bool = false) throws -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        if pretty { encoder.outputFormatting.insert(.prettyPrinted) }
+        let json = String(decoding: try encoder.encode(value), as: UTF8.self)
+        guard let text = json.applyingTransform(preview, reverse: false) else { throw AssetError.environment }
+        return text
+    }
+
+    static func credentialForms(_ value: String) throws -> Set<String> {
+        let encoder = JSONEncoder()
+        var forms = Set<String>()
+        for format in [JSONEncoder.OutputFormatting.withoutEscapingSlashes, []] {
+            encoder.outputFormatting = format
+            let quoted = try encoder.encode(value)
+            let content = String(decoding: quoted.dropFirst().dropLast(), as: UTF8.self)
+            guard let safe = content.applyingTransform(web, reverse: false) else { throw AssetError.environment }
+            forms.insert(content)
+            forms.insert(safe)
+        }
+        return forms
     }
 }
