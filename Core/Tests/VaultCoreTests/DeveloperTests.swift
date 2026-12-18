@@ -160,6 +160,76 @@ final class DeveloperTests: XCTestCase {
         XCTAssertEqual(try PasswordAudit.readRange(file) { input, _ in try input.read(upToCount: 2) }, updated)
     }
 
+    private func mockCertificate(for publicKey: Curve25519.Signing.PublicKey) throws -> (String, Data) {
+        let type = "ssh-ed25519-cert-v01@openssh.com"
+        var bytes = SSHWire.text(type) + SSHWire.field(Data([1])) + SSHWire.field(publicKey.rawRepresentation)
+        bytes += Data(repeating: 0, count: 8) + SSHWire.word(1)
+        bytes += SSHWire.text("fixture") + SSHWire.field(Data()) + Data(repeating: 0, count: 16)
+        for _ in 0..<3 { bytes += SSHWire.field(Data()) }
+        let ca = Curve25519.Signing.PrivateKey()
+        bytes += SSHWire.field(SSHWire.text("ssh-ed25519") + SSHWire.field(ca.publicKey.rawRepresentation))
+        let signature = try ca.signature(for: bytes)
+        bytes += SSHWire.field(SSHWire.text("ssh-ed25519") + SSHWire.field(signature))
+        return (type, bytes)
+    }
+
+    func testSSHApprovalTitleAndCertificatePrivacy() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try VaultStore(directory: root, directoryKey: .init(size: .bits256))
+        let session = try await store.createAndUnlock(name: "Mock", password: "Mock approval passphrase")
+        let key = Curve25519.Signing.PrivateKey()
+        let (type, bytes) = try mockCertificate(for: key.publicKey)
+        var entry = Entry(kind: .ssh, title: " Mock work ", secret: "ed25519:" + key.rawRepresentation.base64EncodedString())
+        entry.sshCertificate = type + " " + bytes.base64EncodedString()
+        func identities() -> [SSHAgentIdentity] {
+            VaultStore.sshAgentIdentities([Revision(id: UUID(), item: UUID(), parents: [], value: entry)])
+        }
+        func check(_ identity: SSHAgentIdentity, reveal: Bool, title: String?) async throws {
+            let packet = Data([13]) + SSHWire.field(identity.blob) + SSHWire.text("mock") + SSHWire.word(0)
+            do {
+                _ = try await store.agentReply(packet, box: session.box, identities: [identity],
+                    peer: "com.apple.ssh-keygen", revealComments: reveal) { request in
+                    XCTAssertEqual(request.keyTitle, title)
+                    XCTAssertEqual(request.usedCertificate, identity.blob == bytes)
+                    XCTAssertEqual(request.process, "ssh-keygen")
+                    throw SSHAgentRequest.End.refused
+                }
+                XCTFail("Refused mock approval signed")
+            } catch SSHAgentRequest.End.refused {}
+        }
+        let keys = identities()
+        XCTAssertEqual(keys.count, 2)
+        for identity in keys {
+            try await check(identity, reveal: true, title: "Mock work")
+            try await check(identity, reveal: false, title: nil)
+        }
+        for title in ["Mock\nwork", "Mock\u{202E}work"] {
+            entry.title = title
+            try await check(XCTUnwrap(identities().first), reveal: true, title: nil)
+        }
+        await store.lock(session.box)
+        for identity in keys.map(\.publicOnly) {
+            XCTAssertEqual(identity.title, "")
+            XCTAssertEqual(identity.comment, "")
+            try await check(identity, reveal: false, title: nil)
+        }
+    }
+
+    func testMCPSSHExecutablePolicy() {
+        let project = MCPProject(directoryID: "mock", services: [], keys: ["deploy"])
+        let allowed = ["/usr/bin/ssh", "/usr/bin/git", "/opt/homebrew/bin/git", "/usr/local/bin/git",
+                       "/opt/homebrew/Cellar/git/2.47.0/bin/git", "/usr/local/Cellar/git/2.47.0/bin/git"]
+        let denied = ["/tmp/git", "/opt/homebrew/bin/ssh", "/usr/bin/ssh-keygen", "/usr/local/Cellar/git/2/bin/ssh"]
+            + ["", ".", "..", "2/sub", "2\n", "2\u{202E}"].map { "/opt/homebrew/Cellar/git/\($0)/bin/git" }
+        for path in allowed + denied {
+            let request = RunRequest(vault: "Mock", argv: [path, "mock"], cwd: "/mock", op: "ssh",
+                                     source: "mcp", sshKey: "deploy", project: project)
+            XCTAssertEqual(AgentPolicy.isAllowedSSHExecutable(path), allowed.contains(path), path)
+            XCTAssertEqual(AgentPolicy.accepts(request), allowed.contains(path), path)
+        }
+    }
+
     func testPublicKeyCertificateBindingAndPKCS8() throws {
         let scalar = Curve25519.Signing.PrivateKey()
         let seed = scalar.rawRepresentation
@@ -169,15 +239,7 @@ final class DeveloperTests: XCTestCase {
         XCTAssertEqual(ed.fingerprint, expected.fingerprint)
         let pub = try SSHPublicIdentity(ed.authorizedKey + " fixture comment")
         XCTAssertEqual(pub.fingerprint, ed.fingerprint)
-        let type = "ssh-ed25519-cert-v01@openssh.com"
-        var bytes = SSHWire.text(type) + SSHWire.field(Data([1])) + SSHWire.field(scalar.publicKey.rawRepresentation)
-        bytes += Data(repeating: 0, count: 8) + SSHWire.word(1)
-        bytes += SSHWire.text("fixture") + SSHWire.field(Data()) + Data(repeating: 0, count: 16)
-        for _ in 0..<3 { bytes += SSHWire.field(Data()) }
-        let ca = Curve25519.Signing.PrivateKey()
-        bytes += SSHWire.field(SSHWire.text("ssh-ed25519") + SSHWire.field(ca.publicKey.rawRepresentation))
-        let signature = try ca.signature(for: bytes)
-        bytes += SSHWire.field(SSHWire.text("ssh-ed25519") + SSHWire.field(signature))
+        let (type, bytes) = try mockCertificate(for: scalar.publicKey)
         let cert = type + " " + bytes.base64EncodedString()
         XCTAssertEqual(try SSHPublicIdentity(cert).fingerprint, ed.fingerprint)
         XCTAssertEqual(try ed.certificateBlob(cert), bytes)
@@ -523,6 +585,60 @@ final class DeveloperTests: XCTestCase {
         XCTAssertEqual(recv(second[1], &byte, 1, MSG_DONTWAIT), 0)
         XCTAssertEqual(send(other[0], &byte, 1, 0), 1)
         XCTAssertEqual(recv(other[1], &byte, 1, MSG_DONTWAIT), 1)
+    }
+
+    func testSystemSSHKeygenSignsAndVerifiesThroughBothAgents() async throws {
+        let root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let mock = DeviceUnlockOperations(evaluate: { _, _, _ in true }, wrap: { box, key, _, _, algorithm in
+            DeviceEnvelope(version: 1, boxID: box.id, protectedKey: Data(), peer: Data(),
+                           wrapped: key.withUnsafeBytes { Data($0) }, algorithm: algorithm)
+        }, unwrap: { envelope, _, _, _ in SymmetricKey(data: envelope.wrapped) })
+        let store = try VaultStore(directory: root.appendingPathComponent("data"), directoryKey: .init(size: .bits256),
+                                   deviceUnlock: mock)
+        let password = "Mock SSH signing passphrase"
+        let session = try await store.createAndUnlock(name: "Mock", password: password)
+        try await store.enableBiometrics(session, password: password)
+        let entry = try Entry(kind: .ssh, title: "mock", secret: SSHIdentity.generate(.ed25519))
+        let item = UUID()
+        try await store.save(entry, item: item, parents: [], session: session)
+        let sockets = try DeveloperSockets(directory: root.appendingPathComponent("s"), store: store, session: session)
+        defer { sockets.stop() }
+        var owner = [Int32](repeating: -1, count: 2)
+        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &owner) == 0 else { throw VaultError.io }
+        defer { owner.forEach { close($0) } }
+        let request = RunRequest(vault: session.box.name, op: "ssh", sshKey: entry.title)
+        let grant = try await store.prepareSSHScope(request, host: sockets.cli)
+        let (limited, listener) = try sockets.scopedSocket(grant: grant, owner: owner[0])
+        defer { sockets.removeScopedSocket(limited, listener) }
+
+        let key = root.appendingPathComponent("mock.pub"), signers = root.appendingPathComponent("signers")
+        let publicKey = try SSHIdentity(entry.secret).authorizedKey
+        try Data((publicKey + "\n").utf8).write(to: key)
+        try Data(("mock " + publicKey + "\n").utf8).write(to: signers)
+        for socket in [sockets.agentURL, limited] {
+            let message = root.appendingPathComponent(socket.lastPathComponent + ".message")
+            try Data("mock Git payload".utf8).write(to: message)
+            func keygen(_ args: [String]) throws {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-keygen")
+                process.arguments = ["-q", "-Y"] + args
+                process.environment = ["SSH_AUTH_SOCK": socket.path]
+                let input = try FileHandle(forReadingFrom: message)
+                defer { try? input.close() }
+                process.standardInput = input
+                try process.run()
+                process.waitUntilExit()
+                XCTAssertEqual(process.terminationStatus, 0)
+            }
+            try keygen(["sign", "-n", "git", "-f", key.path, message.path])
+            try keygen(["verify", "-n", "git", "-f", signers.path, "-I", "mock", "-s", message.path + ".sig"])
+        }
+        let events = try await store.sshAudit(session, item: item)
+        XCTAssertEqual(events.map(\.process), ["com.apple.ssh-keygen", "com.apple.ssh-keygen"])
+        XCTAssertEqual(events.map(\.result), [.signed, .signed])
+        XCTAssertEqual(events.map(\.purpose), [.git, .git])
+        XCTAssertEqual(events.compactMap(\.trace?.sshSelectionID), [grant.selectionID])
     }
 
     func testSystemSSHAddListsOnlySessionKeysAndLockRevokesAccess() async throws {

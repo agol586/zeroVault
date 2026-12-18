@@ -16,8 +16,10 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
+	"text/tabwriter"
 )
 
 // Xcode supplies both values when embedding zv in the host app.
@@ -29,8 +31,14 @@ var thirdPartyNotices string
 
 const usage = `用法：zv run [--vault 箱名] [--set 变量集] [--vars A,B] [--map SRC=DST] [--file-var ENV=KEY]
              [--ssh-key 名称] [--clean-env] [--redact] -- 命令 [参数]
-      zv vars --names-only [--vault 箱名] [--set 变量集]
-      zv ssh [--vault 箱名] --key 密钥名 [--] [SSH 选项] 目标 [命令]
+      zv vars [--json] [--vault 箱名] [--set 变量集]
+      zv init [--vault 箱名] [--set 变量集] [--vars A,B] [--ssh-key 名称]
+              [--github-host 域名] [--github-set 变量集] [--github-token-var 变量名]
+              [--github-ssh-key 密钥名] [--check] [--force]
+      zv completion zsh|bash|fish
+      zv gh [--vault 箱名] [--set 变量集] [--token-var 变量名] [--host 主机名]
+            [--ssh-key 密钥名 | --no-ssh] [--clean-env] [--redact] [--timeout 时长] [--] <gh 子命令与参数>
+      zv ssh [--vault 箱名] [--key 密钥名] [--] [SSH 选项] 目标 [命令]
       zv doctor
       zv mcp
       zv --licenses`
@@ -130,8 +138,11 @@ func buildEnv(current []string, values map[string]string, clean bool) []string {
 func printUsage(output io.Writer) error {
 	_, err := fmt.Fprintln(output, usage+`
 箱名和变量集优先使用命令行参数，其次是 .zv.toml，最后是 ZV_VAULT 和 ZV_SET。显式指定的名称不能为空。
-单独指定 --ssh-key 时不读取默认变量集。使用 --file-var 时默认只交付管道，同时注入普通变量需指定 --vars。
-zv doctor 只检查本机代理路径和 SSH 配置。zv ssh 只为本次连接选择代理。`)
+zv run 单独指定 --ssh-key 时不读取默认变量集。使用 --file-var 时默认只交付管道，同时注入普通变量需指定 --vars。
+zv vars 只显示名称，使用 --json 输出结构化清单。
+zv init 在终端中引导创建 .zv.toml。单独使用 --check 只校验当前目录的声明，覆盖已有文件需 --force。
+zv gh 使用 [github] 或 ZV_GITHUB_SET、ZV_GITHUB_TOKEN_VAR 指定的单个变量。任一输出不在终端时强制脱敏。
+zv doctor 只读检查本机代理、项目、SSH 和 Git 签名配置。zv ssh 省略 --key 时使用项目声明的唯一 SSH 密钥。`)
 	return err
 }
 
@@ -212,18 +223,28 @@ func resolveCommand(argv0, cwd string) (string, os.FileInfo, error) {
 
 // A child environment can carry only one value per destination.
 func (p runPlan) checkDestinations(plain map[string]string) error {
-	reserved := func(name string) bool {
-		return p.SSHKey != "" && (name == "SSH_AUTH_SOCK" ||
-			(len(p.Argv) > 0 && filepath.Base(p.Argv[0]) == "git" && (name == "GIT_SSH_COMMAND" || name == "GIT_SSH_VARIANT")))
+	// The signing override owns only the next Git config slot, not earlier entries.
+	reserved := map[string]bool{}
+	if p.SSHKey != "" {
+		reserved["SSH_AUTH_SOCK"] = true
+		if len(p.Argv) > 0 && filepath.Base(p.Argv[0]) == "git" {
+			index := "0"
+			if !p.CleanEnv {
+				index = strconv.FormatUint(gitConfigCount(os.Getenv("GIT_CONFIG_COUNT")), 10)
+			}
+			for _, key := range []string{"GIT_SSH_COMMAND", "GIT_SSH_VARIANT", "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_" + index, "GIT_CONFIG_VALUE_" + index} {
+				reserved[key] = true
+			}
+		}
 	}
 	for name := range plain {
-		if reserved(name) {
+		if reserved[name] {
 			return fmt.Errorf("%s 已用于指定的 SSH 代理", name)
 		}
 	}
 	for _, pair := range p.FileVars {
 		name := pair[0]
-		if _, exists := plain[name]; exists || reserved(name) {
+		if _, exists := plain[name]; exists || reserved[name] {
 			return errors.New("--file-var 的目标已被环境变量或 SSH 代理占用")
 		}
 	}
@@ -235,6 +256,7 @@ func scopedEnv(env []string, path, socket string) []string {
 	if filepath.Base(path) == "git" {
 		env = setEnv(env, "GIT_SSH_COMMAND", systemSSH+" "+strings.Join(agentOptions(), " "))
 		env = setEnv(env, "GIT_SSH_VARIANT", "ssh")
+		env = appendGitConfigEnv(env, "gpg.ssh.program", systemSSHKeygen)
 	}
 	return env
 }
@@ -403,6 +425,12 @@ func dispatch(args []string, output io.Writer) error {
 		args = translated
 	case "vars":
 		return runVars(args[1:], output, newSocketBroker())
+	case "init":
+		return runInit(args[1:], os.Stdin, output, isTerminal(os.Stdin) && isTerminal(output), newSocketBroker())
+	case "completion":
+		return runCompletion(args[1:], output)
+	case "gh":
+		return runGH(args[1:], output, os.Stderr, ghTerminal, newSocketBroker())
 	case "doctor", "mcp":
 		flags := newCommandFlags(args[0])
 		if err := flags.parse(args[1:]); err != nil {
@@ -529,14 +557,15 @@ func containsMapSource(pairs [][2]string, src string) bool {
 // runVars 只输出可用的变量名、服务名与 SSH 密钥名，绝不输出任何值。
 func runVars(args []string, output io.Writer, b broker) error {
 	flags := newCommandFlags("vars")
-	namesOnly := flags.Bool("names-only", false, "仅输出名称（必需）")
+	flags.Bool("names-only", false, "仅输出名称（默认）")
+	asJSON := flags.Bool("json", false, "输出 JSON")
 	vault := flags.scope("vault", "目标保险箱")
 	set := flags.scope("set", "环境变量集")
 	if err := flags.parse(args); err != nil {
 		return err
 	}
-	if !*namesOnly || flags.NArg() != 0 {
-		return errors.New("用法：zv vars --names-only [--vault 箱名] [--set 变量集]")
+	if flags.NArg() != 0 {
+		return errors.New("用法：zv vars [--json] [--vault 箱名] [--set 变量集]")
 	}
 	cwd, err := absoluteDir("")
 	if err != nil {
@@ -545,6 +574,9 @@ func runVars(args []string, output io.Writer, b broker) error {
 	result, err := describeFor(b, cwd, *vault, *set)
 	if err != nil {
 		return err
+	}
+	if !*asJSON {
+		return result.print(output)
 	}
 	encoder := json.NewEncoder(output)
 	encoder.SetIndent("", "  ")
@@ -561,6 +593,33 @@ type capabilityView struct {
 type namedItems struct {
 	Name      string   `json:"name"`
 	Variables []string `json:"variables"`
+}
+
+func (v capabilityView) print(output io.Writer) error {
+	w := tabwriter.NewWriter(output, 0, 4, 2, ' ', 0)
+	fmt.Fprintf(w, "Vault\t%s\nSets\n", v.Vault)
+	if len(v.Variables) == 0 {
+		fmt.Fprintln(w, "  （无）")
+	}
+	for _, set := range v.Variables {
+		names := strings.Join(set.Variables, ", ")
+		if names == "" {
+			names = "（无）"
+		}
+		fmt.Fprintf(w, "  %s\t%s\n", set.Name, names)
+	}
+	group := func(label string, names []capabilityName) {
+		fmt.Fprintln(w, label)
+		if len(names) == 0 {
+			fmt.Fprintln(w, "  （无）")
+		}
+		for _, item := range names {
+			fmt.Fprintf(w, "  %s\n", item.Name)
+		}
+	}
+	group("Services", v.Services)
+	group("SSH Keys", v.SSHKeys)
+	return w.Flush()
 }
 
 // describeFor 合并服务端的名称清单与 .zv.toml 的声明；声明存在时只显示其允许的变量与 SSH 密钥。

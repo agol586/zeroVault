@@ -56,27 +56,77 @@
 | 为什么没放行 | 撤销或暂停取消的待审批请求归入「取消或中断」。「失败」包括验证失败和审批队列已满。队列满时未作审批决定，请先处理待审批请求再重试。「已拒绝」还包括限流和仅限 HTTP 代理。 |
 | 能否重试 | 「未向客户端返回响应」表示已收到 HTTP 响应，客户端没有拿到结果。HTTP 超时也可能已执行，重试前先核对远端状态。解锁或审批时退出会留下「结果未知」，重启不会重试。 |
 | 交付了什么 | 「选择 SSH 密钥」记录公钥指纹，签名单独审批。用途来自客户端请求，签名成功无法证明远端操作成功。CLI 放行也无法证明命令执行成功。HTTP 记录项目目录、服务地址、回传范围和已知状态码，省略请求正文与响应内容。 |
-| 查询了哪些信息 | `zv vars --names-only` 显示「查看可用名称」，`list_capabilities` 显示「查看可用服务和密钥」。两者都不创建可复用授权，历史不保存返回的名称列表。 |
+| 查询了哪些信息 | `zv vars` 显示「查看可用名称」，`list_capabilities` 显示「查看可用服务和密钥」。两者都不创建可复用授权，历史不保存返回的名称列表。 |
 
 部分来源读取失败时，其他记录仍可查。点「重试」重新读取。若无法读取 zv 授权记录，请到访问管理核对当前权限。另见[活动记录修复](#本机活动记录损坏时)。
 
 ### 多个 SSH 代理共存
 
-在「访问管理 → 接入设置」启动代理，使用同一版本随附的 `zv`。开发版与正式版各有自己的套接字。已有 Secretive 或 1Password 的默认配置可以保留。以下命令不会写入 SSH 或 Git 配置。
+在「访问管理 → 接入设置」启动代理，使用同一版本随附的 `zv`。开发版与正式版各有自己的套接字。已有 Secretive、1Password 或 Bitwarden 的默认配置可以保留。以下命令不会写入 SSH 或 Git 配置。
 
 ```sh
 zv doctor
+zv ssh user@example.invalid
 zv ssh --vault DefaultVault --key deploy user@example.invalid
 zv ssh --vault DefaultVault --key deploy -- -p 2222 user@example.invalid
 zv run --vault DefaultVault --ssh-key deploy -- git fetch
 ```
 
-将示例中的箱名、密钥条目标题和主机换成实际值。同一箱内的密钥标题应唯一。箱名也可由 `.zv.toml` 或 `ZV_VAULT` 指定。`zv ssh` 遵守项目的 `ssh_key` 清单，不注入环境变量集。把 SSH 选项放在 `--` 后。
+将示例中的箱名、密钥条目标题和主机换成实际值。同一箱内的密钥标题应唯一。箱名也可由 `.zv.toml` 或 `ZV_VAULT` 指定。`zv ssh` 遵守项目的 `ssh_key` 清单，不注入环境变量集。项目只声明一把密钥时可省略 `--key`，未声明或有多把时请显式指定。把 SSH 选项放在 `--` 后。
 
-- **检查环境**　`zv doctor` 核对 `SSH_AUTH_SOCK` 与已知套接字是否指向同一文件，支持符号链接。ZeroVault 的 `ZV_SOCKET` 应指向 `cli.sock`，SSH 代理使用 `agent.sock`。保留其他默认代理时可直接用 `zv ssh`。
+- **检查环境**　`zv doctor` 核对 `SSH_AUTH_SOCK` 与已知套接字是否指向同一文件，支持符号链接。ZeroVault 的 `ZV_SOCKET` 应指向 `cli.sock`，SSH 代理使用 `agent.sock`。可识别 Secretive、1Password、Bitwarden 的常见路径与 macOS launchd 系统代理路径。保留其他默认代理时可直接用 `zv ssh`。
+- **检查项目和签名**　`zv doctor` 显示脱敏的 `.zv.toml` 和 `[github]` 摘要，通过 `git config --get` 检查签名格式、内联公钥或密钥路径、系统签名程序和验签文件。遇到前置 `Host *` 的代理设置可能覆盖 GitHub 主机段时，会提示调整顺序。
 - **判断冲突**　按提示行号检查 `~/.ssh/config`。除 `IdentityAgent` 和 `IdentitiesOnly` 外，`ControlPath` 可能复用现有连接，`IdentityFile` 可能指定额外身份。诊断不打印路径值、不连接代理、不读取密钥，也不展开 `Match` 或 `Include`。匹配路径不能证明代理身份或可用性。
-- **单次选钥**　`zv ssh` 直接调用 `/usr/bin/ssh`。带单密钥授权的 `zv run` 直接启动系统 SSH 或 Git 时，同样让客户端优先使用本次的 `SSH_AUTH_SOCK`，允许代理提供所选身份，跳过默认私钥文件和旧的复用连接。Git 子进程临时使用 `GIT_SSH_COMMAND` 和 `GIT_SSH_VARIANT`。通过脚本或其他客户端间接启动 SSH 时只注入套接字。选钥范围只约束 ZeroVault 代理，显式配置的其他 `IdentityFile` 和其他登录方式仍可能生效。
+- **单次选钥**　`zv ssh` 直接调用 `/usr/bin/ssh`。带单密钥授权的 `zv run` 直接启动系统 SSH 或 Git 时，同样让客户端优先使用本次的 `SSH_AUTH_SOCK`，允许代理提供所选身份，跳过默认私钥文件和旧的复用连接。Git 子进程临时使用 `GIT_SSH_COMMAND` 和 `GIT_SSH_VARIANT`。通过 `zv run` 启动脚本再调用 SSH 时只注入套接字。选钥范围只约束 ZeroVault 代理，显式配置的其他 `IdentityFile` 和其他登录方式仍可能生效。
 - **固定主机**　在「与其他 SSH 代理一起使用」复制配置。要绑定具体密钥，先生成 OpenSSH 密钥选择文件，再到密钥详情复制 `IdentityFile` 和配套的 `CertificateFile` 路径。只提供已配置的身份时，设置 `IdentitiesOnly yes`。将 `example.invalid` 改成主机别名，放在匹配的 `Host *` 或包含默认规则的 `Include` 之前。OpenSSH 对 `IdentityAgent` 采用第一个匹配值。
+
+### GitHub 多账号与 Git 提交签名
+
+打开 SSH 密钥详情的「GitHub SSH 与 Git 提交签名」。登录仓库和签名提交可分别配置。若两者使用同一公钥，在 [GitHub 的 SSH and GPG keys 设置](https://docs.github.com/en/authentication/connecting-to-github-with-ssh/adding-a-new-ssh-key-to-your-github-account)分别登记为 Authentication Key 和 Signing Key。
+
+**按主机选登录密钥**　点「导出公钥（.pub）…」，例如保存为 `~/.ssh/github-work.pub`。导出文件只含公钥，切箱或停止代理后仍保留。代理自动生成的选钥文件会被清理，长期配置请使用导出文件。换钥后也要更新公钥文件和远端登记。
+
+填入别名 `github.com-work`，点「复制 GitHub SSH 配置」，把内容放在 `~/.ssh/config` 的 `Host *` 之前。核对 `IdentityFile` 指向刚导出的文件，`IdentityAgent` 使用接入设置中的实际路径。个人账号另配别名和公钥。在仓库远程地址中使用相应别名，例如 `git@github.com-work:mock-org/mock-repo.git`。
+
+```sshconfig
+Host github.com-work
+    HostName github.com
+    User git
+    IdentityAgent "/mock/agent.sock"
+    IdentityFile "~/.ssh/github-work.pub"
+    IdentitiesOnly yes
+```
+
+**按仓库选签名密钥**　单账号可点「复制 Git 签名配置（全局）」，核对后在终端运行。多账号点「复制多账号 Git 签名配置（includeIf）」，按文件名分开粘贴。以下示例只让 `~/work/` 下的仓库使用工作身份。将邮箱和 mock 公钥替换为自己的信息。
+
+```gitconfig
+# ~/.gitconfig
+[includeIf "gitdir:~/work/"]
+    path = ~/.gitconfig-work
+
+# ~/.gitconfig-work
+[user]
+    email = work@example.invalid
+    signingkey = key::ssh-ed25519 MOCK_PUBLIC_KEY
+[gpg]
+    format = ssh
+[gpg "ssh"]
+    program = /usr/bin/ssh-keygen
+[commit]
+    gpgsign = true
+```
+
+[Git 的 `key::` 写法](https://git-scm.com/docs/git-config)直接指定公钥，签名无需读取 `.pub`。OpenSSH 的 `IdentityFile` 仍需文件路径。签名时让 Git 进程的 `SSH_AUTH_SOCK` 指向 ZeroVault，或通过 `zv run --ssh-key github-work -- git …` 单次选钥。SSH 配置中的 `IdentityAgent` 只影响 SSH 连接。代理核验 Apple 签名的 `/usr/bin/ssh-keygen`（`com.apple.ssh-keygen`），请保留上面的程序路径，避免调用 Homebrew OpenSSH。审批时核对密钥标题、指纹和「Git 签名」用途。
+
+**本地验签**　点「复制 allowed_signers 行」，核对邮箱、用途和公钥后追加到 `~/.config/git/allowed_signers`。若显示占位邮箱，先替换。只添加你信任的签名者。示例行是 `work@example.invalid namespaces="git" ssh-ed25519 MOCK_PUBLIC_KEY`。
+
+```sh
+git config --global gpg.ssh.allowedSignersFile "$HOME/.config/git/allowed_signers"
+git log -1 --show-signature
+git verify-commit HEAD
+```
+
+**Homebrew Git**　MCP 的 `run_ssh` 允许 `/usr/bin/ssh`、`/usr/bin/git`、`/opt/homebrew/bin/git` 和 `/usr/local/bin/git`，以及后两个前缀下的 `Cellar/git/<版本>/bin/git`（版本只能占一层目录）。解析符号链接后检查路径，拒绝其他用户可任意写入的文件。限钥模式下，直接启动 Git 的 `zv run`、MCP 和下文的 `zv gh` 通过 `GIT_CONFIG_COUNT` 追加 `gpg.ssh.program=/usr/bin/ssh-keygen`，保留已继承的配置项，退出后不改本地 Git 配置。
 
 ### 环境变量与项目配置
 
@@ -115,11 +165,11 @@ zv run --vault 工作 --set 开发 -- /bin/sh -c 'test "$APP_MODE" = fixture'
 
 宿主交付前复核签名、会话、修订和授权。审计写入失败时不放行，也不新增可复用权限。[活动记录](#活动记录)保留命令路径、经变量集校验的来源和目标名称、管道及环境选项。无效变量列表、完整参数和变量值不会写入历史。
 
-`zv run`、`zv ssh` 和 `zv vars` 收到结果后复核工作目录和项目声明。配置变化会停止启动或隐藏清单，只改注释不影响流程。启动前还会复核命令文件的身份、大小、权限和修改时间。因此即使宿主记录「已放行」，CLI 仍可能在执行前停止。
+`zv run`、`zv ssh`、`zv gh` 和 `zv vars` 收到结果后复核工作目录和项目声明。配置变化会停止启动或隐藏清单，只改注释不影响流程。启动前还会复核命令文件的身份、大小、权限和修改时间。因此即使宿主记录「已放行」，CLI 仍可能在执行前停止。
 
 ### 项目声明、文件变量与 SSH 密钥
 
-仓库根目录的 `.zv.toml` 只声明名称，不含任何密钥值。请使用不超过 64 KiB 的普通文件。`zv run`、`zv ssh`、`zv vars` 和 `zv mcp` 先解析目录软链接，再从实际工作目录向上查找，遇到 `$HOME` 或根目录时停止。配置文件不能是符号链接。CLI 和 MCP 共用 TOML 解析器，字段名区分大小写，未知字段和重复键会被拒绝。
+仓库根目录的 `.zv.toml` 只声明名称，不含任何密钥值。请使用不超过 64 KiB 的普通文件。`zv run`、`zv ssh`、`zv gh`、`zv vars` 和 `zv mcp` 先解析目录软链接，再从实际工作目录向上查找，遇到 `$HOME` 或根目录时停止。配置文件不能是符号链接。CLI 和 MCP 共用 TOML 解析器，字段名区分大小写，未知字段和重复键会被拒绝。
 
 ```toml
 vault = "团队箱"
@@ -138,17 +188,85 @@ API_TOKEN = "TOKEN"
 
 | 命令或选项 | 作用 |
 |---|---|
-| `zv vars --names-only` | 只返回保险箱、变量集、变量、服务和 SSH 密钥的名称。无需批准，不含服务地址、规则或密钥指纹。 |
+| `zv vars`、`zv vars --json` | 只返回保险箱、变量集、变量、服务和 SSH 密钥的名称。无需批准，不含服务地址、规则或密钥指纹。 |
 | `--file-var ENV=KEY` | 把匿名管道路径 `/dev/fd/N` 写入 `ENV`。值参与 `--redact`。子进程可继承描述符，已读数据不能回读。 |
-| `--ssh-key NAME` | 只给叶子命令注入范围受限的 `SSH_AUTH_SOCK`，仅暴露该名称的密钥。只放行 Apple 签名的 `ssh`，签名仍走硬件密钥与锁箱唤起，私钥不出库。`.zv.toml` 声明了 `ssh_key` 时只能选其中之一。 |
+| `--ssh-key NAME` | 只给叶子命令注入范围受限的 `SSH_AUTH_SOCK`，仅暴露该名称的密钥。只放行 Apple 签名的 `ssh` 和 `ssh-keygen`，签名仍须逐次审批，私钥不出库。`.zv.toml` 声明了 `ssh_key` 时只能选其中之一。 |
 
 `--map` 从变量集原名直接映射到目标名。每个来源只能映射一次，目标不能与其他变量或管道路径重名。宿主在审批前检查所有目标，包括整组注入和文件管道。
 
-单独指定 `--ssh-key` 时不读取默认变量集。要同时映射变量，请加上 `--set`，用 `--vars` 限定范围。代理保留 `SSH_AUTH_SOCK`，直接启动 Git 时还保留 `GIT_SSH_COMMAND` 和 `GIT_SSH_VARIANT`。
+`zv run` 单独指定 `--ssh-key` 时不读取默认变量集。要同时映射变量，请加上 `--set`，用 `--vars` 限定范围。代理保留 `SSH_AUTH_SOCK`，直接启动 Git 时还保留 `GIT_SSH_COMMAND` 和 `GIT_SSH_VARIANT`。
 
 单独使用 `--file-var TOKEN_FILE=TOKEN` 时忽略项目默认变量和映射。需要混合交付时显式追加 `--vars A,B`。增加普通变量、改名或切换 `--clean-env` 都需要重新审批。父进程已有的环境变量仍按 `--clean-env` 处理。
 
 限钥代理只列出获准的公钥和证书，省略附加注释。锁箱、改名或重新导入同一密钥后，请重新运行命令。命令的控制连接关闭时，宿主断开关联的代理连接并取消待审批请求。这不会注销已经登录的远程会话。普通代理仍支持系统 `ssh-add` 枚举和验签。
+
+### 初始化项目与命令补全
+
+先运行 `zv vars --vault Work`，按组查看可用的变量集、变量、服务和 SSH 密钥名称。加 `--set dev` 可指定变量集，脚本使用 `--json`。两种格式都只显示名称，已有项目声明会收窄清单。
+
+在项目根目录运行 `zv init`。终端向导会询问箱名，向宿主查询名称，依次选择变量集、变量和密钥，还可添加 GitHub 配置。最后预览文件，输入 `y` 确认写入。非交互环境请直接指定参数。以下示例生成下一节的声明。
+
+```sh
+zv init --vault Work --set dev --vars APP_MODE --ssh-key github-work \
+  --github-host github.com --github-set github-auth \
+  --github-token-var WORK_TOKEN --github-ssh-key github-work --check
+```
+
+- **仅校验**　单独运行 `zv init --check`，只核对当前目录的 `.zv.toml` 与宿主名称清单，不沿用父目录配置，不写文件。
+- **生成前校验**　指定配置参数时，加入 `--check` 才向宿主核对名称，校验通过后写入。默认拒绝覆盖，`--force` 会整体替换已有普通文件。请先保留要继续使用的设置。符号链接不能作为写入目标。
+- **命令补全**　`zv completion zsh|bash|fish` 输出静态脚本，不查询保险箱。按当前 shell 选一行加载，zsh 需先初始化 `compinit`。
+
+```sh
+source <(zv completion zsh)
+source <(zv completion bash)
+zv completion fish | source
+```
+
+### 用 zv gh 运行 GitHub CLI
+
+将 `gh` 加入 `PATH`，在保险箱的环境变量集中保存 Token。在 `.zv.toml` 只写变量名，无需把 Token 写入 `~/.config/gh/hosts.yml`。工作和个人项目可以分别选择箱、变量集和 SSH 密钥。
+
+```toml
+vault = "Work"
+set = "dev"
+vars = ["APP_MODE"]
+ssh_key = "github-work"
+
+[github]
+host = "github.com"
+set = "github-auth"
+token_var = "WORK_TOKEN"
+ssh_key = "github-work"
+```
+
+```sh
+zv gh auth status
+zv gh pr create -t "更新文档"
+zv gh --no-ssh -- -R mock-org/mock-repo issue list
+zv gh --redact pr checkout 42
+zv gh --host ghe.example.com --set enterprise --token-var ENTERPRISE_TOKEN --timeout 30s api user
+```
+
+把 `zv` 选项放在首个子命令前。遇到第一个位置参数或分隔符 `--` 后，余下参数原样交给 `gh`。要传入 `gh` 自己的前置选项，可像上例一样使用 `--`。`--timeout` 接受正时长，默认不限时，适合给非交互命令设置运行时限。
+
+| 选项 | 省略时按顺序查找 |
+| --- | --- |
+| `--vault` | 顶层 `vault`、`ZV_VAULT` |
+| `--set` | `[github].set`、顶层 `set`、`ZV_GITHUB_SET` |
+| `--token-var` | `[github].token_var`、`ZV_GITHUB_TOKEN_VAR`。声明了 `[github]` 就必须填写 `token_var`，不能以 `ZV_HTTP_` 开头。 |
+| `--host` | `[github].host`、`github.com`。使用 ASCII 主机名，自动转为小写，省略协议、端口和路径。 |
+| `--ssh-key` | `[github].ssh_key`、顶层唯一的 `ssh_key`。顶层有清单时只能选其中一把。 |
+
+**只交付一个变量**　按上述项目配置运行 `zv gh auth status` 时，仅申请 `github-auth` 中的 `WORK_TOKEN`，忽略顶层 `vars` 与 `[map]`。带 `http-only` 标签的变量集不能交付。子进程清除继承的来源变量、`GH_TOKEN`、`GITHUB_TOKEN`、`GH_ENTERPRISE_TOKEN`、`GITHUB_ENTERPRISE_TOKEN` 和 `GH_HOST`，再按主机设置[GitHub CLI 环境变量](https://cli.github.com/manual/gh_help_environment)。`--clean-env` 进一步限制继承范围。
+
+- `github.com` 使用 `GH_TOKEN`，不设置 `GH_HOST`。
+- GitHub Enterprise Server 使用 `GH_ENTERPRISE_TOKEN` 和 `GH_HOST=<主机名>`。请核对仓库远程地址与传给 `gh` 的目标，`GH_HOST` 提供默认主机，不限制网络访问。
+
+**联动 SSH**　选中密钥时，`gh repo clone`、`gh pr checkout` 等派生的 Git 进程可通过 `SSH_AUTH_SOCK` 使用限钥代理。`GIT_SSH_COMMAND` 指向带代理选项的 `/usr/bin/ssh`，`GIT_SSH_VARIANT=ssh`。使用 SSH 传输时仍须单独批准签名。`--no-ssh` 跳过本次选钥，已有的系统 SSH 设置仍可能生效。
+
+**输出与审批**　标准输出和错误输出都连接终端时，默认直通，保留向导、颜色和分页。需要脱敏时加 `--redact`。任一路接入管道、重定向到文件或由非终端的 Agent 捕获时，两路都强制脱敏。明文、Base64、常用 URL 编码和 JSON 转义形式会替换为 `[REDACTED:WORK_TOKEN]`。直通与脱敏分别授权。
+
+`zv gh` 在申请凭证前拒绝 `auth token` 和带 `-t`、`--show-token` 的 `auth status`，包括 `-ht` 等组合选项。`pr create -t` 仍可指定标题。只向可信的 `gh`、扩展和子命令授权。获批进程可读取 Token，脱敏无法阻止写文件、联网或其他形式的输出。
 
 ### MCP 服务
 
@@ -164,7 +282,7 @@ API_TOKEN = "TOKEN"
 | --- | --- | --- |
 | `list_capabilities` | 查看可用服务和密钥 | 服务名、地址、规则及 SSH 密钥名 |
 | `http_request` | 代发 HTTPS 请求 | 默认仅状态码。配对时可开启脱敏正文和有限响应头 |
-| `run_ssh` | 使用指定身份运行系统 ssh 或 git，每次确认完整参数 | 仅退出状态 |
+| `run_ssh` | 使用指定身份运行系统 ssh、系统 Git 或允许的 Homebrew Git，每次确认完整参数 | 仅退出状态 |
 
 MCP 省略可选的 `cwd` 时使用启动目录。显式传空目录或空箱名时不会发起配对。MCP 不交付变量和文件。GitHub Token 等凭证放在 HTTP 服务条目中。`zv mcp` 按配对确认的范围校验 HTTP 响应，字段缺失或越界时丢弃结果。开启响应回传后，业务数据仍可能发往模型服务商。Agent 已有的终端、登录和其他代理权限不受配对限制。
 
@@ -260,7 +378,7 @@ ZV_HTTP_RATE=30
 - 每次请求先检查所有解析地址，交互审批后再次检查。解析失败或包含内网、回环、链路本地等地址时拒绝。IPv4 映射地址和标准 NAT64 前缀内嵌的 IPv4 地址沿用同一规则。
 - 重定向不自动跟随，指向其他主机或非 HTTPS 时拒绝并审计。仅允许回传 `Content-Type` 和 `Retry-After` 两个响应头。响应头和正文会过滤明文、Base64、常见 URL 编码和 JSON 转义形式，不能保证识别任意变换。
 - 授权绑定本次配对、服务修订、上游地址和命中规则。审计保留决定、匹配规则和响应状态，不写入认证头、查询串、响应正文或请求体。
-- 在编辑器打开「仅限 HTTP 代理」会添加 `http-only` 标签，禁止 `zv run` 读取变量。关闭后，获批进程可读取明文。关闭此限制或移除最后一个高风险标签时，保存前会列出放宽的权限。恢复历史版本和解决冲突时也会与全部当前分支比较。`ZV_HTTP_*` 仅供配置使用，不计入变量数，也不会交给进程。
+- 在编辑器打开「仅限 HTTP 代理」会添加 `http-only` 标签，禁止 `zv run` 和 `zv gh` 读取变量。关闭后，获批进程可读取明文。关闭此限制或移除最后一个高风险标签时，保存前会列出放宽的权限。恢复历史版本和解决冲突时也会与全部当前分支比较。`ZV_HTTP_*` 仅供配置使用，不计入变量数，也不会交给进程。
 - 响应按 UTF-8 处理。系统连接时可能再次解析地址，无法完全排除 DNS 重绑定。放行记录不代表服务器已成功处理。
 
 客户端配置都使用同一条命令，项目没有指定箱名时可用 `env` 指定 `ZV_VAULT`：

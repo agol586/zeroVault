@@ -364,7 +364,7 @@ func TestCLIAndMCPUsePhysicalProjectThroughDirectoryAlias(t *testing.T) {
 	t.Setenv("PWD", alias)
 	b := newFake()
 	var out bytes.Buffer
-	if err := runVars([]string{"--names-only"}, &out, b); err != nil {
+	if err := runVars([]string{"--json"}, &out, b); err != nil {
 		t.Fatal(err)
 	}
 	var view capabilityView
@@ -447,5 +447,94 @@ func TestApprovalScopeNames(t *testing.T) {
 	}
 	if !validScopeName(strings.Repeat("界", 85) + "a") {
 		t.Fatal("valid 256-byte name refused")
+	}
+}
+
+func TestGitHubProjectConfig(t *testing.T) {
+	for _, tc := range []struct {
+		config string
+		want   githubConfig
+	}{
+		{"[github]\ntoken_var='TOKEN'", githubConfig{Host: "github.com", TokenVar: "TOKEN"}},
+		{`ssh_key=['deploy','work']
+[github]
+host='Git-Hub.CORP.example'
+set='mock auth'
+token_var='MOCK_TOKEN'
+ssh_key='work'`, githubConfig{Host: "git-hub.corp.example", Set: "mock auth", TokenVar: "MOCK_TOKEN", SSHKey: "work"}},
+		{"[github]\ntoken_var='TOKEN'\nssh_key='work'", githubConfig{Host: "github.com", TokenVar: "TOKEN", SSHKey: "work"}},
+	} {
+		cfg, err := parseProjectConfig(tc.config)
+		if err != nil || cfg.GitHub == nil || *cfg.GitHub != tc.want {
+			t.Fatalf("GitHub configuration: %+v, %v", cfg, err)
+		}
+	}
+}
+
+func TestGitHubProjectRejectsInvalidFields(t *testing.T) {
+	const valid = "[github]\ntoken_var='TOKEN'\n"
+	for _, config := range []string{
+		"github=42", "github=[]", "[github]", "[github]\nhost='github.com'",
+		"[github]\ntoken_var='ZV_HTTP_KEY'", "[github]\ntoken_var='1bad'",
+		"[github]\ntoken_var=false", valid + "token_var='DUPLICATE'",
+		valid + "host=42", valid + "set=[]", valid + "set='  '", valid + "ssh_key=''", "[github]\ntoken_var='' ",
+		valid + "MOCK_PRIVATE_MARKER='mock'", valid + "Host='mock'", valid + "http-only=true",
+		"ssh_key=['deploy']\n" + valid + "ssh_key='other'", "ssh_key=[]\n" + valid + "ssh_key='deploy'",
+	} {
+		if _, err := parseProjectConfig(config); err == nil || strings.Contains(err.Error(), "MOCK_PRIVATE_MARKER") {
+			t.Errorf("expected safe schema error for %q: %v", config, err)
+		}
+	}
+	maxHost := strings.Repeat(strings.Repeat("a", 63)+".", 3) + strings.Repeat("b", 61)
+	if _, err := parseProjectConfig(valid + "host='" + maxHost + "'"); err != nil {
+		t.Fatal(err)
+	}
+	for _, host := range []string{"", "https://github.com", "github.com:443", "git hub", "github.com ", "git@github.com", "github.com/a", "foo..bar", ".example", "example.", "-a.org", "a-.org", "foo_bar.org", "K.example", "例子.test", `a\tb`, strings.Repeat("x", 64) + ".com", maxHost + "a"} {
+		if _, err := parseProjectConfig(valid + `host="` + host + `"`); err == nil {
+			t.Errorf("accepted host %q", host)
+		}
+	}
+}
+
+func TestGitHubProjectSnapshot(t *testing.T) {
+	root := t.TempDir()
+	const original = "[github]\nhost='mock.test'\nset='auth'\ntoken_var='TOKEN'\nssh_key='work'"
+	write := func(text string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(root, projectConfigName), []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(original)
+	cfg, err := readProject(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(strings.Replace(original, "mock.test", "MOCK.TEST", 1))
+	if err := cfg.verify(root); err != nil {
+		t.Fatal(err)
+	}
+	for name, replacement := range map[string]string{"mock.test": "other.test", "auth": "other", "TOKEN": "OTHER", "work": "other", original: ""} {
+		write(strings.Replace(original, name, replacement, 1))
+		if err := cfg.verify(root); err == nil {
+			t.Errorf("accepted changed %q", name)
+		}
+	}
+}
+
+func TestDoctorGitHubSummaryMasksPathsAndNames(t *testing.T) {
+	t.Chdir(t.TempDir())
+	const project = `[github]
+host='mock.example'
+set='/mock/private/set'
+token_var='MOCK_TOKEN'
+ssh_key='work'`
+	if err := os.WriteFile(projectConfigName, []byte(project), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	inspectProject(&out)
+	if !strings.Contains(out.String(), "[github]  host=m…e set=已隐藏 token_var=M…N ssh_key=w…k") || strings.Contains(out.String(), "/mock") || strings.Contains(out.String(), "MOCK_TOKEN") {
+		t.Fatalf("unexpected summary: %q", out.String())
 	}
 }

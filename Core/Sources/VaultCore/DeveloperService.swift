@@ -114,6 +114,8 @@ public struct SSHAgentRequest: SSHSigningRecord, Sendable {
     public let fingerprint: String
     public let requestID: String
     public internal(set) var selection: SSHSelectionReference? = nil
+    public internal(set) var keyTitle: String? = nil
+    public internal(set) var usedCertificate = false
     /// Software signing needs a device enrollment. Enclave keys carry their own policy.
     public internal(set) var requiresBiometricSetup = false
     public internal(set) var requiresBiometrics = true
@@ -128,10 +130,11 @@ public struct SSHAgentIdentity: Sendable {
     let policy: SSHSigningPolicy?
     let certificate: Bool
     let available: Bool
+    let title: String
     let comment: String
     public var publicOnly: Self {
         Self(item: item, revision: revision, blob: blob, fingerprint: fingerprint, algorithm: algorithm,
-             policy: policy, certificate: certificate, available: available, comment: "")
+             policy: policy, certificate: certificate, available: available, title: "", comment: "")
     }
 
 }
@@ -170,9 +173,13 @@ extension VaultStore {
         }
     }
 
+    private static func sshProcessName(_ peer: String) -> String {
+        peer.hasPrefix("com.apple.") ? String(peer.dropFirst("com.apple.".count)) : peer
+    }
+
     static func sshSigningReason(peer: String, box: String, title: String, fingerprint: String, requestID: String,
                                  localize: (String) -> String = { $0 }) -> String {
-        let process = peer.hasPrefix("com.apple.") ? String(peer.dropFirst("com.apple.".count)) : peer
+        let process = sshProcessName(peer)
         let keyID = fingerprint.dropFirst("SHA256:".count).prefix(12)
         return String(format: localize("允许 %@ 用「%@ / %@」签名一次？\n指纹 %@ · 请求 %@"), process, box, title, String(keyID), requestID)
     }
@@ -203,6 +210,7 @@ extension VaultStore {
                                  fingerprint: identity.fingerprint, algorithm: identity.algorithm,
                                  policy: identity.enclaveSigningPolicy, certificate: blob == certificate,
                                  available: identity.isAvailableOnThisDevice,
+                                 title: includeComments ? entry.title : "",
                                  comment: includeComments ? (comment.flatMap { $0.isEmpty ? nil : $0 } ?? fallback) : "")
             }
         }
@@ -240,10 +248,12 @@ extension VaultStore {
                 if let knownHosts { return SSHRequestPurpose.hostName(for: key, in: knownHosts) }
                 return SSHRequestPurpose.knownHostName(key)
             }
-            var request = SSHAgentRequest(id: id, box: box, process: peer,
+            var request = SSHAgentRequest(id: id, box: box, process: Self.sshProcessName(peer),
                                           applicationName: applicationName.flatMap(sshApprovalLabel),
                                           purpose: purpose, fingerprint: target.fingerprint,
                                           requestID: String(Data(SHA256.hash(data: packet)).base64EncodedString().prefix(12)))
+            request.keyTitle = revealComments ? sshApprovalLabel(target.title) : nil
+            request.usedCertificate = target.certificate
             request.requiresBiometrics = target.policy != .deviceOwner
             var trace = AccessTrace(started: now())
             if let selection {

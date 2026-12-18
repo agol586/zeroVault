@@ -1,6 +1,9 @@
 import SwiftUI
 import LocalAuthentication
 import VaultCore
+#if os(macOS)
+import UniformTypeIdentifiers
+#endif
 
 struct SigningDeviceLabel: View {
     let entry: Entry
@@ -208,6 +211,7 @@ struct AssetSummary: View {
     }
 
     @ViewBuilder private func sshFields(algorithm: String, fingerprint: String, publicKey: String, isCertificate: Bool = false,
+                                      setupKey: String? = nil, comment: String? = nil,
                                       signingPolicy: SSHSigningPolicy? = nil) -> some View {
         #if os(macOS)
         VStack(spacing: 0) {
@@ -244,6 +248,10 @@ struct AssetSummary: View {
         codeField(isCertificate ? L("证书") : L("OpenSSH Public Key（公钥）"),
                   copyTitle: isCertificate ? L("复制证书") : L("复制公钥"), value: publicKey, identifier: "ssh.publicKey")
         #if os(macOS)
+        if singleVersion, let setupKey, let session = model.session {
+            SSHKeySetup(publicKey: setupKey, comment: comment, revision: revision, session: session, model: model)
+                .id(revision.id)
+        }
         if singleVersion, entry.kind == .ssh, let files = model.sshIdentityFiles?[revision.item] {
             if let agent = model.sockets?.agentURL,
                let snippet = SSHAgentSetup.snippet(agent: agent, publicKey: files.publicKey, certificate: files.certificate) {
@@ -503,8 +511,9 @@ struct AssetSummary: View {
             }
         case .ssh:
             if let key = try? SSHIdentity(entry.secret) {
-                let publicKey = key.authorizedKey(comment: entry.sshComment ?? key.importedComment)
-                sshFields(algorithm: key.algorithm, fingerprint: key.fingerprint, publicKey: publicKey,
+                let comment = entry.sshComment ?? key.importedComment
+                sshFields(algorithm: key.algorithm, fingerprint: key.fingerprint, publicKey: key.authorizedKey(comment: comment),
+                          setupKey: key.authorizedKey(comment: nil), comment: comment,
                           signingPolicy: key.enclaveSigningPolicy)
                 if key.isDeviceBound {
                     #if !os(macOS)
@@ -586,3 +595,107 @@ struct AssetSummary: View {
         }
     }
 }
+
+#if os(macOS)
+private struct SSHKeySetup: View {
+    let publicKey: String
+    let comment: String?
+    let revision: Revision
+    let session: Session
+    @ObservedObject var model: VaultWorkspace
+    @State private var exportedPath: String?
+    @State private var alias = "github.com"
+    @State private var savePanel: NSSavePanel?
+
+    private var filename: String {
+        SSHAgentSetup.suggestedPublicKeyFilename(title: revision.value?.title ?? "")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button(L("导出公钥（.pub）…"), action: exportPublicKey)
+                .disabled(model.busy || savePanel != nil)
+            hint(L("导出的公钥在切箱或停止代理后仍会保留。代理生成的选钥文件仅供当前保险箱临时使用。"))
+            DisclosureGroup(L("GitHub SSH 与 Git 提交签名")) {
+                VStack(alignment: .leading, spacing: 8) {
+                    hint(L("在 GitHub Settings → SSH and GPG keys 中，分别将公钥登记为 Authentication Key 和 Signing Key。"))
+                    github
+                    Divider()
+                    signing
+                }
+                .padding(.vertical, 6)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .onDisappear { savePanel?.cancel(nil) }
+    }
+
+    @ViewBuilder private var github: some View {
+        let path = exportedPath ?? "~/.ssh/\(filename)"
+        TextField(L("GitHub 主机别名"), text: $alias)
+            .textFieldStyle(.roundedBorder)
+        Text(verbatim: "IdentityFile  \(path)").font(.footnote.monospaced()).textSelection(.enabled)
+        if let agent = model.sockets?.agentURL {
+            if let config = SSHAgentSetup.githubSnippet(agent: agent, alias: alias, publicKeyPath: path) {
+                copyButton(L("复制 GitHub SSH 配置"), config)
+            } else {
+                hint(L("请检查主机别名和公钥路径。别名可使用英文字母、数字、点、连字符和下划线。"))
+            }
+        } else {
+            Button(L("启动本机代理")) { model.startSockets() }
+        }
+        hint(L("先将公钥导出到上方路径，再把配置放在 ~/.ssh/config 的 Host * 之前。多账号请使用不同别名（如 github.com-work），并在远程仓库地址中使用对应别名。"))
+    }
+
+    @ViewBuilder private var signing: some View {
+        if let global = SSHAgentSetup.gitSigningSnippet(publicKeyLine: publicKey),
+           let profile = SSHAgentSetup.gitMultiAccountSigningSnippet(publicKeyLine: publicKey),
+           let signer = SSHAgentSetup.allowedSignersLine(email: comment, publicKeyLine: publicKey) {
+            hint(L("让 Git 使用 ZeroVault 的 SSH_AUTH_SOCK。单账号在终端运行全局命令，多账号按文件名分开粘贴并替换 ~/work/。"))
+            copyButton(L("复制 Git 签名配置（全局）"), global)
+            copyButton(L("复制多账号 Git 签名配置（includeIf）"), profile)
+            copyButton(L("复制 allowed_signers 行"), signer)
+            hint(L("核对邮箱后将该行追加到 ~/.config/git/allowed_signers，并将 gpg.ssh.allowedSignersFile 指向此文件。"))
+        } else {
+            hint(L("此密钥类型不支持生成 Git 签名配置。"))
+        }
+    }
+
+    private func hint(_ text: String) -> some View {
+        Text(text).font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func copyButton(_ title: String, _ value: String) -> some View {
+        Button {
+            if model.copySecret(value, from: revision, session: session) {
+                model.notify(L("已复制到剪贴板"), severity: .success, autoDismissAfter: .seconds(2))
+            }
+        } label: {
+            Label(title, systemImage: "doc.on.doc")
+        }
+        .buttonStyle(.borderless)
+    }
+
+    private func exportPublicKey() {
+        let target = EntryActionTarget(revision, session: session)
+        guard model.canRevealDetail(target) else { return }
+        let panel = NSSavePanel()
+        panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh", isDirectory: true)
+        panel.nameFieldStringValue = filename
+        panel.allowedContentTypes = [UTType(filenameExtension: "pub") ?? .data]
+        panel.canCreateDirectories = true
+        savePanel = panel
+        panel.begin { response in
+            savePanel = nil
+            guard response == .OK, let url = panel.url, model.canRevealDetail(target) else { return }
+            do {
+                try (publicKey + "\n").write(to: url, atomically: true, encoding: .utf8)
+                exportedPath = url.path
+                model.notify(L("公钥已导出到 %@", url.path), severity: .success, autoDismissAfter: .seconds(5))
+            } catch {
+                model.error = L("无法导出公钥：%@", error.localizedDescription)
+            }
+        }
+    }
+}
+#endif

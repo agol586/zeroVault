@@ -91,7 +91,7 @@ func TestVarsNamesOnlyFiltersByDeclarationAndNeverHoldsValues(t *testing.T) {
 	defer os.Chdir(old)
 	b := newFake()
 	var out bytes.Buffer
-	if err := runVars([]string{"--names-only"}, &out, b); err != nil {
+	if err := runVars([]string{"--names-only", "--json"}, &out, b); err != nil {
 		t.Fatal(err)
 	}
 	var view capabilityView
@@ -105,8 +105,8 @@ func TestVarsNamesOnlyFiltersByDeclarationAndNeverHoldsValues(t *testing.T) {
 	if len(b.requests) != 1 || b.requests[0].Op != "" {
 		t.Fatal("vars must be a single describe request")
 	}
-	if runVars(nil, &out, b) == nil || runVars([]string{"--names-only", "x"}, &out, b) == nil {
-		t.Fatal("accepted a values query")
+	if runVars([]string{"--names-only", "x"}, &out, b) == nil {
+		t.Fatal("accepted a positional argument")
 	}
 }
 

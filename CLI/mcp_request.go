@@ -104,6 +104,26 @@ func (s *mcpServer) listCapabilities(arguments json.RawMessage) toolResult {
 	return s.deliver(req, data, false)
 }
 
+func isAllowedMCPGitPath(path string) bool {
+	switch path {
+	case "/usr/bin/git", "/opt/homebrew/bin/git", "/usr/local/bin/git":
+		return true
+	}
+	for _, prefix := range []string{"/opt/homebrew/Cellar/git/", "/usr/local/Cellar/git/"} {
+		if rest, ok := strings.CutPrefix(path, prefix); ok {
+			version, ok := strings.CutSuffix(rest, "/bin/git")
+			return ok && version != "." && version != ".." && !strings.Contains(version, "/") &&
+				len(version) <= 255 && validScopeText(version)
+		}
+	}
+	return false
+}
+
+func isAllowedMCPSSHExecutable(path string, info os.FileInfo) bool {
+	return info != nil && info.Mode().IsRegular() && info.Mode().Perm()&0o002 == 0 &&
+		(path == systemSSH || isAllowedMCPGitPath(path))
+}
+
 func (s *mcpServer) runSSH(arguments json.RawMessage) toolResult {
 	var args struct {
 		Cwd  string   `json:"cwd"`
@@ -111,14 +131,14 @@ func (s *mcpServer) runSSH(arguments json.RawMessage) toolResult {
 		Key  string   `json:"ssh_key"`
 	}
 	if decodeWire(arguments, &args) != nil || args.Key == "" || args.Cwd == "" || len(args.Argv) < 2 {
-		return textResult("仅支持已声明的 SSH 密钥和系统 ssh 或 git，不接受变量注入", true)
+		return textResult("请指定已声明的 SSH 密钥、工作目录和命令，不接受变量注入", true)
 	}
 	if !filepath.IsAbs(args.Cwd) {
 		return textResult("cwd 必须是绝对路径", true)
 	}
 	path, target, err := resolveCommand(args.Argv[0], args.Cwd)
-	if err != nil || (path != systemSSH && path != "/usr/bin/git") {
-		return textResult("仅支持系统 ssh 或 git", true)
+	if err != nil || !isAllowedMCPSSHExecutable(path, target) {
+		return textResult("仅支持系统 ssh、系统 Git 或 Homebrew Git", true)
 	}
 	req, err := s.projectRequest(args.Cwd, "", "ssh", args.Key)
 	if err != nil {

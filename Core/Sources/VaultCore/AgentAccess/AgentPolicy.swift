@@ -51,6 +51,20 @@ enum AgentPolicy {
         displayable(value, limit: limit) && !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    static func isAllowedSSHExecutable(_ path: String) -> Bool {
+        if ["/usr/bin/ssh", "/usr/bin/git", "/opt/homebrew/bin/git", "/usr/local/bin/git"].contains(path) {
+            return true
+        }
+        let suffix = "/bin/git"
+        for prefix in ["/opt/homebrew/Cellar/git/", "/usr/local/Cellar/git/"] where path.hasPrefix(prefix) {
+            guard path.hasSuffix(suffix) else { return false }
+            let version = String(path.dropFirst(prefix.count).dropLast(suffix.count))
+            return version != "." && version != ".." && !version.unicodeScalars.contains("/")
+                && scopeName(version, limit: 255)
+        }
+        return false
+    }
+
     static func accepts(_ request: RunRequest) -> Bool {
         guard request.version == RunRequest.protocolVersion, request.source == "mcp", request.directoryID == nil, request.delivery == nil, let project = request.project, project.valid,
               request.cwd.hasPrefix("/"), request.cwd != "/", displayable(request.cwd, limit: 2048),
@@ -62,7 +76,7 @@ enum AgentPolicy {
             return request.argv.isEmpty && request.sshKey == nil && project.services.contains(call.service) && HTTPGuard.validate(call)
         case "ssh":
             guard let key = request.sshKey, project.keys.contains(key), request.argv.count > 1,
-                  let path = request.argv.first, ["/usr/bin/ssh", "/usr/bin/git"].contains(path) else { return false }
+                  let path = request.argv.first, isAllowedSSHExecutable(path) else { return false }
             return request.http == nil && request.argv.allSatisfy { !$0.contains("\0") }
         default: return false
         }

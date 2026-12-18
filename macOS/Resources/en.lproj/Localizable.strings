@@ -193,6 +193,9 @@
 "全部类型" = "All Types";
 "全部项目" = "All Items";
 "公钥" = "Public Key";
+"密钥名称" = "Key Name";
+"%@（证书）" = "%@ (Certificate)";
+"身份类型" = "Identity Type";
 "公钥指纹" = "Public Key Fingerprint";
 "公钥注释（邮箱或名字）" = "Public Key Comment (Email or Name)";
 "关联服务" = "Associated Service";
@@ -1094,6 +1097,22 @@
 "在终端运行 zv doctor 检查代理和配置冲突。使用 zv ssh 只为本次连接选择代理。" = "Run zv doctor in Terminal to check for agent conflicts. Use zv ssh to choose an agent for one connection.";
 "将 example.invalid 换成目标主机，放在匹配的 Host * 之前。按密钥配置请先生成选钥文件，再到密钥详情复制。" = "Replace example.invalid with the target host. Place this configuration before any matching Host * block. To specify a key, generate the OpenSSH identity files first, then copy the configuration from the key’s details.";
 "复制 OpenSSH 配置" = "Copy OpenSSH Configuration";
+"导出公钥（.pub）…" = "Export Public Key (.pub)…";
+"导出的公钥在切箱或停止代理后仍会保留。代理生成的选钥文件仅供当前保险箱临时使用。" = "Exported keys stay on disk when you switch vaults or stop the agent. The agent’s own identity files are temporary.";
+"公钥已导出到 %@" = "Public key exported to %@";
+"无法导出公钥：%@" = "Couldn’t export the public key. %@";
+"GitHub SSH 与 Git 提交签名" = "GitHub SSH and Git Commit Signing";
+"在 GitHub Settings → SSH and GPG keys 中，分别将公钥登记为 Authentication Key 和 Signing Key。" = "In GitHub Settings → SSH and GPG keys, add the public key twice, once as an Authentication Key and once as a Signing Key.";
+"GitHub 主机别名" = "GitHub Host Alias";
+"复制 GitHub SSH 配置" = "Copy GitHub SSH Config";
+"请检查主机别名和公钥路径。别名可使用英文字母、数字、点、连字符和下划线。" = "Check the alias and public key path. Use ASCII letters, digits, periods, hyphens, and underscores for the alias.";
+"先将公钥导出到上方路径，再把配置放在 ~/.ssh/config 的 Host * 之前。多账号请使用不同别名（如 github.com-work），并在远程仓库地址中使用对应别名。" = "Export the key to the path above. Paste the config before Host * in ~/.ssh/config. For multiple accounts, use a distinct alias such as github.com-work in both the config and the Git remote URL.";
+"让 Git 使用 ZeroVault 的 SSH_AUTH_SOCK。单账号在终端运行全局命令，多账号按文件名分开粘贴并替换 ~/work/。" = "Set SSH_AUTH_SOCK to ZeroVault’s agent socket. For one account, run the global commands in Terminal. For multiple accounts, paste each section into its named file and replace ~/work/.";
+"复制 Git 签名配置（全局）" = "Copy Git Signing Config (Global)";
+"复制多账号 Git 签名配置（includeIf）" = "Copy Multi-Account Git Signing (includeIf)";
+"复制 allowed_signers 行" = "Copy allowed_signers Line";
+"核对邮箱后将该行追加到 ~/.config/git/allowed_signers，并将 gpg.ssh.allowedSignersFile 指向此文件。" = "Check the email, append the line to ~/.config/git/allowed_signers, and set gpg.ssh.allowedSignersFile to that path.";
+"此密钥类型不支持生成 Git 签名配置。" = "Git signing config is unavailable for this key type.";
 "OpenSSH 配置（替换 example.invalid）" = "OpenSSH Configuration (replace example.invalid)";
 
 "HTTP 服务" = "HTTP Services";

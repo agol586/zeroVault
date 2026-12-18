@@ -315,3 +315,47 @@ func TestMCPWorkingDirectoryPreservesParentTraversal(t *testing.T) {
 		t.Fatalf("working directory = %q, want %q: %v", got, want, err)
 	}
 }
+
+func TestVarsFormatsOnlyExposeNames(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("ZV_VAULT", "mock-vault")
+	t.Setenv("ZV_SET", "")
+	b := newFake()
+	var plain string
+	for _, args := range [][]string{nil, {"--names-only"}, {"--names-only=false"}, {"--json"}, {"--json", "--names-only"}} {
+		var out bytes.Buffer
+		if err := runVars(args, &out, b); err != nil {
+			t.Fatal(err)
+		}
+		text := out.String()
+		for _, forbidden := range []string{b.values_["API_TOKEN"], b.values_["DB_PASSWORD"], "https://", "/repos/"} {
+			if strings.Contains(text, forbidden) {
+				t.Fatal("exposed a mock value or service rule")
+			}
+		}
+		if args != nil && args[0] == "--json" {
+			var view capabilityView
+			want := capabilityView{Vault: "mock-vault", Variables: []namedItems{{"dev", []string{"API_TOKEN", "DB_PASSWORD"}}},
+				Services: []capabilityName{{"github"}, {"stripe"}}, SSHKeys: b.caps.SSHKeys}
+			if err := decodeWire(out.Bytes(), &view); err != nil || !reflect.DeepEqual(view, want) || !strings.Contains(text, "\n  \"vault\"") {
+				t.Fatalf("unexpected JSON: %q, %v", text, err)
+			}
+			continue
+		}
+		if args == nil {
+			plain = text
+			for _, part := range []string{"Vault  mock-vault", "Sets\n", "dev  API_TOKEN, DB_PASSWORD", "Services\n  github\n  stripe", "SSH Keys\n  deploy\n  other"} {
+				if !strings.Contains(text, part) {
+					t.Fatalf("missing %q in %q", part, text)
+				}
+			}
+		} else if text != plain {
+			t.Fatal("--names-only changed output")
+		}
+	}
+	b.caps = &capabilities{}
+	var out bytes.Buffer
+	if err := runVars(nil, &out, b); err != nil || strings.Count(out.String(), "（无）") != 3 {
+		t.Fatalf("empty view: %q, %v", out.String(), err)
+	}
+}

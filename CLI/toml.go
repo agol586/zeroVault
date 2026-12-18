@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"syscall"
@@ -33,6 +34,62 @@ type projectConfig struct {
 	Map      [][2]string
 	Services []string
 	SSHKeys  []string
+	GitHub   *githubConfig
+}
+
+type githubConfig struct {
+	Host     string `toml:"host,omitempty"`
+	Set      string `toml:"set,omitempty"`
+	TokenVar string `toml:"token_var"`
+	SSHKey   string `toml:"ssh_key,omitempty"`
+}
+
+var githubHostLabel = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
+
+func normalizeGitHubHost(host string) (string, error) {
+	for label := range strings.SplitSeq(host, ".") {
+		if len(host) > 253 || !githubHostLabel.MatchString(label) {
+			return "", errors.New(".zv.toml 的 [github].host 应为 ASCII 主机名")
+		}
+	}
+	return strings.ToLower(host), nil
+}
+
+func parseGitHubConfig(value any) (*githubConfig, error) {
+	table, ok := value.(map[string]any)
+	if !ok {
+		return nil, errors.New(".zv.toml 的 github 应为表")
+	}
+	gh := &githubConfig{Host: "github.com"}
+	for _, key := range slices.Sorted(maps.Keys(table)) {
+		switch key {
+		case "host":
+			host, _ := table[key].(string)
+			name, err := normalizeGitHubHost(host)
+			if err != nil {
+				return nil, err
+			}
+			gh.Host = name
+		case "token_var":
+			gh.TokenVar, _ = table[key].(string)
+		case "set", "ssh_key":
+			name, ok := projectName(table[key])
+			if !ok {
+				return nil, fmt.Errorf(".zv.toml 的 [github].%s 名称无效", key)
+			}
+			if key == "set" {
+				gh.Set = name
+			} else {
+				gh.SSHKey = name
+			}
+		default:
+			return nil, errors.New(".zv.toml 的 [github] 含未知字段，只能声明名称")
+		}
+	}
+	if !validSourceName(gh.TokenVar) {
+		return nil, errors.New(".zv.toml 的 [github].token_var 必须是有效变量名，不能以 ZV_HTTP_ 开头")
+	}
+	return gh, nil
 }
 
 // Resolve links before cleaning ".." so the declaration matches the actual directory.
@@ -146,6 +203,12 @@ func parseProjectConfig(text string) (*projectConfig, error) {
 			case "ssh_key":
 				cfg.SSHKeys = names
 			}
+		case "github":
+			gh, err := parseGitHubConfig(value)
+			if err != nil {
+				return nil, err
+			}
+			cfg.GitHub = gh
 		case "map":
 			table, ok := value.(map[string]any)
 			if !ok {
@@ -162,6 +225,9 @@ func parseProjectConfig(text string) (*projectConfig, error) {
 		default:
 			return nil, errors.New(".zv.toml 含未知字段，只能声明名称")
 		}
+	}
+	if gh := cfg.GitHub; gh != nil && gh.SSHKey != "" && cfg.SSHKeys != nil && !slices.Contains(cfg.SSHKeys, gh.SSHKey) {
+		return nil, errors.New(".zv.toml 的 [github].ssh_key 不在顶层 ssh_key 中")
 	}
 	for i, pair := range cfg.Map {
 		if cfg.Vars != nil && !slices.Contains(cfg.Vars, pair[0]) {

@@ -203,6 +203,9 @@
 "全部类型" = "全部类型";
 "全部项目" = "全部条目";
 "公钥" = "公钥";
+"密钥名称" = "密钥名称";
+"%@（证书）" = "%@（证书）";
+"身份类型" = "身份类型";
 "公钥指纹" = "公钥指纹";
 "公钥注释（邮箱或名字）" = "公钥注释（邮箱或名字）";
 "共 %d 个条目" = "共 %d 个条目";
@@ -1109,6 +1112,22 @@
 "在终端运行 zv doctor 检查代理和配置冲突。使用 zv ssh 只为本次连接选择代理。" = "在终端运行 zv doctor 检查代理和配置冲突。运行 zv ssh 可为单次连接选择代理。";
 "将 example.invalid 换成目标主机，放在匹配的 Host * 之前。按密钥配置请先生成选钥文件，再到密钥详情复制。" = "请将 example.invalid 替换为目标主机，并将这段配置放在匹配的 Host * 之前。如需指定密钥，请先生成 OpenSSH 密钥选择文件，再从密钥详情中复制配置。";
 "复制 OpenSSH 配置" = "复制 OpenSSH 配置";
+"导出公钥（.pub）…" = "导出公钥（.pub）…";
+"导出的公钥在切箱或停止代理后仍会保留。代理生成的选钥文件仅供当前保险箱临时使用。" = "导出的公钥在切箱或停止代理后仍会保留。代理生成的选钥文件仅供当前保险箱临时使用。";
+"公钥已导出到 %@" = "公钥已导出到 %@";
+"无法导出公钥：%@" = "无法导出公钥：%@";
+"GitHub SSH 与 Git 提交签名" = "GitHub SSH 与 Git 提交签名";
+"在 GitHub Settings → SSH and GPG keys 中，分别将公钥登记为 Authentication Key 和 Signing Key。" = "在 GitHub Settings → SSH and GPG keys 中，分别将公钥登记为 Authentication Key 和 Signing Key。";
+"GitHub 主机别名" = "GitHub 主机别名";
+"复制 GitHub SSH 配置" = "复制 GitHub SSH 配置";
+"请检查主机别名和公钥路径。别名可使用英文字母、数字、点、连字符和下划线。" = "请检查主机别名和公钥路径。别名可使用英文字母、数字、点、连字符和下划线。";
+"先将公钥导出到上方路径，再把配置放在 ~/.ssh/config 的 Host * 之前。多账号请使用不同别名（如 github.com-work），并在远程仓库地址中使用对应别名。" = "先将公钥导出到上方路径，再把配置放在 ~/.ssh/config 的 Host * 之前。多账号请使用不同别名（如 github.com-work），并在远程仓库地址中使用对应别名。";
+"让 Git 使用 ZeroVault 的 SSH_AUTH_SOCK。单账号在终端运行全局命令，多账号按文件名分开粘贴并替换 ~/work/。" = "让 Git 使用 ZeroVault 的 SSH_AUTH_SOCK。单账号在终端运行全局命令，多账号按文件名分开粘贴并替换 ~/work/。";
+"复制 Git 签名配置（全局）" = "复制 Git 签名配置（全局）";
+"复制多账号 Git 签名配置（includeIf）" = "复制多账号 Git 签名配置（includeIf）";
+"复制 allowed_signers 行" = "复制 allowed_signers 行";
+"核对邮箱后将该行追加到 ~/.config/git/allowed_signers，并将 gpg.ssh.allowedSignersFile 指向此文件。" = "核对邮箱后将该行追加到 ~/.config/git/allowed_signers，并将 gpg.ssh.allowedSignersFile 指向此文件。";
+"此密钥类型不支持生成 Git 签名配置。" = "此密钥类型不支持生成 Git 签名配置。";
 "OpenSSH 配置（替换 example.invalid）" = "OpenSSH 配置（替换 example.invalid）";
 
 "HTTP 服务" = "HTTP 服务";

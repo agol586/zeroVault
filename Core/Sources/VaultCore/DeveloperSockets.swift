@@ -388,7 +388,10 @@ public final class DeveloperSockets: @unchecked Sendable {
         let attrs = [kSecGuestAttributeAudit as String: audit] as CFDictionary
         guard SecCodeCopyGuestWithAttributes(nil, attrs, [], &code) == errSecSuccess, let code else { throw VaultError.authentication }
         if agent {
-            for identifier in scope != nil ? ["com.apple.ssh"] : ["com.apple.ssh", "com.apple.ssh-add"] {
+            let allowed = scope == nil
+                ? ["com.apple.ssh", "com.apple.ssh-add", "com.apple.ssh-keygen"]
+                : ["com.apple.ssh", "com.apple.ssh-keygen"]
+            for identifier in allowed {
                 var requirement: SecRequirement?
                 guard SecRequirementCreateWithString(("anchor apple and identifier \"" + identifier + "\"") as CFString, [], &requirement) == errSecSuccess,
                       let requirement else { throw VaultError.authentication }

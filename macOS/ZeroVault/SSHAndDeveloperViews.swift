@@ -379,6 +379,11 @@ struct SSHApprovalView: View {
                             .foregroundStyle(VaultPalette.warning)
                     }
                     LabeledContent(L("保险箱"), value: request.box.name)
+                    if let keyTitle = request.keyTitle {
+                        LabeledContent(L("密钥名称"), value: request.usedCertificate ? L("%@（证书）", keyTitle) : keyTitle)
+                    } else if request.usedCertificate {
+                        LabeledContent(L("身份类型"), value: L("SSH 证书"))
+                    }
                     LabeledContent(L("公钥指纹")) { Text(request.fingerprint).font(.system(.footnote, design: .monospaced)) }
                     LabeledContent(L("请求"), value: request.requestReference)
                 }
@@ -470,16 +475,104 @@ struct AuditRepairSheet: View {
 
 enum SSHAgentSetup {
     static func snippet(agent: URL, publicKey: URL? = nil, certificate: URL? = nil) -> String? {
-        var lines = ["Host example.invalid"]
-        for (key, url) in [("IdentityAgent", Optional(agent)), ("IdentityFile", publicKey), ("CertificateFile", certificate)] {
-            guard let path = url?.path else { continue }
-            guard !path.contains(where: { $0.isNewline }), !path.contains("${") else { return nil }
-            let escaped = path.replacingOccurrences(of: "\\", with: "\\\\")
-                .replacingOccurrences(of: "\"", with: "\\\"").replacingOccurrences(of: "%", with: "%%")
-            lines.append("    \(key) \"\(escaped)\"")
+        sshConfig(["Host example.invalid"], indent: "    ", agent: agent, publicKey: publicKey?.path(percentEncoded: false),
+                  certificate: certificate?.path(percentEncoded: false), identitiesOnly: publicKey != nil)
+    }
+
+    static func githubSnippet(agent: URL, alias: String = "github.com", publicKeyPath: String? = nil,
+                              certificatePath: String? = nil) -> String? {
+        guard isName(alias) else { return nil }
+        var lines = ["Host \(alias)"]
+        if alias != "github.com" { lines.append("  HostName github.com") }
+        lines.append("  User git")
+        return sshConfig(lines, indent: "  ", agent: agent, publicKey: publicKeyPath,
+                         certificate: certificatePath, identitiesOnly: true)
+    }
+
+    private static func sshConfig(_ header: [String], indent: String, agent: URL, publicKey: String?,
+                                  certificate: String?, identitiesOnly: Bool) -> String? {
+        guard agent.isFileURL else { return nil }
+        var lines = header
+        let socket = agent.path(percentEncoded: false)
+        for (key, value) in [("IdentityAgent", Optional(socket)), ("IdentityFile", publicKey), ("CertificateFile", certificate)] {
+            guard let path = value else { continue }
+            guard isClean(path) else { return nil }
+            let escaped = escape(path).replacingOccurrences(of: "%", with: "%%")
+            lines.append("\(indent)\(key) \"\(escaped)\"")
         }
-        if publicKey != nil { lines.append("    IdentitiesOnly yes") }
+        if identitiesOnly { lines.append(indent + "IdentitiesOnly yes") }
         return lines.joined(separator: "\n")
+    }
+
+    static func gitSigningSnippet(publicKeyLine: String) -> String? {
+        guard let key = signingKey(publicKeyLine) else { return nil }
+        return """
+        git config --global gpg.format ssh
+        git config --global user.signingkey 'key::\(key)'
+        git config --global gpg.ssh.program /usr/bin/ssh-keygen
+        git config --global commit.gpgsign true
+        """
+    }
+
+    static func gitMultiAccountSigningSnippet(directory: String = "~/work/", profileName: String = "work",
+                                              publicKeyLine: String) -> String? {
+        guard isClean(directory), directory.hasSuffix("/"), !directory.contains(where: { "*?[".contains($0) }),
+              isName(profileName), let key = signingKey(publicKeyLine) else { return nil }
+        return """
+        # ~/.gitconfig
+        [includeIf "gitdir:\(escape(directory))"]
+            path = ~/.gitconfig-\(profileName)
+
+        # ~/.gitconfig-\(profileName)
+        [gpg]
+            format = ssh
+        [user]
+            signingkey = key::\(key)
+        [gpg "ssh"]
+            program = /usr/bin/ssh-keygen
+        [commit]
+            gpgsign = true
+        """
+    }
+
+    static func allowedSignersLine(email: String?, publicKeyLine: String) -> String? {
+        guard let key = signingKey(publicKeyLine) else { return nil }
+        // OpenSSH principals accept patterns and comma-separated lists. Only emit a single literal address.
+        let address = email.flatMap { value -> String? in
+            guard value.utf8.count <= 254,
+                  value.wholeMatch(of: #/[A-Za-z0-9_+%-]+(?:\.[A-Za-z0-9_+%-]+)*@(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,}/#) != nil
+            else { return nil }
+            return value
+        } ?? "<your-email@example.com>"
+        return "\(address) namespaces=\"git\" \(key)"
+    }
+
+    static func suggestedPublicKeyFilename(title: String) -> String {
+        let safe = title.replacing(#/[^\p{L}\p{N}._-]+/#.matchingSemantics(.unicodeScalar), with: "-")
+        let stem = String(safe.unicodeScalars.prefix(60)).trimmingCharacters(in: CharacterSet(charactersIn: ".-_"))
+        if stem.isEmpty { return "id_zerovault.pub" }
+        return stem.hasSuffix(".pub") ? stem : stem + ".pub"
+    }
+
+    private static func signingKey(_ line: String) -> String? {
+        guard isClean(line), !line.hasPrefix(" ") else { return nil }
+        let fields = line.split(separator: " ", maxSplits: 2)
+        guard fields.count >= 2, fields[0].wholeMatch(of: #/(?:sk-)?ssh-[A-Za-z0-9][A-Za-z0-9.@_-]*/#) != nil,
+              let blob = Data(base64Encoded: String(fields[1])), !blob.isEmpty else { return nil }
+        return "\(fields[0]) \(blob.base64EncodedString())"
+    }
+
+    private static func isClean(_ value: String) -> Bool {
+        !value.trimmingCharacters(in: .whitespaces).isEmpty && !value.contains("${")
+            && value.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil
+    }
+
+    private static func isName(_ value: String) -> Bool {
+        value.wholeMatch(of: #/[A-Za-z0-9_][A-Za-z0-9_.-]*/#) != nil
+    }
+
+    private static func escape(_ value: String) -> String {
+        value.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
     }
 }
 
