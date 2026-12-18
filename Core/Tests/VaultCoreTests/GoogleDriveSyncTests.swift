@@ -29,7 +29,7 @@ private final class MockDrive: DriveTransport, @unchecked Sendable {
     var profileUnavailable = false
     var intercept: (@Sendable (URLRequest) async -> (Data, HTTPURLResponse)?)?
 
-    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    func send(_ request: URLRequest, limit: Int) async throws -> (Data, HTTPURLResponse) {
         if let response = await intercept?(request) { return response }
         return lock.withLock { respond(request) }
     }
@@ -192,7 +192,6 @@ private final class OldBackend: SyncBackend, @unchecked Sendable {
     var revisions: [UUID: Data] = [:]
     var offline = false
     func probeNamespace() async throws -> SyncNamespace { SyncNamespace(kind: .cloudKit, id: "old-account") }
-    func discover(name: String, credential: VaultDiscoveryCredential, open: VaultManifestOpener) async throws -> DiscoveredVault { throw VaultSyncError.unsupported }
     func stageBackground(box: Box, state: SyncState, validate: @escaping @Sendable () async throws -> Void) async throws -> SyncDelta { SyncDelta() }
     func exchange(offer: SyncOffer, batchLimit: SyncBatchLimit, validate: @escaping @Sendable () async throws -> Void,
                   resolve: @Sendable ([CloudManifest]) async throws -> ManifestResolution) async throws -> SyncExchangeResult {
@@ -215,7 +214,7 @@ final class GoogleDriveSyncTests: XCTestCase {
                                tokens: tokens, transport: drive)
     }
     private func note(_ store: VaultStore, _ session: Session, _ title: String) async throws {
-        try await store.save(Entry(kind: .note, title: title, secret: "synthetic"), item: UUID(), parents: [], session: session)
+        try await store.save(Entry(kind: .secret, title: title, secret: "synthetic"), item: UUID(), parents: [], session: session)
     }
 
     private func connect(_ backend: GoogleDriveSyncBackend) async throws {
@@ -271,7 +270,7 @@ final class GoogleDriveSyncTests: XCTestCase {
         try await connect(backend)
         let summary = try await sync.accountSummary()
         XCTAssertNotNil(summary.range(of: #"^•••• [0-9a-f]{8}$"#, options: .regularExpression))
-        let remoteIDs = try await sync.remoteVaultIDs()
+        let remoteIDs = try await sync.remoteVaultCatalog().readableIDs
         XCTAssertTrue(remoteIDs.isEmpty)
         XCTAssertFalse(drive.log.contains { $0.hasPrefix("POST /drive/") })
 
@@ -369,7 +368,7 @@ final class GoogleDriveSyncTests: XCTestCase {
     }
 
     func testMissingConfirmedDriveManifestKeepsCurrentPasswordAndCursor() async throws {
-        for (removeHead, legacyCursor) in [(true, false), (false, false), (true, true)] {
+        for (removeHead, clearCursor) in [(true, false), (false, false), (true, true)] {
             let drive = MockDrive(), store = try device()
             let sync = GoogleDriveVaultSync(backend: backend(drive), store: store)
             let session = try await store.createAndUnlock(name: "合成清单恢复", password: pw)
@@ -379,7 +378,7 @@ final class GoogleDriveSyncTests: XCTestCase {
             let newPassword = "Synthetic fixture changed passphrase"
             try await store.changePassword(session, current: pw, new: newPassword)
             try await sync.synchronize(session)
-            if legacyCursor { try await store.useLegacyDriveCursor(session) }
+            if clearCursor { try await store.clearDriveCursor(session) }
             let changed = try XCTUnwrap(drive.files.first { $0.key != original && $0.value.props["kind"] == "manifest" }?.key)
             let before = try await store.syncState(session.box)
             let uploads = drive.uploads
@@ -395,6 +394,68 @@ final class GoogleDriveSyncTests: XCTestCase {
             let reopened = try await store.unlock(session.box, password: newPassword)
             let titles = try await store.heads(reopened).compactMap(\.value?.title)
             XCTAssertEqual(titles, ["本机记录"])
+        }
+    }
+
+    func testImportKeepsConcurrentDrivePasswordsUntilExplicitResolution() async throws {
+        let drive = MockDrive(), source = try device()
+        let session = try await source.createAndUnlock(name: "Mock concurrent", password: pw)
+        let box = session.box
+        try await note(source, session, "mock note")
+        try await GoogleDriveVaultSync(backend: backend(drive), store: source).synchronize(session, enable: true)
+        let root = try XCTUnwrap(drive.files.values.first { $0.props["kind"] == "manifest" })
+        let key = try await source.key(session)
+        let domain = await source.masterDomain(box)
+        var passwords: [String: String] = [:]
+        for password in ["mock device A passphrase", "mock device B passphrase"] {
+            let master = try Envelope(key.withUnsafeBytes { Data($0) }, password: password, domain: domain)
+            let branch = try CloudManifest(box: box, master: master, key: key, parents: [Data(SHA256.hash(data: root.data))])
+            let hash = try branch.hash()
+            let path = "zv2/\(box.id.uuidString)/" + SyncObjectPath.manifest(hash: hash).path
+            drive.files[hash.hexString] = .init(name: path, props: root.props, data: try branch.encoded())
+            passwords[hash.hexString] = password
+        }
+        let branches = passwords.keys.sorted()
+        let password = try XCTUnwrap(passwords[branches[1]])
+        let namedStore = try device()
+        let byName = GoogleDriveVaultSync(backend: backend(drive), store: namedStore)
+        let named = try await byName.download(name: box.name, password: password)
+        XCTAssertEqual(named, box)
+
+        let receiver = try device()
+        let sync = GoogleDriveVaultSync(backend: backend(drive), store: receiver)
+        let imported = try await sync.download(vaultID: box.id, password: password)
+        let active = try await receiver.unlock(imported, password: password)
+        let uploads = drive.uploads
+        let review: SyncPasswordConflict
+        do {
+            try await sync.synchronize(active)
+            return XCTFail("First sync silently replaced the password used for import")
+        } catch VaultSyncError.passwords(let conflict) { review = conflict }
+        XCTAssertEqual(drive.uploads, uploads)
+        let other = try XCTUnwrap(drive.files.removeValue(forKey: branches[0]))
+        do { try await sync.synchronize(active, passwordChoice: .local(review)); XCTFail("Lost branch ignored") }
+        catch VaultSyncError.remoteDataLost {}
+        XCTAssertEqual(drive.uploads, uploads)
+        await receiver.lock(imported)
+        _ = try await receiver.unlock(imported, password: password)
+
+        // The device that imported by name can resolve after both branches are available.
+        drive.files[branches[0]] = other
+        let namedSession = try await namedStore.unlock(named, password: password)
+        let choice: SyncPasswordConflict
+        do {
+            try await byName.synchronize(namedSession)
+            return XCTFail("Name import forgot the unresolved branch")
+        } catch VaultSyncError.passwords(let conflict) { choice = conflict }
+        try await byName.synchronize(namedSession, passwordChoice: .cloud(choice))
+        try await GoogleDriveVaultSync(backend: backend(drive), store: source).synchronize(session)
+        let selected = try XCTUnwrap(passwords[branches[0]])
+        for store in [source, namedStore] {
+            await store.lock(box)
+            let reopened = try await store.unlock(box, password: selected)
+            let titles = try await store.heads(reopened).compactMap(\.value?.title)
+            XCTAssertEqual(titles, ["mock note"])
         }
     }
 
@@ -579,9 +640,9 @@ final class GoogleDriveSyncTests: XCTestCase {
         let a = try device()
         let sa = try await a.createAndUnlock(name: "合成分批", password: pw)
         let item = UUID()
-        try await a.save(Entry(kind: .note, title: "一", secret: "s"), item: item, parents: [], session: sa)
+        try await a.save(Entry(kind: .secret, title: "一", secret: "s"), item: item, parents: [], session: sa)
         let first = try await a.heads(sa)
-        try await a.save(Entry(kind: .note, title: "二", secret: "s"), item: item, parents: Set(first.map(\.id)), session: sa)
+        try await a.save(Entry(kind: .secret, title: "二", secret: "s"), item: item, parents: Set(first.map(\.id)), session: sa)
         try await note(a, sa, "三")
         let small = SyncBatchLimit(recordBytes: 16 * 1024 * 1024, batchBytes: 64 * 1024 * 1024, count: 1)
         let drv = backend(drive)
@@ -660,13 +721,13 @@ final class GoogleDriveSyncTests: XCTestCase {
         let targetSync = SyncCoordinator(backend: cloudKit, store: store)
         let source = try await store.createAndUnlock(name: "合成源箱", password: pw)
         let item = UUID()
-        try await store.save(Entry(kind: .note, title: "源修订", secret: "synthetic"), item: item, parents: [], session: source)
+        try await store.save(Entry(kind: .secret, title: "源修订", secret: "synthetic"), item: item, parents: [], session: source)
         try await sourceSync.synchronize(source, enable: true)
         let originalHeads = try await store.heads(source)
         let root = try XCTUnwrap(originalHeads.first)
         let downloaded = try await secondSync.download(vaultID: source.box.id, password: pw)
         let offline = try await secondDevice.unlock(downloaded, password: pw)
-        try await secondDevice.save(Entry(kind: .note, title: "离线修订", secret: "synthetic"), item: item, parents: [root.id], session: offline)
+        try await secondDevice.save(Entry(kind: .secret, title: "离线修订", secret: "synthetic"), item: item, parents: [root.id], session: offline)
 
         let archivePassword = "Synthetic fixture archive passphrase"
         func independentCopy(of session: Session, named alias: String) async throws -> Session {
@@ -686,7 +747,7 @@ final class GoogleDriveSyncTests: XCTestCase {
         cloudKit.offline = false
         let retry = try await store.unlock(target.box, password: pw)
         try await targetSync.synchronize(retry, enable: true, passwordChoice: .automatic)
-        try await store.save(Entry(kind: .note, title: "目标修订", secret: "synthetic"), item: item, parents: [root.id], session: retry)
+        try await store.save(Entry(kind: .secret, title: "目标修订", secret: "synthetic"), item: item, parents: [root.id], session: retry)
         try await targetSync.synchronize(retry, enable: false, passwordChoice: .automatic)
         let targetHistory = try await store.versions(of: item, session: retry)
         let recovery = try await independentCopy(of: retry, named: "合成回退箱")
@@ -702,7 +763,7 @@ final class GoogleDriveSyncTests: XCTestCase {
         try await sourceSync.synchronize(original)
         let originalHistory = try await store.versions(of: item, session: original)
         XCTAssertEqual(Set(originalHistory.map(\.title)), ["源修订", "离线修订"])
-        let visibleOnDrive = try await secondSync.remoteVaultIDs()
+        let visibleOnDrive = try await secondSync.remoteVaultCatalog().readableIDs
         XCTAssertEqual(Set(visibleOnDrive), [source.box.id, recovery.box.id])
     }
 
@@ -770,6 +831,29 @@ final class GoogleDriveSyncTests: XCTestCase {
         XCTAssertThrowsError(try oauth.code(from: URL(string: "com.example.zv:/cb?code=abc&state=evil")!, state: "s1"))
     }
 
+    func testFutureManifestIsolatedFromOtherVaultImports() async throws {
+        let drive = MockDrive(), source = try device(), destination = try device()
+        let session = try await source.createAndUnlock(name: "Mock", password: pw)
+        try await note(source, session, "Readable")
+        let sender = SyncCoordinator(backend: backend(drive), store: source)
+        try await sender.synchronize(session, enable: true, passwordChoice: .automatic)
+        let other = UUID()
+        let future = Data(#"{"version":99}"#.utf8)
+        let path = SyncObjectPath.manifest(hash: Data(SHA256.hash(data: future))).path
+        drive.files["future"] = .init(name: "zv2/\(other.uuidString)/" + path,
+                                      props: ["zv": other.uuidString, "kind": "manifest"], data: future)
+        let receiver = SyncCoordinator(backend: backend(drive), store: destination)
+        let result = try await receiver.discoverVaults(password: pw)
+        XCTAssertEqual(result.catalog.readableIDs, [session.box.id])
+        XCTAssertEqual(result.catalog.unsupportedIDs, [other])
+        do { _ = try await receiver.download(vaultID: other, password: pw); XCTFail("Imported unsupported vault") }
+        catch SyncFormatIssue.remoteManifest {}
+        XCTAssertEqual(result.matches.map(\.id), [session.box.id])
+        let imported = try await receiver.download(vaultID: session.box.id, password: pw)
+        XCTAssertEqual(imported, session.box)
+        XCTAssertEqual(drive.files["future"]?.data, future)
+    }
+
     func testDiscoverVaultsByPasswordListsDecryptedNamesAndDownloadsByID() async throws {
         let drive = MockDrive()
         let deviceA = try device(), deviceB = try device()
@@ -789,7 +873,7 @@ final class GoogleDriveSyncTests: XCTestCase {
         try await syncA.synchronize(other, enable: true, passwordChoice: .automatic)
 
         let found = try await syncB.discoverVaults(password: pw)
-        XCTAssertEqual(found.totalRemoteCount, 3)
+        XCTAssertEqual(found.catalog.readableIDs.count, 3)
         XCTAssertEqual(found.matches.map(\.box.name), ["个人箱", "工作箱"])
         XCTAssertEqual(found.matches.map(\.alreadyLocal), [false, false])
 
@@ -804,6 +888,65 @@ final class GoogleDriveSyncTests: XCTestCase {
         let after = try await syncB.discoverVaults(password: pw)
         XCTAssertEqual(after.matches.first { $0.box.name == "工作箱" }?.alreadyLocal, true)
         XCTAssertEqual(after.matches.first { $0.box.name == "个人箱" }?.alreadyLocal, false)
+    }
+
+    func testImportRejectsLateRevisionAfterCancelOrAccountChangeAndCanRetry() async throws {
+        let drive = MockDrive(), source = try device(), destination = try device()
+        let remote = try await source.createAndUnlock(name: "Mock remote", password: pw)
+        try await note(source, remote, "expected")
+        try await GoogleDriveVaultSync(backend: backend(drive), store: source).synchronize(remote, enable: true)
+        let revision = try XCTUnwrap(drive.files.first { $0.value.props["kind"] == "rev" }?.key)
+        let receiver = backend(drive)
+        let sync = GoogleDriveVaultSync(backend: receiver, store: destination)
+        for switchAccount in [false, true] {
+            let pause = PausedDriveResponse()
+            drive.intercept = { request in
+                guard request.url?.lastPathComponent == revision else { return nil }
+                // Allow the mock transport to deliver the original valid bytes after cancellation.
+                _ = await pause.intercept(request, status: 200)
+                return nil
+            }
+            let download = Task { try await sync.download(vaultID: remote.box.id, password: pw) }
+            await pause.waitUntilBlocked()
+            if switchAccount { try await connect(receiver) } else { download.cancel() }
+            await pause.resume()
+            do {
+                _ = try await download.value
+                XCTFail("A late response published a vault")
+            } catch is CancellationError where !switchAccount {
+            } catch VaultSyncError.account where switchAccount {}
+            let local = try await destination.list()
+            XCTAssertTrue(local.isEmpty)
+        }
+        drive.intercept = nil
+        let imported = try await sync.download(vaultID: remote.box.id, password: pw)
+        let opened = try await destination.unlock(imported, password: pw)
+        let titles = try await destination.heads(opened).compactMap(\.value?.title)
+        XCTAssertEqual(titles, ["expected"])
+    }
+
+    func testSameNameCloudVaultsRequireIDAndImportOnlyTheSelectedHistory() async throws {
+        let drive = MockDrive(), destination = try device()
+        var boxes: [Box] = []
+        for title in ["first", "second"] {
+            let source = try device()
+            let session = try await source.createAndUnlock(name: "Mock Vault", password: pw)
+            try await note(source, session, title)
+            try await GoogleDriveVaultSync(backend: backend(drive), store: source).synchronize(session, enable: true)
+            boxes.append(session.box)
+        }
+        let sync = GoogleDriveVaultSync(backend: backend(drive), store: destination)
+        let matches = try await sync.discoverVaults(password: pw).matches
+        XCTAssertEqual(Set(matches.map(\.id)), Set(boxes.map(\.id)))
+        do { _ = try await sync.download(name: "Mock Vault", password: pw); XCTFail("Ambiguous name accepted") }
+        catch VaultError.duplicate {}
+        let imported = try await sync.download(vaultID: boxes[1].id, password: pw)
+        let opened = try await destination.unlock(imported, password: pw)
+        let titles = try await destination.heads(opened).compactMap(\.value?.title)
+        XCTAssertEqual(titles, ["second"])
+        let after = try await sync.discoverVaults(password: pw).matches
+        XCTAssertEqual(after.filter(\.alreadyLocal).map(\.box), [boxes[1]])
+        XCTAssertEqual(after.filter(\.nameConflict).map(\.box), [boxes[0]])
     }
 
     func testImportFailureAndConcurrentRetryPreserveUnlockedVault() async throws {
@@ -873,12 +1016,9 @@ private extension SyncState {
 }
 
 private extension VaultStore {
-    func useLegacyDriveCursor(_ session: Session) throws {
+    func clearDriveCursor(_ session: Session) throws {
         var state = try XCTUnwrap(syncState(session.box))
-        let checkpoint = try XCTUnwrap(state.checkpoint)
-        var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: checkpoint) as? [String: Any])
-        fields.removeValue(forKey: "manifestHash")
-        state.checkpoint = try JSONSerialization.data(withJSONObject: fields)
+        state.checkpoint = nil
         let db = try Database(url(session.box.name))
         try db.setCloudState(JSONEncoder().encode(state))
     }
@@ -888,6 +1028,7 @@ private extension VaultStore {
         guard var state = try syncState(session.box) else { return }
         state.confirmed = []
         state.checkpoint = nil
+        state.confirmedManifests = nil
         state.masterDigest = nil
         let db = try Database(url(session.box.name))
         try db.transaction { try db.setCloudState(JSONEncoder().encode(state)) }
@@ -978,7 +1119,7 @@ final class SharedChannelTests: XCTestCase {
         drive.files["future"] = .init(name: "zv2/\(sa.box.id.uuidString)/" + SyncObjectPath.manifest(hash: hash).path,
                                       props: ["zv": sa.box.id.uuidString, "kind": "manifest"], data: future)
         let sync = SyncCoordinator(backend: driveBackend(drive, tokens: MemoryTokens()), store: a)
-        do { try await sync.synchronize(sa, enable: true, passwordChoice: .automatic); XCTFail("accepted") } catch VaultError.version {}
+        do { try await sync.synchronize(sa, enable: true, passwordChoice: .automatic); XCTFail("accepted") } catch SyncFormatIssue.remoteManifest {}
         XCTAssertEqual(drive.files.count, 1)
     }
 

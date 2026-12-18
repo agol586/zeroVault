@@ -16,7 +16,7 @@ final class ProviderTests: XCTestCase {
         var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(passkey)) as? [String: Any])
         XCTAssertEqual(fields.removeValue(forKey: "algorithm") as? Int, algorithm.rawValue)
         let untagged = try JSONSerialization.data(withJSONObject: fields)
-        XCTAssertEqual(try JSONDecoder().decode(VaultPasskey.self, from: untagged), passkey)
+        XCTAssertThrowsError(try JSONDecoder().decode(VaultPasskey.self, from: untagged))
 
         let short = Data(repeating: 0x7f, count: 255)
         let long = short + Data([0x7f])
@@ -82,6 +82,256 @@ final class ProviderTests: XCTestCase {
         XCTAssertThrowsError(try VaultPasskey(rp: rp, userHandle: Data()))
     }
 
+    func testCredentialBackupKeepsMultilineSecretAndPublishesOnlyLoginDomain() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let provider = try ProviderStore(file: root.appendingPathComponent("index"), catalogKey: .init(size: .bits256),
+                                         supportsEnvelope: { _ in true })
+        let source = try VaultStore(directory: root.appendingPathComponent("source"), directoryKey: .init(size: .bits256))
+        let target = try VaultStore(directory: root.appendingPathComponent("target"), directoryKey: .init(size: .bits256), provider: provider)
+        let password = "Mock vault master passphrase"
+        let backup = "Mock archive passphrase"
+        let original = try await source.createAndUnlock(name: "Mock", password: password)
+        let address = "https://Mock.example:8443/project"
+        var secret = Entry(kind: .secret, title: "Mock text", secret: "  mock\n第二行\r\nmock\t \n")
+        var login = Entry(kind: .login, title: "Mock login", username: "mock", secret: "mock password")
+        try secret.setCredentialDetails(uri: address, note: "mock\nnote")
+        try login.setCredentialDetails(uri: address, note: "mock login note")
+        XCTAssertNil(secret.service)
+        XCTAssertEqual(login.service, "mock.example")
+        XCTAssertEqual(login.autoFillPayload.service, "mock.example")
+        XCTAssertNil(login.autoFillPayload.uri)
+        XCTAssertNil(login.autoFillPayload.note)
+        for entry in [secret, login] {
+            try await source.save(entry, item: UUID(), parents: [], session: original)
+        }
+        let archive = try await source.export(original, password: backup, authorization: .masterPassword(password))
+        let plan = try await target.inspect(archive, password: backup)
+        let box = try await target.restore(plan, newPassword: password)
+        let active = try await target.unlock(box, password: password)
+        let restored = try await target.heads(active).compactMap(\.value)
+        XCTAssertEqual(restored.count, 2)
+        XCTAssertTrue(restored.contains(login))
+        let text = try XCTUnwrap(restored.first { $0.kind == .secret })
+        XCTAssertEqual(text, secret)
+        XCTAssertEqual(Data(text.secret.utf8), Data(secret.secret.utf8))
+        let device = DeviceEnvelope(version: 1, boxID: box.id, protectedKey: Data(), peer: Data(), wrapped: Data())
+        try await target.refreshPublishedCredentials(active, fresh: ProviderEnrollment(key: .init(size: .bits256), device: device))
+        let ids = try provider.identities()
+        XCTAssertEqual(ids.map(\.kind), [.login])
+        XCTAssertEqual(ids.map(\.domain), ["mock.example"])
+    }
+
+    func testCredentialAddressValidationAndRemoval() throws {
+        var login = Entry(kind: .login, title: "Mock", secret: "mock")
+        try login.setCredentialDetails(uri: " Mock.example ", note: "mock")
+        for invalid in ["not a domain", "https://user:mock@mock.example", "https://", "app://mock"] {
+            XCTAssertThrowsError(try login.setCredentialDetails(uri: invalid, note: "changed"))
+            XCTAssertEqual(login.service, "mock.example")
+            XCTAssertEqual(login.note, "mock")
+        }
+        try login.setCredentialDetails(uri: "", note: "")
+        XCTAssertNil(login.uri)
+        XCTAssertNil(login.service)
+        XCTAssertNil(login.note)
+        var secret = Entry(kind: .secret, title: "Mock", secret: "mock")
+        try secret.setCredentialDetails(uri: "app://mock/key", note: "")
+        XCTAssertEqual(secret.uri, "app://mock/key")
+        XCTAssertNil(secret.service)
+    }
+
+    func testFailedEditAndMergeKeepPublishedCredentialUntilRetry() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let provider = try ProviderStore(file: root.appendingPathComponent("index"), catalogKey: .init(size: .bits256),
+                                         supportsEnvelope: { _ in true })
+        let source = try VaultStore(directory: root.appendingPathComponent("source"), directoryKey: .init(size: .bits256))
+        let target = try VaultStore(directory: root.appendingPathComponent("target"), directoryKey: .init(size: .bits256), provider: provider)
+        let password = "Mock vault master passphrase"
+        let backup = "Mock archive passphrase"
+        let original = try await source.createAndUnlock(name: "Mock", password: password)
+        let item = UUID()
+        var login = Entry(kind: .login, title: "Mock", username: "mock", secret: "mock")
+        login.service = "mock.example"
+        try await source.save(login, item: item, parents: [], session: original)
+        let first = try await source.export(original, password: backup, authorization: .masterPassword(password))
+        let plan = try await target.inspect(first, password: backup)
+        let box = try await target.restore(plan, newPassword: password)
+        let active = try await target.unlock(box, password: password)
+        let device = DeviceEnvelope(version: 1, boxID: box.id, protectedKey: Data(), peer: Data(), wrapped: Data())
+        try await target.refreshPublishedCredentials(active, fresh: ProviderEnrollment(key: .init(size: .bits256), device: device))
+        let identity = try XCTUnwrap(provider.identities().first)
+        login.secret = "mock updated"
+        try await source.save(login, item: item, parents: [identity.revision], session: original)
+        let next = try await source.export(original, password: backup, authorization: .masterPassword(password))
+        let merge = try await target.inspect(next, password: backup)
+        let db = try Database(await target.url(box.name))
+        let before = try Data(contentsOf: provider.file)
+        try await target.enableSync(active, account: "mock")
+        let state = try XCTUnwrap(db.cloudState())
+        try db.setCloudState(Data([0xff]))
+        do {
+            try await target.save(login, item: item, parents: [identity.revision], session: active)
+            XCTFail("Failed summary write must roll back the edit")
+        } catch is DecodingError {}
+        do {
+            _ = try await target.restore(merge)
+            XCTFail("Failed summary write must roll back the merge")
+        } catch is DecodingError {}
+        XCTAssertEqual(try Data(contentsOf: provider.file), before)
+        XCTAssertEqual(try provider.identities(), [identity])
+        let heads = try await target.heads(active)
+        XCTAssertEqual(heads.map(\.id), [identity.revision])
+        try db.setCloudState(state)
+        _ = try await target.restore(merge)
+        XCTAssertTrue(try provider.identities().isEmpty)
+        let updated = try await target.heads(active)
+        XCTAssertEqual(updated.compactMap(\.value), [login])
+    }
+
+    func testRejectedSyncPreservesPublishedLoginUntilValidRetry() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let file = root.appendingPathComponent("index")
+        let catalog = SymmetricKey(size: .bits256)
+        let provider = try ProviderStore(file: file, catalogKey: catalog, supportsEnvelope: { _ in true })
+        let store = try VaultStore(directory: root.appendingPathComponent("vault"), directoryKey: catalog, provider: provider)
+        let session = try await store.createAndUnlock(name: "Mock", password: "mock personal vault password")
+        let box = session.box
+        var login = Entry(kind: .login, title: "Mock", username: "alice", secret: "mock-password")
+        login.service = "mock.example"
+        try await store.save(login, item: UUID(), parents: [], session: session)
+        try await store.enableSync(session, account: "mock")
+        let offer = try await store.offer(session, account: "mock")
+        let device = DeviceEnvelope(version: 1, boxID: box.id, protectedKey: Data(), peer: Data(), wrapped: Data())
+        try await store.refreshPublishedCredentials(session, fresh: ProviderEnrollment(key: .init(size: .bits256), device: device))
+        let reader = try ProviderStore(file: file, catalogKey: catalog, supportsEnvelope: { _ in true })
+        let identity = try XCTUnwrap(reader.identities().first)
+        let prior = try Database(file).read(box.id.uuidString)
+        let deletion = Revision(id: UUID(), item: identity.item, parents: [identity.revision], value: nil)
+        let key = try await store.key(session)
+        let encrypted = try Cipher.seal(JSONEncoder().encode(deletion), key: key,
+                                        domain: "revision/1/" + box.id.uuidString + "/" + deletion.id.uuidString)
+        let records = [deletion.id: encrypted]
+        do {
+            let invalid = SyncDelta(records: records, acknowledged: [deletion.id])
+            try await store.commit(invalid, manifest: offer.manifest, offer: offer, session: session)
+            XCTFail("Accepted acknowledgement for a revision we never offered")
+        } catch VaultError.invalid {}
+        XCTAssertEqual(try Database(file).read(box.id.uuidString), prior)
+        XCTAssertEqual(try reader.identities(), [identity])
+        let valid = SyncDelta(records: records, acknowledged: Set(offer.pending.keys))
+        try await store.commit(valid, manifest: offer.manifest, offer: offer, session: session)
+        XCTAssertTrue(try reader.identities().isEmpty)
+        XCTAssertThrowsError(try reader.value(identity, context: LAContext()))
+    }
+
+    func testUnverifiedHistorySuspendsOnlyItsProviderAndRecoversPendingRegistration() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let file = root.appendingPathComponent("index")
+        let catalog = SymmetricKey(size: .bits256)
+        let provider = try ProviderStore(file: file, catalogKey: catalog, supportsEnvelope: { _ in true })
+        let reader = try ProviderStore(file: file, catalogKey: catalog, supportsEnvelope: { _ in true })
+        let store = try VaultStore(directory: root.appendingPathComponent("vault"), directoryKey: catalog, provider: provider)
+        let projection = SymmetricKey(size: .bits256)
+        func enroll(_ name: String) async throws -> Session {
+            let active = try await store.createAndUnlock(name: name, password: "mock personal vault password")
+            var login = Entry(kind: .login, title: "Mock", username: "mock", secret: "mock")
+            login.service = "mock.example"
+            try await store.save(login, item: UUID(), parents: [], session: active)
+            let device = DeviceEnvelope(version: 1, boxID: active.box.id, protectedKey: Data(), peer: Data(), wrapped: Data())
+            try await store.refreshPublishedCredentials(active, fresh: ProviderEnrollment(key: projection, device: device))
+            return active
+        }
+        let other = try await enroll("Other")
+        let session = try await enroll("Mock")
+        let box = session.box
+        let login = try XCTUnwrap(reader.identities().first { $0.box == box })
+        _ = try reader.register(box: box, rp: "mock.example", user: "mock", handle: Data([1]), excluding: []) { _ in projection }
+        let pending = try XCTUnwrap(reader.identities().first { $0.kind == .passkey })
+        let db = try Database(await store.url(box.name))
+        let saved = try db.read(login.revision.uuidString)
+        try db.remove(login.revision.uuidString)
+        let index = try Database(file)
+        try index.execute("""
+            CREATE TRIGGER block_pause BEFORE INSERT ON objects
+            BEGIN SELECT RAISE(ABORT, 'mock index failure'); END;
+            """)
+        let failed = try await store.contents(session)
+        XCTAssertEqual(failed.credentialRefresh, .failed)
+        XCTAssertTrue(try reader.identities().contains(login))
+        try index.execute("DROP TRIGGER block_pause")
+        let partial = try await store.contents(session)
+        XCTAssertEqual(partial.credentialRefresh, .suspended)
+        XCTAssertEqual(try reader.boxes(), [other.box])
+        XCTAssertEqual(try reader.identities().map(\.box), [other.box])
+        XCTAssertThrowsError(try reader.value(login, context: LAContext())) {
+            XCTAssertEqual($0 as? VaultError, .changed)
+        }
+        XCTAssertThrowsError(try reader.register(box: other.box, rp: "mock.example", user: "mock", handle: Data([3]),
+                                                 excluding: [Data([4])]) { _ in projection }) {
+            XCTAssertEqual($0 as? VaultError, .changed)
+        }
+        XCTAssertThrowsError(try reader.assertion(pending, unlock: { _ in
+            XCTFail("A suspended credential must not prompt")
+            return projection
+        }, sign: { _ in throw VaultError.invalid })) { XCTAssertEqual($0 as? VaultError, .changed) }
+        XCTAssertThrowsError(try reader.register(box: box, rp: "mock.example", user: "mock", handle: Data([2]), excluding: []) { _ in
+            XCTFail("A suspended vault cannot accept new registrations")
+            throw VaultError.changed
+        })
+        let vek = try await store.key(session)
+        XCTAssertEqual(try provider.pending(box, vek: vek).map(\.id), [pending.revision])
+        try db.put(login.revision.uuidString, saved)
+        let restored = try await store.contents(session)
+        XCTAssertEqual(restored.credentialRefresh, .current)
+        XCTAssertEqual(Set(restored.heads.map(\.id)), [login.revision, pending.revision])
+        XCTAssertTrue(try provider.pending(box, vek: vek).isEmpty)
+        XCTAssertEqual(try reader.identities().count, 3)
+
+        // Reconciliation without pending entries must also republish after repair.
+        try db.remove(login.revision.uuidString)
+        _ = try await store.contents(session)
+        XCTAssertEqual(try reader.boxes(), [other.box])
+        try db.put(login.revision.uuidString, saved)
+        _ = try await store.contents(session)
+        XCTAssertEqual(try reader.identities().count, 3)
+        try db.remove(login.revision.uuidString)
+        _ = try await store.contents(session)
+        try provider.disable(box)
+        try db.put(login.revision.uuidString, saved)
+        _ = try await store.contents(session)
+        XCTAssertEqual(try reader.boxes(), [other.box])
+    }
+
+    func testSuspendingProviderDuringSigningDiscardsTheResult() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let provider = try ProviderStore(file: root.appendingPathComponent("index"), catalogKey: .init(size: .bits256),
+                                         supportsEnvelope: { _ in true })
+        let box = Box(id: UUID(), name: "Mock")
+        let projection = SymmetricKey(size: .bits256)
+        let device = DeviceEnvelope(version: 1, boxID: box.id, protectedKey: Data(), peer: Data(), wrapped: Data())
+        try provider.enable(box, vek: .init(size: .bits256), heads: [], imported: [],
+                            fresh: .init(key: projection, device: device))
+        _ = try provider.register(box: box, rp: "mock.example", user: "mock", handle: Data([1]), excluding: []) { _ in projection }
+        let pending = try XCTUnwrap(provider.identities().first)
+        var signed = false
+        XCTAssertThrowsError(try provider.assertion(pending, unlock: { _ in projection }, sign: { _ in
+            signed = true
+            try provider.suspend(box)
+            return (Data([1]), Data([2]))
+        })) { XCTAssertEqual($0 as? VaultError, .changed) }
+        XCTAssertTrue(signed)
+        XCTAssertTrue(try provider.identities().isEmpty)
+    }
+
     func testUnsupportedPasskeysSurviveSyncBackupAndAutoFillRefresh() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -113,7 +363,7 @@ final class ProviderTests: XCTestCase {
         let index = try Database(provider.file)
         let published = try index.read(box.id.uuidString)
         let contents = try await target.contents(session)
-        XCTAssertFalse(contents.credentialRefreshFailed)
+        XCTAssertEqual(contents.credentialRefresh, .current)
         XCTAssertEqual(try index.read(box.id.uuidString), published, "An unchanged projection must retain its generation and ciphertext")
         XCTAssertEqual(Set(try provider.identities().map(\.domain)), ["known.example", "login.example"])
         let values = contents.heads.compactMap(\.value)
@@ -296,6 +546,121 @@ final class ProviderTests: XCTestCase {
         XCTAssertEqual(try host.enrollment(for: box), old)
     }
 
+    func testUnreadableBoxIsIsolatedDuringDiscoveryButBlocksExclusionChecks() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        let provider = try ProviderStore(file: root.appendingPathComponent("index"), catalogKey: .init(size: .bits256),
+                                         supportsEnvelope: { _ in true })
+        let db = try Database(provider.file)
+        let box = Box(id: UUID(), name: "Healthy")
+        let damaged = Box(id: UUID(), name: "Damaged")
+        let device = DeviceEnvelope(version: 1, boxID: box.id, protectedKey: Data(), peer: Data(), wrapped: Data())
+        let projection = SymmetricKey(size: .bits256)
+        try provider.enable(box, vek: .init(size: .bits256), heads: [], imported: [],
+                            fresh: ProviderEnrollment(key: projection, device: device))
+        let id = damaged.id.uuidString
+        let invalid = try Cipher.seal(Data("{}".utf8), key: provider.catalogKey, domain: "provider-box/1/" + id)
+        for bytes in [Data([1]), invalid] {
+            try db.put(id, bytes)
+            XCTAssertTrue(try provider.isConfigured(box))
+            XCTAssertThrowsError(try provider.isConfigured(damaged))
+            XCTAssertEqual(try provider.boxes(), [box])
+            let key = try provider.register(box: box, rp: "mock.example", user: "mock", handle: Data([1]),
+                                            excluding: []) { _ in projection }
+            let rows = try provider.identities()
+            XCTAssertTrue(rows.contains { $0.credentialID == key.credentialID })
+            XCTAssertThrowsError(try provider.register(box: box, rp: "mock.example", user: "mock", handle: Data([1]),
+                                                        excluding: [Data([2])]) { _ in projection })
+            XCTAssertEqual(try provider.identities(), rows)
+            XCTAssertEqual(try db.optional(id), bytes)
+        }
+    }
+
+    func testPasskeyIndexMustIdentifyTheSealedCredentialBeforeSigning() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        let provider = try ProviderStore(file: root.appendingPathComponent("index"), catalogKey: .init(size: .bits256),
+                                         supportsEnvelope: { _ in true })
+        let box = Box(id: UUID(), name: "Mock")
+        let key = SymmetricKey(size: .bits256)
+        let device = DeviceEnvelope(version: 1, boxID: box.id, protectedKey: Data(), peer: Data(), wrapped: Data())
+        let vek = SymmetricKey(size: .bits256)
+        try provider.enable(box, vek: vek, heads: [], imported: [],
+                            fresh: ProviderEnrollment(key: key, device: device))
+        _ = try provider.register(box: box, rp: "mock.example", user: "mock", handle: Data([1]), excluding: []) { _ in key }
+        let db = try Database(provider.file)
+        let id = box.id.uuidString
+        let domain = "provider-box/1/" + id
+        let clear = try Cipher.open(XCTUnwrap(db.optional(id)), key: provider.catalogKey, domain: domain)
+        var catalog = try XCTUnwrap(JSONSerialization.jsonObject(with: clear) as? [String: Any])
+        var rows = try XCTUnwrap(catalog["entries"] as? [[String: Any]])
+        let original = try XCTUnwrap(rows[0]["identity"] as? [String: Any])
+        for field in ["passkeyAlgorithmIdentifier", "credentialID", "userHandle", "user", "domain", "kind"] {
+            var fields = original
+            fields[field] = field == "passkeyAlgorithmIdentifier" ? nil : Data(repeating: 7, count: 32).base64EncodedString()
+            if field == "kind" { fields[field] = Entry.Kind.login.rawValue }
+            rows[0]["identity"] = fields
+            catalog["entries"] = rows
+            let bytes = try Cipher.seal(JSONSerialization.data(withJSONObject: catalog), key: provider.catalogKey, domain: domain)
+            try db.put(id, bytes)
+            let candidate = try JSONDecoder().decode(ProviderIdentity.self, from: JSONSerialization.data(withJSONObject: fields))
+            XCTAssertThrowsError(try provider.pending(box, vek: vek)) { XCTAssertEqual($0 as? VaultError, .authentication) }
+            if field == "kind" { continue }
+            let missing = field == "passkeyAlgorithmIdentifier"
+            XCTAssertEqual(try provider.identities().isEmpty, missing)
+            XCTAssertThrowsError(try provider.assertion(candidate, unlock: { _ in
+                XCTAssertFalse(missing, "Missing algorithm must not prompt")
+                return key
+            }) { _ in
+                XCTFail("Inconsistent metadata must not reach the signer")
+                throw VaultError.invalid
+            }) { XCTAssertEqual($0 as? VaultError, missing ? .unsupportedAlgorithm : .authentication) }
+            XCTAssertEqual(try db.optional(id), bytes)
+        }
+    }
+
+    func testLateSystemSuggestionUpdateReconcilesConcurrentRevocation() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        let file = root.appendingPathComponent("index"), catalog = SymmetricKey(size: .bits256)
+        let host = try ProviderStore(file: file, catalogKey: catalog, supportsEnvelope: { _ in true })
+        let picker = try ProviderStore(file: file, catalogKey: catalog, supportsEnvelope: { _ in true })
+        let box = Box(id: UUID(), name: "mock")
+        let device = DeviceEnvelope(version: 1, boxID: box.id, protectedKey: Data(), peer: Data(), wrapped: Data())
+        var entry = Entry(kind: .login, title: "mock", username: "mock", secret: "mock")
+        entry.service = "mock.example"
+        let revision = Revision(id: UUID(), item: UUID(), parents: [], value: entry)
+        try host.enable(box, vek: .init(size: .bits256), heads: [revision], imported: [],
+                        fresh: ProviderEnrollment(key: .init(size: .bits256), device: device))
+
+        actor Suggestions {
+            var writes: [[UUID]] = []
+            func replace(_ snapshot: [ProviderIdentity]) {
+                writes.append(snapshot.map(\.revision))
+            }
+        }
+        let system = Suggestions()
+        try await picker.publishIdentities { snapshot in
+            if !snapshot.isEmpty {
+                try host.disable(box)
+                // The settings window closes after the revocation is committed.
+                try await Task {
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    try await host.publishIdentities { updated in
+                        try Task.checkCancellation()
+                        await system.replace(updated)
+                    }
+                }.value
+            }
+            await system.replace(snapshot)
+        }
+        let writes = await system.writes
+        XCTAssertEqual(writes, [[], [revision.id], []])
+    }
+
     func testAssertionChecksOnlyItsOwnRevisionAndGrant() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -313,6 +678,9 @@ final class ProviderTests: XCTestCase {
         }
         try publish([selected], fresh: ProviderEnrollment(key: projection, device: old))
         let row = try XCTUnwrap(provider.identities().first)
+        XCTAssertThrowsError(try provider.value(row, context: LAContext())) {
+            XCTAssertEqual($0 as? VaultError, .invalid, "Passkeys must only be used through assertions")
+        }
         var login = Entry(kind: .login, title: "Other", username: "user", secret: "synthetic")
         login.service = "other.example"
         let other = Revision(id: UUID(), item: UUID(), parents: [], value: login)
@@ -333,6 +701,10 @@ final class ProviderTests: XCTestCase {
             try publish([updated])
             return result
         }) { XCTAssertEqual($0 as? VaultError, .changed) }
+        XCTAssertThrowsError(try provider.assertion(row, unlock: { _ in
+            XCTFail("A stale candidate must not prompt for device authentication")
+            return projection
+        }) { _ in throw VaultError.invalid }) { XCTAssertEqual($0 as? VaultError, .changed) }
         let currentRow = try XCTUnwrap(provider.identities().first)
         let newGrant = DeviceEnvelope(version: 1, boxID: box.id, protectedKey: Data([2]), peer: Data(), wrapped: Data())
         XCTAssertThrowsError(try provider.assertion(currentRow, unlock: { _ in projection }) { current in
@@ -340,6 +712,96 @@ final class ProviderTests: XCTestCase {
             try publish([updated], fresh: ProviderEnrollment(key: projection, device: newGrant, replacing: old))
             return result
         }) { XCTAssertEqual($0 as? VaultError, .changed) }
+    }
+
+    func testRebuildingVaultRetiresLocalAccessAndPreservesPendingPasskey() async throws {
+        for fromCloud in [false, true] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            let provider = try ProviderStore(file: root.appendingPathComponent("index"), catalogKey: .init(size: .bits256),
+                                             supportsEnvelope: { _ in true })
+            let store = try VaultStore(directory: root.appendingPathComponent("vault"), directoryKey: .init(size: .bits256), provider: provider)
+            let password = "mock personal vault passphrase"
+            let source = try await store.createAndUnlock(name: "Mock", password: password)
+            let box = source.box
+            var login = Entry(kind: .login, title: "Mock", username: "mock", secret: "mock")
+            login.service = "mock.example"
+            try await store.save(login, item: UUID(), parents: [], session: source)
+            let key = SymmetricKey(size: .bits256)
+            let device = DeviceEnvelope(version: 1, boxID: box.id, protectedKey: Data(), peer: Data(), wrapped: Data())
+            try await store.refreshPublishedCredentials(source, fresh: .init(key: key, device: device))
+            let backup = try await store.export(source, password: password, authorization: .masterPassword(password))
+            try await store.enableSync(source, account: "mock")
+            let offer = try await store.offer(source, account: "mock")
+            _ = try provider.register(box: box, rp: "mock.example", user: "mock", handle: Data([1]), excluding: []) { _ in key }
+            let pending = try XCTUnwrap(provider.identities().first { $0.kind == .passkey })
+            let original = try Data(contentsOf: provider.file)
+            let preview = try await store.inspect(backup, password: password, asCopy: true)
+            let copy = try await store.restore(preview, alias: "Copy", newPassword: password)
+            XCTAssertNotEqual(copy.id, box.id)
+            XCTAssertNil(try provider.enrollment(for: copy))
+            XCTAssertEqual(try Data(contentsOf: provider.file), original)
+
+            let file = await store.url(box.name)
+            try FileManager.default.moveItem(at: file, to: root.appendingPathComponent("detached"))
+            let rebuilt: Box
+            if fromCloud {
+                rebuilt = try await store.importCloudBox(id: box.id, name: box.name, password: password,
+                    manifest: offer.manifest, delta: .init(records: offer.pending), account: "mock")
+            } else {
+                let plan = try await store.inspect(backup, password: password)
+                XCTAssertEqual(plan.route, .new)
+                rebuilt = try await store.restore(plan, newPassword: password)
+            }
+            XCTAssertEqual(rebuilt, box)
+            do { _ = try await store.heads(source); XCTFail("Old session opened the rebuilt vault") }
+            catch VaultError.locked {}
+            XCTAssertNil(try provider.enrollment(for: box))
+            XCTAssertTrue(try provider.identities().isEmpty)
+            XCTAssertThrowsError(try provider.assertion(pending, unlock: { _ in
+                XCTFail("Old AutoFill grant prompted"); return key
+            }, sign: { _ in throw VaultError.invalid })) { XCTAssertEqual($0 as? VaultError, .changed) }
+            let fresh = try await store.unlock(rebuilt, password: password)
+            let contents = try await store.contents(fresh)
+            XCTAssertEqual(contents.heads.count, 2)
+            XCTAssertTrue(contents.heads.contains { $0.id == pending.revision })
+            XCTAssertTrue(try provider.identities().isEmpty)
+            let vek = try await store.key(fresh)
+            XCTAssertTrue(try provider.pending(box, vek: vek).isEmpty)
+        }
+    }
+
+    func testRestoreWithDifferentVaultKeyCannotRemoveProviderJournal() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let provider = try ProviderStore(file: root.appendingPathComponent("index"), catalogKey: .init(size: .bits256),
+                                         supportsEnvelope: { _ in true })
+        let store = try VaultStore(directory: root.appendingPathComponent("vault"), directoryKey: .init(size: .bits256), provider: provider)
+        let box = Box(id: UUID(), name: "Mock")
+        let password = "mock personal vault passphrase"
+        let originalKey = SymmetricKey(size: .bits256)
+        let projection = SymmetricKey(size: .bits256)
+        let device = DeviceEnvelope(version: 1, boxID: box.id, protectedKey: Data(), peer: Data(), wrapped: Data())
+        try provider.enable(box, vek: originalKey, heads: [], imported: [], fresh: .init(key: projection, device: device))
+        _ = try provider.register(box: box, rp: "mock.example", user: "mock", handle: Data([1]), excluding: []) { _ in projection }
+        let before = try Data(contentsOf: provider.file)
+        let backup = try BackupArchive.seal(box: box, key: .init(size: .bits256), history: History(),
+                                            exportedAt: Date(), password: password)
+        let preview = try await store.inspect(backup, password: password)
+        do {
+            _ = try await store.restore(preview, newPassword: password)
+            XCTFail("Reused a vault ID already bound to another key")
+        } catch VaultError.authentication {}
+        let boxes = try await store.list()
+        XCTAssertTrue(boxes.isEmpty)
+        let copy = try await store.previewIndependentCopy(insteadOf: preview)
+        let restored = try await store.restore(copy, alias: "Separate", newPassword: password)
+        XCTAssertNotEqual(restored.id, box.id)
+        XCTAssertEqual(try Data(contentsOf: provider.file), before)
+        XCTAssertEqual(try provider.enrollment(for: box), device)
+        XCTAssertEqual(try provider.pending(box, vek: originalKey).count, 1)
     }
 
     func testBackupIncludesRegistrationBeforeHostRefresh() async throws {
@@ -351,6 +813,7 @@ final class ProviderTests: XCTestCase {
         let password = "Synthetic source vault passphrase"
         let backupPassword = "Synthetic archive passphrase"
         let session = try await vault.createAndUnlock(name: "Source", password: password)
+        try await vault.enableSync(session, account: "mock-account")
         let projection = SymmetricKey(size: .bits256)
         let device = DeviceEnvelope(version: 1, boxID: session.box.id, protectedKey: Data(), peer: Data(), wrapped: Data())
         try await vault.refreshPublishedCredentials(session, fresh: ProviderEnrollment(key: projection, device: device))
@@ -368,6 +831,11 @@ final class ProviderTests: XCTestCase {
 
         let contents = try await vault.contents(session)
         XCTAssertEqual(contents.heads.map(\.id), heads.map(\.id))
+        let summary = try await vault.syncSummary(session.box)
+        XCTAssertEqual(summary?.itemCount, 1)
+        let registrationTime = try XCTUnwrap(heads.first?.createdAt)
+        XCTAssertEqual(summary?.lastModifiedAt, registrationTime)
+        XCTAssertEqual(contents.heads.first?.createdAt, registrationTime)
         let retry = try await vault.export(session, password: backupPassword, authorization: .masterPassword(password))
         let merge = try await target.inspect(retry, password: backupPassword)
         XCTAssertEqual(merge.addedRevisions, 0)
@@ -390,7 +858,7 @@ final class ProviderTests: XCTestCase {
         let vault = try VaultStore(directory: root.appendingPathComponent("vault"), directoryKey: catalog, provider: provider)
         let password = "Synthetic registration recovery passphrase"
         let session = try await vault.createAndUnlock(name: "Recovery", password: password)
-        try await vault.save(Entry(kind: .note, title: "Note", secret: "fixture"), item: UUID(), parents: [], session: session)
+        try await vault.save(Entry(kind: .secret, title: "Note", secret: "fixture"), item: UUID(), parents: [], session: session)
         let heads = try await vault.heads(session)
         let note = try XCTUnwrap(heads.first)
         let projection = SymmetricKey(size: .bits256)
@@ -418,7 +886,7 @@ final class ProviderTests: XCTestCase {
         try db.put(note.id.uuidString, saved)
         for _ in 0..<2 {
             let contents = try await vault.contents(session)
-            XCTAssertFalse(contents.credentialRefreshFailed)
+            XCTAssertEqual(contents.credentialRefresh, .current)
             let imported = try XCTUnwrap(contents.heads.first { $0.id == identity.revision })
             XCTAssertEqual(try VaultPasskey(entry: XCTUnwrap(imported.value)).credentialID, passkey.credentialID)
             XCTAssertEqual(contents.heads.count, 2)
@@ -461,6 +929,20 @@ final class ProviderTests: XCTestCase {
             XCTAssertEqual($0 as? VaultError, .invalid)
         }
         XCTAssertEqual(try Data(contentsOf: file), before)
+        let canceled = Task {
+            try index.register(box: a.box, rp: rp, user: user, handle: handle, excluding: [],
+                               response: { passkey in
+                                   let response = try passkey.attestation()
+                                   withUnsafeCurrentTask { $0?.cancel() }
+                                   return response
+                               }, unlock: { _ in projection })
+        }
+        do {
+            _ = try await canceled.value
+            XCTFail("Canceled registration must not be published")
+        } catch is CancellationError {}
+        XCTAssertEqual(try Data(contentsOf: file), before)
+        XCTAssertTrue(try index.identities().isEmpty)
         let key = try index.register(box: a.box, rp: rp, user: user, handle: handle, excluding: []) { _ in projection }
         let b = try await vault.createAndUnlock(name: "Second", password: "Synthetic fixture fixture passphrase")
         try await publish(b)
@@ -472,7 +954,7 @@ final class ProviderTests: XCTestCase {
         let active = try await vault.unlock(a.box, password: "Synthetic fixture fixture passphrase")
         for _ in 0..<2 {
             let contents = try await vault.contents(active)
-            XCTAssertFalse(contents.credentialRefreshFailed)
+            XCTAssertEqual(contents.credentialRefresh, .current)
             XCTAssertEqual(contents.heads.count, 1)
             XCTAssertEqual(try VaultPasskey(entry: XCTUnwrap(contents.heads.first?.value)), key)
         }
@@ -488,7 +970,12 @@ final class ProviderTests: XCTestCase {
         XCTAssertFalse(try reopened.boxes().contains(b.box))
         try Database(file).put(b.box.id.uuidString, Data([0xff]))
         let readable = try await vault.contents(active)
-        XCTAssertTrue(readable.credentialRefreshFailed)
+        XCTAssertEqual(readable.credentialRefresh, .current)
         XCTAssertEqual(readable.heads.count, 1)
+        try Database(file).put(a.box.id.uuidString, Data([0xff]))
+        let damaged = try await vault.contents(active)
+        XCTAssertEqual(damaged.credentialRefresh, .failed)
+        XCTAssertEqual(damaged.heads, readable.heads)
+        XCTAssertEqual(try Database(file).optional(a.box.id.uuidString), Data([0xff]))
     }
 }

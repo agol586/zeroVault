@@ -9,15 +9,18 @@ import UIKit
 import AuthenticationServices
 #endif
 
-/// Seam for HTTP so Drive traffic can be replayed with synthetic responses.
+/// Seam for HTTP so Drive traffic can be replayed with mock responses.
 protocol DriveTransport: Sendable {
-    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse)
+    func send(_ request: URLRequest, limit: Int) async throws -> (Data, HTTPURLResponse)
 }
 
 struct URLSessionDriveTransport: DriveTransport {
-    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        let (data, response) = try await URLSession(configuration: .ephemeral).data(for: request)
-        guard let http = response as? HTTPURLResponse else { throw VaultSyncError.interrupted }
+    var client = BoundedHTTPClient()
+
+    func send(_ request: URLRequest, limit: Int) async throws -> (Data, HTTPURLResponse) {
+        let (http, data, truncated) = try await client.send(request, limit: limit)
+        guard !truncated else { throw VaultSyncError.sizeLimit }
+        guard !(300..<400).contains(http.statusCode) else { throw VaultSyncError.interrupted }
         return (data, http)
     }
 }
@@ -160,7 +163,7 @@ struct GoogleDriveOAuth: Sendable {
             $0.key + "=" + ($0.value.addingPercentEncoding(withAllowedCharacters: allowed) ?? "")
         }.joined(separator: "&").utf8)
         let data: Data, response: HTTPURLResponse
-        do { (data, response) = try await transport.send(request) }
+        do { (data, response) = try await transport.send(request, limit: 64 * 1024) }
         catch is URLError { throw VaultSyncError.interrupted }
         switch response.statusCode {
         case 200..<300:

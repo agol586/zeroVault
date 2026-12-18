@@ -45,18 +45,6 @@ struct DeviceEnvelope: Codable, Equatable {
         algorithmIdentifier = algorithm.rawValue
     }
 
-    init(from decoder: Decoder) throws {
-        let fields = try decoder.container(keyedBy: CodingKeys.self)
-        version = try fields.decode(Int.self, forKey: .version)
-        boxID = try fields.decode(UUID.self, forKey: .boxID)
-        protectedKey = try fields.decode(Data.self, forKey: .protectedKey)
-        peer = try fields.decode(Data.self, forKey: .peer)
-        wrapped = try fields.decode(Data.self, forKey: .wrapped)
-        // Existing untagged V1 records use P-256. Keep explicit identifiers even without a local implementation.
-        algorithmIdentifier = try fields.contains(.algorithmIdentifier)
-            ? fields.decode(String.self, forKey: .algorithmIdentifier) : DeviceEnvelopeAlgorithm.p256.rawValue
-    }
-
     static var biometricStatus: DeviceBiometricsStatus {
         guard defaultAlgorithm.keyEstablishment.isAvailable else { return .unavailable }
         var error: NSError?
@@ -98,23 +86,6 @@ struct DeviceEnvelope: Codable, Equatable {
         return SymmetricKey(data: clear)
     }
 
-    private static func query(_ box: Box) -> [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword, kSecAttrAccount as String: box.id.uuidString,
-         kSecAttrService as String: "ZeroVault.DeviceEnvelope.v1", kSecUseDataProtectionKeychain as String: true]
-    }
-    static func readLegacy(_ box: Box) throws -> Self? {
-        var query = query(box)
-        query[kSecReturnData as String] = true
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        if status == errSecItemNotFound || status == errSecMissingEntitlement { return nil }
-        guard status == errSecSuccess, let data = result as? Data else { throw VaultError.deviceEnvelopeKeychain }
-        return try JSONDecoder().decode(Self.self, from: data)
-    }
-    static func removeLegacy(_ box: Box) {
-        // The committed local state already prevents the old envelope from being reused.
-        SecItemDelete(query(box) as CFDictionary)
-    }
 }
 
 public enum MasterConfirmationInterval: Int, Codable, CaseIterable, Sendable {
@@ -153,10 +124,7 @@ struct DeviceUnlockOperations: Sendable {
     }
     #if os(macOS)
     var enrollmentState: @Sendable () -> Data? = {
-        let context = LAContext()
-        if #available(macOS 15, *) { return context.domainState.biometry.stateHash }
-        _ = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
-        return context.evaluatedPolicyDomainState
+        LAContext().domainState.biometry.stateHash
     }
     #endif
 }
@@ -195,12 +163,15 @@ extension VaultStore {
 
     private func decodeAuthorization(_ data: Data?, for box: Box) throws -> DeviceAuthorization? {
         guard let sealed = data else { return nil }
-        let clear = try Cipher.open(sealed, key: directoryKey, domain: "local-device-envelope/1/" + box.id.uuidString)
-        return try JSONDecoder().decode(DeviceAuthorization.self, from: clear)
+        var clear = try Cipher.open(sealed, key: directoryKey, domain: "local-device-envelope/1/" + box.id.uuidString)
+        defer { clear.resetBytes(in: 0..<clear.count) }
+        do { return try JSONDecoder().decode(DeviceAuthorization.self, from: clear) }
+        catch is DecodingError { throw VaultError.version }
     }
 
     private func writeAuthorization(_ record: DeviceAuthorization, for box: Box, in db: Database) throws {
-        let clear = try JSONEncoder().encode(record)
+        var clear = try JSONEncoder().encode(record)
+        defer { clear.resetBytes(in: 0..<clear.count) }
         let sealed = try Cipher.seal(clear, key: directoryKey, domain: "local-device-envelope/1/" + box.id.uuidString)
         try db.setDeviceAuthorization(sealed)
     }
@@ -232,16 +203,13 @@ extension VaultStore {
             let master = try readHeader(db, box: box).master
             guard try masterKey(master, for: box, password: password) == vek else { throw VaultError.authentication }
             guard try resetPreview(box, in: db) == preview else { throw VaultError.changed }
-            // A missing row would allow fallback to a legacy Keychain enrollment.
             try writeAuthorization(DeviceAuthorization(), for: box, in: db)
         }
         invalidateAuthorization(for: box)
-        DeviceEnvelope.removeLegacy(box)
     }
 
     func readDeviceEnvelope(_ box: Box) throws -> DeviceEnvelope? {
-        if let record = try localAuthorization(box, in: Database(url(box.name))) { return record.envelope }
-        return try DeviceEnvelope.readLegacy(box)
+        try localAuthorization(box, in: Database(url(box.name)))?.envelope
     }
 
     func saveDeviceEnvelope(_ envelope: DeviceEnvelope?, for box: Box) throws {
@@ -301,9 +269,7 @@ extension VaultStore {
         #if os(macOS)
         let (record, status) = try macUnlockInfo(box)
         guard !status.requiresMasterPassword else { throw VaultError.masterConfirmationRequired }
-        if allowMacPassword { return record?.macUnlock?.loginEnvelope }
-        if let record { return record.envelope }
-        return try DeviceEnvelope.readLegacy(box)
+        return allowMacPassword ? record?.macUnlock?.loginEnvelope : record?.envelope
         #else
         return try readDeviceEnvelope(box)
         #endif
@@ -321,6 +287,7 @@ extension VaultStore {
         let record = try decodeAuthorization(previous, for: box)
         let context = context(for: box, reason: promptText("验证「%@」的本机授权设置", box.name))
         defer { finishContext(context, for: box) }
+        try Task.checkCancellation()
         let updated = try await withTaskCancellationHandler {
             try await edit(record, vek, master, context)
         } onCancel: { context.invalidate() }
@@ -347,6 +314,7 @@ extension VaultStore {
             var record = previous ?? DeviceAuthorization()
             try await deviceUnlock.authenticate(context, policy: .deviceOwnerAuthenticationWithBiometrics,
                                                 reason: context.localizedReason)
+            try Task.checkCancellation()
             record.envelope = try await verifiedEnvelope(session.box, material: vek, context: context, purpose: .biometricUnlock, algorithm: algorithm)
             return record
         }
@@ -358,7 +326,7 @@ extension VaultStore {
                                      loginAlgorithm: DeviceEnvelopeAlgorithm? = nil, sshAlgorithm: DeviceEnvelopeAlgorithm? = nil) async throws {
         let box = session.box
         try await updateUnlockSettings(session, password: password) { previous, vek, master, context in
-            var record = try previous ?? DeviceAuthorization(envelope: DeviceEnvelope.readLegacy(box))
+            var record = previous ?? DeviceAuthorization()
             var loginEnvelope = allowMacPassword ? record.macUnlock?.loginEnvelope : nil
             var sshEnvelope = allowSSHPrivateKeyPassword ? record.macUnlock?.sshProofEnvelope : nil
             func needsEnrollment(_ envelope: DeviceEnvelope?, selected: DeviceEnvelopeAlgorithm?) -> Bool {

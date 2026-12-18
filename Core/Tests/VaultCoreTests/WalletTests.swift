@@ -79,18 +79,16 @@ final class WalletTests: XCTestCase {
         XCTAssertEqual(entry.secret, draft.phrase)
         XCTAssertEqual(entry.tags, ["wallet"])
 
-        var legacy = entry
-        legacy.walletRecoveryVerified = nil
-        XCTAssertFalse(legacy.hasWalletRecoveryVerification)
-        let unverified = Revision(id: revision.id, item: item, parents: [], value: legacy, createdAt: revision.createdAt)
-        legacy.walletAddresses = nil
-        let replay = Revision(id: revision.id, item: item, parents: [], value: legacy, createdAt: revision.createdAt)
+        var stripped = entry
+        stripped.walletRecoveryVerified = nil
+        XCTAssertFalse(stripped.hasWalletRecoveryVerification)
+        let unverified = Revision(id: revision.id, item: item, parents: [], value: stripped, createdAt: revision.createdAt)
+        stripped.walletAddresses = nil
+        let replay = Revision(id: revision.id, item: item, parents: [], value: stripped, createdAt: revision.createdAt)
         var history = History()
-        XCTAssertTrue(try history.insert(replay))
-        XCTAssertTrue(try history.insert(unverified))
         XCTAssertTrue(try history.insert(revision))
-        XCTAssertFalse(try history.insert(replay))
-        XCTAssertFalse(try history.insert(unverified))
+        XCTAssertThrowsError(try history.insert(replay))
+        XCTAssertThrowsError(try history.insert(unverified))
         XCTAssertTrue(history.byID[revision.id]?.value?.hasWalletRecoveryVerification == true)
         XCTAssertEqual(history.byID[revision.id]?.value?.walletAddresses, draft.addresses)
     }
@@ -145,33 +143,17 @@ final class WalletTests: XCTestCase {
         let restored = try await target.unlock(box, password: password)
         let rows = try await target.heads(restored)
         let trusted = try XCTUnwrap(rows.first { $0.value?.title == correct.title })
-        let addresses = try await target.receiveAddresses(for: trusted, session: restored)
-        XCTAssertEqual(addresses, draft.addresses)
         let divergent = try XCTUnwrap(rows.first { $0.value?.title == mismatched.title })
         XCTAssertTrue(divergent.value?.hasWalletRecoveryVerification == true)
-        do {
-            _ = try await target.receiveAddresses(for: divergent, session: restored)
-            XCTFail("Presented addresses that are unrelated to the restored mnemonic")
-        } catch VaultError.invalid {}
-    }
+        let addresses = try await target.receiveAddresses(for: rows, session: restored)
+        XCTAssertEqual(addresses, [trusted.id: draft.addresses])
 
-    func testMFAMatchesAnExactSavedAccount() throws {
-        func row(kind: Entry.Kind, user: String, host: String, secret: String) -> Revision {
-            var entry = Entry(kind: kind, title: user, username: user, secret: secret)
-            entry.service = host
-            return Revision(id: UUID(), item: UUID(), parents: [], value: entry)
-        }
-        let login = row(kind: .login, user: "alex", host: "example.test", secret: "synthetic")
-        let other = row(kind: .login, user: "blair", host: "example.test", secret: "synthetic")
-        let factor = row(kind: .totp, user: "alex", host: "example.test", secret: "JBSWY3DPEHPK3PXP")
-        let bad = row(kind: .totp, user: "blair", host: "example.test", secret: "!")
-        XCTAssertEqual(PasswordAudit.loginsWithoutSavedMFA([login, other, factor, bad]), [other])
-        let heads = [login, other, factor, bad]
-        XCTAssertNotNil(PasswordAudit.linkedTimeCode(for: login, in: heads))
-        XCTAssertNil(PasswordAudit.linkedTimeCode(for: other, in: heads))
-        let duplicate = Revision(id: UUID(), item: UUID(), parents: [], value: factor.value)
-        XCTAssertNil(PasswordAudit.linkedTimeCode(for: login, in: heads + [duplicate]))
-        let conflict = Revision(id: UUID(), item: factor.item, parents: [], value: factor.value)
-        XCTAssertNil(PasswordAudit.linkedTimeCode(for: login, in: heads + [conflict]))
+        let other = try await target.createAndUnlock(name: "Other", password: password)
+        let foreign = try await target.receiveAddresses(for: rows, session: other)
+        XCTAssertTrue(foreign.isEmpty)
+        let reopened = try await target.unlock(box, password: password)
+        try await target.save(nil, item: trusted.item, parents: [trusted.id], session: reopened)
+        let stale = try await target.receiveAddresses(for: rows, session: reopened)
+        XCTAssertTrue(stale.isEmpty)
     }
 }

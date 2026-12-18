@@ -64,12 +64,20 @@ actor CloudKitBackend: SyncBackend {
         do {
             let record = try await database.record(for: id)
             guard record.recordType == "ZVManifest", let bytes = record["payload"] as? Data else { throw VaultSyncError.record }
-            guard bytes.count <= CloudManifest.maxBytes else { throw VaultSyncError.sizeLimit }
-            let manifest = try JSONDecoder().decode(CloudManifest.self, from: bytes)
-            guard manifest.isSupported else { throw VaultError.version }
-            return (record, manifest)
+            return (record, try CloudManifest.decode(bytes))
         } catch let error as CKError where error.code == .unknownItem || error.code == .zoneNotFound { return nil }
     }
+    func removePersonalZone(_ zone: CKRecordZone.ID, account: String, validate: SyncAccountValidation) async throws {
+        try validate()
+        do {
+            let removed = try await database.deleteRecordZone(withID: zone)
+            guard removed == zone else { throw VaultSyncError.interrupted }
+        } catch let error as CKError where error.code == .zoneNotFound {
+            // A previous deletion may have succeeded before its reply reached the device.
+        }
+        subscriptions.remove(account + "/" + zone.zoneName)
+    }
+
     private func subscribe(zone: CKRecordZone.ID, account: String) async throws {
         let key = account + "/" + zone.zoneName
         guard !subscriptions.contains(key) else { return }
@@ -91,7 +99,7 @@ actor CloudKitBackend: SyncBackend {
     func stageBackground(box: Box, state: SyncState, validate: @escaping @Sendable () async throws -> Void) async throws -> SyncDelta {
         try await check(state.account)
         let zone = CKRecordZone.ID(zoneName: prefix + box.id.uuidString)
-        let round = try RevisionExchange(zone: zone, outgoing: [:], state: state, limit: capabilities.limit) { [self] in
+        let round = try RevisionExchange(zone: zone, state: state, limit: capabilities.limit) { [self] in
             try await check(state.account)
             try await validate()
         }
@@ -118,8 +126,7 @@ actor CloudKitBackend: SyncBackend {
             _ = try saved.get()
         }
         if remote == nil { try await publishManifest() }
-        let round = try RevisionExchange(zone: zone.zoneID, outgoing: offer.pending, initialRecords: offer.inbox?.records ?? [:],
-                                         state: offer.state, limit: batchLimit) { [self] in
+        let round = try RevisionExchange(zone: zone.zoneID, offer: offer, limit: batchLimit) { [self] in
             try await check(identity)
             try await validate()
         }
@@ -128,38 +135,22 @@ actor CloudKitBackend: SyncBackend {
         }
         return SyncExchangeResult(delta: delta, manifest: resolution.selected)
     }
-    func remoteManifests() async throws -> [(id: UUID, manifests: [CloudManifest])] {
-        let zones = try await database.allRecordZones()
-        var result: [(id: UUID, manifests: [CloudManifest])] = []
-        for zone in zones {
-            guard let id = boxID(zoneName: zone.zoneID.zoneName), let (_, remote) = try await manifest(in: zone.zoneID) else { continue }
-            result.append((id, [remote]))
+    func remoteManifests() async throws -> RemoteManifests {
+        var result = RemoteManifests()
+        for zone in try await database.allRecordZones() {
+            guard let id = boxID(zoneName: zone.zoneID.zoneName) else { continue }
+            try await result.load(id) {
+                guard let (_, remote) = try await manifest(in: zone.zoneID) else { return [] }
+                return [remote]
+            }
         }
         return result
     }
-    func fetchVault(id: UUID, manifest: CloudManifest) async throws -> DiscoveredVault {
+    func fetchVault(id: UUID) async throws -> SyncDelta {
         let identity = try await probeNamespace().id
         let zone = CKRecordZone.ID(zoneName: prefix + id.uuidString)
-        let round = try RevisionExchange(zone: zone, outgoing: [:], limit: capabilities.limit) { [self] in try await check(identity) }
-        let delta = try await round.exchange(database: database, checkpoint: nil)
-        return DiscoveredVault(id: id, manifest: manifest, delta: delta)
-    }
-    func discover(name: String, credential: VaultDiscoveryCredential, open: VaultManifestOpener) async throws -> DiscoveredVault {
-        let identity = try await probeNamespace().id
-        let zones = try await database.allRecordZones()
-        var match: (UUID, CKRecordZone.ID, CloudManifest)?
-        for zone in zones {
-            guard let id = boxID(zoneName: zone.zoneID.zoneName), let (_, remote) = try await manifest(in: zone.zoneID) else { continue }
-            do {
-                try await open(id, remote)
-                guard match == nil else { throw VaultError.duplicate }
-                match = (id, zone.zoneID, remote)
-            } catch VaultError.authentication { continue }
-        }
-        guard let (id, zone, remote) = match else { throw VaultSyncError.missing }
-        let round = try RevisionExchange(zone: zone, outgoing: [:], limit: capabilities.limit) { [self] in try await check(identity) }
-        let delta = try await round.exchange(database: database, checkpoint: nil)
-        return DiscoveredVault(id: id, manifest: remote, delta: delta)
+        let round = try RevisionExchange(zone: zone, limit: capabilities.limit) { [self] in try await check(identity) }
+        return try await round.exchange(database: database, checkpoint: nil)
     }
 }
 
@@ -190,6 +181,15 @@ public actor CloudVaultSync {
     }
     static func requireAvailableAccount(_ status: CKAccountStatus) throws { try CloudKitBackend.requireAvailableAccount(status) }
     public func accountSummary() async throws -> String { String(try await backend.probeNamespace().id.prefix(8)) }
+    public func removePersonalCopy(_ session: Session, paused: VaultSyncSummary, password: String) async throws {
+        let validate = backend.accountValidator()
+        let account = try await backend.probeNamespace().id
+        try await store.removePersonalCloudCopy(session, paused: paused, password: password, account: account,
+                                                validateAccount: validate) { [backend] zone in
+            try await backend.removePersonalZone(zone, account: account, validate: validate)
+        }
+    }
+
     public func receivePush(zoneName: String) async throws -> Bool {
         guard let id = backend.boxID(zoneName: zoneName), let box = try await store.list().first(where: { $0.id == id }) else { return false }
         return try await coordinator.receivePush(box: box)
@@ -246,7 +246,7 @@ public actor CloudVaultSync {
     }
     public nonisolated func shareProbeTransport() -> CloudKitShareProbeTransport { .init(backend: backend) }
     #endif
-    public func remoteVaultIDs() async throws -> [UUID] { try await coordinator.remoteVaultIDs() }
+    public func remoteVaultCatalog() async throws -> CloudVaultCatalog { try await coordinator.remoteVaultCatalog() }
     public func discoverVaults(password: String) async throws -> CloudVaultDiscovery {
         try await coordinator.discoverVaults(password: password)
     }
@@ -260,7 +260,8 @@ public actor CloudVaultSync {
 
 actor RevisionExchange: CKSyncEngineDelegate {
     let zone: CKRecordZone.ID
-    let outgoing: [UUID: Data]
+    private let outgoing: [UUID: Data]
+    private let order: [UUID]
     private let syncState: SyncState?
     let validate: @Sendable () async throws -> Void
     private var delta = SyncDelta()
@@ -268,13 +269,14 @@ actor RevisionExchange: CKSyncEngineDelegate {
     private var failure: Error?
     private var assets: [URL] = []
 
-    init(zone: CKRecordZone.ID, outgoing: [UUID: Data], initialRecords: [UUID: Data] = [:], state: SyncState? = nil, limit: SyncBatchLimit,
+    init(zone: CKRecordZone.ID, offer: SyncOffer? = nil, initialRecords: [UUID: Data] = [:], state: SyncState? = nil, limit: SyncBatchLimit,
          validate: @escaping @Sendable () async throws -> Void) throws {
         self.zone = zone
-        self.outgoing = outgoing
-        self.syncState = state
+        outgoing = offer?.pending ?? [:]
+        order = offer?.order ?? []
+        syncState = offer?.state ?? state
         self.validate = validate
-        received = try CloudRevisionBuffer(records: initialRecords, limit: limit)
+        received = try CloudRevisionBuffer(records: offer?.inbox?.records ?? initialRecords, limit: limit)
     }
     func exchange(database: CKDatabase, checkpoint: Data?,
                   beforeSending: @Sendable () async throws -> Void = {}) async throws -> SyncDelta {
@@ -288,7 +290,7 @@ actor RevisionExchange: CKSyncEngineDelegate {
         try await engine.fetchChanges(.init(scope: .zoneIDs([zone])))
         try await prepareToSend(fullSnapshot: checkpoint == nil, beforeSending: beforeSending)
         try await validate()
-        let saves = outgoing.keys.filter { received.records[$0] == nil }.map {
+        let saves = order.filter { received.records[$0] == nil }.map {
             CKSyncEngine.PendingRecordZoneChange.saveRecord(.init(recordName: $0.uuidString, zoneID: zone))
         }
         // SQLite's immutable revisions and confirmed set are authoritative after a crash.
@@ -315,24 +317,37 @@ actor RevisionExchange: CKSyncEngineDelegate {
         do {
             if let failure { throw failure }
             try await validate()
-            var records: [CKRecord] = []
-            for change in syncEngine.state.pendingRecordZoneChanges where context.options.scope.contains(change) {
-                guard case .saveRecord(let id) = change, id.zoneID == zone,
-                      let uuid = UUID(uuidString: id.recordName), let data = outgoing[uuid] else { throw VaultSyncError.record }
-                guard data.count <= CloudRevisionBuffer.recordLimit else { throw VaultSyncError.sizeLimit }
-                let record = CKRecord(recordType: "ZVRevision", recordID: id)
-                if data.count > 256 * 1024 {
-                    let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-                    try data.write(to: url, options: .atomic)
-                    assets.append(url)
-                    record["asset"] = CKAsset(fileURL: url)
-                } else { record["payload"] = data }
-                records.append(record)
-                if records.count == 100 { break }
-            }
+            let changes = syncEngine.state.pendingRecordZoneChanges.filter { context.options.scope.contains($0) }
+            let records = try recordsToSave(changes)
             return records.isEmpty ? nil : .init(recordsToSave: records)
         } catch { failure = error; return nil }
     }
+
+    /// Engine callbacks may reorder pending changes. Preserve the validated parent-first order across batches.
+    func recordsToSave(_ changes: [CKSyncEngine.PendingRecordZoneChange]) throws -> [CKRecord] {
+        var pending: [UUID: CKRecord.ID] = [:]
+        for change in changes {
+            guard case .saveRecord(let id) = change, id.zoneID == zone,
+                  let uuid = UUID(uuidString: id.recordName), outgoing[uuid] != nil else { throw VaultSyncError.record }
+            pending[uuid] = id
+        }
+        var records: [CKRecord] = []
+        for uuid in order {
+            guard let id = pending[uuid], let data = outgoing[uuid] else { continue }
+            guard data.count <= CloudRevisionBuffer.recordLimit else { throw VaultSyncError.sizeLimit }
+            let record = CKRecord(recordType: "ZVRevision", recordID: id)
+            if data.count > 256 * 1024 {
+                let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                try data.write(to: url, options: .atomic)
+                assets.append(url)
+                record["asset"] = CKAsset(fileURL: url)
+            } else { record["payload"] = data }
+            records.append(record)
+            if records.count == 100 { break }
+        }
+        return records
+    }
+
     private func receive(_ record: CKRecord) throws {
         guard record.recordID.zoneID == zone else { throw VaultSyncError.record }
         if record.recordID.recordName == "manifest", record.recordType == "ZVManifest" { return }
@@ -390,6 +405,36 @@ actor RevisionExchange: CKSyncEngineDelegate {
 }
 
 extension VaultStore {
+    // The paused binding identifies the zone even if the remote manifest cannot be decoded.
+    func removePersonalCloudCopy(_ session: Session, paused: VaultSyncSummary, password: String, account: String,
+                                 validateAccount: SyncAccountValidation,
+                                 delete: @Sendable (CKRecordZone.ID) async throws -> Void) async throws {
+        let box = session.box
+        let db = try Database(url(box.name))
+        let (header, binding) = try syncBinding(box, in: db)
+        guard paused.canRemoveCloudCopy, let state = binding,
+              !state.enabled, state.remoteMissing != true, (state.backend ?? .cloudKit) == .cloudKit,
+              state.generation == paused.generation else { throw VaultError.changed }
+        guard state.account == account else { throw VaultSyncError.account }
+        let currentKey = try key(session)
+        guard try masterKey(header.master, for: box, password: password) == currentKey else { throw VaultError.authentication }
+        // Do not delete a possible recovery source while local history is incomplete.
+        _ = try history(db, box, currentKey)
+        guard removingCloudCopies.insert(box.id).inserted else { throw VaultError.changed }
+        defer { removingCloudCopies.remove(box.id) }
+        try Task.checkCancellation()
+        try validateAccount()
+        try await delete(CKRecordZone.ID(zoneName: CloudKitBackend.prefix + box.id.uuidString))
+
+        // Never discard progress for another account or a newly enabled binding.
+        _ = try key(session)
+        try db.transaction(account: validateAccount) {
+            guard try syncBinding(box, in: db).state?.matchesProgress(state) == true else { throw VaultError.changed }
+            _ = try history(db, box, currentKey)
+            try db.clearCloudState()
+        }
+    }
+
     func validateSync(_ session: Session, state: SyncState) throws {
         _ = try key(session)
         guard let current = try syncState(session.box), current.enabled, current.generation == state.generation,

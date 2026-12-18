@@ -150,7 +150,7 @@ struct SharedViewerCache: Sendable {
                 state.objects = objects
                 state.checkpoint = pull.checkpoint
                 // Verify the complete graph, then expose only the note bodies supported by the product.
-                access = .available(history.visibleHeads().filter { $0.value?.kind == .note })
+                access = .available(history.visibleHeads().filter { $0.value?.kind == .sharedNote })
             } else {
                 state.approved = state.approved || snapshot.all.contains(where: matchesIdentity)
                 state.objects.merge(directoryObjects) { _, new in new }

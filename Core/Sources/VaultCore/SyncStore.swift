@@ -1,8 +1,21 @@
 import Foundation
 import CryptoKit
 
-public enum VaultSyncError: LocalizedError {
-    case scopeRequired, configuration, account, signedOut, restricted, accountUnavailable, disabled, missing, remoteDataLost, passwords, interrupted, record, sizeLimit, unsupported, authRequired, storageFull, migration
+public enum SyncFormatIssue: LocalizedError, Equatable, Sendable {
+    case localVault, remoteManifest, remoteRevision
+
+    public var errorDescription: String? {
+        switch self {
+        case .localVault: "当前版本无法读取本机保险箱的部分数据。"
+        case .remoteManifest: "当前版本无法读取云端保险箱的同步清单。"
+        case .remoteRevision: "当前版本无法读取云端的部分条目历史。"
+        }
+    }
+}
+
+public enum VaultSyncError: LocalizedError, Equatable {
+    case scopeRequired, configuration, account, signedOut, restricted, accountUnavailable, disabled, missing, remoteDataLost, interrupted, record, sizeLimit, unsupported, authRequired, storageFull, migration
+    case passwords(SyncPasswordConflict)
     public var kind: SyncErrorKind {
         switch self {
         case .account, .signedOut, .restricted, .authRequired, .scopeRequired: .auth
@@ -22,6 +35,8 @@ public enum VaultSyncError: LocalizedError {
         case .disabled: "此保险箱已暂停同步。"
         case .missing: "未找到匹配的云端保险箱，请核对箱名和主密码。"
         case .remoteDataLost: "云端副本缺少已同步的记录。同步已暂停，本机数据已保留。请从加密备份恢复为独立副本，再为新箱启用同步。"
+        case .passwords(let conflict) where !conflict.canUseCloud:
+            "云端有多个主密码版本。可保留本机主密码，或在使用目标主密码的设备上解决冲突。"
         case .passwords: "两端的主密码信封不同。请选择保留本机或云端主密码，再次同步。"
         case .interrupted: "同步中断，已保留本机记录。可重新同步。"
         case .record: "云端记录无效或已被外部删除。已保留本机数据。"
@@ -35,9 +50,23 @@ public enum VaultSyncError: LocalizedError {
     }
 }
 
-public enum PasswordChoice { case automatic, local, cloud }
+/// A choice only applies to the password changes reviewed in this unlock and binding.
+public struct SyncPasswordConflict: Equatable, Sendable {
+    let session: Session
+    let generation: UUID
+    let local: Data
+    let alternatives: Set<Data>
+    fileprivate var cloudDigest: Data? { alternatives.count == 1 ? alternatives.first : nil }
+    public var canUseCloud: Bool { cloudDigest != nil }
+}
+
+public enum PasswordChoice: Sendable {
+    case automatic, local(SyncPasswordConflict), cloud(SyncPasswordConflict)
+}
 
 public struct VaultSyncSummary: Equatable, Sendable {
+    let generation: UUID
+    public var canRemoveCloudCopy: Bool { backend == .cloudKit && !enabled && !remoteMissing }
     public let backend: SyncBackendKind
     public let enabled: Bool
     public let itemCount: Int?
@@ -60,6 +89,8 @@ struct SyncState: Codable, Equatable {
     var enabled = true
     var checkpoint: Data?
     var confirmed = Set<UUID>()
+    // Immutable Drive manifests must survive even if the incremental cursor expires.
+    var confirmedManifests: Set<Data>?
     var masterDigest: Data?
     var generation = UUID()
     var itemCount: Int?
@@ -76,7 +107,7 @@ struct SyncState: Codable, Equatable {
     }
 
     mutating func updateSummary(_ history: History) {
-        let hidden = history.sharedAdministrationItems
+        let hidden = history.sharedAdministrationItems.union(history.unavailableItems)
         itemCount = Set(history.heads().filter { $0.value != nil && !hidden.contains($0.item) }.map(\.item)).count
         lastModifiedAt = history.byID.values.lazy.filter { !hidden.contains($0.item) }.compactMap(\.createdAt).max()
     }
@@ -114,14 +145,23 @@ struct CloudManifest: Codable {
         let metadata = try Identity(box: box, digest: Self.digest(master))
         identity = try Cipher.seal(JSONEncoder().encode(metadata), key: key, domain: Self.domain(version: version, id: box.id, parents: parents))
     }
-    var isSupported: Bool { version == 1 || version == 2 }
-    func verify(id: UUID, key: SymmetricKey) throws -> Box {
-        guard isSupported else { throw VaultError.version }
+    private static let supportedVersions = 1...2
+
+    // Authenticated metadata alone cannot guarantee that this client can open the new master.
+    func validateFormat() throws {
+        guard Self.supportedVersions.contains(version) else { throw VaultError.version }
+        try master.validateFormat()
+        guard let wrapped = try? AES.GCM.SealedBox(combined: master.sealed),
+              wrapped.ciphertext.count == 32 else { throw VaultError.invalid }
         guard version == 2 || parents == nil else { throw VaultError.invalid }
         if version == 2 {
             guard let parents, parents.count <= Self.maxParents, parents.allSatisfy({ $0.count == 32 }),
                   parents == Array(Set(parents)).sorted(by: { $0.lexicographicallyPrecedes($1) }) else { throw VaultError.invalid }
         }
+    }
+
+    func verify(id: UUID, key: SymmetricKey) throws -> Box {
+        try validateFormat()
         let data = try Cipher.open(identity, key: key, domain: Self.domain(version: version, id: id, parents: parents))
         let proof = try JSONDecoder().decode(Identity.self, from: data)
         guard proof.box.id == id, proof.digest == (try Self.digest(master)),
@@ -135,14 +175,19 @@ struct CloudManifest: Codable {
     }
     /// Content address used as the `manifests/<hash>.json` object name.
     func hash() throws -> Data { try Data(SHA256.hash(data: encoded())) }
-    /// Reads an object whose name must equal its content hash; version 1 records are addressed the same way.
-    static func decode(_ bytes: Data, hash expected: Data) throws -> CloudManifest {
+    static func decode(_ bytes: Data) throws -> CloudManifest {
         guard bytes.count <= maxBytes else { throw VaultSyncError.sizeLimit }
         struct Probe: Decodable { let version: Int }
         // Unknown (higher) versions are refused outright instead of being skipped or half-parsed.
         guard let probe = try? JSONDecoder().decode(Probe.self, from: bytes) else { throw VaultSyncError.record }
-        guard probe.version == 1 || probe.version == 2 else { throw VaultError.version }
+        guard supportedVersions.contains(probe.version) else { throw VaultError.version }
         let manifest = try JSONDecoder().decode(CloudManifest.self, from: bytes)
+        try manifest.validateFormat()
+        return manifest
+    }
+
+    static func decode(_ bytes: Data, hash expected: Data) throws -> CloudManifest {
+        let manifest = try decode(bytes)
         guard try manifest.hash() == expected else { throw VaultSyncError.record }
         return manifest
     }
@@ -153,7 +198,7 @@ struct ManifestGraph {
     private(set) var nodes: [Data: CloudManifest] = [:]
 
     mutating func insert(_ manifest: CloudManifest) throws {
-        guard manifest.isSupported else { throw VaultError.version }
+        try manifest.validateFormat()
         nodes[try manifest.hash()] = manifest
     }
     /// Heads ordered by hash. Every referenced parent must be present before the graph is usable.
@@ -183,8 +228,8 @@ struct SyncOffer {
     let manifest: CloudManifest
     let pending: [UUID: Data]
     /// `pending` keys with parents before children.
-    var order: [UUID] = []
-    var inbox: SyncDelta?
+    let order: [UUID]
+    let inbox: SyncDelta?
 }
 
 struct SyncDelta: Codable {
@@ -203,21 +248,29 @@ extension VaultStore {
         try validateAccount()
         let db = try Database(url(box.name))
         try db.transaction(account: validateAccount) {
-            guard let bytes = try db.cloudState(), try JSONDecoder().decode(SyncState.self, from: bytes).matchesProgress(state), state.enabled else { throw VaultSyncError.disabled }
+            guard try syncBinding(box, in: db).state?.matchesProgress(state) == true, state.enabled else { throw VaultSyncError.disabled }
             guard delta.acknowledged.isEmpty, delta.checkpoint != nil else { throw VaultSyncError.record }
             _ = try CloudRevisionBuffer(records: delta.records)
             let payload = try JSONEncoder().encode(delta)
             try db.put("cloud-inbox", Cipher.seal(payload, key: directoryKey, domain: inboxDomain(box, state)))
         }
     }
+
+    // A name locates a file, but only its header identifies the vault for this request.
+    func syncBinding(_ box: Box, in db: Database) throws -> (header: Header, state: SyncState?) {
+        let header = try readHeader(db, box: box)
+        let state = try db.cloudState().map { try JSONDecoder().decode(SyncState.self, from: $0) }
+        return (header, state)
+    }
+
     func syncState(_ box: Box) throws -> SyncState? {
-        try Database(url(box.name)).cloudState().map { try JSONDecoder().decode(SyncState.self, from: $0) }
+        try syncBinding(box, in: Database(url(box.name))).state
     }
     public func syncEnabled(_ box: Box) throws -> Bool { try syncState(box)?.enabled == true }
     public func syncBackend(_ box: Box) throws -> SyncBackendKind? { try syncState(box).map { $0.backend ?? .cloudKit } }
     public func syncSummary(_ box: Box) throws -> VaultSyncSummary? {
         try syncState(box).map { state in
-            VaultSyncSummary(backend: state.backend ?? .cloudKit, enabled: state.enabled,
+            VaultSyncSummary(generation: state.generation, backend: state.backend ?? .cloudKit, enabled: state.enabled,
                              itemCount: state.itemCount, lastModifiedAt: state.lastModifiedAt,
                              lastSyncedAt: state.lastSyncedAt, remoteMissing: state.remoteMissing == true)
         }
@@ -234,8 +287,7 @@ extension VaultStore {
         let db = try Database(url(box.name))
         try db.transaction(account: validateAccount) {
             try validateAccount()
-            guard let data = try db.cloudState() else { throw VaultSyncError.disabled }
-            var current = try JSONDecoder().decode(SyncState.self, from: data)
+            guard var current = try syncBinding(box, in: db).state else { throw VaultSyncError.disabled }
             guard current.matchesProgress(state), current.enabled else { throw VaultSyncError.disabled }
             current.enabled = false
             current.remoteMissing = true
@@ -246,10 +298,10 @@ extension VaultStore {
     }
 
     public func pauseSync(_ box: Box) throws {
+        guard !removingCloudCopies.contains(box.id) else { throw VaultError.changed }
         let db = try Database(url(box.name))
         try db.transaction {
-            guard let data = try db.cloudState() else { return }
-            var state = try JSONDecoder().decode(SyncState.self, from: data)
+            guard var state = try syncBinding(box, in: db).state else { return }
             try db.remove("cloud-inbox")
             state.enabled = false
             state.generation = UUID()
@@ -257,17 +309,18 @@ extension VaultStore {
         }
     }
     func enableSync(_ session: Session, account: String, backend: SyncBackendKind = .cloudKit, validateAccount: SyncAccountValidation = .unrestricted) throws {
+        guard !removingCloudCopies.contains(session.box.id) else { throw VaultError.changed }
         try validateAccount()
         let vek = try key(session)
         let db = try Database(url(session.box.name))
         try db.transaction(account: validateAccount) {
-            let old = try db.cloudState().map { try JSONDecoder().decode(SyncState.self, from: $0) }
+            let old = try syncBinding(session.box, in: db).state
             guard old == nil || (old?.account == account && (old?.backend ?? .cloudKit) == backend) else { throw VaultSyncError.account }
             var state = old ?? SyncState(account: account, backend: backend == .cloudKit ? nil : backend)
             guard state.remoteMissing != true else { throw VaultSyncError.remoteDataLost }
             if !state.enabled { state.generation = UUID() }
             state.enabled = true
-            if state.itemCount == nil { state.updateSummary(try history(db, session.box, vek)) }
+            if old?.enabled != true || state.itemCount == nil { state.updateSummary(try history(db, session.box, vek)) }
             try db.setCloudState(JSONEncoder().encode(state))
         }
     }
@@ -277,12 +330,12 @@ extension VaultStore {
     func switchBackend(_ session: Session, to backend: SyncBackendKind, account: String,
                        validateAccount: SyncAccountValidation = .unrestricted) throws {
         try validateAccount()
-        _ = try key(session)
+        let vek = try key(session)
         let db = try Database(url(session.box.name))
         try db.transaction(account: validateAccount) {
-            guard let data = try db.cloudState() else { throw VaultSyncError.migration }
-            let old = try JSONDecoder().decode(SyncState.self, from: data)
+            guard let old = try syncBinding(session.box, in: db).state else { throw VaultSyncError.migration }
             guard old.enabled, (old.backend ?? .cloudKit) != backend else { throw VaultSyncError.migration }
+            _ = try history(db, session.box, vek)
             try db.remove("cloud-inbox")
             var state = SyncState(account: account, backend: backend == .cloudKit ? nil : backend)
             state.previous = PreviousSyncBinding(backend: old.backend ?? .cloudKit, account: old.account)
@@ -291,10 +344,12 @@ extension VaultStore {
     }
     /// Returns to the previous binding; its remote data was kept untouched by the migration.
     func rollbackBackend(_ session: Session) throws {
-        _ = try key(session)
+        guard !removingCloudCopies.contains(session.box.id) else { throw VaultError.changed }
+        let vek = try key(session)
         let db = try Database(url(session.box.name))
         try db.transaction {
-            guard let data = try db.cloudState(), let previous = try JSONDecoder().decode(SyncState.self, from: data).previous else { throw VaultSyncError.migration }
+            guard let previous = try syncBinding(session.box, in: db).state?.previous else { throw VaultSyncError.migration }
+            _ = try history(db, session.box, vek)
             try db.remove("cloud-inbox")
             try db.setCloudState(JSONEncoder().encode(SyncState(account: previous.account, backend: previous.backend == .cloudKit ? nil : previous.backend)))
         }
@@ -302,33 +357,17 @@ extension VaultStore {
     func offer(_ session: Session, account: String, backend: SyncBackendKind = .cloudKit) throws -> SyncOffer {
         let vek = try key(session)
         let box = session.box
-        guard let state = try syncState(box) else { throw VaultSyncError.disabled }
+        let db = try Database(url(box.name))
+        let (header, binding) = try syncBinding(box, in: db)
+        guard let state = binding else { throw VaultSyncError.disabled }
         guard state.account == account, (state.backend ?? .cloudKit) == backend else { throw VaultSyncError.account }
         guard state.remoteMissing != true else { throw VaultSyncError.remoteDataLost }
         guard state.enabled else { throw VaultSyncError.disabled }
-        let db = try Database(url(box.name))
-        let header = try readHeader(db, box: box)
         var pending: [UUID: Data] = [:]
-        var parents: [UUID: Set<UUID>] = [:]
-        try db.revisions { name, data in
-            guard let id = UUID(uuidString: name) else { throw VaultError.invalid }
-            if !state.confirmed.contains(id) {
-                // Normalize SEP rows produced by early builds before their first upload.
-                let compatible = try cloudCompatibleRevision(name, data, box: box, key: vek)
-                pending[id] = compatible
-                parents[id] = try decodeRevision(name, compatible, box: box, key: vek).parents
-            }
-        }
-        var order: [UUID] = []
-        var placed = Set<UUID>()
-        var remaining = pending.keys.sorted { $0.uuidString < $1.uuidString }
-        while !remaining.isEmpty {
-            let ready = remaining.filter { parents[$0, default: []].allSatisfy { placed.contains($0) || pending[$0] == nil } }
-            guard !ready.isEmpty else { throw VaultError.invalid }
-            order += ready
-            placed.formUnion(ready)
-            remaining.removeAll { placed.contains($0) }
-        }
+        let order = try validatedHistory(db, box, vek) { id, data in
+            try Task.checkCancellation()
+            if !state.confirmed.contains(id) { pending[id] = data }
+        }.order.filter { pending[$0] != nil }
         var inbox: SyncDelta?
         if let data = try db.optional("cloud-inbox") {
             inbox = try? JSONDecoder().decode(SyncDelta.self, from: Cipher.open(data, key: directoryKey, domain: inboxDomain(box, state)))
@@ -342,6 +381,7 @@ extension VaultStore {
         let vek = try key(session)
         guard !heads.isEmpty else {
             guard offer.state.masterDigest == nil else { throw VaultSyncError.remoteDataLost }
+            guard case .automatic = choice else { throw VaultError.changed }
             return ManifestResolution(action: .upload, selected: offer.manifest,
                                       publish: immutable ? try CloudManifest(box: session.box, master: offer.manifest.master, key: vek, parents: []) : nil)
         }
@@ -358,55 +398,71 @@ extension VaultStore {
         let state = offer.state.masterDigest
         let distinct = Set(digests.map(\.digest))
         func download(_ digest: Data) throws -> ManifestResolution {
-            let chosen = digests.last { $0.digest == digest }!.manifest
+            guard let chosen = digests.first(where: { $0.digest == digest })?.manifest else { throw VaultSyncError.record }
             return ManifestResolution(action: .download, selected: chosen, publish: immutable && heads.count > 1 ? try merged(chosen.master) : nil)
         }
         func upload() throws -> ManifestResolution {
             if immutable { let next = try merged(offer.manifest.master); return ManifestResolution(action: .upload, selected: next, publish: next) }
             return ManifestResolution(action: .upload, selected: offer.manifest, publish: nil)
         }
+        // Ignore branches that still carry the last committed password or the local one.
+        let alternatives = distinct.filter { $0 != state && $0 != local }
+        if !alternatives.isEmpty && (local != state || alternatives.count > 1) {
+            let conflict = SyncPasswordConflict(session: session, generation: offer.state.generation,
+                                                local: local, alternatives: alternatives)
+            switch choice {
+            case .local(let reviewed) where reviewed == conflict:
+                return try upload()
+            case .cloud(let reviewed) where reviewed == conflict:
+                if let selected = conflict.cloudDigest { return try download(selected) }
+            default: break
+            }
+            throw VaultSyncError.passwords(conflict)
+        }
+
+        // A confirmation for a conflict that disappeared must not trigger a different write.
+        guard case .automatic = choice else { throw VaultError.changed }
         if distinct == [local] {
             return ManifestResolution(action: .keep, selected: digests[0].manifest,
                                       publish: immutable && heads.count > 1 ? try merged(offer.manifest.master) : nil)
         }
-        if let state, distinct == [state] { return try upload() }
-        let changed = state.map { distinct.subtracting([$0]) } ?? distinct
-        if local == state, changed.count == 1, let only = changed.first { return try download(only) }
-        switch choice {
-        case .automatic: throw VaultSyncError.passwords
-        case .local: return try upload()
-        case .cloud:
-            guard let other = digests.last(where: { $0.digest != local }) else { throw VaultSyncError.passwords }
-            return try download(other.digest)
-        }
+        if let only = alternatives.first { return try download(only) }
+        return try upload()
     }
     func commit(_ delta: SyncDelta, manifest: CloudManifest, offer: SyncOffer, session: Session, validateAccount: SyncAccountValidation = .unrestricted) throws {
         try validateAccount()
         let key = try key(session)
+        // The AutoFill index commits separately. Reject malformed acknowledgements before touching it.
+        guard delta.acknowledged.isSubset(of: Set(offer.pending.keys)) else { throw VaultError.invalid }
         _ = try CloudRevisionBuffer(records: delta.records)
         let box = session.box
         guard try manifest.verify(id: box.id, key: key) == box else { throw VaultError.authentication }
         let db = try Database(url(box.name))
         try db.transaction(account: validateAccount) {
-            guard let data = try db.cloudState() else { throw VaultError.changed }
-            var state = try JSONDecoder().decode(SyncState.self, from: data)
-            guard state.matchesProgress(offer.state) else { throw VaultError.changed }
-            let h = try readHeader(db, box: box)
+            let (h, binding) = try syncBinding(box, in: db)
+            guard var state = binding, state.matchesProgress(offer.state) else { throw VaultError.changed }
             guard try CloudManifest.digest(h.master) == CloudManifest.digest(offer.manifest.master) else { throw VaultError.changed }
             let local = try history(db, box, key)
             var graph = local
             let committed = Set(local.byID.keys)
             var changedItems = Set<UUID>()
-            for (id, encrypted) in delta.records {
-                let revision = try decodeRevision(id.uuidString, encrypted, box: box, key: key)
-                if graph.byID[id] == nil { changedItems.insert(revision.item) }
-                if try graph.insert(revision) { try db.put(id.uuidString, encrypted) }
+            try withRevisionBatch(in: db, box: box, key: key) { write in
+                for (id, encrypted) in delta.records {
+                    let revision: Revision
+                    do { revision = try decodeRevision(id.uuidString, encrypted, box: box, key: key) }
+                    catch VaultError.version { throw SyncFormatIssue.remoteRevision }
+                    if graph.byID[id] == nil { changedItems.insert(revision.item) }
+                    if try graph.insert(revision) {
+                        try write(revision, encrypted)
+                    }
+                }
             }
             try graph.validate()
-            try local.validatePrivateKeyEdits(delta.records.keys.compactMap { graph.byID[$0] })
+            do { try local.validateMergeVisibility(delta.records.keys.compactMap { graph.byID[$0] }) }
+            catch VaultError.version { throw SyncFormatIssue.remoteRevision }
             try provider?.invalidate(box, items: changedItems, committed: committed)
-            guard delta.acknowledged.isSubset(of: Set(offer.pending.keys)) else { throw VaultError.invalid }
             try db.put("header", JSONEncoder().encode(Header(version: 1, id: box.id, master: manifest.master)))
+            if state.backend == .googleDrive { state.confirmedManifests = [try manifest.hash()] }
             state.masterDigest = try CloudManifest.digest(manifest.master)
             try db.remove("cloud-inbox")
             state.confirmed.formUnion(delta.records.keys)
@@ -429,13 +485,14 @@ extension VaultStore {
         return box
     }
     private func cloudKey(id: UUID, password: String, manifest: CloudManifest) throws -> SymmetricKey {
-        guard manifest.isSupported else { throw VaultError.version }
+        try manifest.validateFormat()
         var bytes = try manifest.master.open(password: password, domain: masterDomain(id))
         defer { bytes.resetBytes(in: 0..<bytes.count) }
         guard bytes.count == 32 else { throw VaultError.invalid }
         return SymmetricKey(data: bytes)
     }
-    func importCloudBox(id: UUID, name: String, password: String, manifest: CloudManifest, delta: SyncDelta, account: String,
+    func importCloudBox(id: UUID, name: String, password: String, manifest: CloudManifest, heads: [CloudManifest] = [],
+                        delta: SyncDelta, account: String,
                         backend: SyncBackendKind = .cloudKit, validateAccount: SyncAccountValidation = .unrestricted) throws -> Box {
         try Task.checkCancellation()
         try validateAccount()
@@ -443,20 +500,32 @@ extension VaultStore {
         let key = try cloudKey(id: id, password: password, manifest: manifest)
         let box = try manifest.verify(id: id, key: key)
         guard VaultName.key(box.name) == VaultName.key(name) else { throw VaultError.authentication }
-        guard try !list().contains(where: { $0.id == id || VaultName.key($0.name) == VaultName.key(name) }) else { throw VaultError.duplicate }
+        guard try !list().contains(where: { $0.conflictsInCatalog(with: box) }) else { throw VaultError.duplicate }
         var graph = History()
         for (id, encrypted) in delta.records {
             try graph.insert(decodeRevision(id.uuidString, encrypted, box: box, key: key))
         }
         try graph.validate()
         var state = SyncState(account: account, backend: backend == .cloudKit ? nil : backend)
-        state.masterDigest = try CloudManifest.digest(manifest.master)
+        // Successfully opening one branch is not agreement on a common password.
+        let selected = try CloudManifest.digest(manifest.master)
+        state.masterDigest = selected
+        if backend == .googleDrive {
+            var confirmed: Set<Data> = [try manifest.hash()]
+            for head in heads {
+                guard confirmed.insert(try head.hash()).inserted else { continue }
+                guard try head.verify(id: id, key: key) == box else { throw VaultSyncError.record }
+                if try CloudManifest.digest(head.master) != selected { state.masterDigest = nil }
+            }
+            state.confirmedManifests = confirmed
+        }
         state.confirmed = Set(delta.records.keys)
         state.checkpoint = delta.checkpoint
         state.lastSyncedAt = Date()
         state.updateSummary(graph)
         try validateAccount()
-        try publish(box, password: password, key: key, revisions: Array(graph.byID.values), importedMaster: manifest.master, sync: state, validateAccount: validateAccount)
+        try publish(box, password: password, key: key, revisions: Array(graph.byID.values), importedMaster: manifest.master,
+                    sync: state, reusingIdentity: true, validateAccount: validateAccount)
         return box
     }
 }

@@ -61,7 +61,7 @@ final class CloudSyncTests: XCTestCase {
         let a = try device(), b = try device()
         let sa = try await a.createAndUnlock(name: "研究", password: "Synthetic fixture pw passphrase")
         let item = UUID()
-        let original = Entry(kind: .note, title: "test fixture", secret: "secret fixture")
+        let original = Entry(kind: .secret, title: "test fixture", secret: "secret fixture")
         try await a.save(original, item: item, parents: [], session: sa)
         try await a.enableSync(sa, account: "accountA")
         let initial = try await a.offer(sa, account: "accountA")
@@ -110,7 +110,7 @@ final class CloudSyncTests: XCTestCase {
         let session = try await store.createAndUnlock(name: "合成同步箱", password: "Synthetic fixture fixture passphrase")
         try await store.enableSync(session, account: "fixture-account")
         let item = UUID()
-        var entry = Entry(kind: .note, title: "合成条目", secret: "first")
+        var entry = Entry(kind: .secret, title: "合成条目", secret: "first")
         try await store.save(entry, item: item, parents: [], session: session)
         let sending = try await store.offer(session, account: "fixture-account")
         let first = try XCTUnwrap(sending.pending.keys.first)
@@ -125,10 +125,10 @@ final class CloudSyncTests: XCTestCase {
         XCTAssertEqual(next.state.confirmed, [first])
     }
 
-    func testSyncReplayKeepsRichRevisionAndRejectsDivergentContent() async throws {
+    func testSyncReplayRequiresIdenticalMetadataAndCredentialBytes() async throws {
         let store = try device()
         let s = try await store.createAndUnlock(name: "Replay", password: "Synthetic fixture fixture passphrase")
-        var entry = Entry(kind: .note, title: "fixture", secret: "synthetic")
+        var entry = Entry(kind: .secret, title: "fixture", secret: "mock caf\u{e9}")
         entry.isFavorite = true
         try await store.save(entry, item: UUID(), parents: [], session: s)
         try await store.enableSync(s, account: "fixture")
@@ -142,21 +142,30 @@ final class CloudSyncTests: XCTestCase {
                                             domain: "revision/1/" + s.box.id.uuidString + "/" + revision.id.uuidString)
             return SyncDelta(records: [revision.id: encrypted], checkpoint: Data([1]))
         }
-        entry.isFavorite = false
-        try await store.commit(incoming(entry), manifest: outgoing.manifest, offer: outgoing, session: s)
+        try await store.commit(incoming(entry, date: original.createdAt), manifest: outgoing.manifest, offer: outgoing, session: s)
         let saved = try await store.heads(s)
         XCTAssertEqual(saved, roots)
         let next = try await store.offer(s, account: "fixture")
         XCTAssertEqual(next.state.checkpoint, Data([1]))
         do {
-            try await store.commit(incoming(entry, date: original.createdAt), manifest: next.manifest, offer: next, session: s)
-            XCTFail("Accepted a conflicting modern favorite value")
+            try await store.commit(incoming(entry), manifest: next.manifest, offer: next, session: s)
+            XCTFail("Accepted a missing timestamp")
         } catch VaultError.invalid {}
-        entry.secret = "different synthetic content"
+        entry.isFavorite = false
         do {
             try await store.commit(incoming(entry), manifest: next.manifest, offer: next, session: s)
-            XCTFail("Accepted different content under the same revision ID")
+            XCTFail("Accepted stripped metadata")
         } catch VaultError.invalid {}
+        entry.isFavorite = true
+        for changed in ["mock cafe\u{301}", "different mock content"] {
+            entry.secret = changed
+            do {
+                try await store.commit(incoming(entry, date: original.createdAt), manifest: next.manifest, offer: next, session: s)
+                XCTFail("Accepted changed bytes under the same revision ID")
+            } catch VaultError.invalid {}
+        }
+        let retained = try await store.heads(s)
+        XCTAssertEqual(retained.first?.value?.secret.utf8.map { $0 }, Array("mock caf\u{e9}".utf8))
         let after = try await store.offer(s, account: "fixture")
         XCTAssertEqual(after.state, next.state)
     }

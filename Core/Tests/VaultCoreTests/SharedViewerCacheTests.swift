@@ -32,7 +32,7 @@ final class SharedViewerCacheTests: XCTestCase {
         XCTAssertNil(try cache.cursor().checkpoint)
 
         let approved = try owner.add(fixture.viewer.publicKeys)
-        let revision = try owner.copyNote(Entry(kind: .note, title: "Synthetic", secret: "Body"))
+        let revision = try owner.copyNote(Entry(kind: .sharedNote, title: "Synthetic", secret: "Body"))
         var initial = try pull([genesis, approved], checkpoint: 2)
         let sealed = try owner.seal(revision)
         initial.revisions[SyncRevisionRef(epoch: sealed.epoch, id: revision.id)] = sealed.data
@@ -84,7 +84,7 @@ final class SharedViewerCacheTests: XCTestCase {
         let approved = try owner.add(fixture.viewer.publicKeys)
         let removed = try owner.remove([fixture.viewer.deviceID]).directory
         let history = [genesis, approved, removed]
-        let revision = try owner.copyNote(Entry(kind: .note, title: "Synthetic after removal", secret: "Body"))
+        let revision = try owner.copyNote(Entry(kind: .sharedNote, title: "Synthetic after removal", secret: "Body"))
         let sealed = try owner.seal(revision)
         var offlineChanges = try pull(history, checkpoint: 2)
         offlineChanges.revisions[SyncRevisionRef(epoch: sealed.epoch, id: revision.id)] = sealed.data
@@ -104,7 +104,7 @@ final class SharedViewerCacheTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: fixture.url.deletingLastPathComponent()) }
         var (owner, genesis) = try SharedVaultOwner.create(admin: fixture.admin, device: SharedDeviceIdentity())
         let approved = try owner.add(fixture.viewer.publicKeys)
-        let revision = try owner.copyNote(Entry(kind: .note, title: "Synthetic", secret: "Body"))
+        let revision = try owner.copyNote(Entry(kind: .sharedNote, title: "Synthetic", secret: "Body"))
         let sealed = try owner.seal(revision)
         let ref = SyncRevisionRef(epoch: sealed.epoch, id: revision.id)
         let omitted = try pull([genesis, approved], checkpoint: 1)
@@ -140,7 +140,7 @@ final class SharedViewerCacheTests: XCTestCase {
         let initial = try pull([genesis, approved], checkpoint: 1)
         var broken = initial
         let missingParent = Revision(id: UUID(), item: UUID(), parents: [UUID()],
-                                     value: Entry(kind: .note, title: "Synthetic", secret: "Body"))
+                                     value: Entry(kind: .sharedNote, title: "Synthetic", secret: "Body"))
         let sealed = try owner.seal(missingParent)
         broken.revisions[SyncRevisionRef(epoch: sealed.epoch, id: missingParent.id)] = sealed.data
         XCTAssertThrowsError(try cache.apply(broken, since: before, device: fixture.viewer, validateAccount: .unrestricted))

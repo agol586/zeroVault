@@ -30,9 +30,11 @@ extension VaultStore {
             }
             var graph = try history(db, box, vek)
             guard graph.byID[Self.debugSampleOrigin] != nil else { throw VaultError.duplicate }
-            for revision in revisions {
-                try graph.insert(revision)
-                try encodeRevision(revision, in: db, box: box, key: vek)
+            try withRevisionBatch(in: db, box: box, key: vek) { write in
+                for revision in revisions {
+                    try graph.insert(revision)
+                    try write(revision, nil)
+                }
             }
             try updateSyncSummary(graph, in: db)
         }
@@ -52,11 +54,10 @@ private func debugSampleEntries() throws -> [Entry] {
     let base32 = "JBSWY3DPEHPK3PXP"
     let longNote = (1...24).map { "\($0). 在测试环境中核对第 \($0) 项配置。" }.joined(separator: "\n")
     var entries = [
-        Entry(kind: .note, title: "交接便签", secret: "下次演练前更新联系人。"),
-        Entry(kind: .note, title: "发布检查清单 · Release checklist", secret: "# 准备\n\n- 核对配置\n- 运行测试\n\n## 验收\n\n" + longNote),
-        Entry(kind: .note, title: "待补充的笔记", secret: ""),
-        Entry(kind: .note, title: "交接便签", secret: "同名条目，用于核对选择、搜索与编辑。"),
-        Entry(kind: .note, title: "跨地区上线交接与恢复演练记录 · Zürich / 東京 / São Paulo", secret: "联系人：测试团队 🧪"),
+        Entry(kind: .sharedNote, title: "交接便签", secret: "下次演练前更新联系人。"),
+        Entry(kind: .secret, title: "发布检查清单 · Release checklist", secret: "# 准备\n\n- 核对配置\n- 运行测试\n\n## 验收\n\n" + longNote),
+        Entry(kind: .sharedNote, title: "交接便签", secret: "同名条目，用于核对选择、搜索与编辑。"),
+        Entry(kind: .sharedNote, title: "跨地区上线交接与恢复演练记录 · Zürich / 東京 / São Paulo", secret: "联系人：测试团队 🧪"),
         account(.login, "工程账号", user: "dev", secret: LoginPasswordGenerator.generate(includingSymbols: true)),
         account(.login, "有两个验证器的账号", user: "ops", secret: "demo-reused"),
         account(.login, "备用账号", user: "backup", secret: "demo-reused"),
@@ -67,9 +68,13 @@ private func debugSampleEntries() throws -> [Entry] {
         Entry(kind: .totp, title: "独立验证器", secret: "MFRGGZDFMZTWQ2LK"),
         Entry(kind: .environment, title: "单变量环境", secret: "APP_MODE=demo"),
         Entry(kind: .environment, title: "集成测试环境", secret: "# Synthetic fixture\nAPI_URL=https://\(domain)/v1\nREGION=本地测试\nOPTIONAL=\nFILTER=name=value"),
-        Entry(kind: .token, title: "只读 API Token", secret: "demo_read_\(batch)"),
-        Entry(kind: .token, title: "长 API Token", secret: "demo_" + String(repeating: batch, count: 16))
+        Entry(kind: .secret, title: "只读 API Token", secret: "demo_read_\(batch)"),
+        Entry(kind: .secret, title: "长 API Token", secret: "demo_" + String(repeating: batch, count: 16))
     ]
+
+    var credential = Entry(kind: .secret, title: "开发服务", secret: "mock_first\nmock_second")
+    try credential.setCredentialDetails(uri: "https://\(domain)/v1", note: "仅用于本机演示")
+    entries.append(credential)
 
     var inventory = HardwareInventory()
     inventory.serial = "DEMO-\(batch)"

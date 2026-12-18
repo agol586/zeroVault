@@ -3,7 +3,7 @@ import Foundation
 public enum VaultError: LocalizedError, Equatable {
     case masterConfirmationRequired
     case unsupportedAlgorithm
-    case name, duplicate, copyName, backupSizeLimit, locked, invalid, version, changed, io, password, weakPassword, authentication, keychain, deviceEnvelopeKeychain, memory, deviceRequired, immutablePrivateKey
+    case name, duplicate, copyName, backupSizeLimit, locked, invalid, version, changed, io, password, weakPassword, authentication, keychain, memory, deviceRequired, immutablePrivateKey
     public var errorDescription: String? {
         switch self {
         case .masterConfirmationRequired: return "请重新输入保险箱主密码以继续使用本机解锁。"
@@ -24,7 +24,6 @@ public enum VaultError: LocalizedError, Equatable {
         case .deviceRequired: return "请先为此箱启用设备生物识别。"
         case .memory: return "无法分配受保护的密钥内存，请锁定其他保险箱后重试。"
         case .keychain: return "无法访问本机保险箱目录密钥，请检查系统钥匙串。"
-        case .deviceEnvelopeKeychain: return "无法读取钥匙串中的旧生物识别设置。请用主密码解锁并重新启用本箱生物识别。"
         }
     }
 }
@@ -47,14 +46,21 @@ public enum VaultName {
 public struct Box: Identifiable, Codable, Hashable, Sendable {
     public let id: UUID
     public let name: String
+
+    /// The local catalog admits only one vault per identity and per normalized filename.
+    public func conflictsInCatalog(with other: Box) -> Bool {
+        id == other.id || VaultName.key(name) == VaultName.key(other.name)
+    }
 }
 
 public struct Entry: Codable, Equatable, Sendable {
     public enum Kind: String, Codable, Sendable, CaseIterable {
-        case note, login, totp, hardware, environment, ssh, seed, passkey, token, sshPublic
+        case secret, login, totp, passkey, ssh, sshPublic, environment, seed, hardware, sharedNote
+        public var isCredential: Bool { self == .secret || self == .login }
+
         public var label: String {
             switch self {
-            case .note: "安全笔记"
+            case .sharedNote: "共享笔记草稿"
             case .login: "登录凭据"
             case .totp: "动态验证码"
             case .hardware: "实体密钥"
@@ -62,7 +68,7 @@ public struct Entry: Codable, Equatable, Sendable {
             case .ssh: "SSH 私钥"
             case .sshPublic: "SSH 公钥或用户证书"
             case .seed: "助记词"
-            case .token: "API Token"
+            case .secret: "机密信息"
             case .passkey: "通行密钥"
             }
         }
@@ -71,6 +77,21 @@ public struct Entry: Codable, Equatable, Sendable {
     public var title: String
     public var username: String
     public var service: String?
+    public private(set) var uri: String?
+    public private(set) var note: String?
+
+    /// A reference URI never grants a capability. Only Login associates a host with AutoFill.
+    public mutating func setCredentialDetails(uri input: String, note: String) throws {
+        guard kind.isCredential else { throw VaultError.invalid }
+        let address = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        let domain = try kind.credentialDomain(for: address)
+        service = domain
+        uri = address.isEmpty ? nil : address
+        self.note = note.isEmpty ? nil : note
+    }
+
+    public var credentialAddress: String? { uri ?? (kind == .login ? service : nil) }
+
     private var labels: [String]?
     public var tags: [String] {
         get { labels ?? [] }
@@ -93,7 +114,6 @@ public struct Entry: Codable, Equatable, Sendable {
         let key = VaultName.key(name)
         return tags.contains { VaultName.key($0) == key }
     }
-    // v1 entries written before favorites omit this key. Keep the default representation sparse.
     private var favorite: Bool?
     public var isFavorite: Bool {
         get { favorite == true }
@@ -140,61 +160,19 @@ public struct Entry: Codable, Equatable, Sendable {
 
 extension Entry {
     private enum CodingKeys: String, CodingKey {
-        case kind, title, username, service, labels, favorite, sshCertificate, sshComment, walletAddresses, walletRecoveryVerified, hardware, secret
+        case kind, title, username, service, uri, note, labels, favorite, sshCertificate, sshComment, walletAddresses, walletRecoveryVerified, hardware, secret
     }
 
-    /// The v1 readers already skip hardware inventory in SSH and credential-provider queries.
-    /// Keep the opaque SEP representation in a field that those readers preserve in archives and metadata edits.
-    private struct DeviceBoundPayload: Codable {
-        private static let defaultPrefix = "zerovault-sep-v1:"
-        private static let supportedPrefixes: [String] = {
-            var prefixes = [defaultPrefix]
-            for prefix in HardwareSSHAlgorithm.allCases.map({ $0.format.inventoryPrefix }) where !prefixes.contains(prefix) {
-                prefixes.append(prefix)
-            }
-            return prefixes
-        }()
-        let kind: Kind
-        let secret: String
-        let username: String
-        let service: String?
-        let sshCertificate: String?
-        let sshComment: String?
-
-        init(_ value: Entry) {
-            kind = value.kind
-            secret = value.secret
-            username = value.username
-            service = value.service
-            sshCertificate = value.sshCertificate
-            sshComment = value.sshComment
+    private func validateStorage() throws {
+        if let uri {
+            guard kind.isCredential, try kind.credentialDomain(for: uri) == service else { throw VaultError.invalid }
         }
-
-        private var storagePrefix: String {
-            guard kind == .ssh else { return Self.defaultPrefix }
-            return HardwareSSHAlgorithm.format(forSecret: secret)?.inventoryPrefix ?? Self.defaultPrefix
-        }
-
-        func inventory() throws -> HardwareInventory {
-            var inventory = HardwareInventory()
-            inventory.serial = "SEP"
-            inventory.services = "在新版 ZeroVault 中管理此 Secure Enclave 档案"
-            // Legacy readers compare this string when reconciling equal revision IDs.
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = .sortedKeys
-            // Older readers leave a v2 inventory opaque and can still open the rest of the vault.
-            inventory.recovery = storagePrefix + (try encoder.encode(self)).base64EncodedString()
-            return inventory
-        }
-
-        static func decodeInventory(_ inventory: HardwareInventory) throws -> Self? {
-            guard inventory.serial == "SEP",
-                  let marker = supportedPrefixes.first(where: { inventory.recovery.hasPrefix($0) }) else { return nil }
-            guard let data = Data(base64Encoded: String(inventory.recovery.dropFirst(marker.count))) else { throw VaultError.invalid }
-            let payload = try JSONDecoder().decode(Self.self, from: data)
-            guard payload.kind == .ssh || payload.kind == .passkey, marker == payload.storagePrefix else { throw VaultError.invalid }
-            return payload
-        }
+        if note != nil && !kind.isCredential { throw VaultError.invalid }
+        if kind == .passkey { _ = try VaultPasskey(entry: self) }
+        // Never expose an opaque device archive as editable recovery text.
+        if kind == .hardware, let hardware, hardware.serial == "SEP",
+           hardware.services == "在新版 ZeroVault 中管理此 Secure Enclave 档案",
+           hardware.recovery.hasPrefix("zerovault-sep-") { throw VaultError.version }
     }
 
     public init(from decoder: Decoder) throws {
@@ -203,6 +181,8 @@ extension Entry {
         title = try values.decode(String.self, forKey: .title)
         username = try values.decode(String.self, forKey: .username)
         service = try values.decodeIfPresent(String.self, forKey: .service)
+        uri = try values.decodeIfPresent(String.self, forKey: .uri)
+        note = try values.decodeIfPresent(String.self, forKey: .note)
         labels = try values.decodeIfPresent([String].self, forKey: .labels)
         favorite = try values.decodeIfPresent(Bool.self, forKey: .favorite)
         sshCertificate = try values.decodeIfPresent(String.self, forKey: .sshCertificate)
@@ -212,39 +192,26 @@ extension Entry {
         hardware = try values.decodeIfPresent(HardwareInventory.self, forKey: .hardware)
         secret = try values.decode(String.self, forKey: .secret)
 
-        if kind == .hardware, let hardware, let payload = try DeviceBoundPayload.decodeInventory(hardware) {
-            kind = payload.kind
-            secret = payload.secret
-            username = payload.username
-            service = payload.service
-            sshCertificate = payload.sshCertificate
-            sshComment = payload.sshComment
-            self.hardware = nil
-            guard isDeviceBound else { throw VaultError.invalid }
-        }
+        try validateStorage()
     }
 
     public func encode(to encoder: Encoder) throws {
+        try validateStorage()
         var values = encoder.container(keyedBy: CodingKeys.self)
         try values.encode(title, forKey: .title)
         try values.encodeIfPresent(labels, forKey: .labels)
         try values.encodeIfPresent(favorite, forKey: .favorite)
-        if isDeviceBound {
-            try values.encode(Kind.hardware, forKey: .kind)
-            try values.encode("", forKey: .username)
-            try values.encode("", forKey: .secret)
-            try values.encode(DeviceBoundPayload(self).inventory(), forKey: .hardware)
-        } else {
-            try values.encode(kind, forKey: .kind)
-            try values.encode(username, forKey: .username)
-            try values.encode(secret, forKey: .secret)
-            try values.encodeIfPresent(service, forKey: .service)
-            try values.encodeIfPresent(hardware, forKey: .hardware)
-            try values.encodeIfPresent(sshCertificate, forKey: .sshCertificate)
-            try values.encodeIfPresent(sshComment, forKey: .sshComment)
-            try values.encodeIfPresent(walletAddresses, forKey: .walletAddresses)
-            try values.encodeIfPresent(walletRecoveryVerified, forKey: .walletRecoveryVerified)
-        }
+        try values.encode(kind, forKey: .kind)
+        try values.encode(username, forKey: .username)
+        try values.encode(secret, forKey: .secret)
+        try values.encodeIfPresent(service, forKey: .service)
+        try values.encodeIfPresent(uri, forKey: .uri)
+        try values.encodeIfPresent(note, forKey: .note)
+        try values.encodeIfPresent(hardware, forKey: .hardware)
+        try values.encodeIfPresent(sshCertificate, forKey: .sshCertificate)
+        try values.encodeIfPresent(sshComment, forKey: .sshComment)
+        try values.encodeIfPresent(walletAddresses, forKey: .walletAddresses)
+        try values.encodeIfPresent(walletRecoveryVerified, forKey: .walletRecoveryVerified)
     }
 }
 
@@ -255,20 +222,36 @@ public struct Revision: Identifiable, Codable, Equatable, Sendable {
     public let value: Entry?
     public var createdAt: Date? = nil
 
-    // Each previous writer drops only the fields its schema did not know.
-    fileprivate func matchesOlderWriter(_ other: Revision) -> Bool {
-        guard id == other.id, item == other.item, parents == other.parents else { return false }
-        var entry = value
-        entry?.sshComment = nil
-        if entry == other.value && createdAt == other.createdAt { return true }
-        entry?.walletRecoveryVerified = nil
-        if entry == other.value && createdAt == other.createdAt { return true }
-        entry?.walletAddresses = nil
-        if entry == other.value && createdAt == other.createdAt { return true }
-        entry?.tags = []
-        if entry == other.value && createdAt == other.createdAt { return true }
-        entry?.isFavorite = false
-        return entry == other.value && other.createdAt == nil
+    // Only authenticated storage may carry an unavailable entry. Never encode it as a deletion.
+    private(set) var unavailablePayload: Data? = nil
+    var isUnavailable: Bool { unavailablePayload != nil }
+    private enum CodingKeys: CodingKey { case id, item, parents, value, createdAt }
+
+    static func authenticated(_ bytes: Data) throws -> Revision {
+        let decoder = JSONDecoder()
+        do { return try decoder.decode(Self.self, from: bytes) }
+        catch VaultError.version {
+            struct Index: Decodable {
+                let id, item: UUID
+                let parents: Set<UUID>
+                let createdAt: Date?
+            }
+            let index = try decoder.decode(Index.self, from: bytes)
+            var record = Revision(id: index.id, item: index.item, parents: index.parents,
+                                  value: nil, createdAt: index.createdAt)
+            record.unavailablePayload = bytes
+            return record
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        guard !isUnavailable else { throw VaultError.version }
+        var fields = encoder.container(keyedBy: CodingKeys.self)
+        try fields.encode(id, forKey: .id)
+        try fields.encode(item, forKey: .item)
+        try fields.encode(parents, forKey: .parents)
+        try fields.encodeIfPresent(value, forKey: .value)
+        try fields.encodeIfPresent(createdAt, forKey: .createdAt)
     }
 }
 
@@ -279,24 +262,46 @@ public struct RevisionSummary: Identifiable, Sendable {
     public let parents: Set<UUID>
     public let isDeleted: Bool
     public let isHead: Bool
+    public let environmentRestrictions: EnvironmentRestrictions?
 }
 
 struct History {
-    var byID: [UUID: Revision] = [:]
+    private(set) var byID: [UUID: Revision] = [:]
+    private(set) var unavailableItems = Set<UUID>()
+    // Keep a reference to one non-deletion revision per item, independent of arrival order.
+    private var valueRevisionByItem: [UUID: UUID] = [:]
+
     /// Returns true if the incoming representation should be persisted.
     @discardableResult
     mutating func insert(_ r: Revision) throws -> Bool {
         if let old = byID[r.id] {
-            if old == r || old.matchesOlderWriter(r) { return false }
-            guard r.matchesOlderWriter(old) else { throw VaultError.invalid }
+            // Swift String equality normalizes Unicode. Credential bytes must
+            // also agree before treating an authenticated replay as a no-op.
+            guard old == r else { throw VaultError.invalid }
+            if let a = old.value, let b = r.value, !a.secret.utf8.elementsEqual(b.secret.utf8) {
+                throw VaultError.invalid
+            }
+            return false
         }
+        if let value = r.value {
+            let id = valueRevisionByItem[r.item, default: r.id]
+            if let prior = byID[id]?.value, prior.hasPrivateKey || value.hasPrivateKey {
+                guard prior.kind == value.kind,
+                      prior.secret.utf8.elementsEqual(value.secret.utf8),
+                      value.kind != .passkey || prior.service == value.service else {
+                    throw VaultError.immutablePrivateKey
+                }
+            }
+            valueRevisionByItem[r.item] = id
+        }
+        if r.isUnavailable { unavailableItems.insert(r.item) }
         byID[r.id] = r
         return true
     }
 
     func deletedTitles() -> [UUID: String] {
         var children: [UUID: [UUID]] = [:]
-        for revision in byID.values where revision.value == nil {
+        for revision in byID.values where revision.value == nil && !revision.isUnavailable {
             for parent in revision.parents { children[parent, default: []].append(revision.id) }
         }
         // Multi-source BFS gives each tombstone its nearest live ancestor. Sorted
@@ -327,56 +332,54 @@ struct History {
 
     func heads() -> [Revision] {
         let parents = Set(byID.values.flatMap(\.parents))
-        return byID.values.filter { !parents.contains($0.id) }
+        // Hide the entire item so an unavailable descendant cannot revive an older credential.
+        return byID.values.filter { !parents.contains($0.id) && !unavailableItems.contains($0.item) }
             .sorted { $0.id.uuidString < $1.id.uuidString }
     }
-    /// Established keys survive deletion. For legacy conflicts, an edit can select an
-    /// existing branch. An initial import preserves the source's historical revisions.
-    func validatePrivateKeyEdits(_ additions: [Revision]) throws {
-        let changes = additions.filter { $0.value != nil && byID[$0.id] == nil }
-        guard !changes.isEmpty, !byID.isEmpty else { return }
-        let items = Set(changes.map(\.item))
-        var pending = heads().filter { items.contains($0.item) }
-        var previous: [UUID: [Entry]] = [:]
-        var visited = Set<UUID>()
-        while let tip = pending.popLast() {
-            guard visited.insert(tip.id).inserted else { continue }
-            if let entry = tip.value {
-                previous[tip.item, default: []].append(entry)
-            } else {
-                pending.append(contentsOf: tip.parents.compactMap { byID[$0] })
+
+    /// A partial import may extend hidden history. It must never hide an existing
+    /// readable item or install a usable credential in place of an unknown one.
+    func validateMergeVisibility(_ additions: [Revision]) throws {
+        var newlyHidden = Set<UUID>()
+        for revision in additions where byID[revision.id] == nil {
+            if unavailableItems.contains(revision.item) {
+                guard revision.value == nil else { throw VaultError.version }
+            } else if revision.isUnavailable {
+                newlyHidden.insert(revision.item)
             }
         }
-        for revision in changes {
-            guard let value = revision.value, let prior = previous[revision.item],
-                  value.hasPrivateKey || prior.contains(where: \.hasPrivateKey) else { continue }
-            guard value.hasPrivateKey, prior.contains(where: {
-                $0.kind == value.kind && $0.secret.utf8.elementsEqual(value.secret.utf8) &&
-                (value.kind != .passkey || $0.service == value.service)
-            }) else { throw VaultError.immutablePrivateKey }
+        if !newlyHidden.isEmpty && byID.values.contains(where: { newlyHidden.contains($0.item) }) {
+            throw VaultError.version
         }
     }
 
     func validate() throws {
+        _ = try validatedOrder()
+    }
+
+    /// Validate the entire graph, including hidden entries and already uploaded ancestors.
+    /// The queue doubles as the parent-first result, processing each edge once.
+    func validatedOrder() throws -> [UUID] {
         var children: [UUID: [UUID]] = [:]
         var remaining: [UUID: Int] = [:]
-        var ready: [UUID] = []
-        for r in byID.values {
-            remaining[r.id] = r.parents.count
-            if r.parents.isEmpty { ready.append(r.id) }
-            for p in r.parents {
-                guard byID[p]?.item == r.item else { throw VaultError.invalid }
-                children[p, default: []].append(r.id)
+        var order: [UUID] = []
+        for revision in byID.values {
+            if revision.parents.isEmpty { order.append(revision.id) }
+            else { remaining[revision.id] = revision.parents.count }
+            for parent in revision.parents {
+                guard byID[parent]?.item == revision.item else { throw VaultError.invalid }
+                children[parent, default: []].append(revision.id)
             }
         }
-        var visited = 0
-        while let next = ready.popLast() {
-            visited += 1
-            for c in children[next, default: []] {
-                remaining[c, default: 0] -= 1
-                if remaining[c] == 0 { ready.append(c) }
+        var index = 0
+        while index < order.count {
+            for child in children[order[index]] ?? [] {
+                remaining[child, default: 0] -= 1
+                if remaining[child] == 0 { order.append(child) }
             }
+            index += 1
         }
-        guard visited == byID.count else { throw VaultError.invalid }
+        guard order.count == byID.count else { throw VaultError.invalid }
+        return order
     }
 }

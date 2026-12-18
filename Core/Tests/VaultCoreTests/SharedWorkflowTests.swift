@@ -113,7 +113,7 @@ final class SharedWorkflowTests: XCTestCase {
         XCTAssertEqual(approvalWrites, 2)
 
         let personalItem = UUID()
-        let personal = Entry(kind: .note, title: "Synthetic shared note", secret: "Initial text")
+        let personal = Entry(kind: .sharedNote, title: "Synthetic shared note", secret: "Initial text")
         try await restarted.save(personal, item: personalItem, parents: [], session: resumed)
         let all = try await restarted.heads(resumed)
         let source = try XCTUnwrap(all.first { $0.item == personalItem })
@@ -133,7 +133,7 @@ final class SharedWorkflowTests: XCTestCase {
             XCTFail("The administration entry cannot be copied")
         } catch SharedVaultError.entryNotShareable {}
         try await restarted.copySharedNote(resumed, connection: remote, revisionID: source.id)
-        try await restarted.save(Entry(kind: .note, title: personal.title, secret: "Personal edit"),
+        try await restarted.save(Entry(kind: .sharedNote, title: personal.title, secret: "Personal edit"),
                                  item: personalItem, parents: [source.id], session: resumed)
         guard case .available(let revisions) = try await viewer.refreshSharedViewer(viewerSession, connection: shared) else {
             return XCTFail("Approved Viewer should open the note")
@@ -278,7 +278,7 @@ final class SharedWorkflowTests: XCTestCase {
         }
         func publish(_ title: String, from owner: VaultStore, session: Session) async throws {
             let item = UUID()
-            try await owner.save(Entry(kind: .note, title: title, secret: "Synthetic"), item: item, parents: [], session: session)
+            try await owner.save(Entry(kind: .sharedNote, title: title, secret: "Synthetic"), item: item, parents: [], session: session)
             let heads = try await owner.heads(session)
             let source = try XCTUnwrap(heads.first { $0.item == item })
             try await owner.copySharedNote(session, connection: remote, revisionID: source.id)
@@ -322,7 +322,7 @@ final class SharedWorkflowTests: XCTestCase {
         let keep = Revision(id: UUID(), item: admin.item, parents: [admin.id], value: admin.value)
         let deleted = Revision(id: UUID(), item: admin.item, parents: [admin.id], value: nil)
         for head in [keep, deleted] {
-            try await owner.encodeRevision(head, in: db, box: session.box, key: key)
+            try await owner.appendMockRevision(head, in: db, box: session.box, key: key)
         }
         let member = SharedDeviceIdentity().publicKeys
         do {
@@ -333,7 +333,7 @@ final class SharedWorkflowTests: XCTestCase {
         let writes = await objects.writes
         XCTAssertEqual(writes, 1)
         let tombstone = Revision(id: UUID(), item: admin.item, parents: [keep.id, deleted.id], value: nil)
-        try await owner.encodeRevision(tombstone, in: db, box: session.box, key: key)
+        try await owner.appendMockRevision(tombstone, in: db, box: session.box, key: key)
         let backup = try await owner.export(session, password: password, authorization: .masterPassword(password))
         let replacement = try store("replacement")
         let preview = try await replacement.inspect(backup, password: password)
@@ -400,7 +400,7 @@ final class SharedWorkflowTests: XCTestCase {
         let admin = try XCTUnwrap(history.heads().first)
         for value in [admin.value, nil] {
             let version = Revision(id: UUID(), item: admin.item, parents: [admin.id], value: value)
-            try await restored.encodeRevision(version, in: db, box: box, key: key)
+            try await restored.appendMockRevision(version, in: db, box: box, key: key)
         }
         let conflicted = try await restored.recoverableSharedOwnerIDs(reopened)
         XCTAssertTrue(conflicted.isEmpty)

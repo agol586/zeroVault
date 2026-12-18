@@ -101,13 +101,7 @@ final class LocalUnlockIntegrationTests: XCTestCase {
     }
 
     private func fixture(_ store: VaultStore, name: String = "Fixture") async throws -> Session {
-        let session = try await store.createAndUnlock(name: name, password: password)
-        // Write the pre-feature local format explicitly, avoiding the legacy system Keychain.
-        let db = try Database(await store.url(name))
-        let sealed = try Cipher.seal(Data("{}".utf8), key: directoryKey,
-                                     domain: "local-device-envelope/1/" + session.box.id.uuidString)
-        try db.setDeviceAuthorization(sealed)
-        return session
+        try await store.createAndUnlock(name: name, password: password)
     }
 
     private func expect(_ error: VaultError, file: StaticString = #filePath, line: UInt = #line,
@@ -115,6 +109,26 @@ final class LocalUnlockIntegrationTests: XCTestCase {
         do { try await operation(); XCTFail("Expected \(error)", file: file, line: line) }
         catch let received as VaultError { XCTAssertEqual(received, error, file: file, line: line) }
         catch { XCTFail("Unexpected error: \(error)", file: file, line: line) }
+    }
+
+    func testMissingAlgorithmBlocksDeviceUnlockButPreservesMasterAccessAndRecord() async throws {
+        let target = try store(at: directory())
+        let session = try await fixture(target)
+        let box = session.box
+        let db = try Database(await target.url(box.name))
+        let envelope: [String: Any] = [
+            "version": 1, "boxID": box.id.uuidString, "protectedKey": "", "peer": "", "wrapped": ""
+        ]
+        let clear = try JSONSerialization.data(withJSONObject: ["envelope": envelope])
+        let sealed = try Cipher.seal(clear, key: directoryKey, domain: "local-device-envelope/1/" + box.id.uuidString)
+        try db.setDeviceAuthorization(sealed)
+        await target.lock(box)
+        await expect(.version) { _ = try await target.biometricUnlock(box) }
+        let reopened = try await target.unlock(box, password: password)
+        await expect(.version) { try await target.disableBiometrics(reopened) }
+        XCTAssertEqual(try db.deviceAuthorization(), sealed)
+        let attempts = await prompt.policies
+        XCTAssertTrue(attempts.isEmpty)
     }
 
     func testReenrollmentReplacesOnlyTheSelectedUnsupportedEnvelope() async throws {
@@ -206,20 +220,12 @@ final class LocalUnlockIntegrationTests: XCTestCase {
         await expect(.locked) { try await settings.enableBiometrics(first, password: password, algorithm: .mlkem768) }
 
         let fresh = try await settings.biometricUnlock(box)
-        let database = await settings.url(box.name)
-        func sql(_ statement: String) throws {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
-            process.arguments = [database.path, statement]
-            try process.run()
-            process.waitUntilExit()
-            XCTAssertEqual(process.terminationStatus, 0)
-        }
-        try sql("CREATE TRIGGER fail_enrollment BEFORE INSERT ON device_authorization BEGIN SELECT RAISE(ABORT, 'fixture'); END")
+        let db = try Database(await settings.url(box.name))
+        try db.execute("CREATE TRIGGER fail_enrollment BEFORE INSERT ON device_authorization BEGIN SELECT RAISE(ABORT, 'fixture'); END")
         await expect(.io) { try await settings.enableBiometrics(fresh, password: password, algorithm: .mlkem768) }
         let retained = try await settings.readDeviceEnvelope(box)
         XCTAssertEqual(retained, original)
-        try sql("DROP TRIGGER fail_enrollment")
+        try db.execute("DROP TRIGGER fail_enrollment")
         try await settings.enableBiometrics(fresh, password: password, algorithm: .mlkem768)
         let upgraded = try await settings.biometricEnrollment(box)
         XCTAssertEqual(upgraded?.algorithmIdentifier, DeviceEnvelopeAlgorithm.mlkem768.rawValue)
@@ -324,7 +330,7 @@ final class LocalUnlockIntegrationTests: XCTestCase {
         let remote = try await replica.unlock(replicaBox, password: password)
         try await replica.enableBiometrics(remote, password: password)
         func snapshot(adding title: String) async throws -> Data {
-            try await replica.save(Entry(kind: .note, title: title, secret: "Synthetic"), item: UUID(), parents: [], session: remote)
+            try await replica.save(Entry(kind: .secret, title: title, secret: "Synthetic"), item: UUID(), parents: [], session: remote)
             return try await replica.export(remote, password: archivePassword, authorization: .biometrics)
         }
         let older = try await snapshot(adding: "First")
@@ -400,11 +406,19 @@ final class LocalUnlockIntegrationTests: XCTestCase {
         XCTAssertEqual(unwraps.withLock { $0 }, 4)
     }
 
-    func testLegacyVaultRequiresExplicitOptInAndMacUnlockCannotAuthorizeSensitiveUse() async throws {
+    func testFreshVaultRequiresExplicitOptInAndMacUnlockCannotAuthorizeSensitiveUse() async throws {
         let url = directory()
         let original = try store(at: url)
         let session = try await fixture(original)
         let box = session.box
+        let path = await original.url(box.name)
+        let db = try Database(path)
+        let before = try Data(contentsOf: path)
+        XCTAssertNil(try db.deviceAuthorization())
+        let enrollment = try await original.biometricEnrollment(box)
+        XCTAssertNil(enrollment)
+        await expect(.deviceRequired) { _ = try await original.biometricUnlock(box) }
+        XCTAssertEqual(try Data(contentsOf: path), before)
         let status = try await original.localUnlockStatus(box)
         XCTAssertFalse(status.allowsMacPassword)
         XCTAssertEqual(status.interval, .never)
@@ -414,7 +428,7 @@ final class LocalUnlockIntegrationTests: XCTestCase {
         }
         let attempts = await prompt.policies
         XCTAssertTrue(attempts.isEmpty)
-        let value = Entry(kind: .note, title: "Test", secret: "Synthetic note")
+        let value = Entry(kind: .secret, title: "Test", secret: "Synthetic note")
         try await original.save(value, item: UUID(), parents: [], session: session)
         try await original.configureLocalUnlock(session, password: password, allowMacPassword: true, interval: .twoWeeks)
         await original.lockAll()
@@ -486,10 +500,8 @@ final class LocalUnlockIntegrationTests: XCTestCase {
         let box = session.box
         let key = try await store.key(session)
         let wrapped = try key.withUnsafeBytes { try Cipher.seal(Data($0), key: wrappingKey, domain: box.id.uuidString) }
-        let legacy = DeviceEnvelope(version: 1, boxID: box.id, protectedKey: Data(), peer: Data(), wrapped: wrapped)
-        let db = try Database(await store.url(box.name))
-        let oldRecord = try JSONEncoder().encode(["envelope": legacy])
-        try db.setDeviceAuthorization(Cipher.seal(oldRecord, key: directoryKey, domain: "local-device-envelope/1/" + box.id.uuidString))
+        let envelope = DeviceEnvelope(version: 1, boxID: box.id, protectedKey: Data(), peer: Data(), wrapped: wrapped)
+        try await store.saveDeviceEnvelope(envelope, for: box)
         await prompt.next { throw LAError(.userCancel) }
         do {
             try await store.configureLocalUnlock(session, password: password, allowMacPassword: true, interval: .twoWeeks)
@@ -536,10 +548,11 @@ final class LocalUnlockIntegrationTests: XCTestCase {
         let store = try store(at: directory())
         let first = try await fixture(store)
         let box = first.box
-        try await store.save(Entry(kind: .note, title: "Recovery fixture", secret: "Synthetic note"),
+        try await store.save(Entry(kind: .secret, title: "Recovery fixture", secret: "Synthetic note"),
                              item: UUID(), parents: [], session: first)
         let before = try await store.contents(first).heads
         let database = try Database(await store.url(box.name))
+        try await store.disableBiometrics(first)
         let healthy = try XCTUnwrap(database.deviceAuthorization())
         let noDamage = try await store.localAuthorizationReset(first)
         XCTAssertNil(noDamage)
@@ -701,8 +714,18 @@ final class LocalUnlockIntegrationTests: XCTestCase {
         try await vault.save(Entry(kind: .ssh, title: "SSH fixture", secret: secret), item: item, parents: [], session: initial)
         try await vault.enableBiometrics(initial, password: password)
         let identities = try await VaultStore.sshAgentIdentities(vault.heads(initial), includeComments: false)
-        let message = Data("Synthetic request".utf8)
-        let packet = Data([13]) + SSHWire.field(identity.publicBlob) + SSHWire.field(message) + SSHWire.word(0)
+        func packet(_ message: Data) -> Data {
+            Data([13]) + SSHWire.field(identity.publicBlob) + SSHWire.field(message) + SSHWire.word(0)
+        }
+        func signatureRequest(_ namespace: String) -> Data {
+            let header = Data("SSHSIG".utf8) + SSHWire.text(namespace) + SSHWire.field(Data())
+            return packet(header + SSHWire.text("sha256") + SSHWire.field(Data(repeating: 1, count: 32)))
+        }
+        let hostKey = try SSHIdentity(SSHIdentity.generate(.ed25519)).publicBlob
+        let hosts = "mock-host.example ssh-ed25519 " + hostKey.base64EncodedString()
+        let login = SSHWire.field(Data([1])) + Data([50]) + SSHWire.text("mock-user") + SSHWire.text("ssh-connection")
+        let fields = SSHWire.text("publickey-hostbound-v00@openssh.com") + Data([1]) + SSHWire.text("ssh-ed25519")
+        let loginRequest = packet(login + fields + SSHWire.field(identity.publicBlob) + SSHWire.field(hostKey))
         await vault.lock(initial.box)
 
         let list = try await vault.agentReply(Data([11]), box: initial.box, identities: identities, peer: peer,
@@ -717,15 +740,21 @@ final class LocalUnlockIntegrationTests: XCTestCase {
         XCTAssertEqual(try keys.string(), "")
 
         for result in [SSHAgentRequest.End.refused, .timedOut] {
+            let request = result == .refused ? loginRequest : signatureRequest("mock-namespace")
             do {
-                _ = try await vault.agentReply(packet, box: initial.box, identities: identities, peer: peer,
-                                               revealComments: false) { _ in throw result }
+                _ = try await vault.agentReply(request, box: initial.box, identities: identities, peer: peer,
+                                               revealComments: false, knownHosts: hosts) { prompt in
+                    if result == .refused {
+                        XCTAssertEqual(prompt.purpose, .login(user: "mock-user", knownHost: "mock-host.example"))
+                    }
+                    throw result
+                }
                 XCTFail("An unapproved request must not sign")
             } catch let error as SSHAgentRequest.End { XCTAssertEqual(error, result) }
         }
         await expect(.locked) { _ = try await vault.sshAudit(initial, item: item) }
 
-        let signature = try await vault.agentReply(packet, box: initial.box, identities: identities, peer: peer,
+        let signature = try await vault.agentReply(signatureRequest("git"), box: initial.box, identities: identities, peer: peer,
                                                    revealComments: false) { [password] request in
             XCTAssertEqual(request.box, initial.box)
             XCTAssertEqual(request.process, peer)
@@ -741,19 +770,45 @@ final class LocalUnlockIntegrationTests: XCTestCase {
         let active = try await reopened.unlock(initial.box, password: password)
         let events = try await reopened.sshAudit(active, item: item)
         XCTAssertEqual(events.map(\.result), [.signed, .timedOut, .refused])
+        XCTAssertEqual(events.map { $0.trace?.decision }, [.approved, nil, .denied])
+        XCTAssertEqual(events.map(\.purpose), [.git, .sshsig, .login])
+        let decodedHistory = try JSONEncoder().encode(events)
+        for value in ["mock-user", "mock-host.example", "mock-namespace"] {
+            XCTAssertNil(decodedHistory.range(of: Data(value.utf8)))
+        }
         let boxHistory = try await reopened.sshAudit(active)
         XCTAssertEqual(boxHistory, events)
         XCTAssertTrue(events.allSatisfy { $0.process == peer && $0.fingerprint == identity.fingerprint })
         let db = try Database(await reopened.url(initial.box.name))
-        var sealed = try XCTUnwrap(db.sshAudit())
+        var sealed = try XCTUnwrap(db.auditData(.ssh))
         XCTAssertNil(sealed.range(of: Data(peer.utf8)))
         XCTAssertNil(sealed.range(of: Data(identity.fingerprint.utf8)))
         sealed[sealed.startIndex] ^= 1
-        try db.setSSHAudit(sealed)
+        try db.setLocalBlob("ssh_audit", sealed)
         await expect(.authentication) { _ = try await reopened.sshAudit(active, item: item) }
-        XCTAssertEqual(try db.sshAudit(), sealed)
+        XCTAssertEqual(try db.auditData(.ssh), sealed)
         let revisions = try await reopened.heads(active)
         XCTAssertEqual(revisions.map(\.item), [item])
+    }
+
+    func testSSHHistoryRetainsLatestCompletedRequestsOnceEach() async throws {
+        let vault = try store(at: directory())
+        let session = try await fixture(vault)
+        let secret = try SSHIdentity.generate(.ed25519)
+        let key = try SSHIdentity(secret)
+        try await vault.save(Entry(kind: .ssh, title: "Mock SSH", secret: secret), item: UUID(), parents: [], session: session)
+        let identities = try await VaultStore.sshAgentIdentities(vault.heads(session))
+        let packet = Data([13]) + SSHWire.field(key.publicBlob) + SSHWire.text("mock") + SSHWire.word(0)
+        for index in 0...VaultStore.sshAuditLimit {
+            do {
+                _ = try await vault.agentReply(packet, box: session.box, identities: identities,
+                    peer: "mock-\(index)", revealComments: false) { _ in throw SSHAgentRequest.End.refused }
+                XCTFail("Rejected request signed")
+            } catch SSHAgentRequest.End.refused {}
+        }
+        let retained = try await vault.sshAudit(session)
+        XCTAssertEqual(retained.map(\.process), (1...VaultStore.sshAuditLimit).reversed().map { "mock-\($0)" })
+        XCTAssertTrue(retained.allSatisfy { $0.result == .refused })
     }
 
     func testEmptySSHAuditBlobIsRejectedAndPreserved() async throws {
@@ -765,7 +820,7 @@ final class LocalUnlockIntegrationTests: XCTestCase {
         try await vault.save(entry, item: item, parents: [], session: session)
         let path = await vault.url(session.box.name)
         let db = try Database(path)
-        try db.setSSHAudit(Data())
+        try db.setLocalBlob("ssh_audit", Data())
         let original = try Data(contentsOf: path)
 
         await expect(.authentication) { _ = try await vault.sshAudit(session) }
@@ -794,26 +849,26 @@ final class LocalUnlockIntegrationTests: XCTestCase {
         let path = await vault.url(box.name)
         let db = try Database(path)
         let damaged = Data([0xAB, 0xCD])
-        try db.setSSHAudit(damaged)
+        try db.setLocalBlob("ssh_audit", damaged)
         guard case let .damaged(preview) = try await vault.sshSigningHistory(first) else { return XCTFail("Expected damage") }
         await vault.lock(box)
-        await expect(.locked) { try await vault.recoverSSHSigningHistory(preview, session: first, password: password) }
+        await expect(.locked) { try await vault.recoverAuditHistory(preview, session: first, password: password) }
         let active = try await vault.unlock(box, password: password)
-        await expect(.authentication) { try await vault.recoverSSHSigningHistory(preview, session: active, password: "wrong") }
-        XCTAssertEqual(try db.sshAudit(), damaged)
-        try db.setSSHAudit(Data([1]))
-        await expect(.changed) { try await vault.recoverSSHSigningHistory(preview, session: active, password: password) }
-        XCTAssertFalse(try db.hasArchivedSSHAudit())
+        await expect(.authentication) { try await vault.recoverAuditHistory(preview, session: active, password: "wrong") }
+        XCTAssertEqual(try db.auditData(.ssh), damaged)
+        try db.setLocalBlob("ssh_audit", Data([1]))
+        await expect(.changed) { try await vault.recoverAuditHistory(preview, session: active, password: password) }
+        XCTAssertFalse(try db.hasArchivedAudit(.ssh))
 
         let domain = "ssh-audit/1/" + box.id.uuidString
         let logKey = HKDF<SHA256>.deriveKey(inputKeyMaterial: directoryKey, info: Data(domain.utf8), outputByteCount: 32)
         let newer = try Cipher.seal(Data(#"{"version":2,"events":[]}"#.utf8), key: logKey, domain: domain)
-        try db.setSSHAudit(newer)
+        try db.setLocalBlob("ssh_audit", newer)
         await expect(.version) { _ = try await vault.sshSigningHistory(active) }
-        await expect(.changed) { try await vault.recoverSSHSigningHistory(preview, session: active, password: password) }
-        XCTAssertEqual(try db.sshAudit(), newer)
+        await expect(.changed) { try await vault.recoverAuditHistory(preview, session: active, password: password) }
+        XCTAssertEqual(try db.auditData(.ssh), newer)
 
-        try db.setSSHAudit(damaged)
+        try db.setLocalBlob("ssh_audit", damaged)
         func sql(_ statement: String) throws -> String {
             let process = Process(), output = Pipe()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
@@ -826,12 +881,12 @@ final class LocalUnlockIntegrationTests: XCTestCase {
             return String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         }
         _ = try sql("CREATE TRIGGER fail_audit BEFORE INSERT ON ssh_audit BEGIN SELECT RAISE(ABORT,'fixture'); END;")
-        await expect(.io) { try await vault.recoverSSHSigningHistory(preview, session: active, password: password) }
-        XCTAssertEqual(try db.sshAudit(), damaged)
-        XCTAssertFalse(try db.hasArchivedSSHAudit())
+        await expect(.io) { try await vault.recoverAuditHistory(preview, session: active, password: password) }
+        XCTAssertEqual(try db.auditData(.ssh), damaged)
+        XCTAssertFalse(try db.hasArchivedAudit(.ssh))
         _ = try sql("DROP TRIGGER fail_audit")
-        try await vault.recoverSSHSigningHistory(preview, session: active, password: password)
-        await expect(.changed) { try await vault.recoverSSHSigningHistory(preview, session: active, password: password) }
+        try await vault.recoverAuditHistory(preview, session: active, password: password)
+        await expect(.changed) { try await vault.recoverAuditHistory(preview, session: active, password: password) }
         XCTAssertEqual(try sql("SELECT hex(data) FROM ssh_audit_archive"), "ABCD")
         _ = try await vault.agentReply(packet, session: active, peer: "synthetic.ssh")
         let reopened = try store(at: url)
@@ -941,7 +996,7 @@ final class LocalUnlockIntegrationTests: XCTestCase {
         let store = try store(at: directory())
         let session = try await fixture(store)
         let box = session.box
-        let entry = Entry(kind: .note, title: "Migration fixture", secret: "Synthetic note")
+        let entry = Entry(kind: .secret, title: "Migration fixture", secret: "Synthetic note")
         try await store.save(entry, item: UUID(), parents: [], session: session)
         try await store.configureLocalUnlock(session, password: password, allowMacPassword: true, interval: .twoWeeks)
 
@@ -1009,6 +1064,43 @@ final class LocalUnlockIntegrationTests: XCTestCase {
         _ = try await store.unlock(session.box, password: changed)
         await store.lockAll()
         _ = try await store.unlockDevice(session.box, allowMacPassword: true)
+    }
+}
+
+extension LocalUnlockIntegrationTests {
+    func testAgentIsolatesInvalidKeysAndRefusesDuplicateDuringAuthentication() async throws {
+        let vault = try store(at: directory(), access: .biometryCurrentSet)
+        let session = try await fixture(vault)
+        let item = UUID()
+        let entry = Entry(kind: .ssh, title: "mock", secret: try SSHIdentity.generate(.ed25519))
+        try await vault.save(entry, item: item, parents: [], session: session)
+        var invalidCertificate = Entry(kind: .ssh, title: "mock-cert", secret: try SSHIdentity.generate(.ed25519))
+        invalidCertificate.sshCertificate = "mock-invalid"
+        for invalid in [invalidCertificate, Entry(kind: .ssh, title: "mock-broken", secret: "mock-invalid")] {
+            try await vault.save(invalid, item: UUID(), parents: [], session: session)
+        }
+        try await vault.enableBiometrics(session, password: password)
+        let blob = try SSHIdentity(entry.secret).publicBlob
+        let packet = Data([13]) + SSHWire.field(blob) + SSHWire.field(Data([1])) + SSHWire.word(0)
+        var listed = try await SSHReader(data: vault.agentReply(Data([11]), session: session, peer: "mock.ssh"))
+        XCTAssertEqual(try listed.take(1), Data([12]))
+        XCTAssertEqual(try listed.word(), 1)
+        XCTAssertEqual(try listed.field(), blob)
+        let reply = try await vault.agentReply(packet, session: session, peer: "mock.ssh")
+        XCTAssertEqual(reply.first, 14)
+        let duplicate = UUID()
+        await prompt.next {
+            try await vault.save(entry, item: duplicate, parents: [], session: session)
+        }
+        await expect(.changed) { _ = try await vault.agentReply(packet, session: session, peer: "mock.ssh") }
+        let hidden = try await vault.agentReply(Data([11]), session: session, peer: "mock.ssh")
+        XCTAssertEqual(hidden, Data([12]) + SSHWire.word(0))
+        let audit = try await vault.sshAudit(session, item: item)
+        XCTAssertEqual(audit.map(\.result), [.changed, .signed])
+        let head = try await vault.heads(session).first { $0.item == duplicate }
+        try await vault.save(nil, item: duplicate, parents: [XCTUnwrap(head).id], session: session)
+        let retry = try await vault.agentReply(packet, session: session, peer: "mock.ssh")
+        XCTAssertEqual(retry.first, 14)
     }
 }
 #endif

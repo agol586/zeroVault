@@ -1,3 +1,4 @@
+import CloudKit
 import Foundation
 
 public enum SyncBackendKind: String, Codable, Sendable {
@@ -12,6 +13,15 @@ public enum SyncErrorKind: String, Sendable {
     public init(error: Error) {
         switch error {
         case let error as VaultSyncError: self = error.kind
+        case let error as CKError:
+            switch error.code {
+            case .networkFailure, .networkUnavailable, .serviceUnavailable, .zoneBusy, .requestRateLimited:
+                self = .retryable
+            case .notAuthenticated, .permissionFailure: self = .auth
+            case .quotaExceeded, .limitExceeded: self = .quota
+            case .serverRecordChanged: self = .conflict
+            default: self = .permanent
+            }
         case let error as URLError:
             switch error.code {
             case .userAuthenticationRequired: self = .auth
@@ -87,6 +97,34 @@ public enum SyncObjectPath: Equatable, Sendable {
     }
 }
 
+public struct CloudVaultCatalog: Equatable, Sendable {
+    public let readableIDs: [UUID]
+    public let unsupportedIDs: [UUID]
+}
+
+// Keep unknown versions visible without using a partial set of heads for a vault.
+// Transport, account and integrity errors still fail the whole read.
+struct RemoteManifests {
+    private(set) var readable: [UUID: [CloudManifest]] = [:]
+    private(set) var unsupported = Set<UUID>()
+
+    mutating func load(_ id: UUID, read: () async throws -> [CloudManifest]) async throws {
+        try Task.checkCancellation()
+        guard readable[id] == nil, !unsupported.contains(id) else { throw VaultSyncError.record }
+        do {
+            let heads = try await read()
+            if !heads.isEmpty { readable[id] = heads }
+        } catch VaultError.version {
+            unsupported.insert(id)
+        }
+    }
+
+    var catalog: CloudVaultCatalog {
+        CloudVaultCatalog(readableIDs: readable.keys.sorted { $0.uuidString < $1.uuidString },
+                          unsupportedIDs: unsupported.sorted { $0.uuidString < $1.uuidString })
+    }
+}
+
 public struct CloudVaultDiscovery: Equatable, Sendable {
     public struct Match: Identifiable, Equatable, Sendable {
         public let box: Box
@@ -94,14 +132,8 @@ public struct CloudVaultDiscovery: Equatable, Sendable {
         public let nameConflict: Bool
         public var id: UUID { box.id }
     }
-    public let totalRemoteCount: Int
+    public let catalog: CloudVaultCatalog
     public let matches: [Match]
-}
-
-struct DiscoveredVault {
-    let id: UUID
-    let manifest: CloudManifest
-    let delta: SyncDelta
 }
 
 struct SyncExchangeResult {
@@ -111,8 +143,6 @@ struct SyncExchangeResult {
     var more = false
 }
 
-/// Confirms a discovered manifest belongs to the requested vault; throws `VaultError.authentication` for a mismatch.
-typealias VaultManifestOpener = @Sendable (UUID, CloudManifest) async throws -> Void
 /// Keeps a synchronous publication step inside the same gate as account invalidation.
 struct SyncAccountValidation: Sendable {
     static let unrestricted = Self { try $0() }
@@ -134,9 +164,8 @@ protocol SyncBackend: Sendable {
 
     func accountValidator() -> SyncAccountValidation
     func probeNamespace() async throws -> SyncNamespace
-    func discover(name: String, credential: VaultDiscoveryCredential, open: VaultManifestOpener) async throws -> DiscoveredVault
-    func remoteManifests() async throws -> [(id: UUID, manifests: [CloudManifest])]
-    func fetchVault(id: UUID, manifest: CloudManifest) async throws -> DiscoveredVault
+    func remoteManifests() async throws -> RemoteManifests
+    func fetchVault(id: UUID) async throws -> SyncDelta
     /// Fetches ciphertext only, for staging while the vault is locked. Nothing is committed.
     func stageBackground(box: Box, state: SyncState, validate: @escaping @Sendable () async throws -> Void) async throws -> SyncDelta
     /// One round: resolve the manifest, check remote history, then perform any required uploads.
@@ -155,8 +184,8 @@ protocol SyncBackend: Sendable {
 
 extension SyncBackend {
     func accountValidator() -> SyncAccountValidation { .unrestricted }
-    func remoteManifests() async throws -> [(id: UUID, manifests: [CloudManifest])] { throw VaultSyncError.unsupported }
-    func fetchVault(id: UUID, manifest: CloudManifest) async throws -> DiscoveredVault { throw VaultSyncError.unsupported }
+    func remoteManifests() async throws -> RemoteManifests { throw VaultSyncError.unsupported }
+    func fetchVault(id: UUID) async throws -> SyncDelta { throw VaultSyncError.unsupported }
     func sharedVaults() async throws -> [SharedVaultRef] { throw VaultSyncError.unsupported }
     func createSharedVault(id: UUID) async throws -> SharedVaultRef { throw VaultSyncError.unsupported }
     func sharedStore(_ ref: SharedVaultRef) async throws -> SharedObjectStore { throw VaultSyncError.unsupported }
@@ -219,13 +248,21 @@ actor SyncCoordinator {
     }
 
     func synchronize(_ session: Session, enable: Bool, passwordChoice: PasswordChoice) async throws {
+        do { try await runSync(session, enable: enable, passwordChoice: passwordChoice) }
+        catch VaultError.version { throw SyncFormatIssue.localVault }
+    }
+
+    private func runSync(_ session: Session, enable: Bool, passwordChoice: PasswordChoice) async throws {
         let validateAccount = backend.accountValidator()
         let identity = try await namespace()
         if enable { try await store.enableSync(session, account: identity, backend: backend.kind, validateAccount: validateAccount) }
         let store = store
         let immutable = backend.capabilities.immutableManifests
         var more = true
+        var nextChoice = passwordChoice
         while more {
+            let choice = nextChoice
+            nextChoice = .automatic
             let offer = try await store.offer(session, account: identity, backend: backend.kind)
             try validateAccount()
             let result: SyncExchangeResult
@@ -235,8 +272,10 @@ actor SyncCoordinator {
                     try validateAccount()
                 }, resolve: { heads in
                     try validateAccount()
-                    return try await store.resolve(heads, offer: offer, session: session, choice: passwordChoice, immutable: immutable)
+                    return try await store.resolve(heads, offer: offer, session: session, choice: choice, immutable: immutable)
                 })
+            } catch VaultError.version {
+                throw SyncFormatIssue.remoteManifest
             } catch VaultSyncError.remoteDataLost {
                 _ = try await namespace(expecting: identity)
                 try await store.recordRemoteLoss(session.box, state: offer.state, validateAccount: validateAccount)
@@ -276,14 +315,14 @@ actor SyncCoordinator {
                            epochFloor: epochFloor, writable: ref.writable, location: ref.location)
     }
 
-    func remoteVaultIDs() async throws -> [UUID] {
+    func remoteVaultCatalog() async throws -> CloudVaultCatalog {
         let validateAccount = backend.accountValidator()
         let identity = try await namespace()
         try validateAccount()
         let remote = try await backend.remoteManifests()
         _ = try await namespace(expecting: identity)
         try validateAccount()
-        return remote.map(\.id).sorted { $0.uuidString < $1.uuidString }
+        return remote.catalog
     }
 
     func discoverVaults(password: String) async throws -> CloudVaultDiscovery {
@@ -295,54 +334,70 @@ actor SyncCoordinator {
         let localIDs = Set(local.map(\.id))
         let localNames = Set(local.map { VaultName.key($0.name) })
         var matches: [CloudVaultDiscovery.Match] = []
-        for (id, heads) in remote {
-            for head in heads {
-                do {
-                    let box = try await store.openCloudBox(id: id, password: password, manifest: head)
-                    let exists = localIDs.contains(box.id)
-                    matches.append(.init(box: box, alreadyLocal: exists, nameConflict: !exists && localNames.contains(VaultName.key(box.name))))
-                    break
-                } catch VaultError.authentication { continue }
-            }
+        for (id, heads) in remote.readable {
+            guard let box = try await match(id: id, heads: heads, password: password)?.box else { continue }
+            let exists = localIDs.contains(box.id)
+            matches.append(.init(box: box, alreadyLocal: exists, nameConflict: !exists && localNames.contains(VaultName.key(box.name))))
         }
         matches.sort { $0.box.name.localizedStandardCompare($1.box.name) == .orderedAscending }
         _ = try await namespace(expecting: identity)
         try validateAccount()
-        return CloudVaultDiscovery(totalRemoteCount: remote.count, matches: matches)
+        return CloudVaultDiscovery(catalog: remote.catalog, matches: matches)
+    }
+
+    private struct Match {
+        let box: Box
+        let selected: CloudManifest
+        let heads: [CloudManifest]
+    }
+
+    private func match(id: UUID, heads: [CloudManifest], name: String? = nil, password: String) async throws -> Match? {
+        for head in heads {
+            try Task.checkCancellation()
+            do {
+                let box = try await store.openCloudBox(id: id, name: name, password: password, manifest: head)
+                return Match(box: box, selected: head, heads: heads)
+            } catch VaultError.authentication { continue }
+        }
+        return nil
     }
 
     func download(vaultID: UUID, password: String) async throws -> Box {
-        let validateAccount = backend.accountValidator()
-        let identity = try await namespace()
-        try validateAccount()
-        let remote = try await backend.remoteManifests()
-        guard let target = remote.first(where: { $0.id == vaultID }) else { throw VaultSyncError.missing }
-        var opened: (Box, CloudManifest)?
-        for head in target.manifests {
-            do {
-                let box = try await store.openCloudBox(id: vaultID, password: password, manifest: head)
-                opened = (box, head)
-                break
-            } catch VaultError.authentication { continue }
+        try await download(password: password) { remote in
+            guard !remote.unsupported.contains(vaultID) else { throw SyncFormatIssue.remoteManifest }
+            guard let heads = remote.readable[vaultID] else { throw VaultSyncError.missing }
+            guard let found = try await match(id: vaultID, heads: heads, password: password) else { throw VaultError.authentication }
+            return found
         }
-        guard let (box, manifest) = opened else { throw VaultError.authentication }
-        try validateAccount()
-        let found = try await backend.fetchVault(id: vaultID, manifest: manifest)
-        _ = try await namespace(expecting: identity)
-        return try await store.importCloudBox(id: found.id, name: box.name, password: password, manifest: found.manifest, delta: found.delta, account: identity, backend: backend.kind, validateAccount: validateAccount)
     }
 
     func download(name: String, credential: VaultDiscoveryCredential) async throws -> Box {
+        guard case .masterPassword(let password) = credential else { throw VaultSyncError.unsupported }
+        let name = try VaultName.display(name)
+        return try await download(password: password) { remote in
+            // A name alone cannot disambiguate an unreadable vault.
+            guard remote.unsupported.isEmpty else { throw SyncFormatIssue.remoteManifest }
+            var found: Match?
+            for (id, heads) in remote.readable {
+                guard let candidate = try await match(id: id, heads: heads, name: name, password: password) else { continue }
+                guard found == nil else { throw VaultError.duplicate }
+                found = candidate
+            }
+            guard let found else { throw VaultSyncError.missing }
+            return found
+        }
+    }
+
+    private func download(password: String, select: (RemoteManifests) async throws -> Match) async throws -> Box {
         let validateAccount = backend.accountValidator()
         let identity = try await namespace()
         try validateAccount()
-        let store = store
-        let found = try await backend.discover(name: name, credential: credential) { id, manifest in
-            guard case .masterPassword(let password) = credential else { throw VaultSyncError.unsupported }
-            _ = try await store.openCloudBox(id: id, name: name, password: password, manifest: manifest)
-        }
+        let found = try await select(backend.remoteManifests())
+        try validateAccount()
+        let delta = try await backend.fetchVault(id: found.box.id)
         _ = try await namespace(expecting: identity)
-        guard case .masterPassword(let password) = credential else { throw VaultSyncError.unsupported }
-        return try await store.importCloudBox(id: found.id, name: name, password: password, manifest: found.manifest, delta: found.delta, account: identity, backend: backend.kind, validateAccount: validateAccount)
+        return try await store.importCloudBox(id: found.box.id, name: found.box.name, password: password,
+                                              manifest: found.selected, heads: found.heads, delta: delta,
+                                              account: identity, backend: backend.kind, validateAccount: validateAccount)
     }
 }

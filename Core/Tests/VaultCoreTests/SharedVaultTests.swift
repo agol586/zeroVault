@@ -1,6 +1,5 @@
 import CryptoKit
 import XCTest
-import LocalAuthentication
 @testable import VaultCore
 
 private actor Objects: SharedObjectStore {
@@ -29,7 +28,7 @@ final class SharedVaultTests: XCTestCase {
     private let vaultID = UUID()
 
     private func note(_ title: String, parents: Set<UUID> = [], id: UUID = UUID(), item: UUID = UUID()) -> Revision {
-        Revision(id: id, item: item, parents: parents, value: Entry(kind: .note, title: title, secret: "synthetic"))
+        Revision(id: id, item: item, parents: parents, value: Entry(kind: .sharedNote, title: title, secret: "synthetic"))
     }
     private func hardwareKey() -> Entry {
         let point = P256.Signing.PrivateKey().publicKey.x963Representation
@@ -57,7 +56,7 @@ final class SharedVaultTests: XCTestCase {
         let legacy = Revision(id: UUID(), item: UUID(), parents: [], value: admin.entry(vaultName: "Team"))
         let sourceKey = try await source.key(session)
         let sourceURL = await source.url(session.box.name)
-        try await source.encodeRevision(legacy, in: Database(sourceURL), box: session.box, key: sourceKey)
+        try await source.appendMockRevision(legacy, in: Database(sourceURL), box: session.box, key: sourceKey)
         let originalDevice = SharedDeviceIdentity()
         var (originalOwner, first) = try SharedVaultOwner.create(admin: admin, device: originalDevice)
         let firstViewer = SharedDeviceIdentity()
@@ -178,25 +177,25 @@ final class SharedVaultTests: XCTestCase {
         let revision = Revision(id: UUID(), item: UUID(), parents: [], value: device)
         XCTAssertThrowsError(try owner.seal(revision)) { XCTAssertEqual($0 as? SharedVaultError, .hardwareKey) }
         XCTAssertThrowsError(try SharedVaultPolicy.requireShareable(device))
-        XCTAssertNoThrow(try SharedVaultPolicy.requireShareable(Entry(kind: .note, title: "Plain", secret: "x")))
+        XCTAssertNoThrow(try SharedVaultPolicy.requireShareable(Entry(kind: .sharedNote, title: "Plain", secret: "x")))
     }
 
     func testOwnerCopiesOnlyNoteTitleAndBodyIntoIndependentHistory() throws {
         let admin = SharedAdminKey(vaultID: vaultID)
         let (owner, _) = try SharedVaultOwner.create(admin: admin, device: SharedDeviceIdentity())
-        var personal = Entry(kind: .note, title: "Synthetic note", username: "private metadata", secret: "Synthetic body")
+        var personal = Entry(kind: .sharedNote, title: "Synthetic note", username: "private metadata", secret: "Synthetic body")
         personal.service = "example.com"
         personal.tags = ["Personal"]
         personal.isFavorite = true
 
         let first = try owner.copyNote(personal)
         let second = try owner.copyNote(personal)
-        XCTAssertEqual(first.value, Entry(kind: .note, title: personal.title, secret: personal.secret))
+        XCTAssertEqual(first.value, Entry(kind: .sharedNote, title: personal.title, secret: personal.secret))
         XCTAssertTrue(first.parents.isEmpty)
         XCTAssertNotEqual(first.id, second.id)
         XCTAssertNotEqual(first.item, second.item)
 
-        for kind in Entry.Kind.allCases where kind != .note {
+        for kind in Entry.Kind.allCases where kind != .sharedNote {
             let entry = Entry(kind: kind, title: "Other entry", secret: "Synthetic")
             XCTAssertThrowsError(try owner.copyNote(entry)) {
                 XCTAssertEqual($0 as? SharedVaultError, .entryNotShareable)
@@ -374,69 +373,6 @@ final class SharedVaultTests: XCTestCase {
         var member = SharedVaultMember(invite: pinned, device: identity)
         try member.accept([first, added])
         XCTAssertEqual(member.role, .viewer)
-    }
-
-    func testSharedCredentialsReachAutoFillAndClearOnLockOrRemoval() async throws {
-        let admin = SharedAdminKey(vaultID: vaultID)
-        var (owner, first) = try SharedVaultOwner.create(admin: admin, device: SharedDeviceIdentity())
-        let identity = SharedDeviceIdentity()
-        let added = try owner.add(identity.publicKeys)
-        var member = SharedVaultMember(invite: admin.invite, device: identity)
-        try member.accept([first, added])
-
-        var login = Entry(kind: .login, title: "Synthetic site", username: "alice", secret: "synthetic-secret")
-        login.service = "Example.com"
-        let heads = [Revision(id: UUID(), item: UUID(), parents: [], value: login), note("Not a credential")]
-        let autofill = SharedAutoFill()
-        try await autofill.load(vault: vaultID, name: "Team", heads: heads, member: member)
-        let listed = await autofill.identities()
-        XCTAssertEqual(listed.map(\.domain), ["example.com"])
-        let value = try await autofill.value(try XCTUnwrap(listed.first))
-        XCTAssertEqual(value.secret, "synthetic-secret")
-
-        // Locking clears it.
-        await autofill.clear()
-        let afterLock = await autofill.identities()
-        XCTAssertTrue(afterLock.isEmpty)
-
-        // Removal: the removed device's next load fails and leaves nothing behind.
-        try await autofill.load(vault: vaultID, name: "Team", heads: heads, member: member)
-        let publication = try owner.remove([identity.deviceID])
-        do { try member.accept([first, added, publication.directory]); XCTFail("removed") } catch {}
-        do { try await autofill.load(vault: vaultID, name: "Team", heads: heads, member: member); XCTFail("removed") }
-        catch { XCTAssertEqual(error as? SharedVaultError, .notMember) }
-        let afterRemoval = await autofill.identities()
-        XCTAssertTrue(afterRemoval.isEmpty)
-    }
-
-    func testSharedAutoFillReachesProviderStoreAcrossInstancesAndClears() async throws {
-        let admin = SharedAdminKey(vaultID: vaultID)
-        var (owner, first) = try SharedVaultOwner.create(admin: admin, device: SharedDeviceIdentity())
-        let identity = SharedDeviceIdentity()
-        let added = try owner.add(identity.publicKeys)
-        var member = SharedVaultMember(invite: admin.invite, device: identity)
-        try member.accept([first, added])
-        var login = Entry(kind: .login, title: "Synthetic site", username: "alice", secret: "synthetic-secret")
-        login.service = "Example.com"
-        let autofill = SharedAutoFill()
-        try await autofill.load(vault: vaultID, name: "Team", heads: [Revision(id: UUID(), item: UUID(), parents: [], value: login)], member: member)
-
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: file); try? FileManager.default.removeItem(at: file.appendingPathExtension("shared")) }
-        let catalog = SymmetricKey(size: .bits256)
-        let host = try ProviderStore(file: file, catalogKey: catalog)
-        try await autofill.publish(to: host, vault: vaultID, name: "Team")
-
-        let ext = try ProviderStore(file: file, catalogKey: catalog)
-        let listed = try ext.identities()
-        XCTAssertEqual(listed.map(\.domain), ["example.com"])
-        XCTAssertEqual(try ext.value(try XCTUnwrap(listed.first), context: LAContext()).secret, "synthetic-secret")
-        XCTAssertNil(try? Data(contentsOf: file.appendingPathExtension("shared")).range(of: Data("synthetic-secret".utf8)))
-        XCTAssertThrowsError(try ProviderStore(file: file, catalogKey: SymmetricKey(size: .bits256)).identities())
-
-        try await autofill.clear(from: host)
-        XCTAssertTrue(try ext.identities().isEmpty)
-        XCTAssertThrowsError(try ext.value(try XCTUnwrap(listed.first), context: LAContext()))
     }
 
     func testRemovedEditorHistoryStaysVerifiableButNewEpochWritesAreRejected() async throws {

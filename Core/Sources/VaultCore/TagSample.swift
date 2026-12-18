@@ -10,10 +10,10 @@ extension VaultStore {
         let session = try await store.createAndUnlock(name: "工程团队 · 示例", password: "tag-demo-passphrase")
         let rows: [(Entry.Kind, String, String, [String])] = [
             (.login, "代码托管", "synthetic-login", ["工程", "生产"]),
-            (.note, "服务上线清单", "核对测试环境、变更记录和回滚步骤。", ["运维", "生产"]),
+            (.secret, "服务上线清单", "核对测试环境、变更记录和回滚步骤。", ["运维", "生产"]),
             (.environment, "本地开发环境", "APP_MODE=demo", ["工程", "开发"]),
-            (.token, "流水线令牌", "synthetic-token", ["工程", "自动化", "开发"]),
-            (.note, "交接备忘", "待整理的示例笔记。", [])
+            (.secret, "流水线令牌", "synthetic-token", ["工程", "自动化", "开发"]),
+            (.secret, "交接备忘", "待整理的示例笔记。", [])
         ]
         let selected = UUID()
         for (index, row) in rows.enumerated() {

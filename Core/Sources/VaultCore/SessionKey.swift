@@ -7,6 +7,7 @@ final class SessionKey {
     private let address: UnsafeMutableRawPointer
     private let size: Int
     init(_ key: SymmetricKey) throws {
+        guard key.bitCount == 256 else { throw VaultError.invalid }
         size = Int(getpagesize())
         guard let page = mmap(nil, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0),
               page != MAP_FAILED else { throw VaultError.memory }

@@ -6,20 +6,35 @@ final class Database {
     init(_ url: URL, create: Bool = false) throws {
         var ptr: OpaquePointer?
         let flags = SQLITE_OPEN_READWRITE | (create ? SQLITE_OPEN_CREATE : 0)
-        guard sqlite3_open_v2(url.path, &ptr, flags, nil) == SQLITE_OK, let ptr else {
+        let status = sqlite3_open_v2(url.path, &ptr, flags, nil)
+        guard status == SQLITE_OK, let ptr else {
             sqlite3_close(ptr)
-            throw VaultError.io
+            throw Self.failure(status)
         }
         handle = ptr
         sqlite3_busy_timeout(ptr, 3000)
         if create { try execute("CREATE TABLE IF NOT EXISTS objects (id TEXT PRIMARY KEY NOT NULL, data BLOB NOT NULL)") }
     }
     deinit { sqlite3_close(handle) }
-    private func execute(_ sql: String) throws {
-        guard sqlite3_exec(handle, sql, nil, nil, nil) == SQLITE_OK else { throw VaultError.io }
+    // Preserve actionable storage errors without exposing SQL, paths or stored values.
+    private static func failure(_ status: Int32) -> Error {
+        if status == SQLITE_FULL { return CocoaError(.fileWriteOutOfSpace) }
+        return VaultError.io
+    }
+
+    private func check(_ status: Int32, expecting expected: Int32 = SQLITE_OK) throws {
+        guard status == expected else { throw Self.failure(status) }
+    }
+
+    func execute(_ sql: String) throws {
+        try check(sqlite3_exec(handle, sql, nil, nil, nil))
     }
     func transaction<T>(account: SyncAccountValidation = .unrestricted, _ action: () throws -> T) throws -> T {
-        try execute("BEGIN IMMEDIATE")
+        try transaction(begin: "BEGIN IMMEDIATE", account: account, action)
+    }
+
+    private func transaction<T>(begin: String, account: SyncAccountValidation, _ action: () throws -> T) throws -> T {
+        try execute(begin)
         do {
             let result = try action()
             try account { try execute("COMMIT") }
@@ -31,27 +46,38 @@ final class Database {
     }
     private func statement(_ sql: String) throws -> OpaquePointer {
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { throw VaultError.io }
+        try check(sqlite3_prepare_v2(handle, sql, -1, &stmt, nil))
+        guard let stmt else { throw VaultError.io }
         return stmt
     }
+    // Only compare readings on the same connection. This tracks commits by other connections.
+    func dataVersion() throws -> Int64 {
+        let stmt = try statement("PRAGMA data_version")
+        defer { sqlite3_finalize(stmt) }
+        try check(sqlite3_step(stmt), expecting: SQLITE_ROW)
+        return sqlite3_column_int64(stmt, 0)
+    }
     private func bind(_ id: String, _ stmt: OpaquePointer) throws {
-        guard sqlite3_bind_text(stmt, 1, id, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self)) == SQLITE_OK
-        else { throw VaultError.io }
+        try check(sqlite3_bind_text(stmt, 1, id, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self)))
+    }
+    private func write(_ data: Data, to stmt: OpaquePointer, at index: Int32) throws {
+        guard let count = Int32(exactly: data.count) else { throw VaultError.io }
+        try check(data.withUnsafeBytes {
+            sqlite3_bind_blob(stmt, index, $0.baseAddress, count, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+        })
+        try check(sqlite3_step(stmt), expecting: SQLITE_DONE)
     }
     func put(_ id: String, _ data: Data) throws {
         let stmt = try statement("INSERT OR REPLACE INTO objects (id,data) VALUES (?,?)")
         defer { sqlite3_finalize(stmt) }
         try bind(id, stmt)
-        let status = data.withUnsafeBytes {
-            sqlite3_bind_blob(stmt, 2, $0.baseAddress, Int32($0.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
-        }
-        guard status == SQLITE_OK, sqlite3_step(stmt) == SQLITE_DONE else { throw VaultError.io }
+        try write(data, to: stmt, at: 2)
     }
     func remove(_ id: String) throws {
         let stmt = try statement("DELETE FROM objects WHERE id=?")
         defer { sqlite3_finalize(stmt) }
         try bind(id, stmt)
-        guard sqlite3_step(stmt) == SQLITE_DONE else { throw VaultError.io }
+        try check(sqlite3_step(stmt), expecting: SQLITE_DONE)
     }
     func optional(_ id: String) throws -> Data? {
         let stmt = try statement("SELECT data FROM objects WHERE id=?")
@@ -60,65 +86,60 @@ final class Database {
         switch sqlite3_step(stmt) {
         case SQLITE_DONE: return nil
         case SQLITE_ROW: return Data(bytes: sqlite3_column_blob(stmt, 0), count: Int(sqlite3_column_bytes(stmt, 0)))
-        default: throw VaultError.io
+        case let status: throw Self.failure(status)
         }
     }
     func read(_ id: String) throws -> Data {
-        let stmt = try statement("SELECT data FROM objects WHERE id=?")
-        defer { sqlite3_finalize(stmt) }
-        try bind(id, stmt)
-        guard sqlite3_step(stmt) == SQLITE_ROW else { throw VaultError.io }
-        return Data(bytes: sqlite3_column_blob(stmt, 0), count: Int(sqlite3_column_bytes(stmt, 0)))
+        guard let data = try optional(id) else { throw VaultError.io }
+        return data
     }
-    func cloudState() throws -> Data? {
-        try execute("CREATE TABLE IF NOT EXISTS cloud_state (singleton INTEGER PRIMARY KEY CHECK(singleton=1), data BLOB NOT NULL)")
-        let stmt = try statement("SELECT data FROM cloud_state WHERE singleton=1")
+    func cloudState() throws -> Data? { try rawLocalBlob("cloud_state") }
+    func setCloudState(_ data: Data) throws { try setLocalBlob("cloud_state", data) }
+
+    func clearCloudState() throws {
+        try remove("cloud-inbox")
+        try execute("DELETE FROM cloud_state WHERE singleton=1")
+        guard sqlite3_changes(handle) == 1 else { throw VaultError.changed }
+    }
+
+    func deviceAuthorization() throws -> Data? { try rawLocalBlob("device_authorization") }
+    func setDeviceAuthorization(_ data: Data) throws { try setLocalBlob("device_authorization", data) }
+
+    func auditData(_ source: AuditSource) throws -> Data? { try rawLocalBlob(source.rawValue) }
+
+    func preserveDamagedAudit(_ source: AuditSource) throws {
+        let table = source.rawValue
+        try execute("CREATE TABLE IF NOT EXISTS \(table)_archive (id INTEGER PRIMARY KEY, data BLOB NOT NULL)")
+        try execute("INSERT INTO \(table)_archive(data) SELECT data FROM \(table) WHERE singleton=1")
+        guard sqlite3_changes(handle) == 1 else { throw VaultError.changed }
+    }
+
+    func hasArchivedAudit(_ source: AuditSource) throws -> Bool {
+        // Created atomically with the first archived record, and retained across client upgrades.
+        try hasTable(source.rawValue + "_archive")
+    }
+
+    private func hasTable(_ name: String) throws -> Bool {
+        let stmt = try statement("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?")
         defer { sqlite3_finalize(stmt) }
+        try bind(name, stmt)
         switch sqlite3_step(stmt) {
-        case SQLITE_DONE: return nil
-        case SQLITE_ROW: return Data(bytes: sqlite3_column_blob(stmt, 0), count: Int(sqlite3_column_bytes(stmt, 0)))
-        default: throw VaultError.io
+        case SQLITE_ROW: return true
+        case SQLITE_DONE: return false
+        case let status: throw Self.failure(status)
         }
     }
-    func setCloudState(_ data: Data) throws {
-        let stmt = try statement("INSERT OR REPLACE INTO cloud_state VALUES (1,?)")
-        defer { sqlite3_finalize(stmt) }
-        let result = data.withUnsafeBytes {
-            sqlite3_bind_blob(stmt, 1, $0.baseAddress, Int32($0.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
-        }
-        guard result == SQLITE_OK, sqlite3_step(stmt) == SQLITE_DONE else { throw VaultError.io }
+    func localBlob(_ table: String) throws -> Data? {
+        let data = try rawLocalBlob(table)
+        guard data?.isEmpty != true else { throw VaultError.authentication }
+        return data
     }
-    private func prepareDeviceAuthorizationTable() throws {
-        try execute("CREATE TABLE IF NOT EXISTS device_authorization (singleton INTEGER PRIMARY KEY CHECK(singleton=1), data BLOB NOT NULL)")
-    }
-    func deviceAuthorization() throws -> Data? {
-        try prepareDeviceAuthorizationTable()
-        let stmt = try statement("SELECT data FROM device_authorization WHERE singleton=1")
-        defer { sqlite3_finalize(stmt) }
-        switch sqlite3_step(stmt) {
-        case SQLITE_DONE: return nil
-        case SQLITE_ROW: return Data(bytes: sqlite3_column_blob(stmt, 0), count: Int(sqlite3_column_bytes(stmt, 0)))
-        default: throw VaultError.io
-        }
-    }
-    func setDeviceAuthorization(_ data: Data) throws {
-        try prepareDeviceAuthorizationTable()
-        let stmt = try statement("INSERT OR REPLACE INTO device_authorization VALUES (1,?)")
-        defer { sqlite3_finalize(stmt) }
-        let result = data.withUnsafeBytes {
-            sqlite3_bind_blob(stmt, 1, $0.baseAddress, Int32($0.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
-        }
-        guard result == SQLITE_OK, sqlite3_step(stmt) == SQLITE_DONE else { throw VaultError.io }
-    }
-    func sshAudit() throws -> Data? {
-        let table = try statement("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ssh_audit'")
-        defer { sqlite3_finalize(table) }
-        switch sqlite3_step(table) {
-        case SQLITE_DONE: return nil
-        case SQLITE_ROW: break
-        default: throw VaultError.io
-        }
-        let stmt = try statement("SELECT data FROM ssh_audit WHERE singleton=1")
+
+    /// Repair previews must distinguish a missing row from a damaged, empty blob.
+    /// Only writes create the table. Table names are internal constants.
+    private func rawLocalBlob(_ table: String) throws -> Data? {
+        guard try hasTable(table) else { return nil }
+        let stmt = try statement("SELECT data FROM " + table + " WHERE singleton=1")
         defer { sqlite3_finalize(stmt) }
         switch sqlite3_step(stmt) {
         case SQLITE_DONE: return nil
@@ -127,73 +148,34 @@ final class Database {
             if count == 0 { return Data() }
             guard let bytes = sqlite3_column_blob(stmt, 0) else { throw VaultError.io }
             return Data(bytes: bytes, count: count)
-        default: throw VaultError.io
-        }
-    }
-    func setSSHAudit(_ data: Data) throws {
-        try execute("CREATE TABLE IF NOT EXISTS ssh_audit (singleton INTEGER PRIMARY KEY CHECK(singleton=1), data BLOB NOT NULL)")
-        let stmt = try statement("INSERT OR REPLACE INTO ssh_audit VALUES (1,?)")
-        defer { sqlite3_finalize(stmt) }
-        let status = data.withUnsafeBytes {
-            sqlite3_bind_blob(stmt, 1, $0.baseAddress, Int32($0.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
-        }
-        guard status == SQLITE_OK, sqlite3_step(stmt) == SQLITE_DONE else { throw VaultError.io }
-    }
-
-    func preserveDamagedSSHAudit() throws {
-        try execute("CREATE TABLE IF NOT EXISTS ssh_audit_archive (id INTEGER PRIMARY KEY, data BLOB NOT NULL)")
-        try execute("INSERT INTO ssh_audit_archive(data) SELECT data FROM ssh_audit WHERE singleton=1")
-        guard sqlite3_changes(handle) == 1 else { throw VaultError.changed }
-    }
-
-    func hasArchivedSSHAudit() throws -> Bool {
-        // Created atomically with the first archived record, and retained across client upgrades.
-        let stmt = try statement("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ssh_audit_archive'")
-        defer { sqlite3_finalize(stmt) }
-        switch sqlite3_step(stmt) {
-        case SQLITE_ROW: return true
-        case SQLITE_DONE: return false
-        default: throw VaultError.io
-        }
-    }
-    /// Single-row sealed blobs for local CLI state. `table` is always a compile-time constant.
-    func localBlob(_ table: String) throws -> Data? {
-        let exists = try statement("SELECT 1 FROM sqlite_master WHERE type='table' AND name='" + table + "'")
-        defer { sqlite3_finalize(exists) }
-        switch sqlite3_step(exists) {
-        case SQLITE_DONE: return nil
-        case SQLITE_ROW: break
-        default: throw VaultError.io
-        }
-        let stmt = try statement("SELECT data FROM " + table + " WHERE singleton=1")
-        defer { sqlite3_finalize(stmt) }
-        switch sqlite3_step(stmt) {
-        case SQLITE_DONE: return nil
-        case SQLITE_ROW:
-            let count = Int(sqlite3_column_bytes(stmt, 0))
-            guard count > 0, let bytes = sqlite3_column_blob(stmt, 0) else { throw VaultError.authentication }
-            return Data(bytes: bytes, count: count)
-        default: throw VaultError.io
+        case let status: throw Self.failure(status)
         }
     }
     func setLocalBlob(_ table: String, _ data: Data) throws {
         try execute("CREATE TABLE IF NOT EXISTS " + table + " (singleton INTEGER PRIMARY KEY CHECK(singleton=1), data BLOB NOT NULL)")
         let stmt = try statement("INSERT OR REPLACE INTO " + table + " VALUES (1,?)")
         defer { sqlite3_finalize(stmt) }
-        let status = data.withUnsafeBytes {
-            sqlite3_bind_blob(stmt, 1, $0.baseAddress, Int32($0.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
-        }
-        guard status == SQLITE_OK, sqlite3_step(stmt) == SQLITE_DONE else { throw VaultError.io }
+        try write(data, to: stmt, at: 1)
     }
+    /// Reuse an enclosing transaction so metadata and revision rows share a snapshot.
+    func readSnapshot<T>(_ action: () throws -> T) throws -> T {
+        if sqlite3_get_autocommit(handle) == 0 { return try action() }
+        return try transaction(begin: "BEGIN", account: .unrestricted, action)
+    }
+
+    func requireTransaction() throws {
+        guard sqlite3_get_autocommit(handle) == 0 else { throw VaultError.invalid }
+    }
+
     func revisions(_ consume: (String, Data) throws -> Void) throws {
         let stmt = try statement("SELECT id,data FROM objects WHERE id NOT IN ('header','name','cloud-inbox')")
         defer { sqlite3_finalize(stmt) }
         var step = sqlite3_step(stmt)
         while step == SQLITE_ROW {
-            try consume(String(cString: sqlite3_column_text(stmt, 0)),
-                        Data(bytes: sqlite3_column_blob(stmt, 1), count: Int(sqlite3_column_bytes(stmt, 1))))
+            let data = sqlite3_column_blob(stmt, 1).map { Data(bytes: $0, count: Int(sqlite3_column_bytes(stmt, 1))) }
+            try consume(String(cString: sqlite3_column_text(stmt, 0)), data ?? Data())
             step = sqlite3_step(stmt)
         }
-        guard step == SQLITE_DONE else { throw VaultError.io }
+        try check(step, expecting: SQLITE_DONE)
     }
 }

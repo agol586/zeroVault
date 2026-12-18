@@ -42,17 +42,6 @@ public struct VaultPasskey: Codable, Equatable, Sendable {
             enclave = reference
         }
     }
-    public init(from decoder: Decoder) throws {
-        let fields = try decoder.container(keyedBy: CodingKeys.self)
-        rp = try fields.decode(String.self, forKey: .rp)
-        credentialID = try fields.decode(Data.self, forKey: .credentialID)
-        userHandle = try fields.decode(Data.self, forKey: .userHandle)
-        privateScalar = try fields.decodeIfPresent(Data.self, forKey: .privateScalar)
-        enclave = try fields.decodeIfPresent(EnclaveSigningKey.self, forKey: .enclave)
-        // Read the original ES256 shape as V1 while preserving newer COSE identifiers.
-        algorithmIdentifier = try fields.contains(.algorithmIdentifier)
-            ? fields.decode(Int.self, forKey: .algorithmIdentifier) : PasskeyAlgorithm.es256.rawValue
-    }
 
     public init(entry: Entry) throws {
         guard entry.kind == .passkey, let data = Data(base64Encoded: entry.secret) else { throw VaultError.invalid }

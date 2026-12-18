@@ -131,7 +131,7 @@ public struct SharedAdminKey: Sendable {
     }
     /// Reads the key from a personal-vault entry; nil when the entry is something else.
     public init?(entry: Entry) {
-        guard entry.kind == .token, let vault = Self.managedVault(entry),
+        guard entry.kind == .secret, let vault = Self.managedVault(entry),
               entry.secret.hasPrefix(Self.prefix), let raw = Data(base64Encoded: String(entry.secret.dropFirst(Self.prefix.count))),
               let key = try? Curve25519.Signing.PrivateKey(rawRepresentation: raw) else { return nil }
         vaultID = vault
@@ -153,7 +153,7 @@ public struct SharedAdminKey: Sendable {
         entries.lazy.compactMap { SharedAdminKey(entry: $0) }.first { $0.vaultID == vault }
     }
     public func entry(vaultName: String) -> Entry {
-        var entry = Entry(kind: .token, title: "共享箱管理密钥 · " + vaultName, secret: Self.prefix + signing.rawRepresentation.base64EncodedString())
+        var entry = Entry(kind: .secret, title: "共享箱管理密钥 · " + vaultName, secret: Self.prefix + signing.rawRepresentation.base64EncodedString())
         if let pairingLocation { entry.username = Self.locationPrefix + pairingLocation }
         entry.service = Self.servicePrefix + vaultID.uuidString
         return entry
@@ -512,8 +512,8 @@ public struct SharedVaultOwner: Sendable {
     /// Starts an independent shared history using only the personal note's title and body.
     public func copyNote(_ entry: Entry) throws -> Revision {
         try SharedVaultPolicy.requireShareable(entry)
-        guard entry.kind == .note, !SharedAdminKey.isReserved(entry) else { throw SharedVaultError.entryNotShareable }
-        let note = Entry(kind: .note, title: entry.title, secret: entry.secret)
+        guard entry.kind == .sharedNote, !SharedAdminKey.isReserved(entry) else { throw SharedVaultError.entryNotShareable }
+        let note = Entry(kind: .sharedNote, title: entry.title, secret: entry.secret)
         return Revision(id: UUID(), item: UUID(), parents: [], value: note)
     }
 

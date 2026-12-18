@@ -97,10 +97,18 @@ extension VaultStore {
         try save(draft.verifiedEntry(title: title, tags: tags), item: item, parents: [], session: session)
     }
 
-    public func receiveAddresses(for revision: Revision, session: Session) throws -> WalletAddresses {
-        _ = try key(session)
-        guard let entry = revision.value, entry.hasWalletRecoveryVerification else { throw VaultError.invalid }
-        return try entry.checkedWalletAddresses()
+    /// Verify one snapshot for the entire address index. Never derive a receiving
+    /// address from a stale, conflicting or foreign revision supplied by a view.
+    public func receiveAddresses(for revisions: [Revision], session: Session) throws -> [UUID: WalletAddresses] {
+        let current = Dictionary(uniqueKeysWithValues: try usable(.seed, session).map { ($0.id, $0) })
+        var verified: [UUID: WalletAddresses] = [:]
+        for revision in revisions {
+            try Task.checkCancellation()
+            guard let saved = current[revision.id], saved == revision,
+                  let entry = saved.value, entry.hasWalletRecoveryVerification else { continue }
+            verified[revision.id] = try? entry.checkedWalletAddresses()
+        }
+        return verified
     }
 
     public func verifyWalletRecovery(_ revision: Revision, session: Session) async throws {

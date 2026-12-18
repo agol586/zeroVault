@@ -64,7 +64,7 @@ final class VaultStoreTests: XCTestCase {
         var object = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
         XCTAssertEqual(object.removeValue(forKey: "algorithm") as? String, "p256")
         let untagged = try JSONSerialization.data(withJSONObject: object)
-        XCTAssertEqual(try JSONDecoder().decode(DeviceEnvelope.self, from: untagged).algorithm, .p256)
+        XCTAssertThrowsError(try JSONDecoder().decode(DeviceEnvelope.self, from: untagged))
 
         object["algorithm"] = "unsupported-test-algorithm"
         let unsupported = try JSONSerialization.data(withJSONObject: object)
@@ -79,7 +79,7 @@ final class VaultStoreTests: XCTestCase {
     }
 
     private let label = "部署交接"
-    private let note = Entry(kind: .note, title: "部署交接", secret: "SYNTHETIC-NOTE-43")
+    private let note = Entry(kind: .secret, title: "部署交接", secret: "SYNTHETIC-NOTE-43")
     private func directory() throws -> URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         addTeardownBlock { try? FileManager.default.removeItem(at: url) }
@@ -202,19 +202,23 @@ final class VaultStoreTests: XCTestCase {
             XCTAssertTrue(restored.contains { $0.item == item && $0.value == original })
         }
 
-        // Model a previously released writer that allowed replacing an SSH key.
-        let baseline = try await store.export(session, password: "Synthetic fixture backup passphrase", authorization: .masterPassword("Synthetic fixture fixture passphrase"))
-        let old = try VaultStore(directory: directory(), directoryKey: .init(size: .bits256))
-        let preview = try await old.inspect(baseline, password: "Synthetic fixture backup passphrase")
-        let box = try await old.restore(preview, newPassword: "Synthetic fixture old passphrase")
-        let local = try await old.unlock(box, password: "Synthetic fixture old passphrase")
-        let heads = try await old.heads(local)
+        // Build a mock archive with a valid envelope but inconsistent credential history.
+        let password = "Mock backup passphrase"
+        let baseline = try await store.export(session, password: password, authorization: .masterPassword("Synthetic fixture fixture passphrase"))
+        let heads = try await store.heads(session)
         let parent = try XCTUnwrap(heads.first { $0.value?.kind == .ssh })
         let changed = Revision(id: UUID(), item: parent.item, parents: [parent.id], value: replacement)
-        let db = try await Database(old.url(box.name))
-        try await old.encodeRevision(changed, in: db, box: box, key: old.key(local))
-        let archive = try await old.export(local, password: "Synthetic fixture backup passphrase", authorization: .masterPassword("Synthetic fixture old passphrase"))
-        await expect(.immutablePrivateKey) { _ = try await store.inspect(archive, password: "Synthetic fixture backup passphrase") }
+        let clear = try JSONDecoder().decode(Envelope.self, from: baseline).open(password: password, domain: "zvbackup/1")
+        var archive = try XCTUnwrap(JSONSerialization.jsonObject(with: clear) as? [String: Any])
+        var revisions = try XCTUnwrap(archive["revisions"] as? [Any])
+        revisions.append(try JSONSerialization.jsonObject(with: JSONEncoder().encode(changed)))
+        archive["revisions"] = revisions
+        let envelope = try Envelope(JSONSerialization.data(withJSONObject: archive), password: password, domain: "zvbackup/1")
+        let invalid = try JSONEncoder().encode(envelope)
+        await expect(.immutablePrivateKey) { _ = try await store.inspect(invalid, password: password) }
+        await expect(.immutablePrivateKey) { _ = try await store.inspect(invalid, password: password, asCopy: true) }
+        let db = try Database(directory(), create: true)
+        try await store.appendMockRevision(changed, in: db, box: session.box, key: store.key(session))
         try await store.enableSync(session, account: "fixture")
         let offer = try await store.offer(session, account: "fixture")
         let delta = try SyncDelta(records: [changed.id: db.read(changed.id.uuidString)], checkpoint: Data([3]))
@@ -284,7 +288,7 @@ final class VaultStoreTests: XCTestCase {
         })
         XCTAssertEqual(try db.read(revisionID), original)
         let healthy = UUID()
-        try await reopened.save(Entry(kind: .note, title: "完整条目", secret: "test"), item: healthy, parents: [], session: fresh)
+        try await reopened.save(Entry(kind: .secret, title: "完整条目", secret: "test"), item: healthy, parents: [], session: fresh)
         try await reopened.save(note, item: item, parents: Set(values.map(\.id)), session: fresh)
         var damaged = original; damaged[damaged.startIndex] ^= 1
         try db.put(revisionID, damaged)
@@ -296,6 +300,75 @@ final class VaultStoreTests: XCTestCase {
         XCTAssertEqual(versions.map(\.title), ["完整条目"])
         await expect(.invalid) { _ = try await reopened.versions(of: item, session: fresh) }
     }
+    func testDamagedOrMissingTipCannotExposeAnEarlierCredential() async throws {
+        let store = try VaultStore(directory: directory(), directoryKey: .init(size: .bits256))
+        let session = try await store.createAndUnlock(name: "Mock", password: "Mock vault master passphrase")
+        let db = try Database(await store.url(session.box.name))
+        let healthy = UUID()
+        try await store.save(note, item: healthy, parents: [], session: session)
+        for replacement in [Entry(kind: .secret, title: "Updated", secret: "mock"), nil] {
+            let item = UUID()
+            try await store.save(note, item: item, parents: [], session: session)
+            let roots = try await store.heads(session)
+            let root = try XCTUnwrap(roots.first { $0.item == item })
+            try await store.save(replacement, item: item, parents: [root.id], session: session)
+            let heads = try await store.heads(session)
+            let tip = try XCTUnwrap(heads.first { $0.item == item }).id.uuidString
+            let original = try db.read(tip)
+            for missing in [false, true] {
+                if missing { try db.remove(tip) } else { try db.put(tip, Data([0xff])) }
+                let partial = try await store.contents(session)
+                XCTAssertFalse(partial.heads.contains { $0.item == item })
+                XCTAssertTrue(partial.heads.contains { $0.item == healthy })
+                XCTAssertEqual(partial.unreadableRevisions, 2)
+                await expect(.invalid) { _ = try await store.versions(of: item, session: session) }
+                if missing { await expect(.invalid) { _ = try await store.heads(session) } }
+                try db.put(tip, original)
+                let restored = try await store.contents(session)
+                XCTAssertEqual(restored.heads.sorted { $0.id.uuidString < $1.id.uuidString }, heads)
+                XCTAssertEqual(restored.unreadableRevisions, 0)
+            }
+        }
+    }
+    func testOfflineInventoryRejectsLossDamageAndSubstitutionUntilRestored() async throws {
+        let store = try VaultStore(directory: directory(), directoryKey: .init(size: .bits256))
+        let session = try await store.createAndUnlock(name: "Mock", password: "Mock vault master passphrase")
+        let other = try await store.create(name: "Other", password: "Mock vault master passphrase")
+        let db = try Database(await store.url(session.box.name))
+        let otherDB = try Database(await store.url(other.name))
+        let item = UUID()
+        try await store.save(note, item: item, parents: [], session: session)
+        let roots = try await store.heads(session)
+        let root = try XCTUnwrap(roots.first)
+        let previous = try XCTUnwrap(db.localBlob("revision_inventory"))
+        try await store.save(nil, item: item, parents: [root.id], session: session)
+        let tips = try await store.heads(session)
+        let tip = try XCTUnwrap(tips.first)
+        let original = try XCTUnwrap(db.localBlob("revision_inventory"))
+        let ciphertext = try db.read(tip.id.uuidString)
+        let foreign = try XCTUnwrap(otherDB.localBlob("revision_inventory"))
+        for replacement in [foreign, Data([0xff]), previous, nil] {
+            if let replacement {
+                try db.setLocalBlob("revision_inventory", replacement)
+            } else {
+                try db.execute("DELETE FROM revision_inventory")
+                try db.remove(tip.id.uuidString)
+            }
+            let partial = try await store.contents(session)
+            XCTAssertTrue(partial.heads.isEmpty)
+            XCTAssertGreaterThan(partial.unreadableRevisions, 0)
+            do { _ = try await store.versions(of: item, session: session); XCTFail("Exposed old secret") }
+            catch is VaultError {}
+            do { try await store.save(note, item: UUID(), parents: [], session: session); XCTFail("Overwrote inventory") }
+            catch is VaultError {}
+            XCTAssertEqual(try db.localBlob("revision_inventory"), replacement)
+        }
+        try db.setLocalBlob("revision_inventory", original)
+        try db.put(tip.id.uuidString, ciphertext)
+        let restored = try await store.heads(session)
+        XCTAssertEqual(restored, tips)
+    }
+
     func testIndependentCopyFromLockedSourceUsesFreshIdentityAndFullHistory() async throws {
         let store = try VaultStore(directory: directory(), directoryKey: .init(size: .bits256))
         let source = try await store.createAndUnlock(name: "Work", password: "Synthetic fixture original passphrase")
@@ -329,16 +402,39 @@ final class VaultStoreTests: XCTestCase {
         XCTAssertEqual(replay.route, .unlock(source.box))
         let merge = try await store.unlockForRestore(replay, password: "Synthetic fixture original passphrase")
         XCTAssertEqual(merge.route, .merge(source.box))
-        _ = try await store.previewIndependentCopy(insteadOf: merge)
+        let independent = try await store.previewIndependentCopy(insteadOf: merge)
         await expect(.changed) { _ = try await store.restore(merge) }
-        await store.cancelRestore()
+        await store.cancelRestore(merge)
+        await expect(.changed) { _ = try await store.recheckRestore(merge) }
+        let stillPending = try await store.recheckRestore(independent)
+        XCTAssertEqual(stillPending, independent)
+        await store.cancelRestore(independent)
+        await expect(.changed) { _ = try await store.recheckRestore(independent) }
         let afterCancel = try await store.inspect(archive, password: "Synthetic fixture archive passphrase")
         XCTAssertEqual(afterCancel.route, .unlock(source.box))
         let stillOpen = try await store.heads(opened)
         XCTAssertEqual(stillOpen.count, 1)
     }
 
-    func testTagsSurviveBackupAndReplaysFromOlderWriters() async throws {
+    func testPasswordConfirmationUsesTheSameBytesAsUnlock() async throws {
+        let composed = "mock passphrase caf\u{e9}"
+        let decomposed = "mock passphrase cafe\u{301}"
+        XCTAssertEqual(composed, decomposed)
+        XCTAssertFalse(VaultPasswordPolicy.matches(composed, confirmation: decomposed))
+        XCTAssertTrue(VaultPasswordPolicy.matches(composed, confirmation: composed))
+        let store = try VaultStore(directory: directory(), directoryKey: .init(size: .bits256))
+        let session = try await store.createAndUnlock(name: "Mock", password: composed)
+        await store.lock(session.box)
+        await expect(.authentication) { _ = try await store.unlock(session.box, password: decomposed) }
+        _ = try await store.unlock(session.box, password: composed)
+        var first = HardwareInventory()
+        first.recovery = composed
+        var second = first
+        second.recovery = decomposed
+        XCTAssertNotEqual(first, second)
+    }
+
+    func testTagsSurviveBackupAndConflictingReplaysAreRejected() async throws {
         let store = try VaultStore(directory: directory(), directoryKey: .init(size: .bits256))
         let session = try await store.createAndUnlock(name: "合成标签库", password: "Synthetic fixture fixture passphrase")
         var entry = note
@@ -349,18 +445,16 @@ final class VaultStoreTests: XCTestCase {
         try await store.save(entry, item: UUID(), parents: [], session: session)
         let heads = try await store.heads(session)
         let current = try XCTUnwrap(heads.first)
-        var olderEntry = entry
-        olderEntry.tags = []
-        func replay(_ value: Entry) -> Revision {
-            Revision(id: current.id, item: current.item, parents: current.parents, value: value, createdAt: current.createdAt)
+        var stripped = entry
+        stripped.tags = []
+        let replay = Revision(id: current.id, item: current.item, parents: current.parents, value: stripped, createdAt: current.createdAt)
+        for (first, other) in [(current, replay), (replay, current)] {
+            var graph = History()
+            XCTAssertTrue(try graph.insert(first))
+            XCTAssertFalse(try graph.insert(first))
+            XCTAssertThrowsError(try graph.insert(other))
+            XCTAssertEqual(graph.byID[current.id], first)
         }
-        let older = replay(olderEntry)
-        var graph = History()
-        XCTAssertTrue(try graph.insert(older))
-        XCTAssertTrue(try graph.insert(current))
-        XCTAssertFalse(try graph.insert(older))
-        olderEntry.tags = ["另一个分组"]
-        XCTAssertThrowsError(try graph.insert(replay(olderEntry)))
 
         let backup = try await store.export(session, password: "Synthetic fixture backup passphrase", authorization: .masterPassword("Synthetic fixture fixture passphrase"))
         let target = try VaultStore(directory: directory(), directoryKey: .init(size: .bits256))
@@ -401,7 +495,7 @@ final class VaultStoreTests: XCTestCase {
         XCTAssertEqual(recovered, revisions)
     }
 
-    func testFreshExportAuthorizationAndLegacyArchive() async throws {
+    func testFreshExportAuthorizationAndConflictingArchiveCannotOverwriteLocalData() async throws {
         let store = try VaultStore(directory: directory(), directoryKey: .init(size: .bits256))
         let session = try await store.createAndUnlock(name: "fixture", password: "Synthetic fixture master passphrase")
         var entry = note
@@ -415,41 +509,33 @@ final class VaultStoreTests: XCTestCase {
         let clear = try envelope.open(password: "Synthetic fixture backup passphrase", domain: "zvbackup/1")
         var archive = try XCTUnwrap(JSONSerialization.jsonObject(with: clear) as? [String:Any])
         var revisions = try XCTUnwrap(archive["revisions"] as? [[String:Any]])
-        var oldEntry = try XCTUnwrap(revisions[0]["value"] as? [String:Any])
-        XCTAssertEqual(oldEntry.removeValue(forKey: "favorite") as? Bool, true)
-        revisions[0]["value"] = oldEntry
+        var stripped = try XCTUnwrap(revisions[0]["value"] as? [String:Any])
+        XCTAssertEqual(stripped.removeValue(forKey: "favorite") as? Bool, true)
+        revisions[0]["value"] = stripped
         revisions[0].removeValue(forKey: "createdAt")
         archive["revisions"] = revisions
-        archive.removeValue(forKey: "exportedAt")
-        let legacy = try Envelope(JSONSerialization.data(withJSONObject: archive), password: "backup", domain: "zvbackup/1")
+        let altered = try Envelope(JSONSerialization.data(withJSONObject: archive), password: "mock backup passphrase", domain: "zvbackup/1")
+        let data = try JSONEncoder().encode(altered)
+        await expect(.invalid) { _ = try await store.inspect(data, password: "mock backup passphrase") }
+        let retained = try await store.heads(session)
+        XCTAssertEqual(retained, original)
+        let replay = try await store.inspect(snapshot, password: "Synthetic fixture backup passphrase")
+        XCTAssertFalse(replay.hasChanges)
+        XCTAssertEqual(replay.existingRevisions, 1)
         let newDevice = try VaultStore(directory: directory(), directoryKey: .init(size: .bits256))
-        let preview = try await newDevice.inspect(JSONEncoder().encode(legacy), password: "backup")
-        XCTAssertNil(preview.exportedAt)
+        let preview = try await newDevice.inspect(snapshot, password: "Synthetic fixture backup passphrase")
         let box = try await newDevice.restore(preview, newPassword: "Synthetic fixture new passphrase")
         let local = try await newDevice.unlock(box, password: "Synthetic fixture new passphrase")
-        let heads = try await newDevice.heads(local)
-        XCTAssertEqual(heads.first?.value, note)
-        XCTAssertNil(heads.first?.createdAt)
         let extra = UUID()
         try await newDevice.save(note, item: extra, parents: [], session: local)
         let returned = try await newDevice.export(local, password: "Synthetic fixture backup passphrase", authorization: .masterPassword("Synthetic fixture new passphrase"))
         let merge = try await store.inspect(returned, password: "Synthetic fixture backup passphrase")
         XCTAssertEqual(merge.changes.map(\.id), [extra])
-        XCTAssertEqual(merge.enrichedRevisions, 0)
+        XCTAssertEqual(merge.addedRevisions, 1)
         _ = try await store.restore(merge)
         let merged = try await store.heads(session)
         XCTAssertEqual(merged.filter { $0.item == item }, original)
         XCTAssertEqual(merged.filter { $0.item == extra }.first?.value, note)
-
-        let enrichment = try await newDevice.inspect(snapshot, password: "Synthetic fixture backup passphrase")
-        XCTAssertEqual(enrichment.addedRevisions, 0)
-        XCTAssertEqual(enrichment.enrichedRevisions, 1)
-        XCTAssertTrue(enrichment.hasChanges)
-        _ = try await newDevice.restore(enrichment)
-        let enriched = try await newDevice.heads(local)
-        XCTAssertEqual(enriched.filter { $0.item == item }, original)
-        let replay = try await newDevice.inspect(snapshot, password: "Synthetic fixture backup passphrase")
-        XCTAssertFalse(replay.hasChanges)
         await store.lockAll()
         await expect(.locked) { _ = try await store.export(session, password: "Synthetic fixture backup passphrase", authorization: .masterPassword("Synthetic fixture master passphrase")) }
     }
@@ -482,6 +568,58 @@ final class VaultStoreTests: XCTestCase {
         XCTAssertEqual(preview.changes.map(\.title), [note.title])
         XCTAssertEqual(preview.changes.map(\.kind), [.deleted])
     }
+    func testKeepingDeletionRequiresTheSelectedCurrentConflictBranch() async throws {
+        let store = try VaultStore(directory: directory(), directoryKey: .init(size: .bits256))
+        let session = try await store.createAndUnlock(name: "History", password: "mock history passphrase")
+        let item = UUID()
+        try await store.save(note, item: item, parents: [], session: session)
+        let roots = try await store.heads(session)
+        let root = try XCTUnwrap(roots.first)
+        try await store.save(nil, item: item, parents: [root.id], session: session)
+        let deleted = try await store.heads(session)
+        let tombstone = try XCTUnwrap(deleted.first)
+        await expect(.invalid) {
+            try await store.restoreVersion(tombstone.id, of: item, currentHeads: [tombstone.id],
+                                           keepingDeletion: true, session: session)
+        }
+        let db = try Database(await store.url(session.box.name))
+        let branch = Revision(id: UUID(), item: item, parents: [root.id], value: note, createdAt: .now)
+        try await store.appendMockRevision(branch, in: db, box: session.box, key: store.key(session))
+        let heads: Set<UUID> = [branch.id, tombstone.id]
+        await expect(.invalid) {
+            try await store.restoreVersion(branch.id, of: item, currentHeads: heads, keepingDeletion: true, session: session)
+        }
+        await expect(.changed) {
+            try await store.restoreVersion(tombstone.id, of: item, currentHeads: [tombstone.id, root.id],
+                                           keepingDeletion: true, session: session)
+        }
+        try await store.restoreVersion(tombstone.id, of: item, currentHeads: heads, keepingDeletion: true, session: session)
+        let resolved = try await store.heads(session)
+        XCTAssertEqual(resolved.count, 1)
+        XCTAssertEqual(resolved.first?.parents, heads)
+        XCTAssertNil(resolved.first?.value)
+        let versions = try await store.versions(of: item, session: session)
+        XCTAssertEqual(versions.count, 4)
+    }
+
+    func testEnvironmentHistoryReportsRestrictionsForEachRevision() async throws {
+        let store = try VaultStore(directory: directory(), directoryKey: .init(size: .bits256))
+        let session = try await store.createAndUnlock(name: "History", password: "Mock history test passphrase")
+        let item = UUID()
+        var entry = Entry(kind: .environment, title: "Mock", secret: "TOKEN=mock")
+        try await store.save(entry, item: item, parents: [], session: session)
+        let initial = try await store.versions(of: item, session: session)
+        let original = try XCTUnwrap(initial.first)
+        XCTAssertEqual(original.environmentRestrictions, [])
+        entry.tags = ["HTTP-ONLY", "production", "mock-private-tag"]
+        try await store.save(entry, item: item, parents: [original.id], session: session)
+        let rows = try await store.versions(of: item, session: session)
+        XCTAssertEqual(rows.map(\.environmentRestrictions), [[.httpOnly, .highRisk], []])
+        try await store.restoreVersion(original.id, of: item, currentHeads: [rows[0].id], session: session)
+        let restored = try await store.versions(of: item, session: session)
+        XCTAssertEqual(restored.map(\.environmentRestrictions), [[], [.httpOnly, .highRisk], []])
+    }
+
     func testVersionHistoryRecoversDeletionAndRejectsStaleSelection() async throws {
         let store = try VaultStore(directory: directory(), directoryKey: .init(size: .bits256))
         let s = try await store.createAndUnlock(name: "History", password: "Synthetic fixture test passphrase")
@@ -509,7 +647,39 @@ final class VaultStoreTests: XCTestCase {
         await expect(.locked) { _ = try await store.versions(of: item, session: s) }
     }
 
-    #if os(macOS)
+    func testLateDismissalCannotCancelNewRestoreOrItsTemporaryUnlock() async throws {
+        let store = try VaultStore(directory: directory(), directoryKey: .init(size: .bits256))
+        let password = "mock source vault passphrase"
+        let backup = "mock independent backup passphrase"
+        let session = try await store.createAndUnlock(name: "Mock", password: password)
+        try await store.save(note, item: UUID(), parents: [], session: session)
+        let data = try await store.export(session, password: backup, authorization: .masterPassword(password))
+        await store.lockAll()
+        let old = try await store.inspect(data, password: backup)
+        let next = try await store.inspect(data, password: backup)
+        let merge = try await store.unlockForRestore(next, password: password)
+        await store.cancelRestore(old)
+        await expect(.changed) { _ = try await store.recheckRestore(old) }
+        let current = try await store.recheckRestore(merge)
+        XCTAssertEqual(current, merge)
+        XCTAssertEqual(current.route, .merge(session.box))
+        await store.cancelRestore(merge)
+        let retry = try await store.inspect(data, password: backup)
+        XCTAssertEqual(retry.route, .unlock(session.box))
+    }
+
+    func testIndependentPreviewDropsSourceKey() async throws {
+        let box = Box(id: UUID(), name: "Mock")
+        let key = SymmetricKey(size: .bits256)
+        let password = "mock archive passphrase"
+        let bytes = try BackupArchive.seal(box: box, key: key, history: History(), exportedAt: .now, password: password)
+        let original = try BackupArchive.open(bytes, password: password, asCopy: false)
+        XCTAssertEqual(original.sourceKey?.temporaryKey(), key)
+        XCTAssertNil(original.independentCopy().sourceKey)
+        XCTAssertNil(try BackupArchive.open(bytes, password: password, asCopy: true).sourceKey)
+        XCTAssertThrowsError(try SessionKey(SymmetricKey(size: .bits128)))
+    }
+
     func testMergeWriteFailurePreservesTargetAndAllowsRetry() async throws {
         let a = try VaultStore(directory: directory(), directoryKey: .init(size: .bits256))
         let b = try VaultStore(directory: directory(), directoryKey: .init(size: .bits256))
@@ -521,14 +691,8 @@ final class VaultStoreTests: XCTestCase {
         for _ in 0..<2 { try await a.save(note, item: UUID(), parents: [], session: source) }
         let archive = try await a.export(source, password: "Synthetic fixture b passphrase", authorization: .masterPassword("Synthetic fixture pw passphrase"))
         let before = try await b.inspect(archive, password: "Synthetic fixture b passphrase")
-        let db = await b.url(box.name)
-        func sql(_ statement: String) throws {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3"); p.arguments = [db.path, statement]
-            try p.run(); p.waitUntilExit()
-            XCTAssertEqual(p.terminationStatus, 0)
-        }
-        try sql("""
+        let db = try Database(await b.url(box.name))
+        try db.execute("""
             CREATE TRIGGER partial_write BEFORE INSERT ON objects
             WHEN length(NEW.id) = 36 AND (SELECT count(*) FROM objects WHERE length(id) = 36) = 1
             BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END;
@@ -538,12 +702,21 @@ final class VaultStoreTests: XCTestCase {
         XCTAssertTrue(after.isEmpty)
         let retry = try await b.preview()
         XCTAssertEqual(retry, before)
-        try sql("DROP TRIGGER partial_write")
+        try db.execute("DROP TRIGGER partial_write")
+        let original = try db.localBlob("revision_inventory")
+        try db.execute("""
+            CREATE TRIGGER inventory_failure BEFORE INSERT ON revision_inventory
+            BEGIN SELECT RAISE(ABORT, 'mock inventory failure'); END;
+            """)
+        await expect(.io) { _ = try await b.restore(retry) }
+        XCTAssertEqual(try db.localBlob("revision_inventory"), original)
+        let rolledBack = try await b.heads(target)
+        XCTAssertTrue(rolledBack.isEmpty)
+        try db.execute("DROP TRIGGER inventory_failure")
         _ = try await b.restore(retry)
         let restored = try await b.heads(target)
         XCTAssertEqual(restored.count, 2)
     }
-    #endif
 
     func testBackupBranchesAndAtomicPreview() async throws {
         let exportTime = try XCTUnwrap(DateComponents(calendar: Calendar(identifier: .gregorian), timeZone: .current,
@@ -592,7 +765,7 @@ final class VaultStoreTests: XCTestCase {
         XCTAssertEqual(copy, box)
         let sb = try await b.unlock(copy, password: "Synthetic fixture beta passphrase")
         try await b.save(nil, item: item, parents: [parent], session: sb)
-        let edit = Entry(kind: .note, title: label, secret: "other")
+        let edit = Entry(kind: .secret, title: label, secret: "other")
         try await a.save(edit, item: item, parents: [parent], session: sa)
         let updated = try await a.export(sa, password: "Synthetic fixture backup passphrase", authorization: .masterPassword("Synthetic fixture alpha passphrase"))
         await b.lockAll()
@@ -601,7 +774,7 @@ final class VaultStoreTests: XCTestCase {
         XCTAssertTrue(blocked.changes.isEmpty)
         await expect(.locked) { _ = try await b.restore(blocked) }
         _ = try await b.unlockForRestore(blocked, password: "Synthetic fixture beta passphrase")
-        await b.cancelRestore()
+        await b.cancelRestore(blocked)
         let afterCancel = try await b.inspect(updated, password: "Synthetic fixture backup passphrase")
         XCTAssertEqual(afterCancel.route, .unlock(copy))
         let current = try await b.unlock(copy, password: "Synthetic fixture beta passphrase")
@@ -628,5 +801,148 @@ final class VaultStoreTests: XCTestCase {
         let independent = try await c.restore(foreign, alias: "归档", newPassword: "Synthetic fixture p passphrase")
         XCTAssertNotEqual(independent.id, box.id)
         XCTAssertEqual(independent.name, "归档")
+    }
+}
+
+extension VaultStoreTests {
+    func testCancelledMergePreservesTargetPreviewAndCanRetry() async throws {
+        let source = try VaultStore(directory: directory(), directoryKey: .init(size: .bits256))
+        let target = try VaultStore(directory: directory(), directoryKey: .init(size: .bits256))
+        let password = "mock source master passphrase"
+        let backupPassword = "mock archive passphrase"
+        let session = try await source.createAndUnlock(name: "mock", password: password)
+        let original = try await source.export(session, password: backupPassword, authorization: .masterPassword(password))
+        let initial = try await target.inspect(original, password: backupPassword)
+        let box = try await target.restore(initial, newPassword: password)
+        let local = try await target.unlock(box, password: password)
+        try await source.save(note, item: UUID(), parents: [], session: session)
+        let updated = try await source.export(session, password: backupPassword, authorization: .masterPassword(password))
+        let preview = try await target.inspect(updated, password: backupPassword)
+        XCTAssertEqual(preview.route, .merge(box))
+        let cancelled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await target.restore(preview)
+        }
+        do { _ = try await cancelled.value; XCTFail("Cancelled merge committed") }
+        catch is CancellationError {}
+        let beforeRetry = try await target.heads(local)
+        XCTAssertTrue(beforeRetry.isEmpty)
+        let retry = try await target.recheckRestore(preview)
+        XCTAssertEqual(retry, preview)
+        _ = try await target.restore(retry)
+        let restored = try await target.heads(local)
+        XCTAssertEqual(restored.compactMap(\.value), [note])
+    }
+}
+
+extension VaultStoreTests {
+    func testCancellationAfterFirstMergeWriteRollsBackSQLiteAndRetries() async throws {
+        let box = Box(id: UUID(), name: "mock")
+        var history = History()
+        for _ in 0..<2 {
+            try history.insert(Revision(id: UUID(), item: UUID(), parents: [], value: note))
+        }
+        let archive = PendingRestore(box: box, exportedAt: nil, history: history, sourceKey: nil)
+        let plan = try archive.plan(.merge(box))
+        let root = try directory()
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let db = try Database(root.appendingPathComponent("mock.sqlite"), create: true)
+        try db.put("original", Data([1]))
+        let cancelled = Task {
+            try db.transaction {
+                try plan.applyMerge { revision in
+                    try db.put(revision.id.uuidString, Data([2]))
+                    withUnsafeCurrentTask { $0?.cancel() }
+                }
+            }
+        }
+        do { _ = try await cancelled.value; XCTFail("Partial merge committed") }
+        catch is CancellationError {}
+        XCTAssertEqual(try db.read("original"), Data([1]))
+        for revision in plan.revisions { XCTAssertNil(try db.optional(revision.id.uuidString)) }
+        let changed = try db.transaction {
+            try plan.applyMerge { try db.put($0.id.uuidString, Data([2])) }
+        }
+        XCTAssertEqual(changed, Set(plan.preview.changes.map(\.id)))
+        XCTAssertEqual(changed.count, 2)
+    }
+}
+
+extension VaultStoreTests {
+    func testCancelledBackupSelectionKeepsCurrentTemporaryUnlock() async throws {
+        let store = try VaultStore(directory: directory(), directoryKey: .init(size: .bits256))
+        let password = "mock vault master passphrase"
+        let backup = "mock archive recovery passphrase"
+        let session = try await store.createAndUnlock(name: "mock", password: password)
+        let data = try await store.export(session, password: backup, authorization: .masterPassword(password))
+        await store.lockAll()
+        let initial = try await store.inspect(data, password: backup)
+        let merge = try await store.unlockForRestore(initial, password: password)
+        for selectingCopy in [true, false] {
+            let cancelled = Task {
+                withUnsafeCurrentTask { $0?.cancel() }
+                if selectingCopy { return try await store.previewIndependentCopy(insteadOf: merge) }
+                return try await store.inspect(data, password: backup)
+            }
+            do { _ = try await cancelled.value; XCTFail("Cancelled selection replaced the current preview") }
+            catch is CancellationError {}
+            let current = try await store.recheckRestore(merge)
+            XCTAssertEqual(current, merge)
+        }
+        let copy = try await store.previewIndependentCopy(insteadOf: merge)
+        XCTAssertEqual(copy.route, .independent)
+        let reopened = try await store.inspect(data, password: backup)
+        XCTAssertEqual(reopened.route, .unlock(session.box))
+    }
+}
+
+extension VaultStoreTests {
+    func testFullDatabaseRollsBackMergeAndPreservesPreviousSnapshot() throws {
+        let root = try directory()
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let url = root.appendingPathComponent("mock.sqlite")
+        let db = try Database(url, create: true)
+        let original = Data("mock-original".utf8)
+        try db.put("original", original)
+        try db.setLocalBlob("cli_audit", original)
+
+        var history = History()
+        for _ in 0..<2 {
+            try history.insert(Revision(id: UUID(), item: UUID(), parents: [], value: note))
+        }
+        let pending = PendingRestore(box: Box(id: UUID(), name: "mock"), exportedAt: nil, history: history, sourceKey: nil)
+        let plan = try pending.plan(.merge(pending.box))
+        let first = try XCTUnwrap(plan.revisions.first?.id.uuidString)
+        let last = try XCTUnwrap(plan.revisions.last?.id.uuidString)
+        let large = Data(repeating: 1, count: 256 * 1024)
+        var writes = 0
+        func merge() throws -> Set<UUID> {
+            try db.transaction {
+                try plan.applyMerge { revision in
+                    let id = revision.id.uuidString
+                    try db.put(id, id == first ? original : large)
+                    writes += 1
+                }
+            }
+        }
+        // SQLite clamps the limit to the current page count. Only the large row needs another page.
+        try db.execute("PRAGMA max_page_count = 1")
+        XCTAssertThrowsError(try merge()) { XCTAssertEqual(($0 as? CocoaError)?.code, .fileWriteOutOfSpace) }
+        XCTAssertEqual(writes, 1)
+        XCTAssertThrowsError(try db.setLocalBlob("cli_audit", large)) {
+            XCTAssertEqual(($0 as? CocoaError)?.code, .fileWriteOutOfSpace)
+        }
+        let reopened = try Database(url)
+        XCTAssertNil(try reopened.optional(first))
+        XCTAssertNil(try reopened.optional(last))
+        XCTAssertEqual(try reopened.read("original"), original)
+        XCTAssertEqual(try reopened.localBlob("cli_audit"), original)
+
+        try db.execute("PRAGMA max_page_count = 1024")
+        XCTAssertEqual(try merge().count, 2)
+        XCTAssertEqual(try reopened.read(first), original)
+        XCTAssertEqual(try reopened.read(last), large)
+        try db.setLocalBlob("cli_audit", large)
+        XCTAssertEqual(try reopened.localBlob("cli_audit"), large)
     }
 }

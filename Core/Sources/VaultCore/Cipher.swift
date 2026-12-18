@@ -52,6 +52,11 @@ public enum VaultPasswordPolicy {
         "letmeinletmeinletmein", "changemechangeme", "zerovaultzerovault"
     ]
 
+    /// The key derivation input is the original UTF-8 sequence.
+    public static func matches(_ password: String, confirmation: String) -> Bool {
+        password.utf8.elementsEqual(confirmation.utf8)
+    }
+
     public static func accepts(_ value: String) -> Bool {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         let candidate = trimmed.lowercased()
@@ -85,9 +90,13 @@ struct Envelope: Codable, Equatable {
         sealed = try Cipher.seal(clear, key: Cipher.derive(password, salt: salt), domain: domain)
     }
 
-    func open(password: String, domain: String) throws -> Data {
+    func validateFormat() throws {
         guard version == 1 else { throw VaultError.version }
         guard parameters == .v1, salt.count == 16 else { throw VaultError.invalid }
+    }
+
+    func open(password: String, domain: String) throws -> Data {
+        try validateFormat()
         return try Cipher.open(sealed, key: Cipher.derive(password, salt: salt), domain: domain)
     }
 }

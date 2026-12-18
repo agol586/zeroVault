@@ -241,7 +241,7 @@ final class SharedPublicationTests: XCTestCase {
             var (owner, genesis) = try SharedVaultOwner.create(admin: admin, device: SharedDeviceIdentity())
             let approved = try owner.add(first.publicKeys)
             let another = try owner.add(remaining.publicKeys)
-            let note = try owner.copyNote(Entry(kind: .note, title: "Synthetic", secret: "Body"))
+            let note = try owner.copyNote(Entry(kind: .sharedNote, title: "Synthetic", secret: "Body"))
             let sealed = try owner.seal(note)
             let store = PublicationObjects(objects: [
                 directory(1).path: try genesis.encoded(),

@@ -4,6 +4,35 @@ import Darwin
 @testable import VaultCore
 
 final class DeveloperTests: XCTestCase {
+    func testMFAMatchesAnExactSavedAccount() throws {
+        func row(kind: Entry.Kind, user: String, host: String, secret: String) -> Revision {
+            var entry = Entry(kind: kind, title: user, username: user, secret: secret)
+            entry.service = host
+            return Revision(id: UUID(), item: UUID(), parents: [], value: entry)
+        }
+        let login = row(kind: .login, user: "alex", host: "example.test", secret: "synthetic")
+        let other = row(kind: .login, user: "blair", host: "example.test", secret: "synthetic")
+        let factor = row(kind: .totp, user: "alex", host: "example.test", secret: "JBSWY3DPEHPK3PXP")
+        let bad = row(kind: .totp, user: "blair", host: "example.test", secret: "!")
+        XCTAssertEqual(PasswordAudit.loginsWithoutSavedMFA([login, other, factor, bad]), [other])
+        let heads = [login, other, factor, bad]
+        XCTAssertEqual(PasswordAudit.timeCode(for: login, in: heads)?.revisionID, factor.id)
+        XCTAssertEqual(PasswordAudit.timeCode(for: factor, in: heads)?.revisionID, factor.id)
+        XCTAssertNil(PasswordAudit.timeCode(for: bad, in: heads))
+        let replaced = Revision(id: factor.id, item: factor.item, parents: [], value: bad.value)
+        XCTAssertNil(PasswordAudit.timeCode(for: replaced, in: heads))
+        XCTAssertNil(PasswordAudit.timeCode(for: other, in: heads))
+        let composed = row(kind: .login, user: "caf\u{e9}", host: "example.test", secret: "mock")
+        let decomposed = row(kind: .totp, user: "cafe\u{301}", host: "example.test", secret: "JBSWY3DPEHPK3PXP")
+        XCTAssertNil(PasswordAudit.timeCode(for: composed, in: [composed, decomposed]))
+        XCTAssertEqual(PasswordAudit.loginsWithoutSavedMFA([composed, decomposed]), [composed])
+        let duplicate = Revision(id: UUID(), item: UUID(), parents: [], value: factor.value)
+        XCTAssertNil(PasswordAudit.timeCode(for: login, in: heads + [duplicate]))
+        let conflict = Revision(id: UUID(), item: factor.item, parents: [], value: factor.value)
+        XCTAssertNil(PasswordAudit.timeCode(for: login, in: heads + [conflict]))
+        XCTAssertNil(PasswordAudit.timeCode(for: factor, in: heads + [conflict]))
+    }
+
     func testMFASetupRequiresTheSameAccountAsTheAudit() throws {
         var login = Entry(kind: .login, title: "Fixture", username: "  alex  ", secret: "fixture")
         XCTAssertNil(PasswordAudit.mfaAccount(for: login))
@@ -29,6 +58,19 @@ final class DeveloperTests: XCTestCase {
         }
     }
 
+    func testTOTPRejectsAmbiguousInputsAndMatchesSHA2Vectors() throws {
+        for seed in ["ſAAAAAAA", "ßAAAAAA", "otpauth://user@totp/mock?secret=MY",
+                     "otpauth://totp:443/mock?secret=MY", "otpauth://totp/mock?secret=MY#ignored"] {
+            XCTAssertThrowsError(try TimeCode(seed))
+        }
+        let sha256 = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZA===="
+        let sha512 = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNA="
+        for (algorithm, secret, expected) in [("SHA256", sha256, "46119246"), ("SHA512", sha512, "90693936")] {
+            let token = try TimeCode("otpauth://totp/mock?digits=8&algorithm=\(algorithm)&secret=\(secret)")
+            XCTAssertEqual(token.code(at: Date(timeIntervalSince1970: 59)), expected)
+        }
+    }
+
     func testCurrentCodeUsesConfiguredPeriodAcrossRollover() throws {
         let token = try TimeCode("otpauth://totp/Fixture?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=8&period=45")
         let before = token.current(at: Date(timeIntervalSince1970: 89.9))
@@ -43,7 +85,7 @@ final class DeveloperTests: XCTestCase {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
-        let password = "synthetic-login-fixture"
+        let password = "mock-login-fixture"
         let digest = Insecure.SHA1.hash(data: Data(password.utf8)).map { String(format: "%02X", $0) }.joined()
         let file = folder.appendingPathComponent(String(digest.prefix(5)) + ".txt")
         do { _ = try await PasswordAudit.offlineBreachCount(password: password, directory: folder); XCTFail("Missing range") }
@@ -56,7 +98,12 @@ final class DeveloperTests: XCTestCase {
         try Data((String(repeating: "0", count: 35) + ":2").utf8).write(to: file)
         let missing = try await PasswordAudit.offlineBreachCount(password: password, directory: folder)
         XCTAssertEqual(missing, 0)
-        for invalid in ["", "malformed", digest + ":-1", digest + ":3\n" + digest + ":3"] {
+        let unrelated = String(repeating: "A", count: 35)
+        let duplicate = unrelated + ":2\r\n" + digest.prefix(5) + unrelated.lowercased() + ":9"
+        for invalid in ["", "malformed", digest + ":-1", digest + ":3\n" + digest + ":3",
+                        duplicate, digest + ":71\n" + duplicate,
+                        digest + ":1\r\n" + String(repeating: ":", count: 1_000_000),
+                        digest + ":" + String(repeating: "0", count: 1_000_000)] {
             try Data(invalid.utf8).write(to: file)
             do { _ = try await PasswordAudit.offlineBreachCount(password: password, directory: folder); XCTFail("Malformed range accepted") }
             catch PasswordAudit.RangeError.invalid {}
@@ -81,6 +128,36 @@ final class DeveloperTests: XCTestCase {
         let writer = Darwin.open(file.path, O_WRONLY | O_NONBLOCK)
         if writer >= 0 { Darwin.close(writer) }
         try await read.value
+    }
+
+    func testOfflineBreachRangeRejectsInterruptedOrReplacedFilesAndRetries() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let original = Data("mock-original".utf8)
+        let updated = Data("mock-replaced".utf8)
+        XCTAssertEqual(original.count, updated.count)
+        try original.write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+
+        func expectFailure(_ read: (FileHandle, Int) throws -> Data?) {
+            XCTAssertThrowsError(try PasswordAudit.readRange(file, read: read)) { error in
+                XCTAssertEqual(error as? PasswordAudit.RangeError, .unavailable)
+                XCTAssertFalse(error.localizedDescription.contains(file.lastPathComponent))
+            }
+        }
+        expectFailure { _, _ in nil }
+        expectFailure { _, _ in throw CocoaError(.fileReadNoPermission, userInfo: [NSFilePathErrorKey: file.path]) }
+        expectFailure { input, size in
+            let bytes = try input.read(upToCount: size)
+            try updated.write(to: file, options: .atomic)
+            return bytes
+        }
+        XCTAssertEqual(try PasswordAudit.readRange(file), updated)
+        expectFailure { input, size in
+            let bytes = try input.read(upToCount: size)
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1)], ofItemAtPath: file.path)
+            return bytes
+        }
+        XCTAssertEqual(try PasswordAudit.readRange(file) { input, _ in try input.read(upToCount: 2) }, updated)
     }
 
     func testPublicKeyCertificateBindingAndPKCS8() throws {
@@ -119,8 +196,8 @@ final class DeveloperTests: XCTestCase {
         var entry = Entry(kind: .ssh, title: "Private title", secret: "ed25519:" + seed.base64EncodedString())
         entry.sshComment = "Private comment"
         entry.sshCertificate = cert + " Certificate comment"
-        func projection() throws -> [SSHAgentIdentity] {
-            try VaultStore.sshAgentIdentities([Revision(id: UUID(), item: item, parents: [], value: entry)])
+        func projection() -> [SSHAgentIdentity] {
+            VaultStore.sshAgentIdentities([Revision(id: UUID(), item: item, parents: [], value: entry)])
         }
         let published = try XCTUnwrap(files.publish(projection(), for: box)[item])
         let certificateFile = try XCTUnwrap(published.certificate)
@@ -164,6 +241,7 @@ final class DeveloperTests: XCTestCase {
         let digest = SSHWire.field(Data(repeating: 1, count: 32))
         let tail = SSHWire.field(Data()) + SSHWire.text("sha256") + digest
         XCTAssertEqual(SSHRequestPurpose.parse(preamble + SSHWire.text("git") + tail, signingKey: key), .signature(namespace: "git"))
+        XCTAssertNil(SSHRequestPurpose.parse(preamble + SSHWire.text(" git ") + tail, signingKey: key))
         XCTAssertNil(SSHRequestPurpose.parse(preamble + SSHWire.text("git\u{202e}") + tail, signingKey: key))
         XCTAssertNil(SSHRequestPurpose.parse(preamble + SSHWire.text("git") + tail.dropLast(), signingKey: key))
     }
@@ -211,7 +289,7 @@ final class DeveloperTests: XCTestCase {
         }
         XCTAssertNil(finding("abcdefghijkL"))
         XCTAssertNil(finding("testtesttest-with-a-suffix"))
-        XCTAssertNil(finding("abababababab", kind: .note))
+        XCTAssertNil(finding("abababababab", kind: .secret))
         XCTAssertEqual(finding("111111")?.short, true)
         XCTAssertEqual(finding("111111")?.pattern, .repetition)
     }
@@ -390,9 +468,8 @@ final class DeveloperTests: XCTestCase {
         let oldRevision = Revision(id: revisionID, item: item, parents: [], value: oldEntry)
         let newRevision = Revision(id: revisionID, item: item, parents: [], value: restored)
         var history = History()
-        XCTAssertTrue(try history.insert(oldRevision))
         XCTAssertTrue(try history.insert(newRevision))
-        XCTAssertFalse(try history.insert(oldRevision))
+        XCTAssertThrowsError(try history.insert(oldRevision))
         XCTAssertEqual(history.byID[revisionID]?.value?.sshComment, entry.sshComment)
     }
 
@@ -427,7 +504,11 @@ final class DeveloperTests: XCTestCase {
         }
         let owner = try pair()
         defer { owner.forEach { close($0) } }
-        let (endpoint, listener) = try sockets.scopedSocket(allowed: [], owner: owner[0])
+        let entry = Entry(kind: .ssh, title: "mock", secret: try SSHIdentity.generate(.ed25519))
+        try await store.save(entry, item: UUID(), parents: [], session: session)
+        let request = RunRequest(vault: session.box.name, op: "ssh", sshKey: entry.title)
+        let grant = try await store.prepareSSHScope(request, host: sockets.cli)
+        let (endpoint, listener) = try sockets.scopedSocket(grant: grant, owner: owner[0])
         let first = try pair(), second = try pair(), other = try pair()
         defer {
             for fds in [first, second, other] { sockets.closeClient(fds[0]); close(fds[1]) }
@@ -480,7 +561,9 @@ final class DeveloperTests: XCTestCase {
         var owner = [Int32](repeating: -1, count: 2)
         guard socketpair(AF_UNIX, SOCK_STREAM, 0, &owner) == 0 else { throw VaultError.io }
         defer { owner.forEach { close($0) } }
-        let (limited, listener) = try sockets.scopedSocket(allowed: [try SSHIdentity(key).publicBlob], owner: owner[0])
+        let request = RunRequest(vault: session.box.name, op: "ssh", sshKey: entry.title)
+        let grant = try await store.prepareSSHScope(request, host: sockets.cli)
+        let (limited, listener) = try sockets.scopedSocket(grant: grant, owner: owner[0])
         XCTAssertNotEqual(try list(at: limited).0, 0)
         sockets.removeScopedSocket(limited, listener)
         XCTAssertFalse(FileManager.default.fileExists(atPath: limited.path))

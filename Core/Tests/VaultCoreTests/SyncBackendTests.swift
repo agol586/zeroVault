@@ -26,9 +26,6 @@ private final class FakeBackend: SyncBackend, @unchecked Sendable {
             try publish()
         }
     }
-    func discover(name: String, credential: VaultDiscoveryCredential, open: VaultManifestOpener) async throws -> DiscoveredVault {
-        throw VaultSyncError.unsupported
-    }
     func stageBackground(box: Box, state: SyncState, validate: @escaping @Sendable () async throws -> Void) async throws -> SyncDelta {
         SyncDelta(records: revisions, checkpoint: Data([9]))
     }
@@ -66,13 +63,449 @@ final class SyncBackendTests: XCTestCase {
     }
 
     func testErrorKindsAreBackendNeutral() {
-        XCTAssertEqual(SyncErrorKind(error: VaultSyncError.passwords), .conflict)
+        XCTAssertEqual(SyncErrorKind(error: CKError(.networkFailure)), .retryable)
+        XCTAssertEqual(SyncErrorKind(error: CKError(.notAuthenticated)), .auth)
+        XCTAssertEqual(SyncErrorKind(error: CKError(.quotaExceeded)), .quota)
         XCTAssertEqual(SyncErrorKind(error: VaultSyncError.signedOut), .auth)
         XCTAssertEqual(SyncErrorKind(error: VaultSyncError.interrupted), .retryable)
         XCTAssertEqual(SyncErrorKind(error: VaultSyncError.sizeLimit), .quota)
         XCTAssertEqual(SyncErrorKind(error: VaultSyncError.record), .permanent)
         XCTAssertEqual(SyncErrorKind(error: URLError(.networkConnectionLost)), .retryable)
         XCTAssertEqual(SyncErrorKind(error: URLError(.userAuthenticationRequired)), .auth)
+    }
+
+    func testStaleBoxCannotReadOrPauseSameNameSync() async throws {
+        let original = try device()
+        let stale = try await original.createAndUnlock(name: "Mock", password: pw).box
+        let store = try device()
+        let session = try await store.createAndUnlock(name: stale.name, password: pw)
+        XCTAssertNotEqual(stale.id, session.box.id)
+        try await store.enableSync(session, account: "mock")
+        let before = try await store.syncSummary(session.box)
+        XCTAssertEqual(before?.enabled, true)
+        do {
+            _ = try await store.syncSummary(stale)
+            XCTFail("Read a different vault's sync settings")
+        } catch VaultError.invalid {}
+        do {
+            try await store.pauseSync(stale)
+            XCTFail("Paused a different vault")
+        } catch VaultError.invalid {}
+        let after = try await store.syncSummary(session.box)
+        XCTAssertEqual(after, before)
+    }
+
+    func testIncompleteLocalHistoryCannotReachBackend() async throws {
+        let store = try device()
+        let session = try await store.createAndUnlock(name: "Mock", password: pw)
+        let backend = FakeBackend()
+        let sync = SyncCoordinator(backend: backend, store: store)
+        try await sync.synchronize(session, enable: true, passwordChoice: .automatic)
+        let db = try Database(await store.url(session.box.name))
+        let item = UUID()
+        try await store.save(Entry(kind: .secret, title: "First", secret: "mock"), item: item, parents: [], session: session)
+        let heads = try await store.heads(session)
+        let parent = try XCTUnwrap(heads.first?.id)
+        try await store.save(Entry(kind: .secret, title: "Second", secret: "mock"), item: item, parents: [parent], session: session)
+        let baseline = try db.cloudState()
+        let original = try db.read(parent.uuidString)
+        try db.remove(parent.uuidString)
+        do {
+            try await sync.synchronize(session, enable: false, passwordChoice: .automatic)
+            XCTFail("Accepted a child without a parent")
+        } catch VaultError.invalid {}
+        XCTAssertTrue(backend.revisions.isEmpty, "Uploaded an orphan before checking the local graph")
+        XCTAssertEqual(try db.cloudState(), baseline)
+
+        try db.put(parent.uuidString, original)
+        try await sync.synchronize(session, enable: false, passwordChoice: .automatic)
+        XCTAssertEqual(backend.revisions.count, 2)
+        XCTAssertEqual(backend.revisions[parent], original)
+    }
+
+    func testMissingDownloadedDeletionBlocksExportAndUploadUntilRestored() async throws {
+        let source = try device(), receiver = try device()
+        let a = try await source.createAndUnlock(name: "Mock", password: pw)
+        let item = UUID()
+        try await source.save(Entry(kind: .secret, title: "Previous", secret: "mock"), item: item, parents: [], session: a)
+        try await source.enableSync(a, account: "mock")
+        let initial = try await source.offer(a, account: "mock")
+        let root = try XCTUnwrap(initial.order.first)
+        let box = try await receiver.importCloudBox(id: a.box.id, name: a.box.name, password: pw,
+            manifest: initial.manifest, delta: SyncDelta(records: initial.pending), account: "mock")
+        let b = try await receiver.unlock(box, password: pw)
+        try await source.save(nil, item: item, parents: [root], session: a)
+        let update = try await source.offer(a, account: "mock")
+        let deletion = try XCTUnwrap(update.order.first { $0 != root })
+        let bytes = try XCTUnwrap(update.pending[deletion])
+        let offer = try await receiver.offer(b, account: "mock")
+        try await receiver.commit(SyncDelta(records: [deletion: bytes]), manifest: update.manifest, offer: offer, session: b)
+        let db = try Database(await receiver.url(box.name))
+        XCTAssertEqual(try db.read(deletion.uuidString), bytes)
+        let progress = try db.cloudState()
+        try db.remove(deletion.uuidString)
+        let partial = try await receiver.contents(b)
+        XCTAssertTrue(partial.heads.isEmpty)
+        XCTAssertEqual(partial.unreadableRevisions, 2)
+        do {
+            _ = try await receiver.offer(b, account: "mock")
+            XCTFail("Offered a deleted entry")
+        } catch VaultError.invalid {}
+        do {
+            _ = try await receiver.export(b, password: pw, authorization: .masterPassword(pw))
+            XCTFail("Exported a deleted entry")
+        } catch VaultError.invalid {}
+        XCTAssertEqual(try db.cloudState(), progress)
+        try db.put(deletion.uuidString, bytes)
+        let recovered = try await receiver.heads(b)
+        XCTAssertEqual(recovered.map(\.id), [deletion])
+        let retry = try await receiver.offer(b, account: "mock")
+        XCTAssertTrue(retry.pending.isEmpty)
+    }
+
+    func testConfirmedTipLossSurvivesPauseAndCannotBeForgottenByRemovingOrChangingBackend() async throws {
+        let store = try device()
+        let session = try await store.createAndUnlock(name: "Mock", password: pw)
+        let item = UUID()
+        try await store.save(Entry(kind: .secret, title: "Previous", secret: "mock"), item: item, parents: [], session: session)
+        let roots = try await store.heads(session)
+        let root = try XCTUnwrap(roots.first)
+        let db = try Database(await store.url(session.box.name))
+        let prior = try XCTUnwrap(db.localBlob("revision_inventory"))
+        try await store.save(nil, item: item, parents: [root.id], session: session)
+        try await store.enableSync(session, account: "mock")
+        let offer = try await store.offer(session, account: "mock")
+        let tip = try XCTUnwrap(offer.order.last)
+        let bytes = try XCTUnwrap(offer.pending[tip])
+        try await store.commit(SyncDelta(acknowledged: Set(offer.pending.keys)), manifest: offer.manifest,
+                               offer: offer, session: session)
+        let current = try XCTUnwrap(db.localBlob("revision_inventory"))
+        try db.transaction {
+            try db.remove(tip.uuidString)
+            try db.setLocalBlob("revision_inventory", prior)
+        }
+
+        let partial = try await store.contents(session)
+        XCTAssertTrue(partial.heads.isEmpty)
+        XCTAssertEqual(partial.unreadableRevisions, 2)
+        do { _ = try await store.versions(of: item, session: session); XCTFail("Exposed a deleted item") }
+        catch VaultError.invalid {}
+        do { _ = try await store.offer(session, account: "mock"); XCTFail("Offered incomplete history") }
+        catch VaultError.invalid {}
+        let original = try db.cloudState()
+        do { try await store.switchBackend(session, to: .googleDrive, account: "mock-drive"); XCTFail("Lost progress") }
+        catch VaultError.invalid {}
+        XCTAssertEqual(try db.cloudState(), original)
+        try await store.pauseSync(session.box)
+        let snapshot = try await store.syncSummary(session.box)
+        let paused = try XCTUnwrap(snapshot)
+        let progress = try db.cloudState()
+        do {
+            try await store.removePersonalCloudCopy(session, paused: paused, password: pw,
+                                                     account: "mock", validateAccount: .unrestricted) { _ in
+                XCTFail("Requested deletion with incomplete local history")
+            }
+            XCTFail("Forgot missing deletion")
+        } catch VaultError.invalid {}
+        XCTAssertEqual(try db.cloudState(), progress)
+        try db.transaction {
+            try db.put(tip.uuidString, bytes)
+            try db.setLocalBlob("revision_inventory", current)
+        }
+        let url = await store.url(session.box.name)
+        let requested = OSAllocatedUnfairLock(initialState: false)
+        do {
+            try await store.removePersonalCloudCopy(session, paused: paused, password: pw,
+                                                     account: "mock", validateAccount: .unrestricted) { _ in
+                requested.withLock { $0 = true }
+                try Database(url).remove(tip.uuidString)
+            }
+            XCTFail("Cleared progress after losing local data during the request")
+        } catch VaultError.invalid {}
+        XCTAssertTrue(requested.withLock { $0 })
+        XCTAssertEqual(try db.cloudState(), progress)
+        try db.put(tip.uuidString, bytes)
+        try await store.enableSync(session, account: "mock")
+        let after = try await store.offer(session, account: "mock")
+        XCTAssertTrue(after.pending.isEmpty)
+        let restored = try await store.heads(session)
+        XCTAssertEqual(restored.map(\.id), [tip])
+    }
+
+    func testReenableAfterCloudRemovalPreservesAuthenticatedUnavailableItems() async throws {
+        let store = try device()
+        let session = try await store.createAndUnlock(name: "DefaultVault", password: pw)
+        let note = Entry(kind: .secret, title: "Local", secret: "mock")
+        try await store.save(note, item: UUID(), parents: [], session: session)
+        try await store.enableSync(session, account: "mock")
+        let db = try Database(await store.url(session.box.name))
+        let (name, bytes) = try await store.mockOpaqueDeviceRevision(session)
+        let id = try XCTUnwrap(UUID(uuidString: name))
+        try await store.appendMockCiphertext(name, bytes, session: session)
+        try await store.pauseSync(session.box)
+        let snapshot = try await store.syncSummary(session.box)
+        try await store.removePersonalCloudCopy(session, paused: XCTUnwrap(snapshot), password: pw,
+                                                account: "mock", validateAccount: .unrestricted) { _ in }
+        XCTAssertNil(try db.cloudState())
+        try await store.enableSync(session, account: "mock")
+        let offer = try await store.offer(session, account: "mock")
+        XCTAssertEqual(offer.pending[id], bytes)
+        XCTAssertEqual(offer.state.itemCount, 1)
+        let delta = SyncDelta(records: offer.pending, acknowledged: Set(offer.pending.keys))
+        try await store.commit(delta, manifest: offer.manifest, offer: offer, session: session)
+        let next = try await store.offer(session, account: "mock")
+        XCTAssertTrue(next.pending.isEmpty)
+        XCTAssertEqual(try db.read(name), bytes)
+        let other = try device()
+        let box = try await other.importCloudBox(id: session.box.id, name: session.box.name, password: pw,
+                                       manifest: offer.manifest, delta: delta, account: "mock")
+        let opened = try await other.unlock(box, password: pw)
+        let contents = try await other.contents(opened)
+        XCTAssertEqual(contents.heads.compactMap(\.value), [note])
+        XCTAssertEqual(contents.unreadableRevisions, 1)
+    }
+
+    func testHiddenHistoryCanResumeAcrossSyncAndBackupMerge() async throws {
+        let store = try device()
+        let session = try await store.createAndUnlock(name: "Mock", password: pw)
+        let db = try Database(await store.url(session.box.name))
+        let item = UUID()
+        let (firstName, firstBytes) = try await store.mockOpaqueDeviceRevision(session, item: item)
+        let first = try XCTUnwrap(UUID(uuidString: firstName))
+        let (nextName, nextBytes) = try await store.mockOpaqueDeviceRevision(session, item: item, parents: [first])
+        let next = try XCTUnwrap(UUID(uuidString: nextName))
+        try await store.enableSync(session, account: "mock")
+        func receive(_ records: [UUID: Data]) async throws {
+            let offer = try await store.offer(session, account: "mock")
+            try await store.commit(SyncDelta(records: records), manifest: offer.manifest, offer: offer, session: session)
+        }
+        try await receive([first: firstBytes])
+        let partial = try await store.export(session, password: pw, authorization: .masterPassword(pw))
+        try await receive([next: nextBytes])
+        try await receive([first: firstBytes, next: nextBytes])
+        XCTAssertEqual(try db.read(nextName), nextBytes)
+        let full = try await store.export(session, password: pw, authorization: .masterPassword(pw))
+        let other = try device()
+        let preview = try await other.inspect(partial, password: pw)
+        let box = try await other.restore(preview, newPassword: pw)
+        let recovered = try await other.unlock(box, password: pw)
+        let merge = try await other.inspect(full, password: pw)
+        XCTAssertEqual(merge.route, .merge(box))
+        XCTAssertEqual(merge.addedRevisions, 1)
+        XCTAssertEqual(merge.unavailableRevisions, 1)
+        XCTAssertEqual(merge.incomingDeletions, 0)
+        _ = try await other.restore(merge)
+        let contents = try await other.contents(recovered)
+        XCTAssertTrue(contents.heads.isEmpty)
+        XCTAssertEqual(contents.unavailableRevisions, 2)
+    }
+
+    func testFirstImportRejectsKeyReplacementWithinOneBatch() async throws {
+        let source = try device()
+        let session = try await source.createAndUnlock(name: "Mock", password: pw)
+        let item = UUID()
+        let original = try Entry(kind: .ssh, title: "Mock", secret: SSHIdentity.generate(.ed25519))
+        let changed = try Entry(kind: .ssh, title: "Mock", secret: SSHIdentity.generate(.ed25519))
+        try await source.save(original, item: item, parents: [], session: session)
+        try await source.enableSync(session, account: "mock")
+        let offer = try await source.offer(session, account: "mock")
+        let parent = try XCTUnwrap(offer.order.first)
+        let db = try Database(await source.url(session.box.name))
+        let replacement = Revision(id: UUID(), item: item, parents: [parent], value: changed)
+        try await source.appendMockRevision(replacement, in: db, box: session.box, key: source.key(session))
+        var records = offer.pending
+        records[replacement.id] = try db.read(replacement.id.uuidString)
+        let target = try device()
+        do {
+            _ = try await target.importCloudBox(id: session.box.id, name: session.box.name, password: pw,
+                                                manifest: offer.manifest, delta: SyncDelta(records: records), account: "mock")
+            XCTFail("Imported a replacement key under the same item ID")
+        } catch VaultError.immutablePrivateKey {}
+        let boxes = try await target.list()
+        XCTAssertTrue(boxes.isEmpty)
+        let contents = try await source.contents(session)
+        XCTAssertTrue(contents.heads.isEmpty)
+        XCTAssertEqual(contents.unreadableRevisions, 2)
+    }
+
+    func testUnavailableHistoryCannotReplaceOrReviveAnExistingEntry() async throws {
+        let store = try device()
+        let session = try await store.createAndUnlock(name: "Mock", password: pw)
+        let db = try Database(await store.url(session.box.name))
+        let item = UUID()
+        let note = Entry(kind: .secret, title: "Visible", secret: "mock")
+        try await store.save(note, item: item, parents: [], session: session)
+        let heads = try await store.heads(session)
+        let parent = try XCTUnwrap(heads.first)
+        let (name, bytes) = try await store.mockOpaqueDeviceRevision(session, item: item, parents: [parent.id])
+        let id = try XCTUnwrap(UUID(uuidString: name))
+        try await store.enableSync(session, account: "mock")
+        let offer = try await store.offer(session, account: "mock")
+        let baseline = try db.cloudState()
+        do {
+            try await store.commit(SyncDelta(records: [id: bytes]), manifest: offer.manifest, offer: offer, session: session)
+            XCTFail("An unavailable remote edit hid an existing item")
+        } catch SyncFormatIssue.remoteRevision {}
+        XCTAssertEqual(try db.cloudState(), baseline)
+        XCTAssertNil(try db.optional(name))
+
+        // On disk the newer revision must still shadow its parent, even if it cannot be displayed.
+        try await store.appendMockCiphertext(name, bytes, session: session)
+        let contents = try await store.contents(session)
+        XCTAssertEqual(contents.unavailableRevisions, 1)
+        XCTAssertTrue(contents.heads.isEmpty)
+        do {
+            try await store.save(note, item: item, parents: [], session: session)
+            XCTFail("Replaced a hidden item")
+        } catch VaultError.version {}
+        try await store.save(note, item: UUID(), parents: [], session: session)
+        let remaining = try await store.heads(session)
+        XCTAssertEqual(remaining.count, 1)
+        XCTAssertNotEqual(remaining.first?.item, item)
+        XCTAssertEqual(try db.read(name), bytes)
+    }
+
+    func testUnsupportedSyncFormatsReportOriginAndKeepProgressForRetry() async throws {
+        let store = try device()
+        let session = try await store.createAndUnlock(name: "Mock", password: pw)
+        let backend = FakeBackend()
+        let sync = SyncCoordinator(backend: backend, store: store)
+        func run() async throws {
+            try await sync.synchronize(session, enable: false, passwordChoice: .automatic)
+        }
+        try await sync.synchronize(session, enable: true, passwordChoice: .automatic)
+        let db = try Database(await store.url(session.box.name))
+        let baseline = try db.cloudState()
+        let future = Data(#"{"version":99}"#.utf8)
+        XCTAssertThrowsError(try CloudManifest.decode(future)) { XCTAssertEqual($0 as? VaultError, .version) }
+        backend.failNext = VaultError.version
+        do { try await run(); XCTFail("Accepted an unsupported manifest") }
+        catch SyncFormatIssue.remoteManifest {}
+        XCTAssertEqual(try db.cloudState(), baseline)
+        try await run()
+        XCTAssertNotEqual(try db.cloudState(), baseline)
+    }
+
+    func testCloudCopyRemovalRequiresPausedBindingAndResetsOnlyConfirmedZone() async throws {
+        let store = try device()
+        let session = try await store.createAndUnlock(name: "DefaultVault", password: pw)
+        let other = try await store.create(name: "Other", password: pw)
+        let note = Entry(kind: .secret, title: "Local", secret: "mock")
+        try await store.save(note, item: UUID(), parents: [], session: session)
+        try await store.enableSync(session, account: "mock")
+        let offer = try await store.offer(session, account: "mock")
+        try await store.commit(SyncDelta(acknowledged: Set(offer.pending.keys), checkpoint: Data([42])),
+                               manifest: offer.manifest, offer: offer, session: session)
+        func summary() async throws -> VaultSyncSummary {
+            let snapshot = try await store.syncSummary(session.box)
+            return try XCTUnwrap(snapshot)
+        }
+        func reject(_ snapshot: VaultSyncSummary, password: String = pw, account: String = "mock") async {
+            do {
+                try await store.removePersonalCloudCopy(session, paused: snapshot, password: password,
+                                                        account: account, validateAccount: .unrestricted) { _ in
+                    XCTFail("Unauthorized deletion reached CloudKit")
+                }
+                XCTFail("Removal should be rejected")
+            } catch {}
+        }
+        await reject(try await summary())
+        try await store.pauseSync(session.box)
+        let stale = try await summary()
+        try await store.pauseSync(session.box)
+        await reject(stale)
+        let paused = try await summary()
+        await reject(paused, account: "other")
+        await reject(paused, password: "wrong")
+        let db = try Database(await store.url(session.box.name))
+        let original = try db.cloudState()
+        let revisions = try await store.heads(session)
+        do {
+            try await store.removePersonalCloudCopy(session, paused: paused, password: pw, account: "mock",
+                                                    validateAccount: .unrestricted) { _ in throw CKError(.networkFailure) }
+            XCTFail("Unconfirmed deletion cleared the local binding")
+        } catch let error as CKError { XCTAssertEqual(error.code, .networkFailure) }
+        XCTAssertEqual(try db.cloudState(), original)
+        let account = FakeBackend()
+        do {
+            try await store.removePersonalCloudCopy(session, paused: paused, password: pw, account: "mock",
+                                                    validateAccount: account.accountValidator()) { _ in
+                account.accountGeneration = UUID()
+            }
+            XCTFail("The account changed before local commit")
+        } catch VaultSyncError.account {}
+        XCTAssertEqual(try db.cloudState(), original)
+
+        let zones = OSAllocatedUnfairLock(initialState: Set([session.box.id, other.id]))
+        try await store.removePersonalCloudCopy(session, paused: paused, password: pw, account: "mock",
+                                                validateAccount: .unrestricted) { zone in
+            XCTAssertEqual(zone, CKRecordZone.ID(zoneName: "ZeroVault1-" + session.box.id.uuidString))
+            do { try await store.enableSync(session, account: "mock"); XCTFail("Re-enabled during removal") }
+            catch VaultError.changed {}
+            _ = zones.withLock { $0.remove(session.box.id) }
+        }
+        XCTAssertEqual(zones.withLock { $0 }, [other.id])
+        XCTAssertNil(try db.cloudState())
+        await reject(paused)
+        let preserved = try await store.heads(session)
+        XCTAssertEqual(preserved, revisions)
+        try await store.enableSync(session, account: "mock")
+        let fresh = try await store.offer(session, account: "mock")
+        XCTAssertNil(fresh.state.checkpoint)
+        XCTAssertTrue(fresh.state.confirmed.isEmpty)
+        XCTAssertEqual(fresh.pending, offer.pending)
+    }
+
+    func testCloudCopyRemovalKeepsPausedStateWhenLockedBeforeReply() async throws {
+        let store = try device()
+        let session = try await store.createAndUnlock(name: "Mock", password: pw)
+        try await store.enableSync(session, account: "mock")
+        try await store.pauseSync(session.box)
+        let snapshot = try await store.syncSummary(session.box)
+        let paused = try XCTUnwrap(snapshot)
+        let db = try Database(await store.url(session.box.name))
+        let before = try db.cloudState()
+        do {
+            try await store.removePersonalCloudCopy(session, paused: paused, password: pw, account: "mock",
+                                                    validateAccount: .unrestricted) { _ in
+                await store.lockAll()
+            }
+            XCTFail("A late reply cleared the binding after lock")
+        } catch VaultError.locked {}
+        XCTAssertEqual(try db.cloudState(), before)
+        let reopened = try await store.unlock(session.box, password: pw)
+        try await store.removePersonalCloudCopy(reopened, paused: paused, password: pw, account: "mock",
+                                                validateAccount: .unrestricted) { _ in }
+        XCTAssertNil(try db.cloudState())
+    }
+
+    func testUnsupportedRemoteMasterCannotReplaceLocalUnlock() async throws {
+        let store = try device()
+        let session = try await store.createAndUnlock(name: "Mock", password: pw)
+        try await store.enableSync(session, account: "mock")
+        let offer = try await store.offer(session, account: "mock")
+        let key = try await store.key(session)
+        let db = try Database(await store.url(session.box.name))
+        let header = try db.read("header")
+        let progress = try db.cloudState()
+        let encoded = try JSONEncoder().encode(offer.manifest.master)
+        for (field, replacement) in [("version", 99 as Any), ("salt", ""), ("sealed", "")] {
+            var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+            fields[field] = replacement
+            let master = try JSONDecoder().decode(Envelope.self, from: JSONSerialization.data(withJSONObject: fields))
+            // The metadata authenticates even though this client cannot use the proposed envelope.
+            let remote = try CloudManifest(box: session.box, master: master, key: key)
+            do {
+                try await store.commit(SyncDelta(), manifest: remote, offer: offer, session: session)
+                XCTFail("Replaced the local master with an unusable envelope")
+            } catch let error as VaultError {
+                XCTAssertEqual(error, field == "version" ? .version : .invalid)
+            }
+            XCTAssertTrue(try db.read("header") == header)
+            XCTAssertEqual(try db.cloudState(), progress)
+        }
+        await store.lockAll()
+        _ = try await store.unlock(session.box, password: pw)
     }
 
     func testVersionOneManifestStaysByteCompatibleAndAddressable() async throws {
@@ -140,33 +573,69 @@ final class SyncBackendTests: XCTestCase {
         let heads = try graph.heads()
         XCTAssertEqual(heads.count, 2)
 
-        do {
-            _ = try await a.resolve(heads, offer: offerA, session: sa, choice: .automatic, immutable: true)
-            XCTFail("Concurrent heads were silently resolved")
-        } catch VaultSyncError.passwords {}
-
-        let local = try await a.resolve(heads, offer: offerA, session: sa, choice: .local, immutable: true)
+        func conflict(_ remote: [CloudManifest], choice: PasswordChoice = .automatic) async throws -> SyncPasswordConflict {
+            do {
+                _ = try await a.resolve(remote, offer: offerA, session: sa, choice: choice, immutable: true)
+                XCTFail("Accepted an ambiguous or stale choice")
+                throw VaultError.invalid
+            } catch VaultSyncError.passwords(let review) { return review }
+        }
+        let review = try await conflict(heads)
+        XCTAssertTrue(review.canUseCloud)
+        XCTAssertEqual(SyncErrorKind(error: VaultSyncError.passwords(review)), .conflict)
+        let local = try await a.resolve(heads, offer: offerA, session: sa, choice: .local(review), immutable: true)
         XCTAssertEqual(local.action, .upload)
         let publish = try XCTUnwrap(local.publish)
         XCTAssertEqual(Set(publish.parents ?? []), Set(try heads.map { try $0.hash() }))
         XCTAssertEqual(try CloudManifest.digest(publish.master), try CloudManifest.digest(offerA.manifest.master))
 
-        let cloud = try await a.resolve(heads, offer: offerA, session: sa, choice: .cloud, immutable: true)
+        let cloud = try await a.resolve(heads, offer: offerA, session: sa, choice: .cloud(review), immutable: true)
         XCTAssertEqual(cloud.action, .download)
         XCTAssertEqual(try CloudManifest.digest(cloud.selected.master), try CloudManifest.digest(offerB.manifest.master))
         XCTAssertNotNil(cloud.publish)
+
+        // A concurrent branch retaining the baseline is not a new cloud password.
+        let unchanged = try CloudManifest(box: sa.box, master: base.manifest.master, key: key, parents: [rootHash])
+        do {
+            _ = try await a.resolve([unchanged], offer: offerA, session: sa, choice: .cloud(review), immutable: true)
+            XCTFail("A stale cloud choice started uploading the local password")
+        } catch VaultError.changed {}
+        let withBaseline = try await a.resolve([headB, unchanged], offer: offerA, session: sa, choice: .cloud(review), immutable: true)
+        XCTAssertEqual(try CloudManifest.digest(withBaseline.selected.master), try CloudManifest.digest(headB.master))
+
+        let c = try device()
+        let third = try await c.importCloudBox(id: box.id, name: box.name, password: pw, manifest: base.manifest, delta: delta, account: "n")
+        let sc = try await c.unlock(third, password: pw)
+        try await c.changePassword(sc, current: pw, new: "mock third vault password")
+        let offerC = try await c.offer(sc, account: "n")
+        let headC = try CloudManifest(box: sa.box, master: offerC.manifest.master, key: key, parents: [rootHash])
+        let multiple = try await conflict([headB, headC], choice: .cloud(review))
+        XCTAssertFalse(multiple.canUseCloud)
+        let reversed = try await conflict([headC, headB], choice: .cloud(multiple))
+        XCTAssertEqual(multiple, reversed)
+        let changed = try await conflict([headC], choice: .local(review))
+        XCTAssertNotEqual(review, changed)
+        let retry = try await a.resolve([headC], offer: offerA, session: sa, choice: .cloud(changed), immutable: true)
+        XCTAssertEqual(try CloudManifest.digest(retry.selected.master), try CloudManifest.digest(headC.master))
+        let keep = try await a.resolve([headC, headB], offer: offerA, session: sa, choice: .local(multiple), immutable: true)
+        XCTAssertEqual(keep.action, .upload)
 
         // The merge manifest converges every device to one head.
         try graph.insert(publish)
         XCTAssertEqual(try graph.heads().count, 1)
         let single = try graph.heads()
+        let reviewB: SyncPasswordConflict
         do {
             _ = try await b.resolve(single, offer: offerB, session: sb, choice: .automatic, immutable: true)
             XCTFail("b's local password change was overwritten")
-        } catch VaultSyncError.passwords {}
-        let accepted = try await b.resolve(single, offer: offerB, session: sb, choice: .cloud, immutable: true)
+            return
+        } catch VaultSyncError.passwords(let conflict) { reviewB = conflict }
+        let accepted = try await b.resolve(single, offer: offerB, session: sb, choice: .cloud(reviewB), immutable: true)
         XCTAssertEqual(accepted.action, .download)
         XCTAssertNil(accepted.publish)
+        try await b.commit(delta, manifest: accepted.selected, offer: offerB, session: sb)
+        await b.lock(box)
+        _ = try await b.unlock(box, password: "Synthetic fixture a passphrase")
     }
 
     func testStaleRemoteIsReplacedAndLegacyManifestIsKept() async throws {
@@ -192,7 +661,7 @@ final class SyncBackendTests: XCTestCase {
     func testCoordinatorCommitsAndKeepsProgressAfterInterruption() async throws {
         let store = try device()
         let session = try await store.createAndUnlock(name: "合成协调", password: pw)
-        try await store.save(Entry(kind: .note, title: "合成条目", secret: "synthetic"), item: UUID(), parents: [], session: session)
+        try await store.save(Entry(kind: .secret, title: "合成条目", secret: "synthetic"), item: UUID(), parents: [], session: session)
         let backend = FakeBackend()
         let sync = SyncCoordinator(backend: backend, store: store)
 
@@ -221,7 +690,7 @@ final class SyncBackendTests: XCTestCase {
     func testReturningToTheSameAccountDoesNotCommitAnOldRound() async throws {
         let store = try device()
         let session = try await store.createAndUnlock(name: "合成账号切换", password: pw)
-        try await store.save(Entry(kind: .note, title: "合成", secret: "synthetic"), item: UUID(), parents: [], session: session)
+        try await store.save(Entry(kind: .secret, title: "合成", secret: "synthetic"), item: UUID(), parents: [], session: session)
         let backend = FakeBackend()
         let sync = SyncCoordinator(backend: backend, store: store)
         backend.changeAccountAfterExchange = true
@@ -290,6 +759,33 @@ final class SyncBackendTests: XCTestCase {
         XCTAssertEqual(committed?.checkpoint, delta.checkpoint)
     }
 
+    func testCloudKitBatchesRespectHistoryDespiteReorderedCallbacks() async throws {
+        let store = try device()
+        let session = try await store.createAndUnlock(name: "Mock", password: pw)
+        let item = UUID()
+        let db = try Database(await store.url(session.box.name))
+        let key = try await store.key(session)
+        var ids = [UUID]()
+        for _ in 0..<101 {
+            let revision = Revision(id: UUID(), item: item, parents: Set(ids.suffix(1)),
+                                    value: Entry(kind: .secret, title: "Mock", secret: "mock"))
+            try await store.appendMockRevision(revision, in: db, box: session.box, key: key)
+            ids.append(revision.id)
+        }
+        try await store.enableSync(session, account: "mock")
+        let offer = try await store.offer(session, account: "mock")
+        XCTAssertEqual(offer.order, ids)
+        let zone = CKRecordZone.ID(zoneName: "mock-zone")
+        let round = try RevisionExchange(zone: zone, offer: offer, limit: .standard, validate: {})
+        let changes = ids.reversed().map {
+            CKSyncEngine.PendingRecordZoneChange.saveRecord(.init(recordName: $0.uuidString, zoneID: zone))
+        }
+        let first = try await round.recordsToSave(changes)
+        XCTAssertEqual(first.map { $0.recordID.recordName }, ids.prefix(100).map(\.uuidString))
+        let last = try await round.recordsToSave(Array(changes.prefix(1)))
+        XCTAssertEqual(last.map { $0.recordID.recordName }, ids.suffix(1).map(\.uuidString))
+    }
+
     func testCloudKitSkipsManifestPublicationWhenConfirmedRevisionIsMissing() async throws {
         let zone = CKRecordZone.ID(zoneName: "synthetic-zone")
         let revisionID = UUID()
@@ -297,14 +793,14 @@ final class SyncBackendTests: XCTestCase {
         state.confirmed = [revisionID]
         let sends = OSAllocatedUnfairLock(initialState: 0)
         let publish: @Sendable () async throws -> Void = { sends.withLock { $0 += 1 } }
-        let missing = try RevisionExchange(zone: zone, outgoing: [:], state: state, limit: .standard, validate: {})
+        let missing = try RevisionExchange(zone: zone, state: state, limit: .standard, validate: {})
         do {
             try await missing.prepareToSend(fullSnapshot: true, beforeSending: publish)
             XCTFail("Published a manifest over incomplete remote history")
         } catch VaultSyncError.remoteDataLost {}
         XCTAssertEqual(sends.withLock { $0 }, 0)
 
-        let complete = try RevisionExchange(zone: zone, outgoing: [:], initialRecords: [revisionID: Data([1])],
+        let complete = try RevisionExchange(zone: zone, initialRecords: [revisionID: Data([1])],
                                             state: state, limit: .standard, validate: {})
         try await complete.prepareToSend(fullSnapshot: true, beforeSending: publish)
         XCTAssertEqual(sends.withLock { $0 }, 1)
@@ -314,7 +810,7 @@ final class SyncBackendTests: XCTestCase {
         let store = try device()
         let session = try await store.createAndUnlock(name: "合成云端丢失", password: pw)
         let item = UUID()
-        try await store.save(Entry(kind: .note, title: "合成", secret: "synthetic"), item: item, parents: [], session: session)
+        try await store.save(Entry(kind: .secret, title: "合成", secret: "synthetic"), item: item, parents: [], session: session)
         let backend = FakeBackend()
         let sync = SyncCoordinator(backend: backend, store: store)
         try await sync.synchronize(session, enable: true, passwordChoice: .automatic)
@@ -343,7 +839,7 @@ final class SyncBackendTests: XCTestCase {
         let store = try device()
         let session = try await store.createAndUnlock(name: "合成同步摘要", password: pw)
         let item = UUID()
-        try await store.save(Entry(kind: .note, title: "合成", secret: "synthetic"), item: item, parents: [], session: session)
+        try await store.save(Entry(kind: .secret, title: "合成", secret: "synthetic"), item: item, parents: [], session: session)
         let backend = FakeBackend()
         let sync = SyncCoordinator(backend: backend, store: store)
         try await sync.synchronize(session, enable: true, passwordChoice: .automatic)
