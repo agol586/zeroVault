@@ -25,13 +25,13 @@
       "sublabel": "无可用会话令牌",
       "sources": [
         {
-          "path": "Core/Sources/VaultCore/VaultStore.swift",
+          "path": "Core/Sources/VaultCore/OfflineStore.swift",
           "line": 303,
           "end_line": 334,
           "label": "获取与撤销会话"
         },
         {
-          "path": "macOS/ZeroVault/VaultWindow.swift",
+          "path": "macOS/ZeroVault/OfflineWindow.swift",
           "line": 468,
           "end_line": 496,
           "label": "锁定与切换保险箱"
@@ -45,13 +45,13 @@
       "sublabel": "主密码或设备信封",
       "sources": [
         {
-          "path": "Core/Sources/VaultCore/VaultStore.swift",
+          "path": "Core/Sources/VaultCore/OfflineStore.swift",
           "line": 192,
           "end_line": 207,
           "label": "主密码开启信封"
         },
         {
-          "path": "Core/Sources/VaultCore/VaultStore.swift",
+          "path": "Core/Sources/VaultCore/OfflineStore.swift",
           "line": 303,
           "end_line": 322,
           "label": "设备认证与复查"
@@ -71,7 +71,7 @@
       "sublabel": "令牌绑定本箱 VEK",
       "sources": [
         {
-          "path": "Core/Sources/VaultCore/VaultStore.swift",
+          "path": "Core/Sources/VaultCore/OfflineStore.swift",
           "line": 202,
           "end_line": 230,
           "label": "会话令牌与授权上下文"
@@ -83,7 +83,7 @@
           "label": "受保护密钥页"
         },
         {
-          "path": "macOS/ZeroVault/VaultWindow.swift",
+          "path": "macOS/ZeroVault/OfflineWindow.swift",
           "line": 291,
           "end_line": 313,
           "label": "系统锁定与休眠"
@@ -170,7 +170,7 @@
       "dot": "amber",
       "title": "授权设置损坏",
       "items": [
-        "主密码仍可打开保险箱。现有设置更新依赖解码损坏记录，设置界面缺少就地恢复入口。"
+        "当前版本的恢复操作见状态图索引。用主密码打开保险箱，再确认重置本机授权。提交前复核会话、主密码和损坏记录，原件有变化时需重新确认。"
       ]
     },
     {

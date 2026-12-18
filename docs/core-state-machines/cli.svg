@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<svg viewBox="0 0 1106 326" data-reader-fit="intrinsic-height" data-reader-fit-cards="" data-lifecycle-layout="main-path-v3" role="img" lang="zh-CN" aria-labelledby="archify-diagram-title archify-diagram-description" data-animation="trace" data-preset="classic" data-quality-profile="showcase" data-motion-choreography="walk" style="--flow-cycle: 5.311s; width: 1106px; height: 326px; min-width: 0px;" width="1106" height="326" xmlns="http://www.w3.org/2000/svg" data-theme="light"><style>
+<svg viewBox="0 0 1079 326" data-reader-fit="intrinsic-height" data-reader-fit-cards="" data-lifecycle-layout="main-path-v3" role="img" lang="zh-CN" aria-labelledby="archify-diagram-title archify-diagram-description" data-animation="trace" data-preset="classic" data-quality-profile="showcase" data-motion-choreography="walk" style="--flow-cycle: 5.311s; width: 1079px; height: 326px; min-width: 0px;" width="1079" height="326" xmlns="http://www.w3.org/2000/svg"><style>
 /*
 JetBrains Mono variable WOFF2 subsets from Google Fonts service revision v24.
 These fixed bytes are shared by the viewer and its SVG/raster exports.
@@ -502,8 +502,12 @@ svg[data-preset="editorial"] { --flow-halo-peak: 0.07; --flow-glow-peak: 0.28; -
   58.956%, 79.29% { filter: var(--ambient-node-base-filter,) drop-shadow(0 0 14px var(--arrow-emphasis)); }
   93.975% { filter: var(--ambient-node-base-filter, none); }
 }
-:root, svg { --bg: #f4f5f7; --grid: #e9edf2; --canvas-dot: #e2e7ec; --text: #111827; --text-muted: #5b6474; --text-dim: #9aa3b2; --text-faint: #6b7280; --panel: #ffffff; --panel-border: #e5e7eb; --lane-fill: rgba(248, 250, 252, 0.65); --lane-stroke: #cbd5e1; --arrow: #64748b; --arrow-emphasis: #059669; --arrow-security: #b43b57; --arrow-dashed: #6d4fc2; --edge-label: #5b6474; --mask: #ffffff; --frontend-fill: rgba(34, 211, 238, 0.15); --frontend-stroke: #0891b2; --backend-fill: rgba(52, 211, 153, 0.18); --backend-stroke: #059669; --database-fill: rgba(167, 139, 250, 0.2); --database-stroke: #7c3aed; --cloud-fill: rgba(251, 191, 36, 0.18); --cloud-stroke: #d97706; --security-fill: rgba(251, 113, 133, 0.15); --security-stroke: #e11d48; --messagebus-fill: rgba(251, 146, 60, 0.15); --messagebus-stroke: #ea580c; --external-fill: rgba(148, 163, 184, 0.18); --external-stroke: #64748b; --toolbar-bg: rgba(255, 255, 255, 0.92); --toolbar-border: #cbd5e1; --toolbar-text: #334155; --toolbar-hover: #ffffff; --toolbar-menu-bg: #ffffff; --reader-accent: #077f9c; --flow-cycle: ; --flow-halo-peak: ; --flow-glow-peak: ; --flow-tail-peak: ; --flow-head-peak: ; --flow-wake-peak: ; --flow-ripple-peak: ; --flow-peak: ; }
-</style><rect x="0" y="0" width="1106" height="326" fill="#f4f5f7"/><metadata id="archify-software-notices">NOTICE
+:root, svg { --bg: #020617; --grid: #1e293b; --canvas-dot: rgba(148, 163, 184, 0.16); --text: #ffffff; --text-muted: #94a3b8; --text-dim: #475569; --text-faint: #7d8da1; --panel: rgba(15, 23, 42, 0.5); --panel-border: #1e293b; --lane-fill: rgba(15, 23, 42, 0.22); --lane-stroke: #334155; --arrow: #94a3b8; --arrow-emphasis: #34d399; --arrow-security: #e28295; --arrow-dashed: #9d8df1; --edge-label: #94a3b8; --mask: #0f172a; --frontend-fill: rgba(8, 51, 68, 0.4); --frontend-stroke: #22d3ee; --backend-fill: rgba(6, 78, 59, 0.4); --backend-stroke: #34d399; --database-fill: rgba(76, 29, 149, 0.4); --database-stroke: #a78bfa; --cloud-fill: rgba(120, 53, 15, 0.3); --cloud-stroke: #fbbf24; --security-fill: rgba(136, 19, 55, 0.4); --security-stroke: #fb7185; --messagebus-fill: rgba(251, 146, 60, 0.3); --messagebus-stroke: #fb923c; --external-fill: rgba(30, 41, 59, 0.5); --external-stroke: #94a3b8; --toolbar-bg: rgba(15, 23, 42, 0.8); --toolbar-border: #334155; --toolbar-text: #e2e8f0; --toolbar-hover: rgba(15, 23, 42, 0.95); --toolbar-menu-bg: #0f172a; --reader-accent: #077f9c; --flow-cycle: ; --flow-halo-peak: ; --flow-glow-peak: ; --flow-tail-peak: ; --flow-head-peak: ; --flow-wake-peak: ; --flow-ripple-peak: ; --flow-peak: ; }
+@media (prefers-color-scheme: light) { :root, svg { --bg: #f4f5f7; --grid: #e9edf2; --canvas-dot: #e2e7ec; --text: #111827; --text-muted: #5b6474; --text-dim: #9aa3b2; --text-faint: #6b7280; --panel: #ffffff; --panel-border: #e5e7eb; --lane-fill: rgba(248, 250, 252, 0.65); --lane-stroke: #cbd5e1; --arrow: #64748b; --arrow-emphasis: #059669; --arrow-security: #b43b57; --arrow-dashed: #6d4fc2; --edge-label: #5b6474; --mask: #ffffff; --frontend-fill: rgba(34, 211, 238, 0.15); --frontend-stroke: #0891b2; --backend-fill: rgba(52, 211, 153, 0.18); --backend-stroke: #059669; --database-fill: rgba(167, 139, 250, 0.2); --database-stroke: #7c3aed; --cloud-fill: rgba(251, 191, 36, 0.18); --cloud-stroke: #d97706; --security-fill: rgba(251, 113, 133, 0.15); --security-stroke: #e11d48; --messagebus-fill: rgba(251, 146, 60, 0.15); --messagebus-stroke: #ea580c; --external-fill: rgba(148, 163, 184, 0.18); --external-stroke: #64748b; --toolbar-bg: rgba(255, 255, 255, 0.92); --toolbar-border: #cbd5e1; --toolbar-text: #334155; --toolbar-hover: #ffffff; --toolbar-menu-bg: #ffffff; --reader-accent: #077f9c; --flow-cycle: ; --flow-halo-peak: ; --flow-glow-peak: ; --flow-tail-peak: ; --flow-head-peak: ; --flow-wake-peak: ; --flow-ripple-peak: ; --flow-peak: ; } }
+svg[data-theme="light"] { --bg: #f4f5f7; --grid: #e9edf2; --canvas-dot: #e2e7ec; --text: #111827; --text-muted: #5b6474; --text-dim: #9aa3b2; --text-faint: #6b7280; --panel: #ffffff; --panel-border: #e5e7eb; --lane-fill: rgba(248, 250, 252, 0.65); --lane-stroke: #cbd5e1; --arrow: #64748b; --arrow-emphasis: #059669; --arrow-security: #b43b57; --arrow-dashed: #6d4fc2; --edge-label: #5b6474; --mask: #ffffff; --frontend-fill: rgba(34, 211, 238, 0.15); --frontend-stroke: #0891b2; --backend-fill: rgba(52, 211, 153, 0.18); --backend-stroke: #059669; --database-fill: rgba(167, 139, 250, 0.2); --database-stroke: #7c3aed; --cloud-fill: rgba(251, 191, 36, 0.18); --cloud-stroke: #d97706; --security-fill: rgba(251, 113, 133, 0.15); --security-stroke: #e11d48; --messagebus-fill: rgba(251, 146, 60, 0.15); --messagebus-stroke: #ea580c; --external-fill: rgba(148, 163, 184, 0.18); --external-stroke: #64748b; --toolbar-bg: rgba(255, 255, 255, 0.92); --toolbar-border: #cbd5e1; --toolbar-text: #334155; --toolbar-hover: #ffffff; --toolbar-menu-bg: #ffffff; --reader-accent: #077f9c; --flow-cycle: ; --flow-halo-peak: ; --flow-glow-peak: ; --flow-tail-peak: ; --flow-head-peak: ; --flow-wake-peak: ; --flow-ripple-peak: ; --flow-peak: ; }
+svg[data-theme="dark"] { --bg: #020617; --grid: #1e293b; --canvas-dot: rgba(148, 163, 184, 0.16); --text: #ffffff; --text-muted: #94a3b8; --text-dim: #475569; --text-faint: #7d8da1; --panel: rgba(15, 23, 42, 0.5); --panel-border: #1e293b; --lane-fill: rgba(15, 23, 42, 0.22); --lane-stroke: #334155; --arrow: #94a3b8; --arrow-emphasis: #34d399; --arrow-security: #e28295; --arrow-dashed: #9d8df1; --edge-label: #94a3b8; --mask: #0f172a; --frontend-fill: rgba(8, 51, 68, 0.4); --frontend-stroke: #22d3ee; --backend-fill: rgba(6, 78, 59, 0.4); --backend-stroke: #34d399; --database-fill: rgba(76, 29, 149, 0.4); --database-stroke: #a78bfa; --cloud-fill: rgba(120, 53, 15, 0.3); --cloud-stroke: #fbbf24; --security-fill: rgba(136, 19, 55, 0.4); --security-stroke: #fb7185; --messagebus-fill: rgba(251, 146, 60, 0.3); --messagebus-stroke: #fb923c; --external-fill: rgba(30, 41, 59, 0.5); --external-stroke: #94a3b8; --toolbar-bg: rgba(15, 23, 42, 0.8); --toolbar-border: #334155; --toolbar-text: #e2e8f0; --toolbar-hover: rgba(15, 23, 42, 0.95); --toolbar-menu-bg: #0f172a; --reader-accent: #077f9c; --flow-cycle: ; --flow-halo-peak: ; --flow-glow-peak: ; --flow-tail-peak: ; --flow-head-peak: ; --flow-wake-peak: ; --flow-ripple-peak: ; --flow-peak: ; }
+rect.c-bg-rect { fill: var(--bg); }
+</style><rect x="0" y="0" width="1079" height="326" class="c-bg-rect"/><metadata id="archify-software-notices">NOTICE
 Archify
 Copyright (c) 2026 tt-a1i (Archify)
 Copyright (c) 2025 Cocoon AI
@@ -898,106 +902,106 @@ opened. The complete license is preserved in
 
         <!-- Transition paths -->
         <g data-graph-role="automatic-crossover" style="--step:0">
-          <path data-graph-role="automatic-crossover-underlay" d="M 241 60 L 351 60" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="command" data-edge-to="scope" data-edge-label="建立本机连接" data-edge-key="0" data-edge-id="command-scope" data-composition-points="241,60;351,60" data-composition-crossover="halo" data-composition-independent="true" d="M 241 60 L 351 60" class="a-emphasis" data-animate="edge" style="--step: 0;" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 225 60 L 335 60" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="command" data-edge-to="scope" data-edge-label="建立本机连接" data-edge-key="0" data-edge-id="command-scope" data-composition-points="225,60;335,60" data-composition-crossover="halo" data-composition-independent="true" d="M 225 60 L 335 60" class="a-emphasis" data-animate="edge" style="--step: 0;" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:1">
-          <path data-graph-role="automatic-crossover-underlay" d="M 514 60 L 600 60" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="scope" data-edge-to="approve" data-edge-label="范围有效" data-edge-key="1" data-edge-id="scope-approve" data-composition-points="514,60;600,60" data-composition-crossover="halo" data-composition-independent="true" d="M 514 60 L 600 60" class="a-emphasis" data-animate="edge" style="--step: 1;" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 487 60 L 573 60" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="scope" data-edge-to="approve" data-edge-label="范围有效" data-edge-key="1" data-edge-id="scope-approve" data-composition-points="487,60;573,60" data-composition-crossover="halo" data-composition-independent="true" d="M 487 60 L 573 60" class="a-emphasis" data-animate="edge" style="--step: 1;" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:2">
-          <path data-graph-role="automatic-crossover-underlay" d="M 752 60 L 898 60" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="approve" data-edge-to="exec" data-edge-label="授权与文件复核通过" data-edge-key="2" data-edge-id="approve-exec" data-composition-points="752,60;898,60" data-composition-crossover="halo" data-composition-independent="true" d="M 752 60 L 898 60" class="a-emphasis" data-animate="edge" style="--step: 2;" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 725 60 L 871 60" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="approve" data-edge-to="exec" data-edge-label="授权与文件复核通过" data-edge-key="2" data-edge-id="approve-exec" data-composition-points="725,60;871,60" data-composition-crossover="halo" data-composition-independent="true" d="M 725 60 L 871 60" class="a-emphasis" data-animate="edge" style="--step: 2;" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:3">
-          <path data-graph-role="automatic-crossover-underlay" d="M 432.5 92 L 432.5 114 Q 432.5 126 444.5 126 L 529.3 126 Q 541.3 126 541.3 138 L 541.3 184" fill="none" stroke="var(--mask)" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="scope" data-edge-to="fail" data-edge-label="校验失败" data-edge-key="3" data-edge-id="scope-fail" data-composition-points="432.5,92;432.5,126;541.3,126;541.3,184" data-composition-crossover="halo" data-composition-independent="true" d="M 432.5 92 L 432.5 114 Q 432.5 126 444.5 126 L 529.3 126 Q 541.3 126 541.3 138 L 541.3 184" class="a-default" data-animate="edge" style="--step: 3;" stroke-width="1.2" marker-end="url(#arrowhead)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 411 92 L 411 114 Q 411 126 423 126 L 505 126 Q 517 126 517 138 L 517 184" fill="none" stroke="var(--mask)" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="scope" data-edge-to="fail" data-edge-label="校验失败" data-edge-key="3" data-edge-id="scope-fail" data-composition-points="411,92;411,126;517,126;517,184" data-composition-crossover="halo" data-composition-independent="true" d="M 411 92 L 411 114 Q 411 126 423 126 L 505 126 Q 517 126 517 138 L 517 184" class="a-default" data-animate="edge" style="--step: 3;" stroke-width="1.2" marker-end="url(#arrowhead)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:4">
-          <path data-graph-role="automatic-crossover-underlay" d="M 676 92 L 676 114 Q 676 126 664 126 L 579.3 126 Q 567.3 126 567.3 138 L 567.3 184" fill="none" stroke="var(--mask)" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="approve" data-edge-to="fail" data-edge-label="拒绝、失效或文件变化" data-edge-key="4" data-edge-id="approve-fail" data-composition-points="676,92;676,126;567.3,126;567.3,184" data-composition-crossover="halo" data-composition-independent="true" d="M 676 92 L 676 114 Q 676 126 664 126 L 579.3 126 Q 567.3 126 567.3 138 L 567.3 184" class="a-security" data-animate="edge" style="--step: 4;" stroke-width="1.2" marker-end="url(#arrowhead-security)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 649 92 L 649 114 Q 649 126 637 126 L 555 126 Q 543 126 543 138 L 543 184" fill="none" stroke="var(--mask)" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="approve" data-edge-to="fail" data-edge-label="拒绝、失效或文件变化" data-edge-key="4" data-edge-id="approve-fail" data-composition-points="649,92;649,126;543,126;543,184" data-composition-crossover="halo" data-composition-independent="true" d="M 649 92 L 649 114 Q 649 126 637 126 L 555 126 Q 543 126 543 138 L 543 184" class="a-security" data-animate="edge" style="--step: 4;" stroke-width="1.2" marker-end="url(#arrowhead-security)"/>
         </g>
 
 
         <!-- States -->
-        <g id="node-command" data-node-id="command" data-node-label="解析命令" tabindex="0" role="button" aria-label="聚焦解析命令，固定箱、变量集、路径和目录, 生命周期状态" aria-pressed="false" data-node-kind="start" data-node-sublabel="固定箱、变量集、路径和目录" data-node-context="生命周期状态">
-          <title>解析命令 · 固定箱、变量集、路径和目录 · 生命周期状态</title>
-          <rect x="56" y="28" width="185" height="64" rx="8" class="c-mask"/>
-          <rect x="56" y="28" width="185" height="64" rx="8" class="c-frontend" data-animate="node" style="--step: 0; --flow-node-name: archify-relay-node-0;" stroke-width="1.5"/>
+        <g id="node-command" data-node-id="command" data-node-label="解析命令" tabindex="0" role="button" aria-label="聚焦解析命令，核对箱、变量与 SSH 选钥, 生命周期状态" aria-pressed="false" data-node-kind="start" data-node-sublabel="核对箱、变量与 SSH 选钥" data-node-context="生命周期状态">
+          <title>解析命令 · 核对箱、变量与 SSH 选钥 · 生命周期状态</title>
+          <rect x="56" y="28" width="169" height="64" rx="8" class="c-mask"/>
+          <rect x="56" y="28" width="169" height="64" rx="8" class="c-frontend" data-animate="node" style="--step: 0; --flow-node-name: archify-relay-node-0;" stroke-width="1.5"/>
           <g aria-hidden="true" data-lifecycle-initial-marker=""><circle cx="30" cy="60" r="4.5" style="fill: var(--arrow-emphasis)"/><path d="M 34.5 60 L 49 60" class="a-emphasis" stroke-width="1.4"/><path d="M 48 56.5 L 55 60 L 48 63.5 Z" style="fill: var(--arrow-emphasis)"/></g>
 
-          <text data-node-label="" x="148.5" y="55" class="t-primary" font-size="12" font-weight="600" text-anchor="middle">解析命令</text>
-          <text x="148.5" y="73" class="t-muted" font-size="9" text-anchor="middle">固定箱、变量集、路径和目录</text>
+          <text data-node-label="" x="140.5" y="55" class="t-primary" font-size="12" font-weight="600" text-anchor="middle">解析命令</text>
+          <text x="140.5" y="73" class="t-muted" font-size="9" text-anchor="middle">核对箱、变量与 SSH 选钥</text>
         </g>
 
-        <g id="node-scope" data-node-id="scope" data-node-label="核验对端" tabindex="0" role="button" aria-label="聚焦核验对端，双方校验并查找有效会话, 生命周期状态" aria-pressed="false" data-node-kind="decision" data-node-sublabel="双方校验并查找有效会话" data-node-context="生命周期状态">
-          <title>核验对端 · 双方校验并查找有效会话 · 生命周期状态</title>
-          <rect x="351" y="28" width="163" height="64" rx="8" class="c-mask"/>
-          <rect x="351" y="28" width="163" height="64" rx="8" class="c-database" data-animate="node" style="--step: 1; --flow-node-name: archify-relay-node-1;" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="decision" class="semantic-sigil s-database" transform="translate(357 34) scale(0.6875)">
+        <g id="node-scope" data-node-id="scope" data-node-label="核验对端" tabindex="0" role="button" aria-label="聚焦核验对端，核对客户端与宿主身份, 生命周期状态" aria-pressed="false" data-node-kind="decision" data-node-sublabel="核对客户端与宿主身份" data-node-context="生命周期状态">
+          <title>核验对端 · 核对客户端与宿主身份 · 生命周期状态</title>
+          <rect x="335" y="28" width="152" height="64" rx="8" class="c-mask"/>
+          <rect x="335" y="28" width="152" height="64" rx="8" class="c-database" data-animate="node" style="--step: 1; --flow-node-name: archify-relay-node-1;" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="decision" class="semantic-sigil s-database" transform="translate(341 34) scale(0.6875)">
             <path d="M8 2.2 13.8 8 8 13.8 2.2 8Z"/>
           </g>
-          <text data-node-label="" x="432.5" y="55" class="t-primary" font-size="12" font-weight="600" text-anchor="middle">核验对端</text>
-          <text x="432.5" y="73" class="t-muted" font-size="9" text-anchor="middle">双方校验并查找有效会话</text>
+          <text data-node-label="" x="411" y="55" class="t-primary" font-size="12" font-weight="600" text-anchor="middle">核验对端</text>
+          <text x="411" y="73" class="t-muted" font-size="9" text-anchor="middle">核对客户端与宿主身份</text>
         </g>
 
-        <g id="node-approve" data-node-id="approve" data-node-label="批准所选命令" tabindex="0" role="button" aria-label="聚焦批准所选命令，提示显示命令及变量名, 生命周期状态" aria-pressed="false" data-node-kind="waiting" data-node-sublabel="提示显示命令及变量名" data-node-context="生命周期状态">
-          <title>批准所选命令 · 提示显示命令及变量名 · 生命周期状态</title>
-          <rect x="600" y="28" width="152" height="64" rx="8" class="c-mask"/>
-          <rect x="600" y="28" width="152" height="64" rx="8" class="c-cloud" data-animate="node" style="--step: 2; --flow-node-name: archify-relay-node-2;" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="waiting" class="semantic-sigil s-cloud" transform="translate(606 34) scale(0.6875)">
+        <g id="node-approve" data-node-id="approve" data-node-label="核对授权范围" tabindex="0" role="button" aria-label="聚焦核对授权范围，按范围复用或请求批准, 生命周期状态" aria-pressed="false" data-node-kind="waiting" data-node-sublabel="按范围复用或请求批准" data-node-context="生命周期状态">
+          <title>核对授权范围 · 按范围复用或请求批准 · 生命周期状态</title>
+          <rect x="573" y="28" width="152" height="64" rx="8" class="c-mask"/>
+          <rect x="573" y="28" width="152" height="64" rx="8" class="c-cloud" data-animate="node" style="--step: 2; --flow-node-name: archify-relay-node-2;" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="waiting" class="semantic-sigil s-cloud" transform="translate(579 34) scale(0.6875)">
             <path d="M4 2.5h8M4 13.5h8M5 3c0 2.8 2 3.2 3 5-1 1.8-3 2.2-3 5M11 3c0 2.8-2 3.2-3 5 1 1.8 3 2.2 3 5"/>
           </g>
-          <text data-node-label="" x="666.8" y="55" class="t-primary" font-size="12" font-weight="600" text-anchor="middle">批准所选命令</text>
-          <text x="676" y="73" class="t-muted" font-size="9" text-anchor="middle">提示显示命令及变量名</text>
+          <text data-node-label="" x="639.8" y="55" class="t-primary" font-size="12" font-weight="600" text-anchor="middle">核对授权范围</text>
+          <text x="649" y="73" class="t-muted" font-size="9" text-anchor="middle">按范围复用或请求批准</text>
         </g>
 
-        <g id="node-exec" data-node-id="exec" data-node-label="命令接管进程" tabindex="0" role="button" aria-label="聚焦命令接管进程，将批准变量注入环境, 生命周期状态" aria-pressed="false" data-node-kind="success" data-node-sublabel="将批准变量注入环境" data-node-context="生命周期状态">
-          <title>命令接管进程 · 将批准变量注入环境 · 生命周期状态</title>
-          <rect x="898" y="28" width="152" height="64" rx="8" class="c-mask"/>
-          <rect x="898" y="28" width="152" height="64" rx="8" class="c-backend" data-animate="node" style="--step: 3; --flow-node-name: archify-relay-node-3;" stroke-width="1.5"/>
-          <rect x="901" y="31" width="146" height="58" rx="5" class="c-backend" style="fill: none" stroke-width="1"/>
-          <g aria-hidden="true" data-semantic-sigil="success" class="semantic-sigil s-backend" transform="translate(904 34) scale(0.6875)">
+        <g id="node-exec" data-node-id="exec" data-node-label="执行命令" tabindex="0" role="button" aria-label="聚焦执行命令，直接执行或托管子进程, 生命周期状态" aria-pressed="false" data-node-kind="success" data-node-sublabel="直接执行或托管子进程" data-node-context="生命周期状态">
+          <title>执行命令 · 直接执行或托管子进程 · 生命周期状态</title>
+          <rect x="871" y="28" width="152" height="64" rx="8" class="c-mask"/>
+          <rect x="871" y="28" width="152" height="64" rx="8" class="c-backend" data-animate="node" style="--step: 3; --flow-node-name: archify-relay-node-3;" stroke-width="1.5"/>
+          <rect x="874" y="31" width="146" height="58" rx="5" class="c-backend" style="fill: none" stroke-width="1"/>
+          <g aria-hidden="true" data-semantic-sigil="success" class="semantic-sigil s-backend" transform="translate(877 34) scale(0.6875)">
             <circle cx="8" cy="8" r="5.3"/>
             <path d="m5.2 8 1.8 1.8 3.8-4"/>
           </g>
-          <text data-node-label="" x="964.8" y="55" class="t-primary" font-size="12" font-weight="600" text-anchor="middle">命令接管进程</text>
-          <text x="974" y="73" class="t-muted" font-size="9" text-anchor="middle">将批准变量注入环境</text>
+          <text data-node-label="" x="947" y="55" class="t-primary" font-size="12" font-weight="600" text-anchor="middle">执行命令</text>
+          <text x="947" y="73" class="t-muted" font-size="9" text-anchor="middle">直接执行或托管子进程</text>
         </g>
 
-        <g id="node-fail" data-node-id="fail" data-node-label="终止本次运行" tabindex="0" role="button" aria-label="聚焦终止本次运行，新命令重新申请授权, 生命周期状态" aria-pressed="false" data-node-kind="failure" data-node-sublabel="新命令重新申请授权" data-node-context="生命周期状态">
-          <title>终止本次运行 · 新命令重新申请授权 · 生命周期状态</title>
-          <rect x="478.25" y="184" width="152" height="64" rx="8" class="c-mask"/>
-          <rect x="478.25" y="184" width="152" height="64" rx="8" class="c-security" data-animate="node" style="--step: 4;" stroke-width="1.5"/>
-          <rect x="481.25" y="187" width="146" height="58" rx="5" class="c-security" style="fill: none" stroke-width="1"/>
-          <g aria-hidden="true" data-semantic-sigil="failure" class="semantic-sigil s-security" transform="translate(484.25 190) scale(0.6875)">
+        <g id="node-fail" data-node-id="fail" data-node-label="终止本次运行" tabindex="0" role="button" aria-label="聚焦终止本次运行，核对范围后重新发起, 生命周期状态" aria-pressed="false" data-node-kind="failure" data-node-sublabel="核对范围后重新发起" data-node-context="生命周期状态">
+          <title>终止本次运行 · 核对范围后重新发起 · 生命周期状态</title>
+          <rect x="454" y="184" width="152" height="64" rx="8" class="c-mask"/>
+          <rect x="454" y="184" width="152" height="64" rx="8" class="c-security" data-animate="node" style="--step: 4;" stroke-width="1.5"/>
+          <rect x="457" y="187" width="146" height="58" rx="5" class="c-security" style="fill: none" stroke-width="1"/>
+          <g aria-hidden="true" data-semantic-sigil="failure" class="semantic-sigil s-security" transform="translate(460 190) scale(0.6875)">
             <circle cx="8" cy="8" r="5.3"/>
             <path d="m5.7 5.7 4.6 4.6m0-4.6-4.6 4.6"/>
           </g>
-          <text data-node-label="" x="545.05" y="211" class="t-primary" font-size="12" font-weight="600" text-anchor="middle">终止本次运行</text>
-          <text x="554.25" y="229" class="t-muted" font-size="9" text-anchor="middle">新命令重新申请授权</text>
+          <text data-node-label="" x="520.8" y="211" class="t-primary" font-size="12" font-weight="600" text-anchor="middle">终止本次运行</text>
+          <text x="530" y="229" class="t-muted" font-size="9" text-anchor="middle">核对范围后重新发起</text>
         </g>
 
         <!-- Transition labels -->
         <g data-edge-from="command" data-edge-to="scope" data-edge-label="建立本机连接" data-edge-key="0" data-edge-id="command-scope">
-          <rect x="254" y="38" width="84" height="16" rx="4" class="c-mask"/>
-          <text x="296" y="49.5" class="t-edge-emphasis" font-size="10" text-anchor="middle">建立本机连接</text>
+          <rect x="238" y="38" width="84" height="16" rx="4" class="c-mask"/>
+          <text x="280" y="49.5" class="t-edge-emphasis" font-size="10" text-anchor="middle">建立本机连接</text>
         </g>
         <g data-edge-from="scope" data-edge-to="approve" data-edge-label="范围有效" data-edge-key="1" data-edge-id="scope-approve">
-          <rect x="527" y="38" width="60" height="16" rx="4" class="c-mask"/>
-          <text x="557" y="49.5" class="t-edge-emphasis" font-size="10" text-anchor="middle">范围有效</text>
+          <rect x="500" y="38" width="60" height="16" rx="4" class="c-mask"/>
+          <text x="530" y="49.5" class="t-edge-emphasis" font-size="10" text-anchor="middle">范围有效</text>
         </g>
         <g data-edge-from="approve" data-edge-to="exec" data-edge-label="授权与文件复核通过" data-edge-key="2" data-edge-id="approve-exec">
-          <rect x="765" y="38" width="120" height="16" rx="4" class="c-mask"/>
-          <text x="825" y="49.5" class="t-edge-emphasis" font-size="10" text-anchor="middle">授权与文件复核通过</text>
+          <rect x="738" y="38" width="120" height="16" rx="4" class="c-mask"/>
+          <text x="798" y="49.5" class="t-edge-emphasis" font-size="10" text-anchor="middle">授权与文件复核通过</text>
         </g>
         <g data-edge-from="scope" data-edge-to="fail" data-edge-label="校验失败" data-edge-key="3" data-edge-id="scope-fail">
-          <rect x="475.29999999999995" y="147" width="60" height="16" rx="4" class="c-mask"/>
-          <text x="505.29999999999995" y="158.5" class="t-muted" font-size="10" text-anchor="middle">校验失败</text>
+          <rect x="451" y="147" width="60" height="16" rx="4" class="c-mask"/>
+          <text x="481" y="158.5" class="t-muted" font-size="10" text-anchor="middle">校验失败</text>
         </g>
         <g data-edge-from="approve" data-edge-to="fail" data-edge-label="拒绝、失效或文件变化" data-edge-key="4" data-edge-id="approve-fail">
-          <rect x="573.3" y="147" width="132" height="16" rx="4" class="c-mask"/>
-          <text x="639.3" y="158.5" class="t-edge-security" font-size="10" text-anchor="middle">拒绝、失效或文件变化</text>
+          <rect x="549" y="147" width="132" height="16" rx="4" class="c-mask"/>
+          <text x="615" y="158.5" class="t-edge-security" font-size="10" text-anchor="middle">拒绝、失效或文件变化</text>
         </g>
 
         <!-- Legend -->

@@ -22,14 +22,14 @@
     {
       "id": "tests",
       "type": "start",
-      "label": "合成回归",
+      "label": "本机回归",
       "sublabel": "核心、工作区与 CLI",
       "sources": [
         {
           "path": "scripts/test.sh",
-          "line": 4,
-          "end_line": 9,
-          "label": "运行三组测试"
+          "line": 30,
+          "end_line": 39,
+          "label": "运行本机全量回归"
         }
       ]
     },
@@ -40,10 +40,10 @@
       "sublabel": "宿主、扩展及 Mac 工具",
       "sources": [
         {
-          "path": "specs/post-quantum/tasks.md",
-          "line": 63,
-          "end_line": 63,
-          "label": "构建宿主与凭据扩展"
+          "path": "scripts/test.sh",
+          "line": 52,
+          "end_line": 67,
+          "label": "构建并验证宿主、凭据扩展与 CLI"
         }
       ]
     },
@@ -55,8 +55,8 @@
       "sources": [
         {
           "path": "docs/implementation-roadmap.md",
-          "line": 23,
-          "end_line": 31,
+          "line": 47,
+          "end_line": 71,
           "label": "逐设备验收范围"
         }
       ]
@@ -68,9 +68,9 @@
       "sublabel": "Developer ID 签名与公证",
       "sources": [
         {
-          "path": "docs/implementation-roadmap.md",
-          "line": 32,
-          "end_line": 32,
+          "path": "docs/release/README.md",
+          "line": 24,
+          "end_line": 26,
           "label": "Mac 发行要求"
         }
       ]
@@ -83,8 +83,8 @@
       "sources": [
         {
           "path": "docs/implementation-roadmap.md",
-          "line": 30,
-          "end_line": 32,
+          "line": 72,
+          "end_line": 72,
           "label": "移动端分发要求"
         }
       ]
@@ -127,7 +127,7 @@
       "dot": "cyan",
       "title": "本机候选",
       "items": [
-        "运行 scripts/test.sh，记录通过、跳过和失败的用例。",
+        "运行 scripts/test.sh --full，记录通过、跳过和失败的用例。",
         "分别检查两个平台的 Release 宿主与凭据扩展，Mac 包还需包含 zv。"
       ]
     },
@@ -135,7 +135,7 @@
       "dot": "amber",
       "title": "签名设备",
       "items": [
-        "用合成资料在签名设备上复验生物识别、跨设备备份、断网冲突和系统凭据填充。",
+        "用 mock 数据在签名设备上复验生物识别、跨设备备份、断网冲突和系统凭据填充。",
         "记录机型、系统、签名配置与结果。任一失败回到修复和验证。"
       ]
     },

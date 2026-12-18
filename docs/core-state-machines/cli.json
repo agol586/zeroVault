@@ -8,7 +8,7 @@
     "quality_profile": "showcase",
     "repository": {
       "url": "https://github.com/agol586/zeroVault.git",
-      "revision": "3117c57c6819ee43070d40ee553bcc8fcabfa602",
+      "revision": "4948814b4bb6a20413d96eeb5c5bfc8def5bf615",
       "link_mode": "local-only"
     }
   },
@@ -23,13 +23,13 @@
       "id": "command",
       "type": "start",
       "label": "解析命令",
-      "sublabel": "固定箱、变量集、路径和目录",
+      "sublabel": "核对箱、变量与 SSH 选钥",
       "sources": [
         {
           "path": "CLI/main.go",
-          "line": 39,
-          "end_line": 86,
-          "label": "命令范围和文件快照"
+          "line": 222,
+          "end_line": 246,
+          "label": "核对命令与交付范围"
         }
       ]
     },
@@ -37,24 +37,18 @@
       "id": "scope",
       "type": "decision",
       "label": "核验对端",
-      "sublabel": "双方校验并查找有效会话",
+      "sublabel": "核对客户端与宿主身份",
       "sources": [
         {
-          "path": "CLI/main.go",
-          "line": 88,
-          "end_line": 119,
-          "label": "连接后验证服务端"
+          "path": "CLI/broker.go",
+          "line": 131,
+          "end_line": 140,
+          "label": "连接后验证宿主"
         },
         {
           "path": "Core/Sources/VaultCore/DeveloperSockets.swift",
-          "line": 190,
-          "end_line": 204,
-          "label": "校验 CLI 与会话"
-        },
-        {
-          "path": "Core/Sources/VaultCore/DeveloperSockets.swift",
-          "line": 219,
-          "end_line": 245,
+          "line": 371,
+          "end_line": 398,
           "label": "同用户与签名约束"
         }
       ]
@@ -62,34 +56,46 @@
     {
       "id": "approve",
       "type": "waiting",
-      "label": "批准所选命令",
-      "sublabel": "提示显示命令及变量名",
+      "label": "核对授权范围",
+      "sublabel": "按范围复用或请求批准",
       "sources": [
         {
-          "path": "Core/Sources/VaultCore/DeveloperService.swift",
-          "line": 249,
-          "end_line": 262,
-          "label": "范围校验、授权、再次检查修订"
+          "path": "Core/Sources/VaultCore/CLIAuthorization.swift",
+          "line": 452,
+          "end_line": 480,
+          "label": "判断是否可复用"
         },
         {
-          "path": "Core/Sources/VaultCore/VaultStore.swift",
-          "line": 242,
-          "end_line": 247,
-          "label": "验设备信封与会话"
+          "path": "Core/Sources/VaultCore/CLIAuthorization.swift",
+          "line": 433,
+          "end_line": 438,
+          "label": "复核权限并记录变量交付"
+        },
+        {
+          "path": "CLI/main.go",
+          "line": 299,
+          "end_line": 311,
+          "label": "核对目标与申请 SSH 范围"
         }
       ]
     },
     {
       "id": "exec",
       "type": "success",
-      "label": "命令接管进程",
-      "sublabel": "将批准变量注入环境",
+      "label": "执行命令",
+      "sublabel": "直接执行或托管子进程",
       "sources": [
         {
           "path": "CLI/main.go",
-          "line": 120,
-          "end_line": 159,
-          "label": "核验响应与命令文件后 exec"
+          "line": 429,
+          "end_line": 439,
+          "label": "按交付方式选择执行路径"
+        },
+        {
+          "path": "CLI/child.go",
+          "line": 74,
+          "end_line": 90,
+          "label": "按需处理输出并启动子进程"
         }
       ]
     },
@@ -97,19 +103,19 @@
       "id": "fail",
       "type": "failure",
       "label": "终止本次运行",
-      "sublabel": "新命令重新申请授权",
+      "sublabel": "核对范围后重新发起",
       "sources": [
         {
           "path": "CLI/main.go",
-          "line": 120,
-          "end_line": 152,
-          "label": "无有效回复或文件变化时结束"
+          "line": 312,
+          "end_line": 316,
+          "label": "文件变化时释放本次授权范围"
         },
         {
-          "path": "Core/Sources/VaultCore/DeveloperSockets.swift",
-          "line": 195,
-          "end_line": 213,
-          "label": "失败回复或断连"
+          "path": "CLI/broker.go",
+          "line": 161,
+          "end_line": 174,
+          "label": "拒绝无效或不完整的回复"
         }
       ]
     }
@@ -150,17 +156,17 @@
   "cards": [
     {
       "dot": "cyan",
-      "title": "请求范围",
+      "title": "执行方式",
       "items": [
-        "Swift 服务仅从已授权的箱与变量集取值。Go 复查文件身份和元数据后调用 exec，后续退出状态由目标程序负责。"
+        "只注入环境变量时，命令可直接接管进程。启用输出脱敏、文件管道或 SSH 选钥时，由 zv 管理子进程。"
       ]
     },
     {
       "dot": "slate",
       "title": "转换条件",
       "items": [
-        "「校验失败」锁定时无 CLI 会话。",
-        "「拒绝、失效或文件变化」会话、条目或可执行文件变化都阻止交付或执行。"
+        "「校验失败」无法确认对端身份时关闭连接。",
+        "「拒绝、失效或文件变化」审批失败、授权失效或可执行文件变化时停止本次运行。"
       ]
     }
   ]

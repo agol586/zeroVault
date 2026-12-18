@@ -23,6 +23,4 @@
 
 **可借鉴之处。** 先在 SSH 条目和备份预览中写清“备份可恢复此私钥”或“需原设备／原卡签名”，让用户在换机前就能确认备用入口。授权体验可借鉴 Secretive 的待处理请求列表，以公钥指纹和本机调用方区分同时到来的请求。按主机选用两个 Agent 可作为过渡方案，OpenSSH 的 `Host` 与 `IdentityAgent` 可选择相应套接字；这保留了原有硬件身份，也能单独试用 ZeroVault 的可恢复软件身份。[Secretive 4.0](https://github.com/maxgoedjen/secretive/releases/tag/v4.0.0) · [OpenSSH IdentityAgent](https://man.openbsd.org/ssh_config#IdentityAgent)
 
-## 当前验证到哪里
-
-本轮 **28 项 Swift 核心测试和 Go CLI 测试通过**。核心用例覆盖离线读写与恢复回滚、合成同步分支、SSH 签名及通行密钥验签；系统 `ssh-add` 已实际列出合成公钥，并在锁箱后失去访问。仍待签名真机确认的是 Secure Enclave 的真实生物识别授权、双机 CloudKit 与推送、SSH 请求获批后的实际登录、CLI 获批后目标进程收到变量，以及浏览器和 App 内的 AutoFill。竞品能力按各家官方资料核对。[验收记录](implementation-roadmap.md) · [核心用例](../Core/Tests/VaultCoreTests) · [CLI 用例](../CLI)
+[当前功能与回归范围](product-audit.md) · [待验收的设备与系统交互](implementation-roadmap.md#待验收)

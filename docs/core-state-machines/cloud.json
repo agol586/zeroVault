@@ -98,7 +98,7 @@
           "label": "订阅查询和创建"
         },
         {
-          "path": "macOS/ZeroVault/VaultWindow.swift",
+          "path": "macOS/ZeroVault/OfflineWindow.swift",
           "line": 576,
           "end_line": 607,
           "label": "前台同步落点"
@@ -191,7 +191,7 @@
       "dot": "rose",
       "title": "云端硬删除",
       "items": [
-        "同一箱暂停和重新启用会保留已同步标志与游标。应用内没有重建该云端副本的入口。"
+        "同一箱暂停和重新启用会保留已同步标志与游标。此快照未涵盖后来加入的手动删除与重新开启流程。"
       ]
     },
     {

@@ -924,13 +924,13 @@ opened. The complete license is preserved in
 
 
         <!-- States -->
-        <g id="node-tests" data-node-id="tests" data-node-label="合成回归" tabindex="0" role="button" aria-label="聚焦合成回归，核心、工作区与 CLI, 生命周期状态" aria-pressed="false" data-node-kind="start" data-node-sublabel="核心、工作区与 CLI" data-node-context="生命周期状态">
-          <title>合成回归 · 核心、工作区与 CLI · 生命周期状态</title>
+        <g id="node-tests" data-node-id="tests" data-node-label="本机回归" tabindex="0" role="button" aria-label="聚焦本机回归，核心、工作区与 CLI, 生命周期状态" aria-pressed="false" data-node-kind="start" data-node-sublabel="核心、工作区与 CLI" data-node-context="生命周期状态">
+          <title>本机回归 · 核心、工作区与 CLI · 生命周期状态</title>
           <rect x="56" y="70" width="142" height="64" rx="8" class="c-mask"/>
           <rect x="56" y="70" width="142" height="64" rx="8" class="c-frontend" data-animate="node" style="--step: 0; --flow-node-name: archify-relay-node-0;" stroke-width="1.5"/>
           <g aria-hidden="true" data-lifecycle-initial-marker=""><circle cx="30" cy="102" r="4.5" style="fill: var(--arrow-emphasis)"/><path d="M 34.5 102 L 49 102" class="a-emphasis" stroke-width="1.4"/><path d="M 48 98.5 L 55 102 L 48 105.5 Z" style="fill: var(--arrow-emphasis)"/></g>
 
-          <text data-node-label="" x="127" y="97" class="t-primary" font-size="12" font-weight="600" text-anchor="middle">合成回归</text>
+          <text data-node-label="" x="127" y="97" class="t-primary" font-size="12" font-weight="600" text-anchor="middle">本机回归</text>
           <text x="127" y="115" class="t-muted" font-size="9" text-anchor="middle">核心、工作区与 CLI</text>
         </g>
 

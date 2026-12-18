@@ -144,7 +144,7 @@ function detailPanel(it){
  if(type==='ssh'){
   body='<div class="identity"><small>密钥指纹</small><b>Ed25519</b><code>'+it.fingerprint+'</code>'+fingerprintArt(it.fingerprint)+'</div>'+
    heading('公钥')+'<div class="block-code">'+esc(it.publicKey)+'</div>'+
-   heading('签名授权')+card('<div class="field sign-panel"><div><h3>SSH Agent</h3><p>使用当前密钥演示一次签名请求</p></div>'+tool('sign','模拟签名','finger')+'</div>');
+   heading('签名授权')+card('<div class="field sign-panel"><div><h3>SSH Agent</h3><p>使用当前密钥演示一次签名请求</p></div>'+tool('sign','mock 签名','finger')+'</div>');
  }else if(type==='hardware'){
   body=heading('设备档案')+card(field('型号',it.model)+field('序列号',it.number)+field('绑定服务',it.services));
  }else if(type==='login'){
@@ -165,7 +165,7 @@ function render(){
  get('filters').innerHTML=Object.entries(groups).map(([id,[glyph,title]])=>'<button class="navrow" data-filter="'+id+'" aria-pressed="'+(id===filter)+'">'+icon(glyph)+'<span>'+title+'</span></button>').join('');
  get('name').textContent=active.name;get('crumb').textContent=active.name;
  get('filterTitle').textContent=groups[filter][1];get('query').disabled=active.locked;
- get('actions').innerHTML=active.locked?tool('demo-auth','模拟解锁','finger'):tool('export','导出备份','export',true)+tool('new','新建笔记','plus',true,true)+'<span class="mobile-lock">'+tool('lock','锁定保险箱','lock',true)+'</span>';
+ get('actions').innerHTML=active.locked?tool('demo-auth','mock 解锁','finger'):tool('export','导出备份','export',true)+tool('new','新建笔记','plus',true,true)+'<span class="mobile-lock">'+tool('lock','锁定保险箱','lock',true)+'</span>';
  get('lockActions').innerHTML=active.locked?'':tool('lock','锁定','lock');
  paintList();
  get('detail').innerHTML=detailPanel(selected);
@@ -195,7 +195,7 @@ function restore(archive){
  const foreign=target && target.id!==archive.id;
  const additions=archive.items.filter(it=>!target || !target.items.some(old=>old.id===it.id));
  if(target && !foreign && target.locked){
-  show('解锁「'+target.name+'」以预览','<p>此原型使用模拟认证。</p>','模拟解锁',()=>{target.locked=false;render();restore(archive)});return;
+  show('解锁「'+target.name+'」以预览','<p>此原型使用 mock 认证。</p>','mock 解锁',()=>{target.locked=false;render();restore(archive)});return;
  }
  const html=foreign?'<p>这份备份来自另一个同名保险箱。请为恢复出来的独立保险箱命名。</p><label for="alias">新保险箱名称</label><input id="alias" maxlength="60" value="'+esc(archive.name+'归档')+'">':
  '<p>目标保险箱　<strong>'+esc(archive.name)+'</strong></p><p>新增 '+additions.length+' 条 · 已存在 '+(archive.items.length-additions.length)+' 条</p>';
@@ -225,20 +225,20 @@ function act(action){
   if(agentEnabled.has(active.id))agentEnabled.delete(active.id);else agentEnabled.add(active.id);
   render();say('「'+active.name+'」的 SSH Agent 演示已'+(agentEnabled.has(active.id)?'开启。':'关闭。'));break;
  case 'demo-auth':
-  show('解锁「'+active.name+'」','<div class="request line">'+icon('finger')+' Touch ID 演示</div><p>确认后显示此箱的示例资产。</p>','模拟指纹通过',()=>{act('unlock');get('modal').close()});break;
+  show('解锁「'+active.name+'」','<div class="request line">'+icon('finger')+' Touch ID 演示</div><p>确认后显示此箱的示例资产。</p>','通过 mock 指纹验证',()=>{act('unlock');get('modal').close()});break;
  case 'sign':{
   if(active.locked || selected?.type!=='ssh')return;
   if(!agentEnabled.has(active.id)){say('请先在当前箱的侧栏开启 SSH Agent 演示。');return}
   const box=active,item=selected;
-  show('SSH 签名请求','<p>保险箱　'+esc(box.name)+'</p><div class="request"><strong>'+esc(item.title)+'</strong><br><code>'+esc(item.fingerprint)+'</code></div><p>示例进程　/usr/bin/ssh<br>用途　推送发布仓库</p>','允许本次模拟签名',()=>{
+  show('SSH 签名请求','<p>保险箱　'+esc(box.name)+'</p><div class="request"><strong>'+esc(item.title)+'</strong><br><code>'+esc(item.fingerprint)+'</code></div><p>示例进程　/usr/bin/ssh<br>用途　推送发布仓库</p>','允许本次 mock 签名',()=>{
    if(box.locked || box!==active || item!==selected || !agentEnabled.has(box.id)){finish('请求已失效。');return}
-   finish('已确认本次模拟签名。');
+   finish('已确认本次 mock 签名。');
   });break;}
  case 'favorite':{if(!selected||active.locked)return;const ref=active.id+'/'+selected.id;if(favorites.has(ref))favorites.delete(ref);else favorites.add(ref);render();break;}
  case 'copy':if(selected?.type==='login'&&!active.locked){if(navigator.clipboard)navigator.clipboard.writeText(selected.secret).then(()=>say('已复制示例密码。'),()=>say('当前浏览器未授予剪贴板权限。'));else say('当前浏览器不支持剪贴板。')}break;
  case 'reveal':if(!active.locked){revealed=!revealed;render()}break;
  case 'lock':get('query').value='';revealed=false;active.locked=true;selected=null;if(draft===active){draft=null;get('entry').value=''}render();say('「'+active.name+'」已锁定。');break;
- case 'unlock':active.locked=false;openBox(active);say('已模拟解锁「'+active.name+'」。');break;
+ case 'unlock':active.locked=false;openBox(active);say('已通过 mock 认证解锁「'+active.name+'」。');break;
  case 'new':if(active.locked)return;if(!draft){draft=active;get('entry').value=''}pane('detail');render();get('entry').focus();break;
  case 'discard':draft=null;get('entry').value='';render();break;
  case 'save':{
@@ -251,7 +251,7 @@ function act(action){
   show('导出「'+box.name+'」的备份','<p>'+box.items.length+' 条记录</p><p>建议文件名　'+esc(box.name)+'-示例.zvbackup</p><p>生成的示例快照可在本页的恢复入口选择。</p>','生成示例快照',()=>{
    archives.unshift({id:box.id,name:box.name,label:box.name+' · 本次导出 '+(++serial),items:[...box.items]});finish('已生成「'+box.name+'」的示例快照。');
   });break;}
- case 'restore':show('选择示例备份','<label for="archive">备份来源</label><select id="archive">'+archives.map((a,i)=>'<option value="'+i+'">'+esc(a.label)+'</option>').join('')+'</select><p>示例快照已模拟通过口令验证，可直接查看恢复预览。</p>','查看预览',()=>restore(archives[Number(get('archive').value)]));break;
+ case 'restore':show('选择示例备份','<label for="archive">备份来源</label><select id="archive">'+archives.map((a,i)=>'<option value="'+i+'">'+esc(a.label)+'</option>').join('')+'</select><p>示例快照使用 mock 口令验证，可直接查看恢复预览。</p>','查看预览',()=>restore(archives[Number(get('archive').value)]));break;
  }
 }
 document.addEventListener('click',event=>{
