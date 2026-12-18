@@ -144,22 +144,13 @@ struct ResponseScope: View {
 }
 
 struct AgentSessionsView: View {
-    let session: Session
-    @ObservedObject var model: VaultWorkspace
     let access: AccessState
-    var connectionID: UUID? = nil
+    let connectionID: UUID?
     let history: (ActivityScope) -> Void
-    let onChange: () -> Void
-    private enum Confirmation: Identifiable {
-        case pause, revoke(MCPConnectionInfo)
-        var id: String {
-            if case .revoke(let pair) = self { return pair.id.uuidString }
-            return "pause"
-        }
-    }
-    @State private var confirmation: Confirmation?
-    @State private var busy = false
-    @State private var failure: String?
+    let refresh: () -> Void
+    let pause: () -> Void
+    let resume: () -> Void
+    let revoke: (MCPConnectionInfo) -> Void
 
     var body: some View {
         let visible = access.currentConnections.filter { connectionID == nil || $0.id == connectionID }
@@ -170,23 +161,19 @@ struct AgentSessionsView: View {
                 Spacer()
                 if connectionID == nil, let status = access.mcp {
                     if status.paused {
-                        Button(L("恢复接入")) { change(nil, pause: false) }
+                        Button(L("恢复接入"), action: resume)
                     } else {
-                        Button(L("暂停所有保险箱的 MCP")) { confirmation = .pause }
+                        Button(L("暂停所有保险箱的 MCP"), action: pause)
                     }
                 }
             }
             if access.mcp?.paused == true {
                 Text(L("已暂停。恢复后须重新配对。")).foregroundStyle(.secondary)
             }
-            if let failure {
-                Label(failure, systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(VaultPalette.warning)
-            }
             if access.connectionFailed {
                 Label(L("无法更新 MCP 连接"), systemImage: "exclamationmark.circle")
                     .foregroundStyle(VaultPalette.warning)
-                Button(L("重试"), systemImage: "arrow.clockwise", action: onChange)
+                Button(L("重试"), systemImage: "arrow.clockwise", action: refresh)
             } else if access.mcp == nil {
                 ProgressView().controlSize(.small)
             } else if visible.isEmpty && access.mcp?.paused == false {
@@ -202,46 +189,12 @@ struct AgentSessionsView: View {
                     AgentScopeView(project: pair.project)
                     LabeledContent(L("连接标识"), value: pair.id.uuidString)
                 } revoke: {
-                    Button(L("撤销")) { confirmation = .revoke(pair) }
+                    Button(L("撤销")) { revoke(pair) }
+                        .keyboardShortcut(connectionID == pair.id ? KeyboardShortcut("r", modifiers: [.command, .option]) : nil)
                         .accessibilityLabel(L("撤销 MCP 连接，进程号 %@", String(pair.pid)))
                         .accessibilityValue(Text(verbatim: pair.revocationSummary))
                 }
             }
-        }
-        .disabled(busy)
-        .alert(item: $confirmation) { action in
-            let warning = L("撤销会停止后续授权，无法撤回已发送的请求。")
-            let cancel = Alert.Button.cancel(Text(L("取消")))
-            switch action {
-            case .pause:
-                return Alert(title: Text(L("暂停所有保险箱的 MCP")), message: Text(L("暂停会撤销所有保险箱的 MCP 连接，重启应用后恢复接入。") + "\n\n" + warning),
-                             primaryButton: .destructive(Text(L("暂停 MCP"))) { change(nil) }, secondaryButton: cancel)
-            case .revoke(let pair):
-                return Alert(title: Text(L("撤销 MCP 连接？")),
-                             message: Text(verbatim: pair.revocationSummary + "\n\n" + warning),
-                             primaryButton: .destructive(Text(L("撤销"))) { change(pair.id) }, secondaryButton: cancel)
-            }
-        }
-    }
-
-    private func change(_ id: UUID?, pause: Bool = true) {
-        guard let store = model.store, session == model.session, !busy, model.recordActivity() else { return }
-        busy = true
-        if pause, let prompt = model.cliPrompt, prompt.affectedByMCPRevocation(connectionID: id) {
-            model.cancelCLI(prompt)
-        }
-        Task {
-            defer { busy = false }
-            do {
-                if let id { try await store.revokeMCP(id, session: session) }
-                else { try await store.setAgentsPaused(pause, session: session) }
-                failure = nil
-            } catch AccessRevocationError.auditFailed {
-                failure = id == nil ? L("MCP 已暂停，部分连接未能写入活动记录。") : L("连接已结束，但未能写入活动记录。")
-            } catch {
-                failure = L("无法更新 MCP 连接")
-            }
-            if session == model.session { onChange() }
         }
     }
 }

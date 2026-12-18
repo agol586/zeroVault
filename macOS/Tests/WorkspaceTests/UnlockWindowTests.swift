@@ -1070,7 +1070,8 @@ final class WorkspaceIntegrationTests: XCTestCase {
         pairing.project = MCPProject(directoryID: "1", services: ["fixture"], keys: ["deploy"])
         pairing.bridgePID = 42
         mountApprovalSheet(CLIPromptView(model: model, prompt: .approve(pairing)))
-        mountApprovalSheet(AgentSessionsView(session: session, model: model, access: AccessState(), history: { _ in }, onChange: {}).frame(width: 460))
+        mountApprovalSheet(AgentSessionsView(access: AccessState(), connectionID: nil, history: { _ in }, refresh: {},
+                                             pause: {}, resume: {}, revoke: { _ in }).frame(width: 460))
         for language in [AppLanguage.en, .zhHans] {
             L10n.setOverride(language)
             defer { L10n.setOverride(.system) }

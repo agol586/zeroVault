@@ -862,6 +862,68 @@ final class ActivityTests: XCTestCase {
         XCTAssertEqual(history.records.map(\.id), [row.id])
     }
 
+    func testConnectionRevokeButtonPresentsConfirmation() async throws {
+        _ = NSApplication.shared
+        let (store, session, request, pair) = try await pairedProject()
+        let client = CLIHost(session: { session }, unlock: { _ in throw VaultError.locked }, approve: { _ in .pairStatus })
+        let other = RunRequest(vault: session.box.name, cwd: request.cwd, op: "lease", source: "mcp",
+                               lease: UUID().uuidString, project: request.project)
+        let retainedPair = try await store.pairMCP(other, pid: 43, host: client)
+        let model = accessModel(store, session)
+        let view = AccessWorkspace(model: model, session: session, target: .connection(pair.id), cleared: .constant(false),
+                                   back: {}, setup: {}, history: { _ in })
+        let host = NSHostingView(rootView: view)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 740),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.alphaValue = 0
+        window.ignoresMouseEvents = true
+        window.contentView = host
+        window.orderFront(nil)
+        defer {
+            if let sheet = window.attachedSheet { window.endSheet(sheet) }
+            window.orderOut(nil)
+            window.contentView = nil
+        }
+        func button(_ title: String, in view: NSView) -> NSButton? {
+            if let button = view as? NSButton, button.title == title { return button }
+            for child in view.subviews {
+                if let match = button(title, in: child) { return match }
+            }
+            return nil
+        }
+        func respond(_ title: String) async throws {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while !(try performShortcut(window, key: "r", code: 15, modifiers: [.command, .option])) {
+                guard ContinuousClock.now < deadline else { return XCTFail("Revoke button unavailable") }
+                try await Task.sleep(for: .milliseconds(30))
+            }
+            while window.attachedSheet == nil, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(30))
+            }
+            let sheet = try XCTUnwrap(window.attachedSheet?.contentView)
+            let action = try XCTUnwrap(button(title, in: sheet))
+            action.performClick(nil)
+            while window.attachedSheet != nil, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(30))
+            }
+            XCTAssertNil(window.attachedSheet)
+        }
+
+        try await respond(L("取消"))
+        let retained = try await store.mcpStatus(session)
+        XCTAssertEqual(Set(retained.connections.map(\.id)), [pair.id, retainedPair.id])
+        try await respond(L("撤销"))
+        let deadline = ContinuousClock.now + .seconds(3)
+        while try await store.mcpStatus(session).connections.count == 2, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        let status = try await store.mcpStatus(session)
+        XCTAssertEqual(status.connections.map(\.id), [retainedPair.id])
+        let event = try await store.cliAudit(session).first
+        XCTAssertEqual(event?.trace?.decision, .revoked)
+        XCTAssertEqual(event?.trace?.connectionID, pair.id)
+    }
+
     func testPairedProjectAloneCanBeRevokedWithoutExposingLease() async throws {
         let (store, session, request, pair) = try await pairedProject()
         var access = AccessState()
