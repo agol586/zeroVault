@@ -514,17 +514,12 @@ struct AssetSummary: View {
     var body: some View {
         #if os(macOS)
         if (entry.kind == .ssh || entry.kind == .environment), let session = model.session {
-            if singleVersion && !entry.isHTTPOnly {
-                VaultCopyAction(L("复制 CLI 项目声明（.zv.toml）")) {
-                    model.copyCLIProject(revision, session: session)
-                }
-                .disabled(model.hasDamagedRevisions)
-                VaultCopyAction(L("复制 MCP 项目声明（.zv.toml）")) {
-                    model.copyCLIProject(revision, session: session, mcp: true)
-                }
-                .disabled(model.hasDamagedRevisions)
-            } else if !singleVersion {
+            if !singleVersion {
                 Text(L("请重新打开条目，解决版本冲突后重试。")).foregroundStyle(.secondary)
+            } else if entry.kind == .environment && !entry.isHTTPOnly {
+                ProjectConfigurationRow(revision: revision, session: session, model: model)
+                    .padding(12)
+                    .vaultInsetPanel()
             }
         }
         #endif
@@ -643,6 +638,58 @@ struct AssetSummary: View {
 }
 
 #if os(macOS)
+private struct SetupHeading: View {
+    let title: String
+    let symbol: String
+    let badge: String
+
+    var body: some View {
+        HStack(spacing: 7) {
+            Image(systemName: symbol)
+                .foregroundStyle(VaultPalette.accent)
+                .frame(width: 16)
+            Text(title).font(.callout.weight(.semibold))
+            VaultBadge(title: badge, foreground: VaultPalette.steel, tint: VaultPalette.steel)
+        }
+    }
+}
+
+private struct ProjectConfigurationRow: View {
+    let revision: Revision
+    let session: Session
+    @ObservedObject var model: VaultWorkspace
+
+    var body: some View {
+        let heading = SetupHeading(title: L("项目配置"), symbol: "doc.text", badge: ".zv.toml")
+        ViewThatFits(in: .horizontal) {
+            HStack {
+                heading
+                Spacer()
+                buttons
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                heading
+                buttons
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var buttons: some View {
+        HStack(spacing: 8) {
+            VaultCopyAction(L("复制 CLI 配置"), labelSymbol: "terminal") {
+                model.copyCLIProject(revision, session: session)
+            }
+            .help(L("复制 CLI 项目声明（.zv.toml）"))
+            VaultCopyAction(L("复制 MCP 配置"), labelSymbol: "point.3.connected.trianglepath") {
+                model.copyCLIProject(revision, session: session, mcp: true)
+            }
+            .help(L("复制 MCP 项目声明（.zv.toml）"))
+        }
+        .disabled(model.hasDamagedRevisions)
+    }
+}
+
 private struct SSHKeySetup: View {
     let publicKey: String
     let comment: String?
@@ -658,21 +705,46 @@ private struct SSHKeySetup: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Button(L("导出公钥（.pub）…"), action: exportPublicKey)
-                .disabled(model.busy || savePanel != nil)
-            hint(L("导出的公钥在切箱或停止代理后仍会保留。代理生成的选钥文件仅供当前保险箱临时使用。"))
-            DisclosureGroup(L("GitHub SSH 与 Git 提交签名")) {
+        VStack(alignment: .leading, spacing: 12) {
+            if revision.value?.isHTTPOnly == false {
+                ProjectConfigurationRow(revision: revision, session: session, model: model)
+                Divider()
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    SetupHeading(title: L("公钥文件"), symbol: "key", badge: ".pub")
+                    Spacer()
+                    Button(action: exportPublicKey) {
+                        Label(L("导出公钥…"), systemImage: "square.and.arrow.up")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(model.busy || savePanel != nil)
+                }
+                hint(L("导出的公钥在切箱或停止代理后仍会保留。代理生成的选钥文件仅供当前保险箱临时使用。"))
+            }
+            Divider()
+            DisclosureGroup {
                 VStack(alignment: .leading, spacing: 8) {
-                    hint(L("在 GitHub Settings → SSH and GPG keys 中，分别将公钥登记为 Authentication Key 和 Signing Key。"))
+                    hint(L("在 GitHub Settings → SSH and GPG keys 中，将公钥添加为 Authentication Key。"))
                     github
-                    Divider()
+                }
+                .padding(.top, 6)
+            } label: {
+                SetupHeading(title: "GitHub SSH", symbol: "network", badge: "Authentication Key")
+            }
+            Divider()
+            DisclosureGroup {
+                VStack(alignment: .leading, spacing: 8) {
+                    hint(L("如需让 GitHub 验证提交签名，请在 SSH and GPG keys 中将公钥添加为 Signing Key。"))
                     signing
                 }
-                .padding(.vertical, 6)
+                .padding(.top, 6)
+            } label: {
+                SetupHeading(title: L("Git 提交签名"), symbol: "signature", badge: "Signing Key")
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .vaultInsetPanel()
         .onDisappear { savePanel?.cancel(nil) }
     }
 

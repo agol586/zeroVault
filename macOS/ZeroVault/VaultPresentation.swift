@@ -769,29 +769,47 @@ struct VaultInfoTip: View {
 struct VaultCopyAction: View {
     let title: String
     var color: Color = .secondary
+    let labelSymbol: String?
     let action: () -> Bool
     @State private var copiedToken: UUID?
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    init(_ title: String, color: Color = .secondary, action: @escaping () -> Bool) {
+    init(_ title: String, color: Color = .secondary, labelSymbol: String? = nil, action: @escaping () -> Bool) {
         self.title = title
         self.color = color
+        self.labelSymbol = labelSymbol
         self.action = action
     }
 
     private var copied: Bool { copiedToken != nil }
 
+    private func copy() {
+        guard action() else { copiedToken = nil; return }
+        withAnimation(VaultMotion.snappy(reduceMotion: reduceMotion)) {
+            copiedToken = UUID()
+        }
+    }
+
     var body: some View {
         let feedbackColor: Color = contrast == .increased ? .primary : VaultPalette.teal
-        VaultIconAction(
-            copied ? L("已复制") : title,
-            systemImage: copied ? "checkmark" : "doc.on.doc",
-            color: copied ? feedbackColor : color
-        ) {
-            guard action() else { copiedToken = nil; return }
-            withAnimation(VaultMotion.snappy(reduceMotion: reduceMotion)) {
-                copiedToken = UUID()
+        let symbol = copied ? "checkmark" : (labelSymbol ?? "doc.on.doc")
+        Group {
+            if labelSymbol != nil {
+                Button(action: copy) {
+                    Label {
+                        Text(title)
+                    } icon: {
+                        Image(systemName: symbol)
+                            .foregroundStyle(copied ? feedbackColor : .secondary)
+                            .frame(width: 16)
+                    }
+                    .labelStyle(.titleAndIcon)
+                }
+                .buttonStyle(.bordered)
+            } else {
+                VaultIconAction(copied ? L("已复制") : title, systemImage: symbol,
+                                color: copied ? feedbackColor : color, action: copy)
             }
         }
         .accessibilityValue(copied ? L("已复制") : "")

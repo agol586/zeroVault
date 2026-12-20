@@ -1101,12 +1101,9 @@
 "在终端运行 zv doctor 检查代理和配置冲突。使用 zv ssh 只为本次连接选择代理。" = "Run zv doctor in Terminal to check for agent conflicts. Use zv ssh to choose an agent for one connection.";
 "将 example.invalid 换成目标主机，放在匹配的 Host * 之前。按密钥配置请先生成选钥文件，再到密钥详情复制。" = "Replace example.invalid with the target host. Place this configuration before any matching Host * block. To specify a key, generate the OpenSSH identity files first, then copy the configuration from the key’s details.";
 "复制 OpenSSH 配置" = "Copy OpenSSH Configuration";
-"导出公钥（.pub）…" = "Export Public Key (.pub)…";
 "导出的公钥在切箱或停止代理后仍会保留。代理生成的选钥文件仅供当前保险箱临时使用。" = "Exported keys stay on disk when you switch vaults or stop the agent. The agent’s own identity files are temporary.";
 "公钥已导出到 %@" = "Public key exported to %@";
 "无法导出公钥：%@" = "Couldn’t export the public key. %@";
-"GitHub SSH 与 Git 提交签名" = "GitHub SSH and Git Commit Signing";
-"在 GitHub Settings → SSH and GPG keys 中，分别将公钥登记为 Authentication Key 和 Signing Key。" = "In GitHub Settings → SSH and GPG keys, add the public key twice, once as an Authentication Key and once as a Signing Key.";
 "GitHub 主机别名" = "GitHub Host Alias";
 "复制 GitHub SSH 配置" = "Copy GitHub SSH Config";
 "请检查主机别名和公钥路径。别名可使用英文字母、数字、点、连字符和下划线。" = "Check the alias and public key path. Use ASCII letters, digits, periods, hyphens, and underscores for the alias.";
@@ -1349,6 +1346,14 @@
 "请检查 SSH 密钥在本机是否可用，以及公钥是否重复。" = "Check that this SSH key is available on this Mac and its public key is unique.";
 "请编辑环境变量集，检查变量名和配置大小后重试。" = "Edit the environment set and check the variable names and configuration size.";
 "请重新打开条目，解决版本冲突后重试。" = "Reopen the item and resolve any version conflicts before trying again.";
+"项目配置" = "Project Config";
+"公钥文件" = "Public Key File";
+"导出公钥…" = "Export Public Key…";
+"Git 提交签名" = "Git Commit Signing";
+"在 GitHub Settings → SSH and GPG keys 中，将公钥添加为 Authentication Key。" = "In GitHub Settings → SSH and GPG keys, add the public key as an Authentication Key.";
+"如需让 GitHub 验证提交签名，请在 SSH and GPG keys 中将公钥添加为 Signing Key。" = "For GitHub to verify commits, add the public key as a Signing Key in SSH and GPG keys.";
+"复制 CLI 配置" = "Copy CLI Config";
+"复制 MCP 配置" = "Copy MCP Config";
 "复制 CLI 项目声明（.zv.toml）" = "Copy CLI project configuration (.zv.toml)";
 "复制 MCP 项目声明（.zv.toml）" = "Copy MCP project configuration (.zv.toml)";
 "执行的命令可读取启动环境中已有的凭证。可用 zv mcp --clean-env 精简环境。" = "Commands can read credentials in the startup environment. Use zv mcp --clean-env to limit inheritance.";

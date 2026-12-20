@@ -1116,12 +1116,9 @@
 "在终端运行 zv doctor 检查代理和配置冲突。使用 zv ssh 只为本次连接选择代理。" = "在终端运行 zv doctor 检查代理和配置冲突。运行 zv ssh 可为单次连接选择代理。";
 "将 example.invalid 换成目标主机，放在匹配的 Host * 之前。按密钥配置请先生成选钥文件，再到密钥详情复制。" = "请将 example.invalid 替换为目标主机，并将这段配置放在匹配的 Host * 之前。如需指定密钥，请先生成 OpenSSH 密钥选择文件，再从密钥详情中复制配置。";
 "复制 OpenSSH 配置" = "复制 OpenSSH 配置";
-"导出公钥（.pub）…" = "导出公钥（.pub）…";
 "导出的公钥在切箱或停止代理后仍会保留。代理生成的选钥文件仅供当前保险箱临时使用。" = "导出的公钥在切箱或停止代理后仍会保留。代理生成的选钥文件仅供当前保险箱临时使用。";
 "公钥已导出到 %@" = "公钥已导出到 %@";
 "无法导出公钥：%@" = "无法导出公钥：%@";
-"GitHub SSH 与 Git 提交签名" = "GitHub SSH 与 Git 提交签名";
-"在 GitHub Settings → SSH and GPG keys 中，分别将公钥登记为 Authentication Key 和 Signing Key。" = "在 GitHub Settings → SSH and GPG keys 中，分别将公钥登记为 Authentication Key 和 Signing Key。";
 "GitHub 主机别名" = "GitHub 主机别名";
 "复制 GitHub SSH 配置" = "复制 GitHub SSH 配置";
 "请检查主机别名和公钥路径。别名可使用英文字母、数字、点、连字符和下划线。" = "请检查主机别名和公钥路径。别名可使用英文字母、数字、点、连字符和下划线。";
@@ -1364,6 +1361,14 @@
 "请检查 SSH 密钥在本机是否可用，以及公钥是否重复。" = "请检查 SSH 密钥在本机是否可用，以及公钥是否重复。";
 "请编辑环境变量集，检查变量名和配置大小后重试。" = "请编辑环境变量集，检查变量名和配置大小后重试。";
 "请重新打开条目，解决版本冲突后重试。" = "请重新打开条目，解决版本冲突后重试。";
+"项目配置" = "项目配置";
+"公钥文件" = "公钥文件";
+"导出公钥…" = "导出公钥…";
+"Git 提交签名" = "Git 提交签名";
+"在 GitHub Settings → SSH and GPG keys 中，将公钥添加为 Authentication Key。" = "在 GitHub Settings → SSH and GPG keys 中，将公钥添加为 Authentication Key。";
+"如需让 GitHub 验证提交签名，请在 SSH and GPG keys 中将公钥添加为 Signing Key。" = "如需让 GitHub 验证提交签名，请在 SSH and GPG keys 中将公钥添加为 Signing Key。";
+"复制 CLI 配置" = "复制 CLI 配置";
+"复制 MCP 配置" = "复制 MCP 配置";
 "复制 CLI 项目声明（.zv.toml）" = "复制 CLI 项目声明（.zv.toml）";
 "复制 MCP 项目声明（.zv.toml）" = "复制 MCP 项目声明（.zv.toml）";
 "执行的命令可读取启动环境中已有的凭证。可用 zv mcp --clean-env 精简环境。" = "执行的命令可读取启动环境中已有的凭证。可用 zv mcp --clean-env 精简环境。";
