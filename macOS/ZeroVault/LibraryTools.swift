@@ -1163,13 +1163,22 @@ struct RevealWindow: Equatable {
     }
 }
 
-extension View {
-    func onRevealExpiry(_ window: RevealWindow?, perform: @escaping @MainActor (RevealWindow) -> Void) -> some View {
-        task(id: window) { @MainActor in
+private struct RevealExpiry: ViewModifier {
+    let window: RevealWindow?
+    let perform: @MainActor (RevealWindow) -> Void
+
+    func body(content: Content) -> some View {
+        content.task(id: window) { @MainActor in
             guard let window else { return }
             do { try await Task.sleep(until: window.deadline, clock: .continuous) } catch { return }
             if !Task.isCancelled { perform(window) }
         }
+    }
+}
+
+extension View {
+    func onRevealExpiry(_ window: RevealWindow?, perform: @escaping @MainActor (RevealWindow) -> Void) -> some View {
+        modifier(RevealExpiry(window: window, perform: perform))
     }
 }
 

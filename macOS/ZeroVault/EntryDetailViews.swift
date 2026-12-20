@@ -138,6 +138,25 @@ extension VaultWorkspace {
 }
 #endif
 
+extension Binding where Value == DetailAccess {
+    @MainActor
+    func requestSSHPrivateKey(_ revision: Revision, session: Session, model: VaultWorkspace, copy: Bool) {
+        guard let id = wrappedValue.begin(in: model.detailID) else { return }
+        let target = EntryActionTarget(revision, session: session)
+        model.run { core in
+            let material = try await core.revealSSHPrivateKey(revision, session: session)
+            return {
+                guard wrappedValue.consume(id, target: target, model: model) else { return }
+                if copy {
+                    model.copySecret(material, from: revision, session: session)
+                } else {
+                    wrappedValue.show(privateKey: material)
+                }
+            }
+        }
+    }
+}
+
 struct AssetSummary: View {
     let entry: Entry
     let revision: Revision
@@ -296,19 +315,7 @@ struct AssetSummary: View {
             return
         }
         #endif
-        guard let id = access.begin(in: model.detailID) else { return }
-        let target = EntryActionTarget(revision, session: session)
-        model.run { core in
-            let material = try await core.revealSSHPrivateKey(revision, session: session)
-            return {
-                guard access.consume(id, target: target, model: model) else { return }
-                if copy {
-                    model.copySecret(material, from: revision, session: session)
-                } else {
-                    access.show(privateKey: material)
-                }
-            }
-        }
+        $access.requestSSHPrivateKey(revision, session: session, model: model, copy: copy)
     }
 
     private var softwareSSHPrivateKey: some View {

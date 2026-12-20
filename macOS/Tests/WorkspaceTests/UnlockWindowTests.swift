@@ -2588,6 +2588,40 @@ final class WorkspaceIntegrationTests: XCTestCase {
 }
 
 extension WorkspaceIntegrationTests {
+    func testSSHFileImportRejectsLateResultsAfterRetryReopenAndLock() async throws {
+        let (model, _, _) = try await fixture()
+        let panel = VaultPanel.edit(UUID(), [])
+        model.panel = panel
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let key = try SSHIdentity.generate(.ed25519)
+        try Data(key.utf8).write(to: url)
+        func request() throws -> SSHFileImport {
+            SSHFileImport(url: url, target: .privateKey, presentationID: try XCTUnwrap(model.presentation?.id))
+        }
+        for transition in ["retry", "reopen", "lock"] {
+            let original = try request()
+            var pending: SSHFileImport? = original
+            XCTAssertTrue(original.isCurrent(pending, in: model))
+            let provider = PausedFileCoordinator()
+            let reader = CoordinatedFileRead(coordinator: provider)
+            let task = Task { try await reader.read(at: url, as: .ssh) }
+            await fulfillment(of: [provider.hasAccess], timeout: 5)
+            switch transition {
+            case "retry": pending = try request()
+            case "reopen": model.panel = nil; model.panel = panel
+            default: model.lock()
+            }
+            provider.resume.signal()
+            let bytes = try await task.value
+            XCTAssertTrue(try original.target.validated(bytes, pairedWith: "") == key)
+            XCTAssertFalse(original.isCurrent(pending, in: model), transition)
+            if transition == "retry" {
+                XCTAssertTrue(try XCTUnwrap(pending).isCurrent(pending, in: model))
+            }
+        }
+    }
+
     func testCancelledSSHReadDiscardsLateFileAndAllowsRetry() async throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: url) }

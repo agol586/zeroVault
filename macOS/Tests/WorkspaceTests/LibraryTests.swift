@@ -967,6 +967,41 @@ extension LibraryTests {
         }
     }
 
+    func testSSHFileImportReadsMatchingOpenSSHFiles() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        func keygen(_ args: [String]) throws {
+            let tool = Process()
+            tool.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-keygen")
+            tool.arguments = ["-q"] + args
+            tool.currentDirectoryURL = folder
+            tool.standardInput = FileHandle.nullDevice
+            try tool.run()
+            tool.waitUntilExit()
+            XCTAssertEqual(tool.terminationStatus, 0)
+        }
+        for name in ["mock-ca", "mock-key"] {
+            try keygen(["-t", "ed25519", "-N", "", "-C", "mock", "-f", name])
+        }
+        try keygen(["-s", "mock-ca", "-I", "mock", "-n", "mock", "mock-key.pub"])
+        let privateURL = folder.appendingPathComponent("mock-key")
+        let publicURL = folder.appendingPathComponent("mock-key.pub")
+        let certificateURL = folder.appendingPathComponent("mock-key-cert.pub")
+        let secret = try await SSHFileTarget.privateKey.read(privateURL, pairedWith: "")
+        let line = try await SSHFileTarget.publicKey.read(publicURL, pairedWith: "")
+        let cert = try await SSHFileTarget.certificate.read(certificateURL, pairedWith: secret)
+        let identity = try SSHIdentity(secret)
+        XCTAssertEqual(try SSHPublicIdentity(line).fingerprint, identity.fingerprint)
+        XCTAssertEqual(try SSHPublicIdentity(cert).fingerprint, identity.fingerprint)
+        let paired = try await SSHFileTarget.privateKey.read(privateURL, pairedWith: cert)
+        XCTAssertTrue(paired == secret)
+        do {
+            _ = try await SSHFileTarget.certificate.read(certificateURL, pairedWith: SSHIdentity.generate(.ed25519))
+            XCTFail("Accepted a certificate for another key")
+        } catch AssetError.key {}
+    }
+
     func testSSHFileImportValidatesEachTargetAndEnforcesItsOwnLimit() async throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: url) }

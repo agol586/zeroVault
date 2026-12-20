@@ -222,6 +222,20 @@ struct SensitiveTextEditor<Trailing: View>: View {
     }
 }
 
+// A retry can select the same URL before the previous provider callback returns.
+struct SSHFileImport: Identifiable {
+    let id = UUID()
+    let url: URL
+    let target: SSHFileTarget
+    let presentationID: UUID
+
+    @MainActor
+    func isCurrent(_ pending: Self?, in model: VaultWorkspace) -> Bool {
+        pending?.id == id && model.presentation?.id == presentationID &&
+            model.session != nil && model.presentation?.session == model.session
+    }
+}
+
 enum SSHFileTarget: Sendable {
     case privateKey, publicKey, certificate
 
@@ -297,7 +311,7 @@ struct VaultForm: View {
     @State private var sshComment: String?
     @State private var choosingSSHFile = false
     @State private var sshFileTarget = SSHFileTarget.privateKey
-    @State private var sshFileURL: URL?
+    @State private var sshImport: SSHFileImport?
     @State private var sshKeySource = SSHKeySource.generate
     @State private var sshAlgorithm = SSHAlgorithm.ed25519
     @State private var hardwareSSH = false
@@ -697,7 +711,7 @@ struct VaultForm: View {
     }
     private var passwordsMatch: Bool { VaultPasswordPolicy.matches(pass, confirmation: confirm) }
     private var valid: Bool {
-        if !isCurrent || model.busy || sshFileURL != nil { return false }
+        if !isCurrent || model.busy || sshImport != nil { return false }
         if needsNewPassword && (!VaultPasswordPolicy.accepts(pass) || !passwordsMatch) { return false }
         switch panel {
         case .create: return !duplicateName && (try? VaultName.display(name)) != nil
@@ -746,7 +760,7 @@ struct VaultForm: View {
                 if needsNewPassword { newPasswordSection }
             }
             .formStyle(.grouped)
-            .disabled(model.busy || sshFileURL != nil)
+            .disabled(model.busy || sshImport != nil)
             #if os(macOS)
             .scrollIndicators(isNewEntry ? .never : .automatic)
             #endif
@@ -759,8 +773,8 @@ struct VaultForm: View {
                minHeight: isNewEntry ? 660 : 420, idealHeight: isNewEntry ? 700 : 530)
         #endif
         .fileImporter(isPresented: $choosingSSHFile, allowedContentTypes: [.data], onCompletion: handleSSHFileImport)
-        .task(id: sshFileURL) { [sshFileURL] in
-            if let sshFileURL { await importSSHFile(sshFileURL) }
+        .task(id: sshImport?.id) { [sshImport] in
+            if let sshImport { await importSSHFile(sshImport) }
         }
         .interactiveDismissDisabled(model.busy || dirtyEditor)
         .onChange(of: focusedField) { _, field in
@@ -1092,13 +1106,13 @@ struct VaultForm: View {
         HStack {
             Spacer()
             Button(L("取消")) {
-                if sshFileURL != nil { sshFileURL = nil }
+                if sshImport != nil { sshImport = nil }
                 else if dirtyEditor { discarding = true }
                 else if isCurrent { model.error = nil; model.panel = nil }
             }
                 .keyboardShortcut(.cancelAction)
                 .disabled(model.busy)
-            if model.busy || sshFileURL != nil { ProgressView().controlSize(.small) }
+            if model.busy || sshImport != nil { ProgressView().controlSize(.small) }
             Button(actionLabel, action: submit)
                 .vaultAction(prominent: true)
                 .keyboardShortcut(.defaultAction)
@@ -1127,23 +1141,24 @@ struct VaultForm: View {
     private func handleSSHFileImport(_ result: Result<URL, Error>) {
         guard acceptsSSHFile, !model.busy, model.recordActivity() else { return }
         do {
-            sshFileURL = try result.get()
+            sshImport = SSHFileImport(url: try result.get(), target: sshFileTarget, presentationID: presentation.id)
             model.error = nil
         } catch {
             if (error as? CocoaError)?.code != .userCancelled { model.error = L(error) }
         }
     }
 
-    private func importSSHFile(_ url: URL) async {
-        defer { if !Task.isCancelled, sshFileURL == url { sshFileURL = nil } }
+    private func importSSHFile(_ request: SSHFileImport) async {
+        defer { if !Task.isCancelled, sshImport?.id == request.id { sshImport = nil } }
         func canApply() -> Bool {
-            !Task.isCancelled && sshFileURL == url && acceptsSSHFile && !model.lockIfExpired()
+            !Task.isCancelled && request.isCurrent(sshImport, in: model) && request.target == sshFileTarget &&
+                acceptsSSHFile && !model.busy && !model.lockIfExpired()
         }
         guard canApply() else { return }
         do {
-            let target = sshFileTarget
-            let value = try await target.read(url, pairedWith: target == .certificate ? savedSecret : certificate)
-            guard canApply(), target == sshFileTarget else { return }
+            let target = request.target
+            let value = try await target.read(request.url, pairedWith: target == .certificate ? savedSecret : certificate)
+            guard canApply() else { return }
             requestChange(.sshImport(target, value))
         } catch {
             if canApply(), (error as? CocoaError)?.code != .userCancelled { model.error = L(error) }

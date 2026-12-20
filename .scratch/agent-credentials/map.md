@@ -2,7 +2,9 @@
 
 [产品方案](../../specs/agent-credentials/spec.md) · [路线图](../../docs/implementation-roadmap.md#当前重点) · [执行边界](../../docs/adr/mcp-command-execution.md)
 
-沿用现有任务编号，01–03 为上一轮联调记录。04–16 的自动化验证已通过，17 已通过签名版联调、真实休眠唤醒与三项 Secure Enclave 测试。所有任务均为 `ready-for-human`。真机与界面验收范围见[17 的记录](issues/17-release.md#comments)。编号是推荐实施顺序，前置列只列直接依赖。已有功能先验证，缺什么补什么。
+**04–17 已完成。** 2026-12-20 复核 14 张任务单，44 条验收条件全部通过。01–03 是上一轮联调记录。任务单保留项目的 `ready-for-human` 分诊标签，完成情况见各单验收清单。
+
+[17 的联合验收记录](issues/17-release.md#comments)覆盖签名版联调、真实休眠唤醒、三项 Secure Enclave 测试和用户确认的 Access 与 Activity 往返操作。另列的[发布检查](../../docs/implementation-roadmap.md#待验收)包括多台 Mac 联调和正式分发，不计入本轮 44 条。
 
 - P0 覆盖本机核心流程和凭证交付安全。04–06 验证 Vault、SSH、CLI，07–09 验证独立执行、配对及工具切换，10–12 完成凭证交付、组合调用和中断恢复。
 - P1 改善日常使用。13–14 可独立推进。15–16 分别处理授权复用和脱敏输出。

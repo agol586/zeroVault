@@ -9,7 +9,7 @@ import Foundation
 // accept a vault path, or install the mock decision handler in a normal app.
 @main
 enum AccessAcceptance {
-    enum Failure: Error { case unexpectedState }
+    enum Failure: Error { case unexpectedState, paletteFocus, paletteKey, paletteInsertion, paletteRemoval, paletteReselection }
 
     static let pipeScope = ["--clean-env", "--file-var KEY_FILE=PIPE_KEY"]
     static let mixedScope = pipeScope + ["--map DIRECT=TARGET"]
@@ -199,6 +199,11 @@ enum AccessAcceptance {
         defer { if !restarting { try? FileManager.default.removeItem(at: root) } }
         let store = try VaultStore(directory: directory, directoryKey: directoryKey, deviceUnlock: device)
         let session = try await store.createAndUnlock(name: "AccessFixture", password: password)
+        if arguments == ["--palette"] {
+            try await exercisePalette(store, session)
+            report("palette-verified")
+            return
+        }
         try await testDevice.install(store.key(session))
         try await store.saveDeviceEnvelope(DeviceEnvelope(version: 1, boxID: session.box.id, protectedKey: Data(),
             peer: Data(), wrapped: Data()), for: session.box)
@@ -290,6 +295,85 @@ enum AccessAcceptance {
                 restarting = true
                 return
             default: throw Failure.unexpectedState
+            }
+        }
+    }
+
+    // Exercise the production palette without activating the application or posting system input.
+    @MainActor
+    private static func exercisePalette(_ store: VaultStore, _ session: Session) async throws {
+        _ = NSApplication.shared
+        let board = NSPasteboard.withUniqueName()
+        let model = VaultWorkspace(clipboard: board, distributed: NotificationCenter(), workspace: NotificationCenter())
+        defer { model.lock(); board.releaseGlobally() }
+        model.store = store
+        model.session = session
+        let rows = (0..<4).map { index in
+            Revision(id: UUID(), item: UUID(), parents: [],
+                     value: Entry(kind: .secret, title: "Mock \(index)", secret: "mock"))
+        }
+        // Submitting a valid choice dismisses the palette. Start each scenario with a fresh window.
+        for removeSelection in [false, true] {
+            model.heads = Array(rows.dropFirst())
+            var selected = [VaultCommandPalette.Action]()
+            let palette = VaultCommandPalette(model: model, session: session) { choice in
+                if choice.isCurrent(in: model) { selected.append(choice.action) }
+            }
+            let host = NSHostingView(rootView: palette.environment(\.scenePhase, .active))
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 420),
+                                  styleMask: .borderless, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.alphaValue = 0
+            window.ignoresMouseEvents = true
+            window.contentView = host
+            defer { window.orderOut(nil); window.contentView = nil }
+            window.orderFront(nil)
+            func render() async throws {
+                host.layoutSubtreeIfNeeded()
+                try await Task.sleep(for: .milliseconds(80))
+            }
+            func search(in view: NSView) -> NSTextField? {
+                if let field = view as? NSTextField, field.isEditable { return field }
+                for child in view.subviews {
+                    if let field = search(in: child) { return field }
+                }
+                return nil
+            }
+            try await render()
+            guard let field = search(in: host), window.makeFirstResponder(field),
+                  let editor = window.firstResponder as? NSTextView else { throw Failure.paletteFocus }
+            func down() async throws {
+                let key = String(KeyEquivalent.downArrow.character)
+                guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.function, .numericPad],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                    characters: key, charactersIgnoringModifiers: key, isARepeat: false, keyCode: 125)
+                else { throw Failure.paletteKey }
+                window.sendEvent(event)
+                try await render()
+            }
+            func submit() async throws {
+                editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+                try await render()
+            }
+            editor.insertText("Mock", replacementRange: NSRange(location: 0, length: 0))
+            try await render()
+            try await down()
+            model.heads = rows
+            try await render()
+            if removeSelection {
+                model.heads = rows.filter { $0.item != rows[2].item }
+                try await render()
+                try await submit()
+                model.heads = rows
+                try await render()
+                try await submit()
+                guard selected.isEmpty else { throw Failure.paletteRemoval }
+                try await down()
+                try await submit()
+                guard selected == [.entry(rows[0].item)] else { throw Failure.paletteReselection }
+            } else {
+                try await submit()
+                guard selected == [.entry(rows[2].item)] else { throw Failure.paletteInsertion }
             }
         }
     }

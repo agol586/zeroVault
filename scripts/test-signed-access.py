@@ -754,6 +754,12 @@ if __name__ == "__main__":
     subprocess.run(["python3", "-B", ROOT / "scripts/verify-bundled-cli.py", APP, "--acceptance"], check=True)
     with tempfile.TemporaryDirectory(prefix="zv-signed-", dir="/private/tmp") as folder:
         if args.client != "sdk" and not args.system_sleep and not args.review_window:
+            if args.client == "stdio":
+                with child([HOST, "--palette"], cwd=folder) as host:
+                    bootstrap = f"{uuid.uuid4()}\n{uuid.uuid4()}".encode()
+                    check(exchange(host, bootstrap) == b"palette-verified" and host.wait(timeout=5) == 0,
+                          "Command palette selection changed after refresh")
+                print("PASS signed command palette selection, insertion, removal, reappearance and reselection")
             run_fixture(Path(folder), args.client, "restart")
         run_fixture(Path(folder) / "panels", args.client, "panels", live_sleep=args.system_sleep, review=args.review_window)
         if args.client == "codex":

@@ -81,6 +81,17 @@ V1 验收后按反馈择一评估。候选方向包括更多客户端与厂商�
 
 SSH 互通回归可在独立目录构建参考工具。在校验过 SHA-256 的 OpenSSH portable 10.6p1 源码根目录执行 `./configure --without-openssl` 和 `make -j4 ssh ssh-keygen sshd sshd-session sshd-auth`，将 `ZV_OPENSSH_DIR` 指向该目录的绝对路径，再执行项目回归。测试使用临时生成的密钥和本机管道。[OpenSSH 官方校验值](https://www.openssh.org/txt/release-10.6) · [测试入口](../Core/Tests/VaultCoreTests/CompositeSSHInteropTests.swift)
 
+## macOS 补充回归
+
+2026-12-20 在 macOS 27.2.1 上使用隔离的 mock 保险箱、项目和凭证复验。工作区 Debug 244 项、Release 243 项全部通过。Debug 多一项样例数据生成测试。以下结果与后面的人工操作分开记录。
+
+- [x] **签名命令面板**　在透明 AppKit 窗口中向真实搜索框输入文字并用方向键选行。插入条目后回车仍选中原编号，移除并恢复条目后回车无动作，重新选行后恢复操作。
+- [x] **SSH 文件读取**　用系统 ssh-keygen 生成临时 mock 私钥、公钥及证书并实际读取，核对指纹和配套关系。用 mock 文件协调器延迟回调，确认同路径重试、关闭再打开表单或锁箱后旧请求失效。
+- [x] **敏感详情**　使用 mock 认证和场景切换，真实运行软件 SSH 私钥查看与复制逻辑。迟到授权不改写隔离剪贴板，重试可用，锁箱清除副本。另在 20 秒预览的最后一秒缩放 AppKit 窗口，验证到期回调清除内容。
+- [x] **执行进程**　签名宿主与内嵌 CLI 验证单次交付、错误进程身份和重复请求。撤权、断开连接或宿主退出后，子进程组均已清理。
+- [x] **构建与资源**　开发签名的主应用、凭据扩展和内嵌 CLI 通过检查。未签名 Release 归档包含 arm64 和 x86_64。两个版本均通过中英文资源、CLI 与 SSH 套接字、MCP 握手及重试检查。
+- [x] **本机签名归档**　Release 归档通过 `verify-macos-release.sh --local` 检查，覆盖双架构、内嵌 CLI、嵌套签名与沙盒权限。此模式不校验 Developer ID 或公证。
+
 ## 待验收
 
 在签名设备上使用 mock 数据，记录系统版本、签名配置、步骤和结果。[发布验收流程](release/README.md)

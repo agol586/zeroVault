@@ -15,7 +15,7 @@
 | [条目筛选][testLibraryGroupsHardwareAndSoftwareKeysAndOmitsDeletedItems] | 硬件 SSH、软件 SSH 和开发凭据分组与菜单选项一致。[最近使用][testRecentNavigationKeepsRowsStableUntilReopening]在连续移动选择时保持行序，重新进入才重排。[Mac 窗口测试][testRecentWindowKeyboardNavigation]核对方向键、搜索回车焦点、锁箱重开后的选中行和详情。 |
 | [命令面板][testPaletteWindowRoutesKeysAfterResultChanges] | [中英文工作区搜索][testPalettePrioritizesWorkspaceNamesInBothLanguages]优先匹配名称，回车进入对应工作区。插入条目时保留选择。选中项消失后，即使重新出现也须重新选择。[锁箱或切换会话][testPaletteChoiceExpiresOnDeletionLockAndSessionReplacement]后旧操作失效。 |
 | [条目与历史](../macOS/Tests/WorkspaceTests/LibraryTests.swift) | 搜索命中冲突分支时需选定版本才能复制。[编辑、收藏和删除][testEntryActionsExpireAfterRelockOrRevisionChangeAndFreshDeletionWorks]核对会话与分支。写入失败保留草稿，写入后刷新失败则锁箱。[最新修订损坏或缺失][testDamagedOrMissingTipCannotExposeAnEarlierCredential]时隐藏整个条目。[离线清单校验失败][testOfflineInventoryRejectsLossDamageAndSubstitutionUntilRestored]时禁止写入，[恢复为独立副本][testUnverifiedInventoryKeepsSourceReadOnlyAndAllowsIndependentRecovery]保留原文件。核对[变量集历史][testEnvironmentHistoryReportsRestrictionsForEachRevision]和[保留删除][testKeepingDeletionRequiresTheSelectedCurrentConflictBranch]。 |
-| 敏感详情 | [切换条目或退到后台][testDetailAccessDropsLateVerificationAndAllowsFreshRetry]后丢弃迟到的授权。[密码与 Token][testCredentialRevealIsBoundToCurrentDetailAndExpires]只在当前详情显示，计时器延迟也不能延长 20 秒期限。 |
+| 敏感详情 | [SSH 私钥复制][testSSHPrivateKeyCopyDropsBackgroundApprovalAndAllowsRetry]在后台丢弃迟到的认证结果，重试成功后锁箱清空隔离剪贴板。[窗口缩放][testDetailExpirySurvivesWindowResize]不延长预览。[切换条目或退到后台][testDetailAccessDropsLateVerificationAndAllowsFreshRetry]后丢弃迟到的授权。[密码与 Token][testCredentialRevealIsBoundToCurrentDetailAndExpires]只在当前详情显示，计时器延迟也不能延长 20 秒期限。 |
 | [安全健康度](../macOS/Tests/WorkspaceTests/LibraryTests.swift) | 弱密码、复用、冲突和缺失记录分别提示。修订变更或锁箱后丢弃旧结果。[离线检查](../Core/Tests/VaultCoreTests/DeveloperTests.swift)拒绝被替换的文件，[网络检查](../Core/Tests/VaultCoreTests/BoundedHTTPClientTests.swift)限制重定向和响应大小。 |
 | [MFA 与动态验证码](../Core/Tests/VaultCoreTests/DeveloperTests.swift) | 按域名和账号字节匹配。验证 SHA-1、SHA-256、SHA-512、无效密钥和周期边界。[菜单](../macOS/Tests/WorkspaceTests/MenuTests.swift)仅复制当前版本和周期的验证码。 |
 | [钱包与剪贴板](../macOS/Tests/WorkspaceTests/LibraryTests.swift) | 三条链的[地址派生和内存检查](../Core/Sources/CWallet/UPSTREAM.md)、[跨箱与草稿替换](../Core/Tests/VaultCoreTests/WalletTests.swift)、读取失败重试。来源失效时清除[剪贴板](../macOS/Tests/WorkspaceTests/MenuTests.swift)，保留用户后来复制的内容。 |
@@ -48,6 +48,7 @@
 | [接入设置][testConnectionSetupSectionsWithLocalAgentOnAndOff] | 中英文分别渲染 SSH、CLI 和 MCP 页面。打开设置不启动代理、不更改密钥文件或已知主机。 |
 | [审批窗口](../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift) | [解锁提示][testUnlockExplainsWhatTheRequestCanDoBeforeFurtherApproval]说明解锁后可访问的内容和仍需批准的操作。回车不默认批准，Esc 可拒绝。并发申请分别倒计时，重试按请求编号区分。其他窗口解锁后清除密码草稿。mock 开盖后恢复快捷按钮，仍需明确批准。 |
 | [SSH](developer-assets.md#本机活动记录损坏时) | [代理诊断][TestDoctorProjectAndGitSigningPrivacy]覆盖多代理、套接字误配和配置隐私。验证 OpenSSH 互通、锁箱审批和超时。[重开历史][testLockedSSHRequestUsesFreshApprovalAndPersistsEncryptedOutcomes]核对用途与结果，损坏时拒签。 |
+| SSH 文件导入 | 使用[配套的 OpenSSH 文件][testSSHFileImportReadsMatchingOpenSSHFiles]核对私钥、公钥和证书。[同路径重试、重新打开表单或锁箱][testSSHFileImportRejectsLateResultsAfterRetryReopenAndLock]后忽略旧请求的结果。 |
 | SSH 身份 | [标题与证书标记][testSSHApprovalTitleAndCertificatePrivacy]遵循锁箱限制。[系统签名程序][testSystemSSHKeygenSignsAndVerifiesThroughBothAgents]经两类代理签名和验签。[ECDSA 公钥][testGitSigningAcceptsECDSAKeysWithoutCopyingComments]生成 Git 配置时移除注释。[损坏条目][testAgentStartsWithDamagedKeyAndRefreshesAfterRemoval]不阻塞代理启动和其他选钥文件。[CLI 与 MCP][testSSHCapabilitiesAndScopeAgreeOnInvalidAndRepeatedPublicKeys]排除无法唯一匹配的公钥。[认证中新增相同公钥][testAgentIsolatesInvalidKeysAndRefusesDuplicateDuringAuthentication]时不交付签名，清除重复后可重试。 |
 | 限钥连接 | [只列批准的公钥][testAgentScopeFiltersIdentitiesAndSignatures]，省略注释。改名、[重新导入或重新解锁][testSSHScopeCannotFollowReimportOrReunlock]后旧连接失效。修改其他密钥无影响，[签名期间撤销配对][testScopedSignatureRequiresLivePairAfterUnrelatedEdit]不交付结果。 |
 | 机密信息与登录凭据 | [备份恢复][testCredentialBackupKeepsMultilineSecretAndPublishesOnlyLoginDomain]保留多行原文和备注，自动填充只收录登录域名。[编辑器][testSecretEditorMasksSavedValuesAndHidesOnExit]在离开前台时隐藏内容。[搜索][testSecretContentAndNotesStayOutOfSearch]排除正文和备注。 |
@@ -125,9 +126,9 @@ macOS 全量 XCTest 偶发 `contactsd.persistence` 连接报错。已在 Core �
 [testActivityWorkspaceRendersAndClearsOnLock]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L760
 [testAgentIsolatesInvalidKeysAndRefusesDuplicateDuringAuthentication]: ../Core/Tests/VaultCoreTests/LocalUnlockTests.swift#L1119
 [testAgentScopeFiltersIdentitiesAndSignatures]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L2288
-[testAgentStartsWithDamagedKeyAndRefreshesAfterRemoval]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L2747
+[testAgentStartsWithDamagedKeyAndRefreshesAfterRemoval]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L2781
 [testApprovalPreviewsEscapeFormattingWithoutChangingDeliveryOrAudit]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L1765
-[testAutomaticSyncOnlyRetriesTransientFailures]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L2772
+[testAutomaticSyncOnlyRetriesTransientFailures]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L2806
 [testBlockedAfterApprovalIsNotPresentedAsUserDenial]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L369
 [testBulkRevocationRejectsStaleScope]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L1010
 [testCLIProjectCopiesOnlyNamesAndRechecksHeads]: ../macOS/Tests/WorkspaceTests/MenuTests.swift#L645
@@ -150,6 +151,7 @@ macOS 全量 XCTest 偶发 `contactsd.persistence` 连接报错。已在 Core �
 [testCredentialRevealIsBoundToCurrentDetailAndExpires]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L1853
 [testDamagedOrMissingTipCannotExposeAnEarlierCredential]: ../Core/Tests/VaultCoreTests/VaultStoreTests.swift#L303
 [testDetailAccessDropsLateVerificationAndAllowsFreshRetry]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L1809
+[testDetailExpirySurvivesWindowResize]: ../macOS/Tests/WorkspaceTests/SensitiveDetailTests.swift#L84
 [testDuplicateDuringApprovalStopsDeliveryAndGrant]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L2523
 [testDuplicateKeyDuringMCPApprovalCannotIssueScope]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L2589
 [testEntryActionsExpireAfterRelockOrRevisionChangeAndFreshDeletionWorks]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L1740
@@ -202,7 +204,10 @@ macOS 全量 XCTest 偶发 `contactsd.persistence` 连接报错。已在 Core �
 [testRuleCanBeTracedAndRevokedAfterOriginalApprovalLeavesAudit]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L769
 [testSSHApprovalTitleAndCertificatePrivacy]: ../Core/Tests/VaultCoreTests/DeveloperTests.swift#L176
 [testSSHCapabilitiesAndScopeAgreeOnInvalidAndRepeatedPublicKeys]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L2610
+[testSSHFileImportReadsMatchingOpenSSHFiles]: ../macOS/Tests/WorkspaceTests/LibraryTests.swift#L970
+[testSSHFileImportRejectsLateResultsAfterRetryReopenAndLock]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L2591
 [testSSHHistoryRetainsLatestCompletedRequestsOnceEach]: ../Core/Tests/VaultCoreTests/LocalUnlockTests.swift#L842
+[testSSHPrivateKeyCopyDropsBackgroundApprovalAndAllowsRetry]: ../macOS/Tests/WorkspaceTests/SensitiveDetailTests.swift#L10
 [testSSHScopeCannotFollowReimportOrReunlock]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L2634
 [testSameNameBackupReplacementReopensOnlyRestoredContents]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L735
 [testSameNameCloudReplacementRetiresDetachedSessionAndWorkspace]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L764
