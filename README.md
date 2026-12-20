@@ -34,5 +34,5 @@ MCP 提供 `list_credentials` 和 `run`。配对后可按项目申请环境变�
 - 故障恢复。[本机快捷解锁失效](docs/vault-format.md#设备信封) · [本机活动记录损坏](docs/developer-assets.md#本机活动记录损坏时) · [从加密备份恢复](docs/vault-format.md#备份与恢复)
 - 产品规划。[Vault、Access、Activity](specs/agent-credentials/spec.md) · [路线图与验收](docs/implementation-roadmap.md)
 - 实现与审核。[架构](docs/architecture.md) · [术语](GLOSSARY.md) · [功能与界面审核](docs/product-audit.md)
-- 发布验收。[本机构建与分发验收](docs/release/README.md)
+- 发布验收。[macOS 签名、公证与发布](docs/release/README.md#发布-macos-新版本) · [本机构建与分发验收](docs/release/README.md#复现本机验收)
 - 开发约定。[项目章程](docs/constitution.md) · [Codex 开发环境](docs/agents/setup.md)

@@ -37,6 +37,7 @@ swift test --package-path macOS
 (cd CLI && go test -race -count=1 ./...)
 swift test -c release --package-path macOS
 python3 -B scripts/test-signing.py
+python3 -B scripts/test-release-macos.py
 python3 scripts/test-signed-access.py
 
 build_app() {
