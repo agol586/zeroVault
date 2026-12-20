@@ -165,6 +165,22 @@ struct SensitiveTextEditor<Trailing: View>: View {
         }
     }
 
+    private var multilineEditor: some View {
+        let placeholder = purpose == .secret ? L("输入 API Key、Token、恢复码或多行文本") : L("每行一个 NAME=value")
+        return TextEditor(text: $text)
+            .frame(height: purpose == .secret ? 84 : 120)
+            .padding(4)
+            .overlay(alignment: .topLeading) {
+                if text.isEmpty {
+                    Text(placeholder).foregroundStyle(.tertiary)
+                        .padding(8).allowsHitTesting(false).accessibilityHidden(true)
+                }
+            }
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary))
+            .accessibilityLabel(purpose == .secret ? L("私密文本") : placeholder)
+            .accessibilityIdentifier(purpose == .secret ? "entry.secret" : "entry.environment")
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
@@ -183,24 +199,17 @@ struct SensitiveTextEditor<Trailing: View>: View {
             }
             if revealed {
                 Group {
+                    #if os(macOS)
+                    multilineEditor.writingToolsBehavior(.disabled)
+                    #else
                     if purpose == .secret {
-                        TextEditor(text: $text)
-                            .frame(height: 84)
-                            .padding(4)
-                            .overlay(alignment: .topLeading) {
-                                if text.isEmpty {
-                                    Text(L("输入 API Key、Token、恢复码或多行文本")).foregroundStyle(.tertiary)
-                                        .padding(8).allowsHitTesting(false).accessibilityHidden(true)
-                                }
-                            }
-                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary))
-                            .accessibilityLabel(L("私密文本"))
-                            .accessibilityIdentifier("entry.secret")
+                        multilineEditor
                     } else {
                         TextField(L("每行一个 NAME=value"), text: $text, axis: .vertical)
                             .labelsHidden()
                             .lineLimit(3...8)
                     }
+                    #endif
                 }
                     .font(.body.monospaced())
                     .vaultPlainTextInput()

@@ -1023,4 +1023,28 @@ extension LibraryTests {
             XCTFail("Oversized key file accepted")
         } catch AssetError.key {}
     }
+
+    func testEnvironmentReturnInsertsNewlineWithoutSaving() throws {
+        var draft = "A=mockB=mock"
+        var saved = false
+        let binding = Binding(get: { draft }, set: { draft = $0 })
+        let host = NSHostingView(rootView: VStack {
+            SensitiveTextEditor(.environment, text: binding, isNew: true)
+            Button("Save") { saved = true }.keyboardShortcut(.defaultAction)
+        }.environment(\.scenePhase, .active).frame(width: 380, height: 240))
+        let window = NSWindow(contentViewController: NSViewController())
+        window.contentView = host
+        window.layoutIfNeeded()
+        let editor = try XCTUnwrap(first(NSTextView.self, in: host) { $0.isEditable })
+        XCTAssertTrue(window.makeFirstResponder(editor))
+        XCTAssertEqual(editor.writingToolsBehavior, .none)
+        editor.setSelectedRange(NSRange(location: 6, length: 0))
+        let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+            characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
+        window.sendEvent(event)
+        XCTAssertEqual(draft, "A=mock\nB=mock")
+        XCTAssertFalse(saved)
+        XCTAssertTrue(window.firstResponder === editor)
+    }
 }
