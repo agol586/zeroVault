@@ -216,6 +216,16 @@ func inspectProject(w io.Writer) {
 	}
 	fmt.Fprintf(w, ".zv.toml  有效（名称已脱敏） vault=%s set=%s vars=%d ssh_key=%d %s\n",
 		maskedProjectName(cfg.vaultName("")), maskedProjectName(cfg.setName("")), len(cfg.Vars), len(names), strings.Join(names, "、"))
+	if cfg.Credentials != nil || len(cfg.SSHKeys) > 0 {
+		var count int
+		for _, variables := range cfg.Credentials {
+			count += len(variables)
+		}
+		fmt.Fprintf(w, "MCP 声明  环境变量集=%d 变量=%d SSH 密钥=%d\n", len(cfg.Credentials), count, len(cfg.SSHKeys))
+		if err := cfg.checkMCPScope(); err != nil {
+			fmt.Fprintf(w, "MCP 无法配对  %s\n", err)
+		}
+	}
 	if gh := cfg.GitHub; gh != nil {
 		fmt.Fprintf(w, "[github]  host=%s set=%s token_var=%s ssh_key=%s\n",
 			maskedProjectName(gh.Host), maskedProjectName(gh.Set), maskedProjectName(gh.TokenVar), maskedProjectName(gh.SSHKey))

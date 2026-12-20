@@ -82,6 +82,10 @@ func ghPrintsToken(args []string) bool {
 	return false
 }
 
+func (gh githubConfig) setName(explicit, project string) string {
+	return cmp.Or(explicit, gh.Set, project, os.Getenv("ZV_GITHUB_SET"))
+}
+
 func runGH(args []string, stdout, stderr io.Writer, terminal func(io.Writer) bool, b broker) error {
 	flags := newCommandFlags("gh")
 	vault := flags.scope("vault", "目标保险箱")
@@ -128,7 +132,7 @@ func runGH(args []string, stdout, stderr io.Writer, terminal func(io.Writer) boo
 	if err != nil {
 		return errors.New("--host 应为 ASCII 主机名")
 	}
-	gh.Set = cmp.Or(*set, gh.Set, cfg.Set, os.Getenv("ZV_GITHUB_SET"))
+	gh.Set = gh.setName(*set, cfg.Set)
 	gh.TokenVar = cmp.Or(*token, gh.TokenVar, os.Getenv("ZV_GITHUB_TOKEN_VAR"))
 	if !validSourceName(gh.TokenVar) {
 		return errors.New("请用 --token-var 或 [github].token_var 指定有效变量名，不能以 ZV_HTTP_ 开头")

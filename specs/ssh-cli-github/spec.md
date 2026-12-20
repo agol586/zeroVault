@@ -2,14 +2,16 @@
 
 Status: ready-for-review
 
+[实现与验证记录](../../.scratch/ssh-cli-github/map.md) · MCP 采用[统一调用入口](../agent-credentials/spec.md#统一调用入口)，选钥时向 `run` 传入 `ssh_key`。
+
 macOS Alpha 规格 · [项目章程](../../docs/constitution.md) · [架构与安全边界](../../docs/architecture.md) · [竞品对照](../../docs/product-comparison.md) · [Secretive 调研](../../docs/research/secretive-ssh-agent.md)
 
-## 背景与目标
+## 实施前的背景与目标
 
 ZeroVault 已经建立了高安全基线的本机 SSH Agent、受控 `zv` CLI 与 MCP 授权分层，但在开发者高频使用的 **SSH、CLI 与 GitHub** 闭环上，与 1Password（SSH Agent / `op` CLI / Shell Plugins）、Secretive 4.x、Bitwarden 及 Doppler/Infisical 相比仍存在明显断点：
 
 1. **Git SSH 提交签名未打通**：`SSHRequestPurpose` 已解析 `SSHSIG` 的 `git` 命名空间，但 `DeveloperSockets.verifyPeer` 仅放行 `com.apple.ssh` 与 `com.apple.ssh-add`，拒绝了 Git 实际调用的 `/usr/bin/ssh-keygen`（`com.apple.ssh-keygen`）。此外，装有 Homebrew `openssh` 的机器上 Git 默认调用非 Apple 签名的 `ssh-keygen`，需要统一收口到 `/usr/bin/ssh-keygen`。
-2. **SSH 审批上下文、多账号与共存体验不足**：`SSHApprovalView` 仅显示 `SHA256:...` 指纹，缺少用户命名的密钥条目标题；`zv ssh` 忽略 `.zv.toml` 已声明的唯一 `ssh_key`；MCP `run_ssh` 写死 `/usr/bin/git`，不兼容常见的 Homebrew Git；`SSHPublicKeyFiles` 私有 `.pub` 文件会在切箱/停代理时清理，直接写入 `~/.ssh/config` 容易失效；`zv doctor` 未覆盖 Bitwarden/系统 `ssh-agent`、`.zv.toml` 摘要、Git 签名配置与 GitHub SSH 检查。
+2. **SSH 审批上下文、多账号与共存体验不足**：`SSHApprovalView` 仅显示 `SHA256:...` 指纹，缺少用户命名的密钥条目标题；`zv ssh` 忽略 `.zv.toml` 已声明的唯一 `ssh_key`；原 MCP 选钥工具只接受 `/usr/bin/git`，不兼容常见的 Homebrew Git；`SSHPublicKeyFiles` 私有 `.pub` 文件会在切箱/停代理时清理，直接写入 `~/.ssh/config` 容易失效；`zv doctor` 未覆盖 Bitwarden/系统 `ssh-agent`、`.zv.toml` 摘要、Git 签名配置与 GitHub SSH 检查。
 3. **CLI 接入与日常交互摩擦高**：缺少 `zv init`（尤其是能直接读取当前保险箱能力列表的交互引导与 `--check` 校验）；`zv vars` 强制要求 `--names-only` 且仅输出 JSON；缺少 Shell 自动补全。
 4. **GitHub 凭据与多账号工作流缺少一等支持**：没有面向 `github.com`（含多账号别名与 `includeIf`）的 SSH / Commit Signing 一键配置与 `allowed_signers` 导出；也没有对标 1Password Shell Plugins 的 `zv gh` 受控包装来免除 `~/.config/gh/hosts.yml` 明文 Token，并与项目 SSH 身份联动。
 
@@ -60,12 +62,12 @@ ZeroVault 已经建立了高安全基线的本机 SSH Agent、受控 `zv` CLI �
 - **统一的 `appendGitConfigEnv` 注入 `gpg.ssh.program=/usr/bin/ssh-keygen`**：
   - 避免装有 Homebrew `openssh` 的机器上 Git 调用 `/opt/homebrew/bin/ssh-keygen` 导致 `verifyPeer` 拒签。
   - 在 `CLI` 中提取公共辅助函数 `appendGitConfigEnv(env, "gpg.ssh.program", "/usr/bin/ssh-keygen")`：读取现有 `GIT_CONFIG_COUNT`（合法非负整数 `n`），在其后追加 `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>` 并更新 `GIT_CONFIG_COUNT=<n+1>`，**绝不覆盖用户已设置的 `GIT_CONFIG_KEY_0..n-1`**。
-  - **同时应用于 `zv run --ssh-key ... -- git ...`（`scopedEnv`）、MCP `run_ssh`（`git`）以及联动 SSH 密钥的 `zv gh`**。
-- **兼容 Homebrew 安装的 `git`（MCP `run_ssh` 与 Swift `AgentPolicy`）**：
+  - **同时应用于 `zv run --ssh-key ... -- git ...`（`scopedEnv`）、MCP `run` 选钥调用（`git`）以及联动 SSH 密钥的 `zv gh`**。
+- **兼容 Homebrew 安装的 `git`（MCP `run` 选钥调用与 Swift `AgentPolicy`）**：
   - `ssh` 仍严格限定为 Apple 系统 `/usr/bin/ssh`。
   - `git` 因 `resolveCommand` 会执行 `filepath.EvalSymlinks`，Homebrew 的 `/opt/homebrew/bin/git` 与 `/usr/local/bin/git` 实际解析为 `/opt/homebrew/Cellar/git/<version>/bin/git` 或 `/usr/local/Cellar/git/<version>/bin/git`。
   - Go 端（`CLI/mcp_request.go`）与 Swift 端（`Core/Sources/VaultCore/AgentAccess/AgentPolicy.swift`）同步放行严格受控的 Git 路径集合：`/usr/bin/git`、`/opt/homebrew/bin/git`、`/usr/local/bin/git` 以及单段版本目录的 `/opt/homebrew/Cellar/git/<seg>/bin/git`、`/usr/local/Cellar/git/<seg>/bin/git`（禁止 `.`、`..`、多段路径和控制字符），Go 端额外核验普通文件且非全局可写（`Perm() & 0o002 == 0`）。
-  - 由此打通 **AI Agent 经 MCP `run_ssh` 执行 `git commit -S` 并在用户 Touch ID 审批下完成提交签名**的差异化闭环（Agent 全程不接触私钥）。
+  - 由此打通 **AI Agent 经 MCP `run` 选钥后执行 `git commit -S` 并在用户 Touch ID 审批下完成提交签名**的差异化闭环（Agent 全程不接触私钥）。
 
 ### 1.4 增强 `zv doctor`
 
@@ -201,7 +203,7 @@ ssh_key = "github-work"      # 可选，缺省回退顶层唯一 ssh_key，供 z
 | 风险点 | 威胁与边界 | 防护与失败恢复 |
 | --- | --- | --- |
 | 放行 `com.apple.ssh-keygen` | 恶意进程冒充签名客户端请求 SSH 签名 | 仅放行 `anchor apple and identifier "com.apple.ssh-keygen"`；每次签名仍要求用户审批与硬件/生物识别验证；`SSHRequestPurpose` 解析 `SSHSIG` 命名空间供核对 |
-| 放宽 MCP `run_ssh` 的 `git` 路径 | 不可信二进制伪装 `git` 借用限钥代理 | 仅接受显式受控路径（`/usr/bin/git`、`/opt/homebrew/bin/git`、`/usr/local/bin/git` 及单段版本的 `/opt/homebrew/Cellar/git/<seg>/bin/git`、`/usr/local/Cellar/git/<seg>/bin/git`），核验普通文件且非全局可写；`GIT_SSH_COMMAND` 强制 `/usr/bin/ssh`，`appendGitConfigEnv` 追加 `gpg.ssh.program=/usr/bin/ssh-keygen`；审批卡展示完整解析路径 |
+| 放宽 MCP `run` 选钥调用的 `git` 路径 | 不可信二进制伪装 `git` 借用限钥代理 | 仅接受显式受控路径（`/usr/bin/git`、`/opt/homebrew/bin/git`、`/usr/local/bin/git` 及单段版本的 `/opt/homebrew/Cellar/git/<seg>/bin/git`、`/usr/local/Cellar/git/<seg>/bin/git`），核验普通文件且非全局可写；`GIT_SSH_COMMAND` 强制 `/usr/bin/ssh`，`appendGitConfigEnv` 追加 `gpg.ssh.program=/usr/bin/ssh-keygen`；审批卡展示完整解析路径 |
 | 导出持久 `.pub` 公钥文件 | 用户误以为导出了私钥或被写入非法路径 | 仅导出公开的 OpenSSH 公钥单行文本（零私钥材料），由用户经系统 `NSSavePanel` 显式选定路径；SSH 签名仍强制经 ZeroVault 代理审批 |
 | `zv gh` 被 Agent 诱导读取明文 | Agent 运行 `zv gh auth token`、`gh auth status -t` 或让 `gh api` 回显头信息 | 拦截 `gh auth token` 与 `gh auth status -t/--show-token`（体验护栏）；**非 TTY 场景强制 `--redact`** 覆盖多种编码（真实输出防线）；审批卡呈现完整参数与来源；`high-risk`/`production` 禁用始终允许；撤销授权后立即停止后续请求 |
 | `zv gh` 交互模式直通 TTY | 人类用户在终端执行非脱敏 `gh` 时手动打印 Token | 仅在 `stdout` 与 `stderr` 均为真实 TTY 时允许默认直通；与非 TTY `redact=true` 授权在 `CLIScope` 中完全隔离，且随时可用 `--redact` 强制脱敏 |
@@ -233,5 +235,5 @@ ssh_key = "github-work"      # 可选，缺省回退顶层唯一 ssh_key，供 z
 ### 2. 真机 / 本机签名验收（实现后执行）
 
 - 在本机已签名开发版 ZeroVault 上用 mock 仓库真实执行：`git commit -S` 唤起 ZeroVault 审批卡（显示「密钥名称」与「Git 签名」），Touch ID 通过后 `git verify-commit HEAD` 验证通过。
-- 在装有 Homebrew `git` 与 `openssh` 的环境下验证 `zv run --ssh-key ... -- git commit -S` 与 MCP `run_ssh` 签名提交均自动走 `/usr/bin/ssh-keygen`。
+- 在装有 Homebrew `git` 与 `openssh` 的环境下验证 `zv run --ssh-key ... -- git commit -S` 与 MCP `run` 选钥签名提交均自动走 `/usr/bin/ssh-keygen`。
 - 用 mock `gh` 或测试 Token 验证 `zv gh` 在无 `~/.config/gh/hosts.yml` 下运行（人类 TTY 交互与管道强制脱敏）、联动项目 SSH 密钥以及阻断 `auth token` / `auth status -t`。

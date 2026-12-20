@@ -1,4 +1,5 @@
 import XCTest
+import VaultCore
 @testable import ZeroVaultWorkspace
 
 final class SSHAgentSetupTests: XCTestCase {
@@ -37,6 +38,20 @@ final class SSHAgentSetupTests: XCTestCase {
         """)
         let securityKey = "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fAAAABHNzaDo="
         XCTAssertTrue(SSHAgentSetup.gitSigningSnippet(publicKeyLine: securityKey)?.contains("'key::\(securityKey)'") == true)
+    }
+
+    func testGitSigningAcceptsECDSAKeysWithoutCopyingComments() throws {
+        let software = try SSHIdentity(SSHIdentity.generate(.ecdsa)).authorizedKey(comment: nil)
+        let mockP384 = "ecdsa-sha2-nistp384 AAAAE2VjZHNhLXNoYTItbmlzdHAzODQAAAAIbmlzdHAzODQAAABhBGf+g4x2AmTr0xUclqfuVpTu55rMBf8KyTXD751auFQYoJbDh5NAvdDM0yIZM8bkeDz393osPhaHEhtl9DKYwLbrxYlBpxahI7AP9mVW1oz5818o9ENx+mSFu3SRaANeoQ=="
+        for key in [software, mockP384] {
+            let line = key + " Mock's account"
+            let global = try XCTUnwrap(SSHAgentSetup.gitSigningSnippet(publicKeyLine: line))
+            XCTAssertTrue(global.contains("'key::\(key)'"))
+            let profile = try XCTUnwrap(SSHAgentSetup.gitMultiAccountSigningSnippet(publicKeyLine: line))
+            XCTAssertTrue(profile.contains("signingkey = key::\(key)\n"))
+            XCTAssertEqual(SSHAgentSetup.allowedSignersLine(email: "mock@example.com", publicKeyLine: line),
+                           "mock@example.com namespaces=\"git\" \(key)")
+        }
     }
 
     func testMultiAccountConfigNamesBothFilesAndEscapesDirectory() throws {

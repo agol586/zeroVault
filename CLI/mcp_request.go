@@ -18,19 +18,33 @@ func (cfg projectSnapshot) mcpScope(clean bool) *mcpProject {
 		Credentials: cfg.Credentials, Clean: clean, configPath: cfg.Path, declaredVault: cfg.Vault}
 }
 
+// CLI-only projects can have a broader SSH key list than MCP accepts.
+func (cfg projectConfig) checkMCPScope() error {
+	switch count := len(cfg.Credentials) + len(cfg.SSHKeys); {
+	case count == 0:
+		return errors.New("请在项目 .zv.toml 声明 [mcp.credentials] 或 ssh_key")
+	case count > 32:
+		return errors.New("MCP 环境变量集与 SSH 密钥合计不能超过 32 项")
+	}
+	for _, key := range cfg.SSHKeys {
+		if key == "*" || len(key) > 128 {
+			return errors.New("MCP 的 SSH 密钥名不能为 * 或超过 128 字节")
+		}
+	}
+	return nil
+}
+
 func (s *mcpServer) projectRequest(path, vault, op, key string, sets ...string) (request, error) {
 	cwd, err := absoluteDir(path)
 	if err != nil || cwd == "/" {
 		return request{}, errors.New("请选择项目目录")
 	}
 	cfg, err := readProject(cwd)
-	if err != nil || len(cfg.Credentials)+len(cfg.SSHKeys) == 0 || len(cfg.Credentials)+len(cfg.SSHKeys) > 32 {
-		return request{}, errors.New("请在项目 .zv.toml 声明 [mcp.credentials] 或 ssh_key")
+	if err != nil {
+		return request{}, errors.New("无法读取项目 .zv.toml，请检查配置和目录权限")
 	}
-	for _, key := range cfg.SSHKeys {
-		if key == "*" || len(key) > 128 {
-			return request{}, errors.New("项目 SSH 密钥名无效")
-		}
+	if err := cfg.checkMCPScope(); err != nil {
+		return request{}, err
 	}
 	if key != "" && !slices.Contains(cfg.SSHKeys, key) {
 		return request{}, errors.New("项目没有声明该能力")

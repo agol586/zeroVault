@@ -1,13 +1,18 @@
-# 02: 双平台字号实测校准
+Status: ready-for-human
+Blocked by: 01-status-feedback-and-contrast.md
 
-**What to build:** 在 macOS 15+ 与 iOS 18+（标准字号与系统大字号）实测核心界面的文字可读性与截断情况，将承载主要信息的偏小 `.caption`/`.caption2`（列表副标题、详情字段标签、状态条正文等）升级为合适的系统语义字号，仅保留角标/计数使用 `.caption`，不引入硬编码 pt 或重型自定义字号层。参考提案：`docs/proposals/01-ui-native-typography-and-status.md`。
+# 02 · macOS 系统字号与窄窗口布局
 
-**Blocked by:** 01: 状态反馈分层、配色对比度与图标着色（对齐 macOS 15 / iOS 18）
+[设计基线](../../../docs/design.md#状态反馈)
 
-**Status:** ready-for-agent
+使用系统语义字体，核对 macOS 侧栏、列表副标题、详情字段和状态条正文的可读性。
 
-- [ ] macOS 15+ 上侧栏、列表副标题、详情字段标签与状态条正文观感与系统原生应用一致，不再显得被缩小
-- [ ] 保持系统语义字体（不引入硬编码 pt），清理正文中的 `.caption2` 用法
-- [ ] iOS 18+ 标准与大字号、深色模式、macOS 窄窗与 iPad 分屏下无异常截断或遮挡，TOTP 验证码卡片展示正常
+## 验收条件
+
+- [x] 列表标题、副标题和反馈正文采用系统字号，工作区没有 .caption2 正文。
+- [x] 自动化核对窄窗口验证码卡片和活动记录详情布局。
+- [ ] 在实际窗口对照系统应用，核对默认与大字号、深色模式下文字、截断和遮挡。
 
 ## Comments
+
+2026-12-20 · 按当前 macOS 范围复核。核对 VaultWindow+EntryList 的标题和摘要、VaultWindow 的反馈正文。使用 mock 数据，testSecurityReviewAndCodeCardFitNarrowSheets、testActivityDetailFitsNarrowWindow 和 testActivityTableHidesOnlyTheReferenceAtNarrowWidth 通过。窗口布局测试未覆盖所有界面的实际观感。

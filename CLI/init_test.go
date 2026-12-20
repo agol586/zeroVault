@@ -256,3 +256,46 @@ func TestInitCheckAmbiguousNames(t *testing.T) {
 		t.Fatalf("expected ambiguous set: %v", err)
 	}
 }
+
+func TestInitCheckCredentialAndMapReferences(t *testing.T) {
+	t.Chdir(t.TempDir())
+	b := mockVaultBroker{newFake()}
+	auth := b.caps.Sets[0]
+	auth.Name, auth.Variables = "auth", []string{"GH_TOKEN"}
+	b.caps.Sets = append(b.caps.Sets, auth)
+	for _, tc := range []struct{ declaration, missing string }{
+		{"[map]\nAPI_TOKEN='TARGET'\n[mcp.credentials]\ndev=['API_TOKEN']\nauth=['GH_TOKEN']", ""},
+		{"ssh_key=['*']\n[mcp.credentials]\ndev=['API_TOKEN']", "128 字节"},
+		{"ssh_key=[" + strings.Repeat("'mock',", 32) + "]\n[mcp.credentials]\ndev=['API_TOKEN']", "32 项"},
+		{"[map]\nMISSING='TARGET'", "[map]"},
+		{"[mcp.credentials]\nMISSING=['API_TOKEN']", "[mcp.credentials]"},
+		{"[mcp.credentials]\ndev=['MISSING']", "[mcp.credentials]"},
+		{"[mcp.credentials]\ndev=['API_TOKEN']\nauth=['API_TOKEN']", "[mcp.credentials]"},
+	} {
+		data := "vault='mock'\nset='dev'\n" + tc.declaration
+		if err := os.WriteFile(projectConfigName, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		err := runInit([]string{"--check"}, nil, io.Discard, false, b)
+		if tc.missing == "" && err != nil || tc.missing != "" && (err == nil || !strings.Contains(err.Error(), tc.missing) || strings.Contains(err.Error(), "MISSING")) {
+			t.Errorf("%q: %v", tc.declaration, err)
+		}
+		if readInitFile(t) != data {
+			t.Fatal("check modified existing file")
+		}
+	}
+}
+
+func TestInitCheckGitHubUsesWrapperSetFallback(t *testing.T) {
+	t.Chdir(t.TempDir())
+	b := mockVaultBroker{newFake()}
+	t.Setenv("ZV_GITHUB_SET", "dev")
+	args := []string{"--check", "--vault", "mock", "--github-token-var", "API_TOKEN"}
+	if err := runInit(args, nil, io.Discard, false, b); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ZV_GITHUB_SET", "missing")
+	if err := runInit([]string{"--check"}, nil, io.Discard, false, b); err == nil || !strings.Contains(err.Error(), "[github].set") {
+		t.Fatalf("expected missing GitHub set: %v", err)
+	}
+}

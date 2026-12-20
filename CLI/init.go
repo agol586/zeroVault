@@ -9,10 +9,10 @@ import "C"
 
 import (
 	"bufio"
-	"cmp"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -205,21 +205,42 @@ func listedOnce[T comparable](items []T, name T) bool {
 }
 
 func checkReferences(cfg *projectConfig, caps *capabilities) error {
-	var failures []string
-	set := cfg.Set
-	if set == "" && len(cfg.Vars) > 0 {
-		set = cfg.setName("")
+	if cfg.Credentials != nil {
+		if err := cfg.checkMCPScope(); err != nil {
+			return err
+		}
 	}
-	if set != "" || len(cfg.Vars) > 0 {
-		vars, err := setVariables(caps, set)
+	var failures []string
+	checkNames := func(field string, declared, available []string) {
+		for i, name := range declared {
+			if !listedOnce(available, name) {
+				failures = append(failures, fmt.Sprintf("%s 第 %d 项", field, i+1))
+			}
+		}
+	}
+	if cfg.Set != "" || len(cfg.Vars) > 0 || len(cfg.Map) > 0 {
+		vars, err := setVariables(caps, cfg.setName(""))
 		if err != nil {
 			failures = append(failures, "set")
 		} else {
-			for i, name := range cfg.Vars {
-				if !listedOnce(vars, name) {
-					failures = append(failures, fmt.Sprintf("vars 第 %d 项", i+1))
+			checkNames("vars", cfg.Vars, vars)
+			// When vars is declared, the parser already requires each source to be in it.
+			if cfg.Vars == nil {
+				for i, pair := range cfg.Map {
+					if !listedOnce(vars, pair[0]) {
+						failures = append(failures, fmt.Sprintf("[map] 第 %d 项", i+1))
+					}
 				}
 			}
+		}
+	}
+	for i, set := range slices.Sorted(maps.Keys(cfg.Credentials)) {
+		field := fmt.Sprintf("[mcp.credentials] 第 %d 组", i+1)
+		vars, err := setVariables(caps, set)
+		if err != nil {
+			failures = append(failures, field)
+		} else {
+			checkNames(field, cfg.Credentials[set], vars)
 		}
 	}
 	checkKey := func(field, name string) {
@@ -231,9 +252,9 @@ func checkReferences(cfg *projectConfig, caps *capabilities) error {
 		checkKey(fmt.Sprintf("ssh_key 第 %d 项", i+1), key)
 	}
 	if gh := cfg.GitHub; gh != nil {
-		vars, err := setVariables(caps, cmp.Or(gh.Set, cfg.Set))
+		vars, err := setVariables(caps, gh.setName("", cfg.Set))
 		if err != nil {
-			failures = append(failures, "[github].set（可回退到顶层 set）")
+			failures = append(failures, "[github].set（可回退到顶层 set 或 ZV_GITHUB_SET）")
 		} else if !listedOnce(vars, gh.TokenVar) {
 			failures = append(failures, "[github].token_var")
 		}
@@ -384,10 +405,10 @@ func (w initWizard) guide(decl *initDeclaration, cwd string, b nameBroker) (*cap
 	if gh.Host, err = w.ask("GitHub 主机名（默认 github.com）："); err != nil {
 		return nil, err
 	}
-	if gh.Set, err = w.choose("GitHub 变量集（默认使用顶层 set）", sets); err != nil {
+	if gh.Set, err = w.choose("GitHub 变量集（默认使用顶层 set 或 ZV_GITHUB_SET）", sets); err != nil {
 		return nil, err
 	}
-	names, err := setVariables(caps, cmp.Or(gh.Set, decl.Set))
+	names, err := setVariables(caps, gh.setName("", decl.Set))
 	if err != nil {
 		return nil, err
 	}

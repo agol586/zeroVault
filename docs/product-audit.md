@@ -47,14 +47,14 @@
 | [审批预览][testApprovalPreviewsEscapeFormattingWithoutChangingDeliveryOrAudit] | [解锁前][testInvalidScopeNamesCannotPromptForUnlock]拒绝无效名称。预览标明方向控制符，交付保留原参数，审计不含完整参数和正文。 |
 | [接入设置][testConnectionSetupSectionsWithLocalAgentOnAndOff] | 中英文分别渲染 SSH、CLI 和 MCP 页面。打开设置不启动代理、不更改密钥文件或已知主机。 |
 | [审批窗口](../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift) | [解锁提示][testUnlockExplainsWhatTheRequestCanDoBeforeFurtherApproval]说明解锁后可访问的内容和仍需批准的操作。回车不默认批准，Esc 可拒绝。并发申请分别倒计时，重试按请求编号区分。其他窗口解锁后清除密码草稿。mock 开盖后恢复快捷按钮，仍需明确批准。 |
-| [SSH](developer-assets.md#本机活动记录损坏时) | [代理诊断](../CLI/ssh_test.go)覆盖多代理、套接字误配和配置隐私。验证 OpenSSH 互通、锁箱审批和超时。[重开历史][testLockedSSHRequestUsesFreshApprovalAndPersistsEncryptedOutcomes]核对用途与结果，损坏时拒签。 |
-| SSH 身份 | [损坏条目][testAgentStartsWithDamagedKeyAndRefreshesAfterRemoval]不阻塞代理启动和其他选钥文件。[CLI 与 MCP][testSSHCapabilitiesAndScopeAgreeOnInvalidAndRepeatedPublicKeys]排除无法唯一匹配的公钥。[认证中新增相同公钥][testAgentIsolatesInvalidKeysAndRefusesDuplicateDuringAuthentication]时不交付签名，清除重复后可重试。 |
+| [SSH](developer-assets.md#本机活动记录损坏时) | [代理诊断][TestDoctorProjectAndGitSigningPrivacy]覆盖多代理、套接字误配和配置隐私。验证 OpenSSH 互通、锁箱审批和超时。[重开历史][testLockedSSHRequestUsesFreshApprovalAndPersistsEncryptedOutcomes]核对用途与结果，损坏时拒签。 |
+| SSH 身份 | [标题与证书标记][testSSHApprovalTitleAndCertificatePrivacy]遵循锁箱限制。[系统签名程序][testSystemSSHKeygenSignsAndVerifiesThroughBothAgents]经两类代理签名和验签。[ECDSA 公钥][testGitSigningAcceptsECDSAKeysWithoutCopyingComments]生成 Git 配置时移除注释。[损坏条目][testAgentStartsWithDamagedKeyAndRefreshesAfterRemoval]不阻塞代理启动和其他选钥文件。[CLI 与 MCP][testSSHCapabilitiesAndScopeAgreeOnInvalidAndRepeatedPublicKeys]排除无法唯一匹配的公钥。[认证中新增相同公钥][testAgentIsolatesInvalidKeysAndRefusesDuplicateDuringAuthentication]时不交付签名，清除重复后可重试。 |
 | 限钥连接 | [只列批准的公钥][testAgentScopeFiltersIdentitiesAndSignatures]，省略注释。改名、[重新导入或重新解锁][testSSHScopeCannotFollowReimportOrReunlock]后旧连接失效。修改其他密钥无影响，[签名期间撤销配对][testScopedSignatureRequiresLivePairAfterUnrelatedEdit]不交付结果。 |
 | 机密信息与登录凭据 | [备份恢复][testCredentialBackupKeepsMultilineSecretAndPublishesOnlyLoginDomain]保留多行原文和备注，自动填充只收录登录域名。[编辑器][testSecretEditorMasksSavedValuesAndHidesOnExit]在离开前台时隐藏内容。[搜索][testSecretContentAndNotesStayOutOfSearch]排除正文和备注。 |
 | [环境变量集](../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift) | [编辑器](../macOS/Tests/WorkspaceTests/LibraryTests.swift)默认隐藏已有值。模板只展开一次，检查空引用和字节上限。失效的[详情与菜单](../macOS/Tests/WorkspaceTests/MenuTests.swift)不能复制旧值。 |
 | [CLI](../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift) | [参数错误](../CLI/main_test.go)不回显输入。[同名条目][testDuplicateDuringApprovalStopsDeliveryAndGrant]阻止交付。核对[空环境和管道](../CLI/p2_test.go)、[授权范围](../CLI/broker_pairing_test.go)、[分块脱敏][TestRedactorJSONVariantsAcrossEverySplit]与交付方式变更后重新审批。 |
 | [GitHub CLI](developer-assets.md#用-zv-gh-运行-github-cli) | 使用 mock broker 和 mock 凭证，真实启动 mock `gh` 脚本，核对[单变量映射与继承清理][TestGHSingleTokenEnvironment]、[限钥代理和 Git 签名配置][TestGHSSHLinkage]、[双路输出脱敏与退出码][TestGHTTYRedaction]。有控制终端时检查[子进程的终端和管道][TestGHOutputDescriptors]。申请前[拦截打印 Token 的命令][TestGHRefusesTokenOutputBeforeBroker]，审批后[复核声明与命令文件][TestGHRechecksProjectAndExecutable]。 |
-| 项目声明和环境模式 | 从条目[只复制名称并复核修订][testCLIProjectCopiesOnlyNamesAndRechecksHeads]，排除[受限变量和私钥][testCLIProjectRejectsMissingOrRestrictedVariablesAndOmitsPrivateKey]。真实运行 CLI 子进程，核对[继承启动环境及同名覆盖][TestRunEnvironmentMatchesApprovedDelivery]、[精简环境][TestBuildEnvCleanKeepsOnlyBaseAndAuthorized]与审批内容一致。 |
+| 项目声明和环境模式 | `zv init --check` 核对[变量映射和 MCP 声明][TestInitCheckCredentialAndMapReferences]，与 `zv gh` 使用相同的[变量集回退顺序][TestInitCheckGitHubUsesWrapperSetFallback]。从条目[只复制名称并复核修订][testCLIProjectCopiesOnlyNamesAndRechecksHeads]，排除[受限变量和私钥][testCLIProjectRejectsMissingOrRestrictedVariablesAndOmitsPrivateKey]。真实运行 CLI 子进程，核对[继承启动环境及同名覆盖][TestRunEnvironmentMatchesApprovedDelivery]、[精简环境][TestBuildEnvCleanKeepsOnlyBaseAndAuthorized]与审批内容一致。 |
 | 访问管理卡片 | [窄窗口撤销单条授权][testNarrowAccessRevokesOnlyTargetMCPCommandAndKeepsBothConnections]保留两条连接。[并发审批][testConcurrentSSHRequestsReuseInboxAndClearOnDisconnectAndSwitch]核对焦点和清理。[断开确认框][testConnectionRevokeButtonPresentsConfirmation]取消时保留同项目的两条连接，确认后只断开目标连接。[过期的批量确认][testBulkRevocationRejectsStaleScope]不能撤销替换后的对象。[单条撤销][testMCPCommandRevocationShowsScopeWithoutDisconnectOrHTTPOutput]显示命令、参数匹配限制和环境模式，提示撤销后保留 MCP 连接。 |
 | [MCP 工具清单][TestMCPHandshakeAndToolsExposeNoSecretGetter] | 仅开放 `list_credentials` 和 `run`。[旧工具][TestRetiredMCPToolsNeverReachBroker]在调用本机服务前拒绝，不开放 HTTP 代发或直接读取凭证。只列出[项目已声明的名称与类型][TestMCPListCredentialsReturnsOnlyDeclaredNames]，核对[环境模式与配对范围][testMCPCatalogLimitsNamesAndBindsEnvironment]，阻止[配对期间扩大范围][TestMCPCredentialScopeCannotExpandDuringPairing]。 |
 | 交付边界 | [取消执行后重试][TestMCPStdioCancelExecutionAndRetry]核对 stdio 响应。[声明解析][TestMCPCredentialsRequireExplicitVariableNames]与[复制项目配置][testMCPCommandEnvironmentBoundary]均拒绝保留变量。[修订复核时取消][testCancellationDuringRevisionCheckPreventsDelivery]不交付，[半帧断开][TestRunnerRejectsInterruptedDelivery]不返回结果。 |
@@ -88,12 +88,15 @@ macOS 全量 XCTest 偶发 `contactsd.persistence` 连接报错。已在 Core �
 
 [TestBuildEnvCleanKeepsOnlyBaseAndAuthorized]: ../CLI/main_test.go#L244
 [TestCommandResultRejectsMixedOutputModes]: ../CLI/runner_test.go#L265
+[TestDoctorProjectAndGitSigningPrivacy]: ../CLI/ssh_test.go#L338
 [TestGHOutputDescriptors]: ../CLI/gh_test.go#L287
 [TestGHRechecksProjectAndExecutable]: ../CLI/gh_test.go#L246
 [TestGHRefusesTokenOutputBeforeBroker]: ../CLI/gh_test.go#L77
 [TestGHSSHLinkage]: ../CLI/gh_test.go#L168
 [TestGHSingleTokenEnvironment]: ../CLI/gh_test.go#L110
 [TestGHTTYRedaction]: ../CLI/gh_test.go#L209
+[TestInitCheckCredentialAndMapReferences]: ../CLI/init_test.go#L260
+[TestInitCheckGitHubUsesWrapperSetFallback]: ../CLI/init_test.go#L289
 [TestMCPCombinedCredentialPlanAndScopedGit]: ../CLI/runner_test.go#L184
 [TestMCPCredentialScopeCannotExpandDuringPairing]: ../CLI/project_test.go#L558
 [TestMCPCredentialsRequireExplicitVariableNames]: ../CLI/project_test.go#L542
@@ -154,6 +157,7 @@ macOS 全量 XCTest 偶发 `contactsd.persistence` 连接报错。已在 Core �
 [testFirstImportRejectsKeyReplacementWithinOneBatch]: ../Core/Tests/VaultCoreTests/SyncBackendTests.swift#L303
 [testFreshExportAuthorizationAndConflictingArchiveCannotOverwriteLocalData]: ../Core/Tests/VaultCoreTests/VaultStoreTests.swift#L498
 [testFullDatabaseRollsBackMergeAndPreservesPreviousSnapshot]: ../Core/Tests/VaultCoreTests/VaultStoreTests.swift#L900
+[testGitSigningAcceptsECDSAKeysWithoutCopyingComments]: ../macOS/Tests/WorkspaceTests/SSHAgentSetupTests.swift#L43
 [testHiddenHistoryCanResumeAcrossSyncAndBackupMerge]: ../Core/Tests/VaultCoreTests/SyncBackendTests.swift#L268
 [testImportKeepsConcurrentDrivePasswordsUntilExplicitResolution]: ../Core/Tests/VaultCoreTests/GoogleDriveSyncTests.swift#L400
 [testImportRejectsLateRevisionAfterCancelOrAccountChangeAndCanRetry]: ../Core/Tests/VaultCoreTests/GoogleDriveSyncTests.swift#L893
@@ -196,6 +200,7 @@ macOS 全量 XCTest 偶发 `contactsd.persistence` 连接报错。已在 Core �
 [testReturnToActivityRestoresAnOffscreenSelection]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L712
 [testRevocationClosesInputDuringExecution]: ../Core/Tests/VaultCoreTests/SignedCommandRunnerTests.swift#L57
 [testRuleCanBeTracedAndRevokedAfterOriginalApprovalLeavesAudit]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L769
+[testSSHApprovalTitleAndCertificatePrivacy]: ../Core/Tests/VaultCoreTests/DeveloperTests.swift#L176
 [testSSHCapabilitiesAndScopeAgreeOnInvalidAndRepeatedPublicKeys]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L2610
 [testSSHHistoryRetainsLatestCompletedRequestsOnceEach]: ../Core/Tests/VaultCoreTests/LocalUnlockTests.swift#L842
 [testSSHScopeCannotFollowReimportOrReunlock]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L2634
@@ -210,6 +215,7 @@ macOS 全量 XCTest 偶发 `contactsd.persistence` 连接报错。已在 Core �
 [testStaleBoxCannotReadOrPauseSameNameSync]: ../Core/Tests/VaultCoreTests/SyncBackendTests.swift#L77
 [testStorageFullUsesAppLanguageAndDiscardsFailedExport]: ../macOS/Tests/WorkspaceTests/BackupExportTests.swift#L61
 [testSuspendingProviderDuringSigningDiscardsTheResult]: ../Core/Tests/VaultCoreTests/ProviderTests.swift#L312
+[testSystemSSHKeygenSignsAndVerifiesThroughBothAgents]: ../Core/Tests/VaultCoreTests/DeveloperTests.swift#L590
 [testUnlockExplainsWhatTheRequestCanDoBeforeFurtherApproval]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L42
 [testUnreadableBoxIsIsolatedDuringDiscoveryButBlocksExclusionChecks]: ../Core/Tests/VaultCoreTests/ProviderTests.swift#L549
 [testUnreadableRulesPreserveRevocationButCannotAuthorizeDelivery]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L1010

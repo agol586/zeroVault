@@ -31,7 +31,7 @@
 
 ### MCP 验收路径
 
-按[统一调用入口](../specs/agent-credentials/spec.md#统一调用入口)和[本机执行提案](adr/mcp-command-execution.md)规划。已用 mock 凭证、审批与设备认证，真实运行签名宿主、MCP stdio、本机进程和原生配对、选钥窗口。自动化证据见[任务记录](../.scratch/agent-credentials/map.md)，真实硬件和人工界面检查仍待验收。
+按[统一调用入口](../specs/agent-credentials/spec.md#统一调用入口)和[本机执行提案](adr/mcp-command-execution.md)规划。已用 mock 凭证、审批与设备认证，真实运行签名宿主、MCP stdio、本机进程和原生配对、选钥窗口。[联合验收](../.scratch/agent-credentials/issues/17-release.md#comments)已完成三项 Secure Enclave 测试、真实休眠唤醒与 Access 和 Activity 往返操作。另见 [SSH、CLI 与 GitHub 验证记录](../.scratch/ssh-cli-github/map.md)。
 
 - [x] **首次使用**　用两个不同的本机测试程序读取同一变量名，无需增加适配代码。程序只报告 mock 值是否符合预期。不额外注入未选择的保险箱凭证。
 - [x] **组合调用**　多个保险箱变量映射到同一名称、条目冲突、选钥失败或审计失败均不启动。SSH 签名拒绝后不得改用其他身份重试。

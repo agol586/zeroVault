@@ -1,16 +1,19 @@
-# 01: 状态反馈分层、配色对比度与图标着色（对齐 macOS 15 / iOS 18）
+Status: ready-for-human
 
-**What to build:** 拆分工作区的「持久同步/冲突状态」与「瞬时操作反馈」，将常态连接与同步状态唯一收口到侧栏底部，底部悬浮条仅展示高严重度可操作异常（如同步失败、主密码冲突）和瞬时操作反馈（附语义图标、颜色、关闭按钮与按 ID 取消定时器，并在列表/详情底部留出滚动留白）；同时全面提高调色板对比度并为侧栏、条目类型与状态图标恢复清晰语义着色，统一项目最低支持版本至 macOS 15 / iOS 18（保留 Liquid Glass 可用性回退）。参考提案：`docs/proposals/01-ui-native-typography-and-status.md`。
+# 01 · 状态反馈、配色与图标
 
-**Blocked by:** None (can start immediately)
+[设计基线](../../../docs/design.md#状态反馈)
 
-**Status:** ready-for-agent
+在 macOS 上分开显示持久同步状态和短时操作反馈。保留可恢复的错误入口，使用语义配色并为浮条预留滚动空间。
 
-- [ ] 同步报错或主密码冲突期间执行「保存/复制」后，瞬时提示消失不覆盖持久异常，且主密码冲突恢复入口始终可用（不再依赖本地化字符串比对）
-- [ ] 常态连接/同步状态仅在侧栏底部展示，底部悬浮条不再重复显示常态同步文案
-- [ ] 仅同步报错时悬浮条也可正常关闭，关闭悬浮条不解除持久故障（侧栏底部仍标红可重新唤起），且悬浮条不永久遮挡列表/详情末行
-- [ ] 连续触发多条提示时旧定时器不会误清最新提示；切箱、锁定会清空瞬时提示；VoiceOver 仅播报重要状态切换，禁止剪贴板倒计时逐秒播报
-- [ ] 浅色与深色模式下调色板对比度满足 WCAG AA，侧栏、条目类型与状态图标具备清晰语义着色，不再整体发灰
-- [ ] macOS 15+ 与 iOS 18+ 均可正常构建运行，无缺失 SF Symbol，降低透明度模式下悬浮条清晰可读
+## 验收条件
+
+- [x] 侧栏显示常态连接与同步状态。浮条仅显示操作反馈和需处理的异常。
+- [x] 旧计时器不会清除新提示，关闭短提示不清除同步错误，锁箱清理旧状态。
+- [x] 主密码冲突入口按状态判断。关闭异常浮条保留同步状态，侧栏可重新打开。列表和详情预留滚动空间。
+- [ ] 在实际窗口连续保存和复制，核对冲突恢复入口、末行滚动与浮条关闭。
+- [ ] 实测浅色、深色、增强对比度和降低透明度下的可读性，核对图标语义着色、WCAG AA 对比度和 macOS 15 可用性回退。
 
 ## Comments
+
+2026-12-20 · 按当前 macOS 范围复核。核对 VaultWorkspace 的提示编号与同步状态、VaultWindow 的浮条和侧栏入口、VaultWindow+Detail 的底部留白。使用 mock 数据，testStaleToastTimerDoesNotClearNewerToast、testPausedVaultRestoresItsStatusWithoutHidingConnectionFailure 和 testFavoritePersistsAndLockClearsThePreviousVaultStatus 均已通过。自动化未测量屏幕对比度。

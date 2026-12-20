@@ -1,4 +1,4 @@
-Status: ready-for-agent
+Status: ready-for-human
 Blocked by: 01-ssh-core-and-signing.md
 
 # 02 · GitHub SSH 多账号、持久 `.pub` 导出与 Git Commit 签名 UI
@@ -27,3 +27,7 @@ Blocked by: 01-ssh-core-and-signing.md
 - 验证 `LocalizationTests` 中英文文案键与占位符完全一致。
 
 ## Comments
+
+2026-12-20 · 已核对 SSH 条目详情的单行公钥导出、GitHub 主机别名、全局签名、多账号配置和本地验签入口。修复 Git 签名配置拒绝 ECDSA 公钥的问题。新增测试使用临时生成的 P-256 密钥和 mock P-384 公钥，确认三种签名片段均不含公钥注释。
+
+运行 `swift test --package-path macOS --filter 'SSHAgentSetupTests|LocalizationTests'`，SSH 配置 8 项、本地化 8 项全部通过。真实调用 Swift 配置生成器和本地化资源，未操作系统保存面板、修改用户 Git 配置或连接 GitHub。

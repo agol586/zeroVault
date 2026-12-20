@@ -1,4 +1,4 @@
-Status: ready-for-agent
+Status: ready-for-human
 Blocked by: 03-cli-ergonomics.md
 
 # 04 · 统一 `.zv.toml [github]` 与 `zv gh` 受控包装
@@ -33,3 +33,9 @@ Blocked by: 03-cli-ergonomics.md
 - 执行 `./scripts/test.sh` 全量回归并核对全部通过。
 
 ## Comments
+
+2026-12-20 · 已核对 GitHub 项目解析、声明快照、单一 Token 注入、父环境冲突清理、SSH 联动和输出处理。修复向导和 `zv init --check` 未使用 ZV_GITHUB_SET 默认值的问题，三处共用变量集选择顺序。新增 TestInitCheckGitHubUsesWrapperSetFallback 核对可用和缺失两种情况。
+
+与 03 联合运行的 Go 竞态检测 27 项通过。实际启动 mock gh 子进程，验证 GitHub 与企业主机环境、非终端输出脱敏、终端直通、敏感子命令拦截、超时、退出码和审批后复核。使用 mock 宿主和凭证，未登录真实 GitHub 账号。
+
+`./scripts/test.sh`、Go 全量竞态、独立控制终端的 TestGHOutputDescriptors 和签名客户端联调均通过。详见[本机复验](../map.md#2026-12-20-本机复验)。

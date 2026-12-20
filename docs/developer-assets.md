@@ -75,7 +75,7 @@ zv run --vault DefaultVault --ssh-key deploy -- git fetch
 将示例中的箱名、密钥条目标题和主机换成实际值。同一箱内的密钥标题应唯一。箱名也可由 `.zv.toml` 或 `ZV_VAULT` 指定。`zv ssh` 遵守项目的 `ssh_key` 清单，不注入环境变量集。项目只声明一把密钥时可省略 `--key`，未声明或有多把时请显式指定。把 SSH 选项放在 `--` 后。
 
 - **检查环境**　`zv doctor` 核对 `SSH_AUTH_SOCK` 与已知套接字是否指向同一文件，支持符号链接。ZeroVault 的 `ZV_SOCKET` 应指向 `cli.sock`，SSH 代理使用 `agent.sock`。可识别 Secretive、1Password、Bitwarden 的常见路径与 macOS launchd 系统代理路径。保留其他默认代理时可直接用 `zv ssh`。
-- **检查项目和签名**　`zv doctor` 显示脱敏的 `.zv.toml` 和 `[github]` 摘要，通过 `git config --get` 检查签名格式、内联公钥或密钥路径、系统签名程序和验签文件。遇到前置 `Host *` 的代理设置可能覆盖 GitHub 主机段时，会提示调整顺序。
+- **检查项目和签名**　`zv doctor` 显示脱敏的 `.zv.toml` 和 `[github]` 摘要，列出 MCP 声明的变量集、变量和 SSH 密钥数量，并提示超出配对限制的声明，通过 `git config --get` 检查签名格式、内联公钥或密钥路径、系统签名程序和验签文件。遇到前置 `Host *` 的代理设置可能覆盖 GitHub 主机段时，会提示调整顺序。
 - **判断冲突**　按提示行号检查 `~/.ssh/config`。除 `IdentityAgent` 和 `IdentitiesOnly` 外，`ControlPath` 可能复用现有连接，`IdentityFile` 可能指定额外身份。诊断不打印路径值、不连接代理、不读取密钥，也不展开 `Match` 或 `Include`。匹配路径不能证明代理身份或可用性。
 - **单次选钥**　`zv ssh` 直接调用 `/usr/bin/ssh`。带单密钥授权的 `zv run` 直接启动系统 SSH 或 Git 时，同样让客户端优先使用本次的 `SSH_AUTH_SOCK`，允许代理提供所选身份，跳过默认私钥文件和旧的复用连接。Git 子进程临时使用 `GIT_SSH_COMMAND` 和 `GIT_SSH_VARIANT`。通过 `zv run` 启动脚本再调用 SSH 时只注入套接字。选钥范围只约束 ZeroVault 代理，显式配置的其他 `IdentityFile` 和其他登录方式仍可能生效。
 - **固定主机**　在「与其他 SSH 代理一起使用」复制配置。要绑定具体密钥，先生成 OpenSSH 密钥选择文件，再到密钥详情复制 `IdentityFile` 和配套的 `CertificateFile` 路径。只提供已配置的身份时，设置 `IdentitiesOnly yes`。将 `example.invalid` 改成主机别名，放在匹配的 `Host *` 或包含默认规则的 `Include` 之前。OpenSSH 对 `IdentityAgent` 采用第一个匹配值。
@@ -211,7 +211,7 @@ zv init --vault Work --set dev --vars APP_MODE --ssh-key github-work \
   --github-token-var WORK_TOKEN --github-ssh-key github-work --check
 ```
 
-- **仅校验**　单独运行 `zv init --check`，只核对当前目录的 `.zv.toml` 与宿主名称清单，不沿用父目录配置，不写文件。
+- **仅校验**　单独运行 `zv init --check`，只核对当前目录的 `.zv.toml` 与宿主名称清单，不沿用父目录配置，不写文件。检查范围包括 `[map]` 的来源、`[mcp.credentials]` 中各组变量及 `[github]` 的令牌变量。GitHub 变量集依次取 `[github].set`、顶层 `set` 和 `ZV_GITHUB_SET`。
 - **生成前校验**　指定配置参数时，加入 `--check` 才向宿主核对名称，校验通过后写入。默认拒绝覆盖，`--force` 会整体替换已有普通文件。请先保留要继续使用的设置。符号链接不能作为写入目标。
 - **命令补全**　`zv completion zsh|bash|fish` 输出静态脚本，不查询保险箱。按当前 shell 选一行加载，zsh 需先初始化 `compinit`。
 

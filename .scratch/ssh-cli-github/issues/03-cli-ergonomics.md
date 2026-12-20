@@ -1,4 +1,4 @@
-Status: ready-for-agent
+Status: ready-for-human
 Blocked by: 01-ssh-core-and-signing.md
 
 # 03 · CLI 体验优化（init / vars / completion）
@@ -29,3 +29,7 @@ Blocked by: 01-ssh-core-and-signing.md
 - 新增 `CLI/init_test.go`、`CLI/completion_test.go` 及更新 `CLI/main_test.go`：覆盖交互式引导（mock I/O + mock broker）、参数新建、独立 `--check`、防覆盖、防符号链接、`--force`、`zv vars` 文本/JSON 输出以及三种 Shell 补全脚本。
 
 ## Comments
+
+2026-12-20 · 已核对交互预览、参数写入、防覆盖与符号链接、只读校验、名称输出与静态补全。向导先询问箱名或读取 ZV_VAULT，再查询该箱的名称清单，遵循当前宿主按箱授权的边界，不枚举其他保险箱。补齐 `zv init --check` 对 [mcp.credentials] 各组名称和 [map] 来源的核对，错误仅提示位置。修复前四项无效声明均被错误接受，修复后逐项拒绝且不改写文件。
+
+使用 mock 宿主、临时目录和 mock 凭证，03、04 联合运行 `go test -race -count=1 -run '^Test(Init|Completion|Vars|GH|GitHub|DoctorGitHub)' .`，27 项通过。Bash、Zsh 真实执行补全，Fish 已检查脚本结构和选项，本机未安装 Fish，未运行其解释器。

@@ -557,7 +557,9 @@ enum SSHAgentSetup {
     private static func signingKey(_ line: String) -> String? {
         guard isClean(line), !line.hasPrefix(" ") else { return nil }
         let fields = line.split(separator: " ", maxSplits: 2)
-        guard fields.count >= 2, fields[0].wholeMatch(of: #/(?:sk-)?ssh-[A-Za-z0-9][A-Za-z0-9.@_-]*/#) != nil,
+        guard fields.count >= 2,
+              HardwareSSHAlgorithm.allCases.contains(where: { $0.wireName == fields[0] })
+                || fields[0].wholeMatch(of: #/(?:sk-)?ssh-[A-Za-z0-9][A-Za-z0-9.@_-]*/#) != nil,
               let blob = Data(base64Encoded: String(fields[1])), !blob.isEmpty else { return nil }
         return "\(fields[0]) \(blob.base64EncodedString())"
     }
