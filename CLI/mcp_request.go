@@ -5,32 +5,47 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
-func (s *mcpServer) projectRequest(path, vault, op, name string) (request, error) {
+func (cfg projectSnapshot) mcpScope(clean bool) *mcpProject {
+	return &mcpProject{DirectoryID: cfg.directory, Services: []string{}, Keys: append([]string{}, cfg.SSHKeys...),
+		Credentials: cfg.Credentials, Clean: clean, configPath: cfg.Path, declaredVault: cfg.Vault}
+}
+
+func (s *mcpServer) projectRequest(path, vault, op, key string, sets ...string) (request, error) {
 	cwd, err := absoluteDir(path)
 	if err != nil || cwd == "/" {
 		return request{}, errors.New("请选择项目目录")
 	}
 	cfg, err := readProject(cwd)
-	if err != nil || len(cfg.Services)+len(cfg.SSHKeys) == 0 {
-		return request{}, errors.New("请在项目 .zv.toml 声明 services 或 ssh_key")
+	if err != nil || len(cfg.Credentials)+len(cfg.SSHKeys) == 0 || len(cfg.Credentials)+len(cfg.SSHKeys) > 32 {
+		return request{}, errors.New("请在项目 .zv.toml 声明 [mcp.credentials] 或 ssh_key")
 	}
-	if op == "http" && !slices.Contains(cfg.Services, name) || op == "ssh" && !slices.Contains(cfg.SSHKeys, name) {
+	for _, key := range cfg.SSHKeys {
+		if key == "*" || len(key) > 128 {
+			return request{}, errors.New("项目 SSH 密钥名无效")
+		}
+	}
+	if key != "" && !slices.Contains(cfg.SSHKeys, key) {
 		return request{}, errors.New("项目没有声明该能力")
+	}
+	if op == "execute" {
+		if _, ok := executionVariables(cfg.Credentials, sets, key != ""); !ok {
+			return request{}, errors.New("请检查项目声明和环境变量集中的保留字段")
+		}
 	}
 	vault = cfg.vaultName(vault)
 	if !validScopeName(vault) || cfg.Vault != "" && vault != cfg.Vault {
 		return request{}, errors.New("请确认项目保险箱")
 	}
 	req := request{ctx: s.ctx, Version: localProtocol, Op: "lease", Source: "mcp", Vault: vault, Cwd: cwd, Argv: []string{},
-		Project: &mcpProject{DirectoryID: cfg.directory, Services: append([]string{}, cfg.Services...), Keys: append([]string{}, cfg.SSHKeys...),
-			configPath: cfg.Path, declaredVault: cfg.Vault}}
+		Project: cfg.mcpScope(s.clean)}
 	// A backlog must not reopen pairing after denial, disconnection or revocation.
 	if s.queued {
 		req.Lease = s.b.currentLease()
@@ -57,7 +72,7 @@ func (s *mcpServer) projectCurrent(req request) bool {
 	}
 	cfg, err := readProject(req.Cwd)
 	return err == nil && cfg.directory == p.DirectoryID && cfg.Path == p.configPath && cfg.Vault == p.declaredVault &&
-		slices.Equal(cfg.Services, p.Services) && slices.Equal(cfg.SSHKeys, p.Keys) && req.Lease != "" && s.b.currentLease() == req.Lease
+		maps.EqualFunc(cfg.Credentials, p.Credentials, slices.Equal[[]string]) && slices.Equal(cfg.SSHKeys, p.Keys) && req.Lease != "" && s.b.currentLease() == req.Lease
 }
 
 func (s *mcpServer) deliver(req request, data []byte, failed bool) toolResult {
@@ -65,14 +80,14 @@ func (s *mcpServer) deliver(req request, data []byte, failed bool) toolResult {
 		return textResult(refused, true)
 	}
 	result := textResult(string(data), failed)
-	// Keep only the scope, not the HTTP body or command arguments, while
+	// Keep only the scope, not command arguments, while
 	// another response is being written to the client.
 	scope := request{Cwd: req.Cwd, Project: req.Project, Lease: req.Lease}
 	result.current = func() bool { return s.projectCurrent(scope) }
 	return result
 }
 
-func (s *mcpServer) listCapabilities(arguments json.RawMessage) toolResult {
+func (s *mcpServer) listCredentials(arguments json.RawMessage) toolResult {
 	var args struct {
 		Cwd   scopeText `json:"cwd"`
 		Vault scopeText `json:"vault"`
@@ -88,11 +103,10 @@ func (s *mcpServer) listCapabilities(arguments json.RawMessage) toolResult {
 	if err != nil {
 		return textResult(refused, true)
 	}
-	services := []serviceView{}
-	keys := []string{}
-	for _, v := range caps.Services {
-		if slices.Contains(req.Project.Services, v.Name) {
-			services = append(services, v)
+	credentials, keys := []string{}, []string{}
+	for _, set := range caps.Sets {
+		if _, ok := req.Project.Credentials[set.Name]; ok {
+			credentials = append(credentials, set.Name)
 		}
 	}
 	for _, k := range caps.SSHKeys {
@@ -100,7 +114,7 @@ func (s *mcpServer) listCapabilities(arguments json.RawMessage) toolResult {
 			keys = append(keys, k.Name)
 		}
 	}
-	data, _ := json.Marshal(map[string]any{"services": services, "ssh_keys": keys})
+	data, _ := json.Marshal(map[string]any{"credentials": credentials, "ssh_keys": keys})
 	return s.deliver(req, data, false)
 }
 
@@ -124,32 +138,58 @@ func isAllowedMCPSSHExecutable(path string, info os.FileInfo) bool {
 		(path == systemSSH || isAllowedMCPGitPath(path))
 }
 
-func (s *mcpServer) runSSH(arguments json.RawMessage) toolResult {
+func (s *mcpServer) runCommand(arguments json.RawMessage) toolResult {
 	var args struct {
-		Cwd  string   `json:"cwd"`
-		Argv []string `json:"argv"`
-		Key  string   `json:"ssh_key"`
+		Cwd  scopeText `json:"cwd"`
+		Argv []string  `json:"argv"`
+		Key  scopeText `json:"ssh_key"`
+		Sets []string  `json:"credentials"`
 	}
-	if decodeWire(arguments, &args) != nil || args.Key == "" || args.Cwd == "" || len(args.Argv) < 2 {
-		return textResult("请指定已声明的 SSH 密钥、工作目录和命令，不接受变量注入", true)
+	if decodeWire(arguments, &args) != nil || len(args.Argv) == 0 || args.Argv[0] == "" || slices.ContainsFunc(args.Argv, func(arg string) bool { return strings.ContainsRune(arg, 0) }) {
+		return textResult("请指定有效命令和参数数组", true)
 	}
-	if !filepath.IsAbs(args.Cwd) {
+	useSet := args.Sets != nil
+	if useSet && len(args.Sets) == 0 || !useSet && args.Key == "" || args.Key != "" && len(args.Argv) < 2 {
+		return textResult("请指定环境变量集或 SSH 密钥及命令", true)
+	}
+	cwd, err := absoluteDir(string(args.Cwd))
+	if err != nil {
 		return textResult("cwd 必须是绝对路径", true)
 	}
-	path, target, err := resolveCommand(args.Argv[0], args.Cwd)
-	if err != nil || !isAllowedMCPSSHExecutable(path, target) {
+	path, target, err := resolveCommand(args.Argv[0], cwd)
+	if err != nil || !utf8.ValidString(path) {
+		return textResult("无法定位可执行命令", true)
+	}
+	if args.Key != "" && !isAllowedMCPSSHExecutable(path, target) {
 		return textResult("仅支持系统 ssh、系统 Git 或 Homebrew Git", true)
 	}
-	req, err := s.projectRequest(args.Cwd, "", "ssh", args.Key)
+	op := "ssh"
+	if useSet {
+		op = "execute"
+	}
+	req, err := s.projectRequest(cwd, "", op, string(args.Key), args.Sets...)
 	if err != nil {
 		return textResult(err.Error(), true)
 	}
-	req.SSHKey = args.Key
+	req.SSHKey = string(args.Key)
 	req.Argv = []string{path}
-	if path == systemSSH {
+	if args.Key != "" && path == systemSSH {
 		req.Argv = append(req.Argv, agentOptions()...)
 	}
 	req.Argv = append(req.Argv, args.Argv[1:]...)
+	if useSet {
+		if verifyExecutable(path, target) != nil {
+			return textResult(refused, true)
+		}
+		req.Execution = &executionScope{Sets: args.Sets, Environment: executionEnvironment(os.Environ(), s.clean), Identity: executionIdentity(cwd, path, target, req.Project, req.SSHKey != "")}
+		data, err := s.b.execute(req)
+		var result commandResult
+		if err != nil || decodeWire(data, &result) != nil || !result.valid() {
+			return textResult(refused, true)
+		}
+		data, _ = json.Marshal(result)
+		return s.deliver(req, data, result.Error != "" || *result.ExitCode != 0)
+	}
 	scope, err := s.b.scope(req)
 	if err != nil {
 		return textResult(refused, true)
@@ -158,7 +198,7 @@ func (s *mcpServer) runSSH(arguments json.RawMessage) toolResult {
 	if verifyExecutable(path, target) != nil || !s.projectCurrent(req) {
 		return textResult(refused, true)
 	}
-	env := scopedEnv(buildEnv(os.Environ(), nil, true), path, scope.socket)
+	env := scopedEnv(executionEnvironment(os.Environ(), s.clean), path, scope.socket)
 	// Leave both outputs nil so exec uses /dev/null. A descendant retaining
 	// stdout or stderr must not delay cleanup of the scoped process group.
 	_, err = runChild(childOptions{Path: path, Argv: req.Argv, Env: env, Dir: req.Cwd,
@@ -169,32 +209,4 @@ func (s *mcpServer) runSSH(arguments json.RawMessage) toolResult {
 	}
 	data, _ := json.Marshal(map[string]any{"exit_code": int(code), "output_withheld": true})
 	return s.deliver(req, data, code != 0)
-}
-
-func (s *mcpServer) httpRequest(arguments json.RawMessage) toolResult {
-	var args struct {
-		httpCall
-		Cwd scopeText `json:"cwd"`
-	}
-	if decodeWire(arguments, &args) != nil {
-		return textResult("参数无效", true)
-	}
-	if args.Service == "" || args.Method == "" || !strings.HasPrefix(args.Path, "/") {
-		return textResult("service、method 与以 / 开头的 path 为必填项", true)
-	}
-	req, err := s.projectRequest(string(args.Cwd), "", "http", args.Service)
-	if err != nil {
-		return textResult(err.Error(), true)
-	}
-	req.HTTP = &args.httpCall
-	reply, err := s.b.http(req)
-	if err != nil {
-		return textResult(refused, true)
-	}
-	if !reply.returnsOutput {
-		data, _ := json.Marshal(map[string]any{"status": reply.Status, "output_withheld": true})
-		return s.deliver(req, data, reply.Status >= 400)
-	}
-	data, _ := json.Marshal(reply)
-	return s.deliver(req, data, reply.Status >= 400)
 }

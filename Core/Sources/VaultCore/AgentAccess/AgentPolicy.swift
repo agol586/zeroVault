@@ -6,8 +6,16 @@ public struct MCPProject: Codable, Equatable, Sendable {
     public let services: [String]
     public let keys: [String]
 
+    public var credentials: [String: [String]]?
+    public var clean: Bool?
+
     var valid: Bool {
-        let names = services + keys
+        let sets = credentials ?? [:]
+        let names = services + keys + sets.keys
+        guard sets.values.allSatisfy({ variables in
+            (1...256).contains(variables.count) && Set(variables).count == variables.count &&
+                variables.allSatisfy { $0.utf8.count <= 256 && EnvironmentSet.validName($0) && !$0.hasPrefix(HTTPService.prefix) }
+        }) else { return false }
         return !directoryID.isEmpty && directoryID.utf8.count <= 80 && (1...32).contains(names.count)
             && names.allSatisfy { $0 != "*" && AgentPolicy.scopeName($0, limit: 128) }
     }
@@ -69,7 +77,16 @@ enum AgentPolicy {
         guard request.version == RunRequest.protocolVersion, request.source == "mcp", request.directoryID == nil, request.delivery == nil, let project = request.project, project.valid,
               request.cwd.hasPrefix("/"), request.cwd != "/", displayable(request.cwd, limit: 2048),
               scopeName(request.vault), request.vars == nil, request.redact == nil, request.set.isEmpty else { return false }
+        guard (request.op == "execute") == (request.execution != nil) else { return false }
         switch request.op {
+        case "execute":
+            guard let plan = request.execution, request.http == nil,
+                  let path = request.argv.first, path.hasPrefix("/"), displayable(path, limit: 1024),
+                  request.argv.allSatisfy({ !$0.contains("\0") }) else { return false }
+            if let key = request.sshKey {
+                guard project.keys.contains(key), isAllowedSSHExecutable(path), request.argv.count > 1 else { return false }
+            }
+            return plan.valid(for: project)
         case "lease", "describe": return request.argv.isEmpty && request.http == nil && request.sshKey == nil
         case "http":
             guard let call = request.http else { return false }

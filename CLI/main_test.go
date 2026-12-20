@@ -359,3 +359,44 @@ func TestVarsFormatsOnlyExposeNames(t *testing.T) {
 		t.Fatalf("empty view: %q, %v", out.String(), err)
 	}
 }
+
+func TestRunEnvironmentMatchesApprovedDelivery(t *testing.T) {
+	t.Setenv("ZV_MOCK_TARGET", "mock-parent")
+	t.Setenv("ZV_MOCK_OTHER", "mock-inherited")
+	t.Setenv("LANG", "C")
+	for _, argv := range [][]string{
+		{"/bin/sh", "-c", `printf '%s/%s/%s' "$ZV_MOCK_TARGET" "$ZV_MOCK_OTHER" "$LANG"`},
+		{"/usr/bin/awk", `BEGIN { printf "%s/%s/%s", ENVIRON["ZV_MOCK_TARGET"], ENVIRON["ZV_MOCK_OTHER"], ENVIRON["LANG"] }`},
+	} {
+		for _, clean := range []bool{false, true} {
+			b := newFake()
+			b.values_ = map[string]string{"ZV_MOCK_SOURCE": "mock-approved", "ZV_MOCK_OTHER": "mock-unselected"}
+			plan := runPlan{Vault: "mock", Set: "mock", Vars: []string{"ZV_MOCK_SOURCE"},
+				Argv: argv, Cwd: t.TempDir(), CleanEnv: clean}
+			if err := plan.Map.Set("ZV_MOCK_SOURCE=ZV_MOCK_TARGET"); err != nil {
+				t.Fatal(err)
+			}
+			p, err := prepare(b, plan)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.release()
+			d := b.requests[0].Delivery
+			if d.Clean != clean || d.Renames["ZV_MOCK_SOURCE"] != "ZV_MOCK_TARGET" {
+				t.Fatal("approval omitted the environment mode or destination")
+			}
+			var out bytes.Buffer
+			_, err = runChild(childOptions{Path: p.path, Argv: p.argv, Env: p.env, Dir: plan.Cwd, Stdout: &out})
+			want := "mock-approved/mock-inherited/C"
+			if clean {
+				want = "mock-approved//C"
+			}
+			if err != nil || out.String() != want {
+				t.Fatalf("%s clean=%t: child environment differs from approval (%v)", argv[0], clean, err)
+			}
+			if os.Getenv("ZV_MOCK_TARGET") != "mock-parent" || os.Getenv("ZV_MOCK_OTHER") != "mock-inherited" {
+				t.Fatal("parent environment changed")
+			}
+		}
+	}
+}

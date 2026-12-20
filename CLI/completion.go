@@ -19,7 +19,7 @@ var completionCommands = []struct {
 	{"doctor", ""},
 	{"init", "--vault --set --vars --ssh-key --github-host --github-set --github-token-var --github-ssh-key --check --force"},
 	{"gh", "--vault --set --token-var --host --ssh-key --no-ssh --clean-env --redact --timeout"},
-	{"mcp", ""},
+	{"mcp", "--clean-env"},
 	{"completion", "zsh bash fish"},
 }
 

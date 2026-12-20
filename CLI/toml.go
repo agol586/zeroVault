@@ -27,14 +27,15 @@ const projectConfigLimit = 64 * 1024
 
 // projectConfig 是仓库级零明文声明：只含名称，不含任何密钥值。
 type projectConfig struct {
-	Path     string
-	Vault    string
-	Set      string
-	Vars     []string
-	Map      [][2]string
-	Services []string
-	SSHKeys  []string
-	GitHub   *githubConfig
+	Path        string
+	Vault       string
+	Set         string
+	Vars        []string
+	Map         [][2]string
+	Services    []string
+	SSHKeys     []string
+	GitHub      *githubConfig
+	Credentials map[string][]string
 }
 
 type githubConfig struct {
@@ -53,6 +54,31 @@ func normalizeGitHubHost(host string) (string, error) {
 		}
 	}
 	return strings.ToLower(host), nil
+}
+
+func parseMCPCredentials(value any) (map[string][]string, error) {
+	table, ok := value.(map[string]any)
+	sets, valid := table["credentials"].(map[string]any)
+	if !ok || !valid || len(table) != 1 || len(sets) > 32 {
+		return nil, errors.New(".zv.toml 的 [mcp] 只允许声明 credentials 表")
+	}
+	credentials := make(map[string][]string, len(sets))
+	for name, raw := range sets {
+		names, ok := raw.([]any)
+		if !validScopeName(name) || name == "*" || len(name) > 128 || !ok || len(names) == 0 || len(names) > 256 {
+			return nil, errors.New(".zv.toml 的 [mcp.credentials] 应按环境变量集名称声明非空变量名数组")
+		}
+		seen := map[string]bool{}
+		for _, entry := range names {
+			variable, ok := entry.(string)
+			if !ok || len(variable) > 256 || !validSourceName(variable) || reservedDestination(variable) || seen[variable] {
+				return nil, errors.New(".zv.toml 的 [mcp.credentials] 含无效、保留或重复变量名")
+			}
+			seen[variable] = true
+			credentials[name] = append(credentials[name], variable)
+		}
+	}
+	return credentials, nil
 }
 
 func parseGitHubConfig(value any) (*githubConfig, error) {
@@ -203,6 +229,12 @@ func parseProjectConfig(text string) (*projectConfig, error) {
 			case "ssh_key":
 				cfg.SSHKeys = names
 			}
+		case "mcp":
+			credentials, err := parseMCPCredentials(value)
+			if err != nil {
+				return nil, err
+			}
+			cfg.Credentials = credentials
 		case "github":
 			gh, err := parseGitHubConfig(value)
 			if err != nil {

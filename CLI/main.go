@@ -40,7 +40,7 @@ const usage = `用法：zv run [--vault 箱名] [--set 变量集] [--vars A,B] [
             [--ssh-key 密钥名 | --no-ssh] [--clean-env] [--redact] [--timeout 时长] [--] <gh 子命令与参数>
       zv ssh [--vault 箱名] [--key 密钥名] [--] [SSH 选项] 目标 [命令]
       zv doctor
-      zv mcp
+      zv mcp [--clean-env]
       zv --licenses`
 
 var varName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
@@ -138,6 +138,7 @@ func buildEnv(current []string, values map[string]string, clean bool) []string {
 func printUsage(output io.Writer) error {
 	_, err := fmt.Fprintln(output, usage+`
 箱名和变量集优先使用命令行参数，其次是 .zv.toml，最后是 ZV_VAULT 和 ZV_SET。显式指定的名称不能为空。
+zv run 默认继承启动环境，--clean-env 仅保留基础变量。两种模式下注入的变量都会覆盖同名继承值。
 zv run 单独指定 --ssh-key 时不读取默认变量集。使用 --file-var 时默认只交付管道，同时注入普通变量需指定 --vars。
 zv vars 只显示名称，使用 --json 输出结构化清单。
 zv init 在终端中引导创建 .zv.toml。单独使用 --check 只校验当前目录的声明，覆盖已有文件需 --force。
@@ -433,6 +434,10 @@ func dispatch(args []string, output io.Writer) error {
 		return runGH(args[1:], output, os.Stderr, ghTerminal, newSocketBroker())
 	case "doctor", "mcp":
 		flags := newCommandFlags(args[0])
+		var clean bool
+		if args[0] == "mcp" {
+			flags.BoolVar(&clean, "clean-env", false, "仅保留基础环境与授权变量")
+		}
 		if err := flags.parse(args[1:]); err != nil {
 			return err
 		}
@@ -447,7 +452,7 @@ func dispatch(args []string, output io.Writer) error {
 		broken := make(chan os.Signal, 1)
 		signal.Notify(broken, syscall.SIGPIPE)
 		defer signal.Stop(broken)
-		return runMCP(os.Stdin, output, newSocketBroker())
+		return runMCP(os.Stdin, output, newSocketBroker(), clean)
 	case "run":
 	default:
 		return errors.New(usage)
@@ -679,6 +684,10 @@ func verifyExecutable(path string, approved os.FileInfo) error {
 }
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "_execute" {
+		runExecutor(os.Stdin, os.Stdout)
+		return
+	}
 	if err := run(os.Args[1:], os.Stdout); err != nil {
 		var code exitError
 		if errors.As(err, &code) {

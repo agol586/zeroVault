@@ -133,7 +133,7 @@ func TestMCPGitUsesSystemSigningProgram(t *testing.T) {
 		t.Fatal(err)
 	}
 	server := mcpServer{b: newFake()}
-	if server.runSSH(args).IsError {
+	if server.runCommand(args).IsError {
 		t.Fatal("MCP Git did not use the system signing program")
 	}
 }

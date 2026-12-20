@@ -827,6 +827,38 @@ final class CLIAuthorizationTests: XCTestCase {
         XCTAssertTrue(history.allSatisfy { $0.trace?.bridgePID == 42 })
     }
 
+    func testMCPCatalogLimitsNamesAndBindsEnvironment() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        var restricted = Entry(kind: .environment, title: "restricted", secret: "API_TOKEN=mock")
+        restricted.tags = ["http-only"]
+        try await f.store.save(restricted, item: UUID(), parents: [], session: f.session)
+        let host = Script([.pairStatus], current: f.session).host
+        var declaration = MCPProject(directoryID: "123", services: [], keys: [],
+                                     credentials: ["dev": ["API_TOKEN"], "restricted": ["API_TOKEN"]], clean: true)
+        let pair = try await f.store.pairMCP(describe(declaration, op: "lease"), pid: 42, host: host)
+        func catalog() async throws -> CLICapabilities {
+            try await f.store.describeCapabilities(vault: f.session.box.name, set: nil, source: "mcp",
+                cwd: pair.info.directory, connection: pair, host: host)
+        }
+        let result = try await catalog()
+        XCTAssertEqual(result.sets, [.init(name: "dev", variables: [])])
+        XCTAssertTrue(result.services.isEmpty)
+        let duplicate = Entry(kind: .environment, title: "dev", secret: "API_TOKEN=mock")
+        try await f.store.save(duplicate, item: UUID(), parents: [], session: f.session)
+        let ambiguous = try await catalog()
+        XCTAssertTrue(ambiguous.sets.isEmpty)
+        declaration.clean = false
+        do {
+            _ = try await f.store.pairedMCP(describe(declaration), pid: 42)
+            XCTFail("Changed environment reused the pairing")
+        } catch CLIError.refused {}
+        for invalid in [[], ["ZV_HTTP_HOST"], ["A", "A"], ["bad name"]] {
+            declaration.credentials = ["dev": invalid]
+            XCTAssertFalse(declaration.valid)
+        }
+    }
+
     func testLockedProjectIdentifiesRequestBeforePairingAndLimitsMetadata() async throws {
         let f = try await fixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
@@ -2636,6 +2668,7 @@ extension CLIAuthorizationTests {
         let request = RunRequest(vault: f.session.box.name, argv: ["/usr/bin/git", "--version"], cwd: pair.info.directory,
                                  op: "ssh", source: "mcp", lease: lease.uuidString, sshKey: entry.title, project: project)
         let scope = try await f.store.prepareSSHScope(request, connection: pair, host: script.host)
+        XCTAssertNotNil(script.approvals.last?.keyFingerprint)
         let other = Entry(kind: .ssh, title: "other", secret: try SSHIdentity.generate(.ed25519))
         try await f.store.save(other, item: UUID(), parents: [], session: f.session)
         let key = try XCTUnwrap(scope.blobs.first)
@@ -2651,5 +2684,346 @@ extension CLIAuthorizationTests {
         } catch CLIError.refused {}
         let active = await f.store.isActiveSSHScope(scope)
         XCTAssertFalse(active)
+    }
+}
+
+extension CLIAuthorizationTests {
+    private func commandPair(_ f: Fixture, script: Script, sets: [String: [String]] = ["dev": ["API_TOKEN"]],
+                             ssh: Bool = false) async throws -> (MCPPairing, RunRequest) {
+        let declaration = MCPProject(directoryID: "123", services: [], keys: ssh ? ["deploy"] : [],
+                                     credentials: sets, clean: false)
+        let pair = try await f.store.pairMCP(describe(declaration, op: "lease"), pid: 42, host: script.host)
+        var command = RunRequest(vault: f.session.box.name, argv: ["/usr/bin/git", "--version"],
+                                 cwd: pair.info.directory, op: "execute", source: "mcp", lease: lease.uuidString,
+                                 sshKey: ssh ? "deploy" : nil, project: declaration)
+        command.execution = MCPExecution(sets: sets.keys.sorted(), environment: ["API_TOKEN=mock-inherited"],
+                                         identity: String(repeating: "a", count: 64))
+        return (pair, command)
+    }
+
+    private var commandSuccess: MCPCommandResult {
+        MCPCommandResult(exitCode: 0, outputWithheld: true, error: nil)
+    }
+
+    func testMCPCommandSingleUseRequiresFreshApprovalAndAuditsOnlyNames() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let script = Script([.pairStatus, .once, .deny], current: f.session)
+        let (pair, command) = try await commandPair(f, script: script)
+        var permit = try await f.store.prepareMCPCommand(command, pair: pair, host: script.host)
+        XCTAssertEqual(try XCTUnwrap(permit.input).values.keys.sorted(), ["API_TOKEN"])
+        XCTAssertEqual(script.approvals.last?.overriddenVariables, ["API_TOKEN"])
+        XCTAssertEqual(permit.input?.output, false)
+        var payload = try permit.takePayload(socket: nil)
+        payload.resetBytes(in: payload.indices)
+        XCTAssertNil(permit.input)
+        XCTAssertThrowsError(try permit.takePayload(socket: nil))
+        let checkpoint = try await f.store.cliAudit(f.session).first
+        XCTAssertEqual(checkpoint?.result, .unfinished)
+        try await f.store.finishMCPCommand(permit, result: commandSuccess)
+        do {
+            _ = try await f.store.prepareMCPCommand(command, pair: pair, host: script.host)
+            XCTFail("A single approval authorized a second command")
+        } catch CLIError.refused {}
+        XCTAssertEqual(script.approvals.count, 3)
+        let events = try await f.store.cliAudit(f.session).filter { $0.source == "mcp_run" }
+        XCTAssertEqual(events.count, 2)
+        let finished = try XCTUnwrap(events.first { $0.id == checkpoint?.id })
+        XCTAssertEqual(finished.trace?.exitCode, 0)
+        XCTAssertEqual(finished.result, .released)
+        XCTAssertEqual(finished.variables, ["API_TOKEN"])
+        let encoded = try JSONEncoder().encode(events)
+        for marker in ["mock-inherited", "synthetic-token-a", "synthetic-token-b"] {
+            XCTAssertNil(encoded.range(of: Data(marker.utf8)))
+        }
+    }
+
+    func testMCPCommandAuditFailureBlocksPermitAndFinalReply() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let script = Script([.pairStatus, .once, .once], current: f.session)
+        let (pair, command) = try await commandPair(f, script: script)
+        let url = await f.store.url(f.session.box.name)
+        let trigger = "CREATE TRIGGER fail_mcp BEFORE INSERT ON cli_audit BEGIN SELECT RAISE(ABORT, 'mock audit failure'); END;"
+        script.onApprove = { try Database(url).execute(trigger) }
+        do {
+            _ = try await f.store.prepareMCPCommand(command, pair: pair, host: script.host)
+            XCTFail("Issued a permit after audit failure")
+        } catch VaultError.io {}
+        try Database(url).execute("DROP TRIGGER fail_mcp")
+        script.onApprove = nil
+        let permit = try await f.store.prepareMCPCommand(command, pair: pair, host: script.host)
+        try Database(url).execute(trigger)
+        do {
+            try await f.store.finishMCPCommand(permit, result: commandSuccess)
+            XCTFail("Confirmed a command whose result could not be audited")
+        } catch VaultError.io {}
+        try Database(url).execute("DROP TRIGGER fail_mcp")
+        let checkpoint = try await f.store.cliAudit(f.session).first
+        XCTAssertEqual(checkpoint?.result, .unfinished)
+        XCTAssertNil(checkpoint?.trace?.exitCode)
+    }
+
+    func testMCPCommandCancellationDuringApprovalKeepsPairButRequiresRetry() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let script = Script([.pairStatus, .once, .once], current: f.session)
+        let (pair, command) = try await commandPair(f, script: script)
+        script.onApprove = { withUnsafeCurrentTask { $0?.cancel() } }
+        let task = Task { try await f.store.prepareMCPCommand(command, pair: pair, host: script.host) }
+        do { _ = try await task.value; XCTFail("Cancelled command was approved") }
+        catch is CancellationError {}
+        script.onApprove = nil
+        let permit = try await f.store.prepareMCPCommand(command, pair: pair, host: script.host)
+        XCTAssertEqual(script.approvals.count, 3)
+        try await f.store.finishMCPCommand(permit, result: commandSuccess)
+    }
+
+    func testMCPCommandLateSuccessRejectedAfterConnectionOrSessionEnds() async throws {
+        enum Change: CaseIterable { case disconnect, lock, switchVault, replaceSession }
+        for change in Change.allCases {
+            let f = try await fixture()
+            defer { try? FileManager.default.removeItem(at: f.root) }
+            let script = Script([.pairStatus, .once], current: f.session)
+            let (pair, command) = try await commandPair(f, script: script)
+            let permit = try await f.store.prepareMCPCommand(command, pair: pair, host: script.host)
+            switch change {
+            case .disconnect: try await f.store.revokeMCP(pair.id, session: f.session)
+            case .lock: await f.store.lockAll()
+            case .switchVault:
+                await f.store.lock(f.session.box)
+                let other = try await f.store.createAndUnlock(name: "mock-other", password: f.password)
+                script.current = other
+            case .replaceSession: script.current = try await f.store.unlock(f.session.box, password: f.password)
+            }
+            let active = await f.store.commandIsActive(permit)
+            XCTAssertFalse(active, "\(change)")
+            do {
+                try await f.store.finishMCPCommand(permit, result: commandSuccess)
+                XCTFail("Accepted late success after \(change)")
+            } catch CLIError.refused {}
+        }
+    }
+}
+
+extension CLIAuthorizationTests {
+    func testMCPCommandRechecksEverySetAndSelectedKeyBeforeAndAfterApproval() async throws {
+        for rotateKey in [false, true] {
+            for duringApproval in [false, true] {
+                let f = try await fixture()
+                defer { try? FileManager.default.removeItem(at: f.root) }
+                let regionID = UUID(), keyID = UUID()
+                let key = Entry(kind: .ssh, title: "deploy", secret: try SSHIdentity.generate(.ed25519))
+                try await f.store.save(key, item: keyID, parents: [], session: f.session)
+                let region = Entry(kind: .environment, title: "region", secret: "REGION=mock-west")
+                try await f.store.save(region, item: regionID, parents: [], session: f.session)
+                let script = Script([.pairStatus, .once], current: f.session)
+                let sets = ["dev": ["API_TOKEN"], "region": ["REGION"]]
+                let (pair, command) = try await commandPair(f, script: script, sets: sets, ssh: true)
+                let rotate: @Sendable () async throws -> Void = {
+                    let item = rotateKey ? keyID : regionID
+                    let head = try await f.store.heads(f.session).first { $0.item == item }
+                    // SSH private key material is immutable. Renaming changes the selected revision.
+                    let replacement = rotateKey
+                        ? Entry(kind: .ssh, title: "renamed", secret: key.secret)
+                        : Entry(kind: .environment, title: "region", secret: "REGION=mock-east")
+                    try await f.store.save(replacement, item: item, parents: [XCTUnwrap(head).id], session: f.session)
+                }
+                if duringApproval {
+                    script.onApprove = rotate
+                    do {
+                        _ = try await f.store.prepareMCPCommand(command, pair: pair, host: script.host)
+                        XCTFail("Stale combined scope issued a permit")
+                    } catch VaultError.changed {}
+                } else {
+                    let permit = try await f.store.prepareMCPCommand(command, pair: pair, host: script.host)
+                    XCTAssertEqual(permit.input?.values.keys.sorted(), ["API_TOKEN", "REGION"])
+                    let scoped = try XCTUnwrap(permit.ssh)
+                    XCTAssertEqual(scoped.item, keyID)
+                    XCTAssertEqual(scoped.blobs, [try SSHIdentity(key.secret).publicBlob])
+                    XCTAssertEqual(scoped.pair?.id, pair.id)
+                    try await rotate()
+                    let active = await f.store.commandIsActive(permit)
+                    XCTAssertFalse(active)
+                    do {
+                        try await f.store.finishMCPCommand(permit, result: commandSuccess)
+                        XCTFail("Stale combined scope returned a result")
+                    } catch CLIError.refused {}
+                }
+                XCTAssertEqual(script.approvals.count, 2)
+                XCTAssertEqual(script.approvals.last?.selectedSets, sets)
+                XCTAssertNotNil(script.approvals.last?.keyFingerprint)
+            }
+        }
+    }
+
+    func testMCPCommandInvalidCombinationNeverRequestsApproval() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let other = Entry(kind: .environment, title: "other", secret: "API_TOKEN=mock-other")
+        try await f.store.save(other, item: UUID(), parents: [], session: f.session)
+        var restricted = Entry(kind: .environment, title: "restricted", secret: "PRIVATE_TOKEN=mock-private")
+        restricted.tags = [Entry.httpOnlyTag]
+        try await f.store.save(restricted, item: UUID(), parents: [], session: f.session)
+        let script = Script([.pairStatus], current: f.session)
+        let (pair, command) = try await commandPair(f, script: script,
+            sets: ["dev": ["API_TOKEN"], "other": ["API_TOKEN"], "restricted": ["PRIVATE_TOKEN"]])
+        for selection in [["dev", "dev"], ["dev", "other"], ["dev", "restricted"], ["dev", "missing"]] {
+            var modified = command
+            modified.execution = MCPExecution(sets: selection, environment: [], identity: String(repeating: "a", count: 64))
+            do {
+                _ = try await f.store.prepareMCPCommand(modified, pair: pair, host: script.host)
+                XCTFail("Invalid command obtained partial access")
+            } catch CLIError.refused {} catch CLIError.httpOnly {} catch AssetError.environment {}
+        }
+        XCTAssertEqual(script.approvals.count, 1)
+    }
+}
+
+extension CLIAuthorizationTests {
+    func testMCPCommandGrantMatchesExactRequestExpiresAndRevokesInFlight() async throws {
+        let start = Date()
+        let clock = OSAllocatedUnfairLock(initialState: start)
+        let f = try await fixture(now: { clock.withLock { $0 } })
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let script = Script([.pairStatus, .session, .deny, .deny, .session], current: f.session)
+        let (pair, command) = try await commandPair(f, script: script)
+        let first = try await f.store.prepareMCPCommand(command, pair: pair, host: script.host)
+        try await f.store.finishMCPCommand(first, result: commandSuccess)
+        clock.withLock { $0 = start.addingTimeInterval(599) }
+        let reused = try await f.store.prepareMCPCommand(command, pair: pair, host: script.host)
+        XCTAssertEqual(reused.attempt.trace.grantID, first.attempt.id)
+        XCTAssertEqual(reused.attempt.trace.decision, .sessionReuse)
+        XCTAssertEqual(script.approvals.count, 2)
+        let grants = try await f.store.activeGrants(f.session)
+        XCTAssertEqual(grants.first?.expires, start.addingTimeInterval(600))
+        XCTAssertNil(grants.first?.remainingReads)
+        for changeIdentity in [true, false] {
+            var other = RunRequest(vault: command.vault, argv: changeIdentity ? command.argv : command.argv + ["extra"],
+                                   cwd: command.cwd, op: "execute", source: "mcp", lease: lease.uuidString, project: command.project)
+            other.execution = changeIdentity ? MCPExecution(sets: ["dev"], environment: ["API_TOKEN=mock-inherited"],
+                identity: String(repeating: "b", count: 64)) : command.execution
+            do {
+                _ = try await f.store.prepareMCPCommand(other, pair: pair, host: script.host)
+                XCTFail("Changed command reused a grant")
+            } catch CLIError.refused {}
+        }
+        clock.withLock { $0 = start.addingTimeInterval(600) }
+        let active = await f.store.commandIsActive(reused)
+        XCTAssertFalse(active)
+        clock.withLock { $0 = start.addingTimeInterval(590) }
+        let resurrected = await f.store.commandIsActive(reused)
+        XCTAssertFalse(resurrected)
+        let expired = try await f.store.cliAudit(f.session).filter { $0.source == "mcp_session_expired" }
+        XCTAssertEqual(expired.map { $0.trace?.grantID }, [first.attempt.id])
+        XCTAssertEqual(expired.first?.trace?.connectionID, pair.id)
+        let fresh = try await f.store.prepareMCPCommand(command, pair: pair, host: script.host)
+        try await f.store.revokeGrant(fresh.attempt.id, session: f.session)
+        do {
+            try await f.store.finishMCPCommand(fresh, result: commandSuccess)
+            XCTFail("Revoked grant accepted a late response")
+        } catch CLIError.refused {}
+    }
+
+    func testMCPCommandOutputRequiresOneTimeConsentAndNeverEntersAudit() async throws {
+        let f = try await fixture(tags: ["production"])
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let script = Script([.pairStatus, .session, .once, .onceOutput], current: f.session)
+        let (pair, command) = try await commandPair(f, script: script)
+        do {
+            _ = try await f.store.prepareMCPCommand(command, pair: pair, host: script.host)
+            XCTFail("High-risk session")
+        } catch CLIError.refused {}
+        let status = try await f.store.prepareMCPCommand(command, pair: pair, host: script.host)
+        var result = MCPCommandResult(exitCode: 7, outputWithheld: false, error: nil,
+                                      stdout: "mock-body", stderr: "", truncated: false)
+        do {
+            try await f.store.finishMCPCommand(status, result: result)
+            XCTFail("Unapproved output")
+        } catch CLIError.refused {}
+        let approved = try await f.store.prepareMCPCommand(command, pair: pair, host: script.host)
+        XCTAssertEqual(approved.input?.output, true)
+        try await f.store.finishMCPCommand(approved, result: result)
+        let events = try await f.store.cliAudit(f.session)
+        XCTAssertEqual(events.first?.trace?.returnsOutput, true)
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(events), as: UTF8.self).contains("mock-body"))
+        result.stderr = String(repeating: "x", count: 65537)
+        XCTAssertFalse(result.valid)
+    }
+}
+
+extension CLIAuthorizationTests {
+    func testMCPCommandBindingIncludesScopeAndByteExactArguments() throws {
+        let revision = UUID(), key = UUID(), connection = UUID()
+        func binding(argv: [String] = ["git", "é"], identity: String = "a", clean: Bool = false,
+                     directory: String = "123", path: String = "/mock", variable: String = "API_TOKEN",
+                     sets: [String] = ["dev"], lease: UUID? = nil, keyID: UUID? = nil, revisionID: UUID? = nil) throws -> MCPCommandBinding {
+            let project = MCPProject(directoryID: directory, services: [], keys: ["deploy"],
+                                     credentials: ["dev": [variable]], clean: clean)
+            var request = RunRequest(vault: "mock", argv: argv, cwd: path, op: "execute", source: "mcp",
+                                     lease: (lease ?? connection).uuidString, sshKey: "deploy", project: project)
+            request.execution = MCPExecution(sets: sets, environment: ["REGION=mock"], identity: String(repeating: identity, count: 64))
+            return try MCPCommandBinding(request, revisions: ["dev": revisionID ?? revision], keyRevision: keyID ?? key)
+        }
+        let exact = try binding()
+        XCTAssertEqual(try binding(), exact)
+        for changed in try [binding(argv: ["git", "e\u{301}"]), binding(argv: ["é", "git"]),
+                            binding(identity: "b"), binding(clean: true), binding(directory: "456"), binding(path: "/other"),
+                            binding(variable: "ALT"), binding(sets: ["other"]), binding(lease: UUID()),
+                            binding(keyID: UUID()), binding(revisionID: UUID())] {
+            XCTAssertNotEqual(changed, exact)
+        }
+        for path in ["/bin/sh", "/usr/bin/awk", "/usr/bin/perl5.34", "/usr/bin/ruby2.6"] {
+            XCTAssertTrue(VaultStore.isInterpreter(path))
+        }
+        XCTAssertFalse(MCPCommandBinding.isSystemBinary("/mock/custom-script"))
+    }
+}
+
+extension CLIAuthorizationTests {
+    func testMCPCommandGrantRevokedDuringScopedSignatureDoesNotReleaseIt() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let key = Entry(kind: .ssh, title: "deploy", secret: try SSHIdentity.generate(.ed25519))
+        try await f.store.save(key, item: UUID(), parents: [], session: f.session)
+        let region = Entry(kind: .environment, title: "region", secret: "REGION=mock")
+        try await f.store.save(region, item: UUID(), parents: [], session: f.session)
+        let script = Script([.pairStatus, .session], current: f.session)
+        let (pair, command) = try await commandPair(f, script: script, sets: ["dev": ["API_TOKEN"], "region": ["REGION"]], ssh: true)
+        let permit = try await f.store.prepareMCPCommand(command, pair: pair, host: script.host)
+        let scope = try XCTUnwrap(permit.ssh)
+        let grants = try await f.store.activeGrants(f.session)
+        XCTAssertEqual(grants.first?.title, "dev · region")
+        XCTAssertEqual(grants.first?.commandPreview, try AccessJSON.approval(command.argv))
+        let packet = Data([13]) + SSHWire.field(try XCTUnwrap(scope.blobs.first)) + SSHWire.field(Data([1])) + SSHWire.word(0)
+        do {
+            _ = try await f.store.scopedAgentReply(packet, scope: scope) {
+                try await f.store.revokeGrant(permit.attempt.id, session: f.session)
+                return Data([14])
+            }
+            XCTFail("Returned a signature after revocation")
+        } catch CLIError.refused {}
+        let paired = await f.store.isActiveMCP(pair)
+        let active = await f.store.isActiveSSHScope(scope)
+        XCTAssertTrue(paired)
+        XCTAssertFalse(active)
+        let audit = try await f.store.cliAudit(f.session)
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(audit), as: UTF8.self).contains("--version"))
+    }
+
+    func testMCPCommandEnvironmentBoundary() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let entry = Entry(kind: .environment, title: "reserved", secret: "PATH=mock")
+        try await f.store.save(entry, item: UUID(), parents: [], session: f.session)
+        let heads = try await f.store.heads(f.session)
+        let revision = try XCTUnwrap(heads.first { $0.value?.title == entry.title })
+        XCTAssertThrowsError(try VaultStore.cliProjectDeclaration(for: revision, vault: "mock", heads: heads, mcp: true))
+        let script = Script([.pairStatus, .once], current: f.session)
+        let (pair, initial) = try await commandPair(f, script: script)
+        var command = initial
+        command.execution = MCPExecution(sets: ["dev"], environment: ["API_TOKEN=\u{301}mock"], identity: String(repeating: "a", count: 64))
+        _ = try await f.store.prepareMCPCommand(command, pair: pair, host: script.host)
+        XCTAssertEqual(script.approvals.last?.overriddenVariables, ["API_TOKEN"])
     }
 }

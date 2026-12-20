@@ -54,8 +54,15 @@
 | [环境变量集](../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift) | [编辑器](../macOS/Tests/WorkspaceTests/LibraryTests.swift)默认隐藏已有值。模板只展开一次，检查空引用和字节上限。失效的[详情与菜单](../macOS/Tests/WorkspaceTests/MenuTests.swift)不能复制旧值。 |
 | [CLI](../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift) | [参数错误](../CLI/main_test.go)不回显输入。[同名条目][testDuplicateDuringApprovalStopsDeliveryAndGrant]阻止交付。核对[空环境和管道](../CLI/p2_test.go)、[授权范围](../CLI/broker_pairing_test.go)、[分块脱敏][TestRedactorJSONVariantsAcrossEverySplit]与交付方式变更后重新审批。 |
 | [GitHub CLI](developer-assets.md#用-zv-gh-运行-github-cli) | 使用 mock broker 和 mock 凭证，真实启动 mock `gh` 脚本，核对[单变量映射与继承清理][TestGHSingleTokenEnvironment]、[限钥代理和 Git 签名配置][TestGHSSHLinkage]、[双路输出脱敏与退出码][TestGHTTYRedaction]。有控制终端时检查[子进程的终端和管道][TestGHOutputDescriptors]。申请前[拦截打印 Token 的命令][TestGHRefusesTokenOutputBeforeBroker]，审批后[复核声明与命令文件][TestGHRechecksProjectAndExecutable]。 |
-| [MCP 授权](../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift) | [同项目的两条连接][testHTTPGrantsIdentifySeparateClientsInTheSameProject]分别核对回传范围和撤销结果。[撤销确认框][testConnectionRevokeButtonPresentsConfirmation]取消时保留两条连接，确认后只断开目标连接。[批准后拦截][testBlockedAfterApprovalIsNotPresentedAsUserDenial]保留审批决定。[服务重名][testAmbiguousServiceDuringApprovalDoesNotSendOrChargeRetry]不消耗额度，[SSH 密钥重名][testDuplicateKeyDuringMCPApprovalCannotIssueScope]中止审批。HTTP 目标解析变化或撤权时不发送，超时不自动重发。 |
-| MCP HTTP 回传 | [二进制响应][testHTTPBinaryReplyIsBoundedAfterUTF8Repair]修复为 UTF-8 后不超过 1 MiB。[截断][testRedactionBoundsRepairedTextAtCompleteUTF8Scalars]保留完整标量，[脱敏缩短正文][testRedactionKeepsReadAheadPrivateEvenWhenTransferEndsInIt]后不回传预读内容。 |
+| 项目声明和环境模式 | 从条目[只复制名称并复核修订][testCLIProjectCopiesOnlyNamesAndRechecksHeads]，排除[受限变量和私钥][testCLIProjectRejectsMissingOrRestrictedVariablesAndOmitsPrivateKey]。真实运行 CLI 子进程，核对[继承启动环境及同名覆盖][TestRunEnvironmentMatchesApprovedDelivery]、[精简环境][TestBuildEnvCleanKeepsOnlyBaseAndAuthorized]与审批内容一致。 |
+| 访问管理卡片 | [断开确认框][testConnectionRevokeButtonPresentsConfirmation]取消时保留同项目的两条连接，确认后只断开目标连接。[过期的批量确认][testBulkRevocationRejectsStaleScope]不能撤销替换后的对象。[单条撤销][testMCPCommandRevocationShowsScopeWithoutDisconnectOrHTTPOutput]显示命令、参数匹配限制和环境模式，提示撤销后保留 MCP 连接。 |
+| [MCP 工具清单][TestMCPHandshakeAndToolsExposeNoSecretGetter] | 仅开放 `list_credentials` 和 `run`。[旧工具][TestRetiredMCPToolsNeverReachBroker]在调用本机服务前拒绝，不开放 HTTP 代发或直接读取凭证。只列出[项目已声明的名称与类型][TestMCPListCredentialsReturnsOnlyDeclaredNames]，核对[环境模式与配对范围][testMCPCatalogLimitsNamesAndBindsEnvironment]，阻止[配对期间扩大范围][TestMCPCredentialScopeCannotExpandDuringPairing]。 |
+| 交付边界 | [声明解析][TestMCPCredentialsRequireExplicitVariableNames]与[复制项目配置][testMCPCommandEnvironmentBoundary]均拒绝保留变量。[修订复核时取消][testCancellationDuringRevisionCheckPreventsDelivery]不交付，[半帧断开][TestRunnerRejectsInterruptedDelivery]不返回结果。 |
+| 组合授权撤销 | [复用匹配][testMCPCommandBindingIncludesScopeAndByteExactArguments]按完整参数、项目和修订验证。[签名中撤销组合授权][testMCPCommandGrantRevokedDuringScopedSignatureDoesNotReleaseIt]保留配对，丢弃签名结果。 |
+| MCP 命令审批 | [一次批准只用于本次申请][testMCPCommandSingleUseRequiresFreshApprovalAndAuditsOnlyNames]。[精确匹配、到期与撤销][testMCPCommandGrantMatchesExactRequestExpiresAndRevokesInFlight]覆盖会话授权。[审批中取消][testMCPCommandCancellationDuringApprovalKeepsPairButRequiresRetry]保留连接，重试须重新申请。[SSH 密钥重名][testDuplicateKeyDuringMCPApprovalCannotIssueScope]时中止选钥。 |
+| 组合调用 | [多个环境变量集与限钥 Git][TestMCPCombinedCredentialPlanAndScopedGit]一起交付。拒绝[无效组合][testMCPCommandInvalidCombinationNeverRequestsApproval]。审批前后[逐项复核修订及密钥][testMCPCommandRechecksEverySetAndSelectedKeyBeforeAndAfterApproval]，启动前[复核执行目标和项目范围][TestRunnerRechecksScopeBeforeStart]。 |
+| 执行进程与结果 | [签名执行进程联调](../scripts/test-signed-runner.py)使用 mock 项目和凭证，真实运行签名测试宿主、桥接进程和同包执行进程。测试[分帧和回执通道][testOneShotDeliveryAndBoundedStatus]、[无效帧][testRefusesTruncatedOrOversizedFrame]、[背压中取消和断连][testCancelDuringBackpressureAndPeerExit]及[执行中撤销][testRevocationClosesInputDuringExecution]。未取得[最终确认][TestRunnerNeedsFinalHostConfirmation]时不向客户端交付结果。 |
+| MCP 输出模式 | 默认[仅返回退出状态][TestRunnerIsolatesStatusAndChildEnvironment]。返回脱敏输出须[单次明确批准][testMCPCommandOutputRequiresOneTimeConsentAndNeverEntersAudit]，验证[先脱敏后截断][TestRunnerRedactsBeforeOutputLimit]、[无效文本隐藏双路输出][TestRunnerHidesBothStreamsOnInvalidText]和[拒绝混合输出模式][TestCommandResultRejectsMixedOutputModes]。 |
 | [MCP 请求与取消](../CLI/mcp_stream_test.go) | 拒绝重复字段和[含 null 的 SSH 参数][TestMCPRejectsInvalidSSHArguments]。取消按请求编号匹配。[立即重试][TestMCPImmediateRetryWhileCancelledPairingDrains]可以重新配对，旧队列和重复取消不会多弹窗。撤权后丢弃迟到结果。[主命令退出][TestScopedCommandCannotLeaveBackgroundWorkAfterExit]清理同组任务，[桥接终止][TestMCPTerminationStopsChildAndBacklog]清空队列。 |
 
 ### Activity · 活动记录
@@ -63,7 +70,8 @@
 | 流程 | 本机回归重点 |
 | --- | --- |
 | [关联活动][testActivityScopesUseStableIdentityAndIntersectWithFilters] | 条目、授权与连接按编号筛选。[相同密钥与报文][testScopedSSHActivityLinksOnlyItsOwnSigningAttempts]按选钥申请区分签名。[逐层返回][testNestedActivityLinksRestoreEachScopeWithoutReplayingDecisions]恢复筛选和选择，[侧栏切换][testSidebarLeavesLinkedPagesAndKeepsMainActivitySelection]回到全箱列表。 |
-| [列表与详情](../macOS/Tests/WorkspaceTests/ActivityTests.swift) | [区分授权决定和执行结果][testActivityKeepsDecisionSeparateFromExecution]。中英文、窄窗口、辅助功能摘要、键盘导航和[锁箱清空][testActivityWorkspaceRendersAndClearsOnLock]。 |
+| 日志表格和时间线 | 按[申请时间排序][testActivityRequestOrderIsIndependentOfCompletionTime]。[窄窗口][testActivityTableHidesOnlyTheReferenceAtNarrowWidth]保留时间、来源、操作和结果。[刷新][testActivityRefreshDoesNotTransferSelectionToAnotherSourceOrRow]不误选其他记录，返回后[恢复屏幕外的选择项][testReturnToActivityRestoresAnOffscreenSelection]。[锁箱清空][testActivityWorkspaceRendersAndClearsOnLock]。 |
+| 审批与执行结果 | [批准后中断][testBlockedAfterApprovalIsNotPresentedAsUserDenial]保留审批决定。[MCP 命令][testMCPCommandSeparatesApprovalFromDeliveryAndExit]区分批准、交付与退出。[审计失败][testMCPCommandAuditFailureBlocksPermitAndFinalReply]阻止交付或返回结果，[断开连接或结束会话][testMCPCommandLateSuccessRejectedAfterConnectionOrSessionEnds]后丢弃迟到结果。 |
 | [权限追溯][testActivityShortcutOpensOnlyTheMostSpecificCurrentAccess] | 从申请打开匹配的授权。取消撤销后返回原行，确认撤销后旧入口失效。历史损坏分别提示修复。 |
 | 审计保留范围 | [SSH][testSSHHistoryRetainsLatestCompletedRequestsOnceEach] 超限后每个请求只留一个最终结果。[CLI 与 MCP][testRuleCanBeTracedAndRevokedAfterOriginalApprovalLeavesAudit] 共用上限。长期规则原申请移出后，复用仍关联原编号，撤销后重新审批。 |
 | [权限到期与恢复](../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift) | 申请写入失败时不弹窗。重开不重放，切换会话取消在途请求。[长期规则不可读][testUnreadableRulesPreserveRevocationButCannotAuthorizeDelivery]时仍可撤销会话授权。断连后隐藏旧授权。 |
@@ -74,33 +82,54 @@
 
 macOS 全量 XCTest 偶发 `contactsd.persistence` 连接报错。已在 Core 和工作区确认测试发现阶段的 `_allSubclasses` 枚举会触发 `ContactsUICore` 初始化。单跑对应测试类可对照排查。应用运行时或其他数据库的错误需单独定位。
 
-真实邀请投递、服务器撤权和系统认证仍需[签名设备验证](shared-vault/README.md#mac-真机验收)。[MCP HTTP 代理](developer-assets.md#mcp-服务)放行后，系统连接时可能再次解析地址。第三方密码库仅做集成与互通验证，未进行独立密码学审计。
+真实邀请投递、服务器撤权和系统认证仍需[签名设备验证](shared-vault/README.md#mac-真机验收)。[MCP 命令](developer-assets.md#mcp-服务)可使用继承的环境变量及获批的保险箱变量。输出脱敏无法保证识别所有继承的秘密，撤销授权也无法收回已交付的值。第三方密码库仅做集成与互通验证，未进行独立密码学审计。
 
 <!-- Generated by scripts/check-audit.py --write -->
 
+[TestBuildEnvCleanKeepsOnlyBaseAndAuthorized]: ../CLI/main_test.go#L244
+[TestCommandResultRejectsMixedOutputModes]: ../CLI/runner_test.go#L265
 [TestGHOutputDescriptors]: ../CLI/gh_test.go#L287
 [TestGHRechecksProjectAndExecutable]: ../CLI/gh_test.go#L246
 [TestGHRefusesTokenOutputBeforeBroker]: ../CLI/gh_test.go#L77
 [TestGHSSHLinkage]: ../CLI/gh_test.go#L168
 [TestGHSingleTokenEnvironment]: ../CLI/gh_test.go#L110
 [TestGHTTYRedaction]: ../CLI/gh_test.go#L209
+[TestMCPCombinedCredentialPlanAndScopedGit]: ../CLI/runner_test.go#L184
+[TestMCPCredentialScopeCannotExpandDuringPairing]: ../CLI/project_test.go#L558
+[TestMCPCredentialsRequireExplicitVariableNames]: ../CLI/project_test.go#L542
+[TestMCPHandshakeAndToolsExposeNoSecretGetter]: ../CLI/p2_test.go#L236
 [TestMCPImmediateRetryWhileCancelledPairingDrains]: ../CLI/mcp_stream_test.go#L192
-[TestMCPRejectsInvalidSSHArguments]: ../CLI/p2_test.go#L316
+[TestMCPListCredentialsReturnsOnlyDeclaredNames]: ../CLI/p2_test.go#L277
+[TestMCPRejectsInvalidSSHArguments]: ../CLI/p2_test.go#L312
 [TestMCPTerminationStopsChildAndBacklog]: ../CLI/mcp_stream_test.go#L463
 [TestRedactorJSONVariantsAcrossEverySplit]: ../CLI/main_test.go#L150
-[TestScopedCommandCannotLeaveBackgroundWorkAfterExit]: ../CLI/p2_test.go#L639
-[testActivityKeepsDecisionSeparateFromExecution]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L278
-[testActivityScopesUseStableIdentityAndIntersectWithFilters]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L157
-[testActivityShortcutOpensOnlyTheMostSpecificCurrentAccess]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L536
-[testActivityWorkspaceRendersAndClearsOnLock]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L647
-[testAgentIsolatesInvalidKeysAndRefusesDuplicateDuringAuthentication]: ../Core/Tests/VaultCoreTests/LocalUnlockTests.swift#L1071
-[testAgentScopeFiltersIdentitiesAndSignatures]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L2256
-[testAgentStartsWithDamagedKeyAndRefreshesAfterRemoval]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L2629
-[testAmbiguousServiceDuringApprovalDoesNotSendOrChargeRetry]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L2530
-[testApprovalPreviewsEscapeFormattingWithoutChangingDeliveryOrAudit]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L1733
-[testAutomaticSyncOnlyRetriesTransientFailures]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L2654
-[testBlockedAfterApprovalIsNotPresentedAsUserDenial]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L301
+[TestRetiredMCPToolsNeverReachBroker]: ../CLI/p2_test.go#L614
+[TestRunEnvironmentMatchesApprovedDelivery]: ../CLI/main_test.go#L363
+[TestRunnerHidesBothStreamsOnInvalidText]: ../CLI/runner_test.go#L256
+[TestRunnerIsolatesStatusAndChildEnvironment]: ../CLI/runner_test.go#L86
+[TestRunnerNeedsFinalHostConfirmation]: ../CLI/runner_test.go#L280
+[TestRunnerRechecksScopeBeforeStart]: ../CLI/runner_test.go#L106
+[TestRunnerRedactsBeforeOutputLimit]: ../CLI/runner_test.go#L237
+[TestRunnerRejectsInterruptedDelivery]: ../CLI/runner_test.go#L298
+[TestScopedCommandCannotLeaveBackgroundWorkAfterExit]: ../CLI/p2_test.go#L577
+[testActivityRefreshDoesNotTransferSelectionToAnotherSourceOrRow]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L655
+[testActivityRequestOrderIsIndependentOfCompletionTime]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L644
+[testActivityScopesUseStableIdentityAndIntersectWithFilters]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L202
+[testActivityShortcutOpensOnlyTheMostSpecificCurrentAccess]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L581
+[testActivityTableHidesOnlyTheReferenceAtNarrowWidth]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L670
+[testActivityWorkspaceRendersAndClearsOnLock]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L737
+[testAgentIsolatesInvalidKeysAndRefusesDuplicateDuringAuthentication]: ../Core/Tests/VaultCoreTests/LocalUnlockTests.swift#L1119
+[testAgentScopeFiltersIdentitiesAndSignatures]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L2288
+[testAgentStartsWithDamagedKeyAndRefreshesAfterRemoval]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L2637
+[testApprovalPreviewsEscapeFormattingWithoutChangingDeliveryOrAudit]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L1765
+[testAutomaticSyncOnlyRetriesTransientFailures]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L2662
+[testBlockedAfterApprovalIsNotPresentedAsUserDenial]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L346
+[testBulkRevocationRejectsStaleScope]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L987
+[testCLIProjectCopiesOnlyNamesAndRechecksHeads]: ../macOS/Tests/WorkspaceTests/MenuTests.swift#L645
+[testCLIProjectRejectsMissingOrRestrictedVariablesAndOmitsPrivateKey]: ../macOS/Tests/WorkspaceTests/MenuTests.swift#L671
+[testCancelDuringBackpressureAndPeerExit]: ../Core/Tests/VaultCoreTests/SignedCommandRunnerTests.swift#L86
 [testCancellationAfterFirstMergeWriteRollsBackSQLiteAndRetries]: ../Core/Tests/VaultCoreTests/VaultStoreTests.swift#L839
+[testCancellationDuringRevisionCheckPreventsDelivery]: ../Core/Tests/VaultCoreTests/SignedCommandRunnerTests.swift#L71
 [testCancelledBackupSelectionKeepsCurrentTemporaryUnlock]: ../Core/Tests/VaultCoreTests/VaultStoreTests.swift#L872
 [testCancelledMergePreservesTargetPreviewAndCanRetry]: ../Core/Tests/VaultCoreTests/VaultStoreTests.swift#L808
 [testCloudCopyRemovalIsBoundToPausedVaultAndSession]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L585
@@ -109,32 +138,45 @@ macOS 全量 XCTest 偶发 `contactsd.persistence` 连接报错。已在 Core �
 [testCloudRebuildClearsOnlyTheReplacedWorkspace]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L716
 [testConcurrentPasswordHeadsRequireChoiceAndMergeOnResolve]: ../Core/Tests/VaultCoreTests/SyncBackendTests.swift#L554
 [testConfirmedTipLossSurvivesPauseAndCannotBeForgottenByRemovingOrChangingBackend]: ../Core/Tests/VaultCoreTests/SyncBackendTests.swift#L166
-[testConnectionRevokeButtonPresentsConfirmation]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L865
+[testConnectionRevokeButtonPresentsConfirmation]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L1015
 [testConnectionSetupSectionsWithLocalAgentOnAndOff]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L1017
 [testCredentialBackupKeepsMultilineSecretAndPublishesOnlyLoginDomain]: ../Core/Tests/VaultCoreTests/ProviderTests.swift#L85
-[testCredentialRevealIsBoundToCurrentDetailAndExpires]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L1845
+[testCredentialRevealIsBoundToCurrentDetailAndExpires]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L1853
 [testDamagedOrMissingTipCannotExposeAnEarlierCredential]: ../Core/Tests/VaultCoreTests/VaultStoreTests.swift#L303
-[testDetailAccessDropsLateVerificationAndAllowsFreshRetry]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L1801
-[testDuplicateDuringApprovalStopsDeliveryAndGrant]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L2491
-[testDuplicateKeyDuringMCPApprovalCannotIssueScope]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L2557
-[testEntryActionsExpireAfterRelockOrRevisionChangeAndFreshDeletionWorks]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L1732
+[testDetailAccessDropsLateVerificationAndAllowsFreshRetry]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L1809
+[testDuplicateDuringApprovalStopsDeliveryAndGrant]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L2523
+[testDuplicateKeyDuringMCPApprovalCannotIssueScope]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L2589
+[testEntryActionsExpireAfterRelockOrRevisionChangeAndFreshDeletionWorks]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L1740
 [testEnvironmentHistoryReportsRestrictionsForEachRevision]: ../Core/Tests/VaultCoreTests/VaultStoreTests.swift#L605
 [testFirstImportRejectsKeyReplacementWithinOneBatch]: ../Core/Tests/VaultCoreTests/SyncBackendTests.swift#L303
 [testFreshExportAuthorizationAndConflictingArchiveCannotOverwriteLocalData]: ../Core/Tests/VaultCoreTests/VaultStoreTests.swift#L498
 [testFullDatabaseRollsBackMergeAndPreservesPreviousSnapshot]: ../Core/Tests/VaultCoreTests/VaultStoreTests.swift#L900
-[testHTTPBinaryReplyIsBoundedAfterUTF8Repair]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L1411
-[testHTTPGrantsIdentifySeparateClientsInTheSameProject]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L977
 [testHiddenHistoryCanResumeAcrossSyncAndBackupMerge]: ../Core/Tests/VaultCoreTests/SyncBackendTests.swift#L268
 [testImportKeepsConcurrentDrivePasswordsUntilExplicitResolution]: ../Core/Tests/VaultCoreTests/GoogleDriveSyncTests.swift#L400
 [testImportRejectsLateRevisionAfterCancelOrAccountChangeAndCanRetry]: ../Core/Tests/VaultCoreTests/GoogleDriveSyncTests.swift#L893
 [testIncompleteLocalHistoryCannotReachBackend]: ../Core/Tests/VaultCoreTests/SyncBackendTests.swift#L98
-[testInvalidScopeNamesCannotPromptForUnlock]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L2471
+[testInvalidScopeNamesCannotPromptForUnlock]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L2503
 [testKeepingDeletionRequiresTheSelectedCurrentConflictBranch]: ../Core/Tests/VaultCoreTests/VaultStoreTests.swift#L571
 [testLateDismissalCannotCancelNewRestoreOrItsTemporaryUnlock]: ../Core/Tests/VaultCoreTests/VaultStoreTests.swift#L650
 [testLibraryGroupsHardwareAndSoftwareKeysAndOmitsDeletedItems]: ../macOS/Tests/WorkspaceTests/LibraryTests.swift#L113
-[testLockedSSHRequestUsesFreshApprovalAndPersistsEncryptedOutcomes]: ../Core/Tests/VaultCoreTests/LocalUnlockTests.swift#L706
-[testNestedActivityLinksRestoreEachScopeWithoutReplayingDecisions]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L181
+[testLockedSSHRequestUsesFreshApprovalAndPersistsEncryptedOutcomes]: ../Core/Tests/VaultCoreTests/LocalUnlockTests.swift#L754
+[testMCPCatalogLimitsNamesAndBindsEnvironment]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L830
+[testMCPCommandAuditFailureBlocksPermitAndFinalReply]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L2741
+[testMCPCommandBindingIncludesScopeAndByteExactArguments]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L2956
+[testMCPCommandCancellationDuringApprovalKeepsPairButRequiresRetry]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L2767
+[testMCPCommandEnvironmentBoundary]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L3014
+[testMCPCommandGrantMatchesExactRequestExpiresAndRevokesInFlight]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L2884
+[testMCPCommandGrantRevokedDuringScopedSignatureDoesNotReleaseIt]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L2984
+[testMCPCommandInvalidCombinationNeverRequestsApproval]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L2860
+[testMCPCommandLateSuccessRejectedAfterConnectionOrSessionEnds]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L2782
+[testMCPCommandOutputRequiresOneTimeConsentAndNeverEntersAudit]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L2928
+[testMCPCommandRechecksEverySetAndSelectedKeyBeforeAndAfterApproval]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L2810
+[testMCPCommandRevocationShowsScopeWithoutDisconnectOrHTTPOutput]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L965
+[testMCPCommandSeparatesApprovalFromDeliveryAndExit]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L121
+[testMCPCommandSingleUseRequiresFreshApprovalAndAuditsOnlyNames]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L2708
+[testNestedActivityLinksRestoreEachScopeWithoutReplayingDecisions]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L226
 [testOfflineInventoryRejectsLossDamageAndSubstitutionUntilRestored]: ../Core/Tests/VaultCoreTests/VaultStoreTests.swift#L333
+[testOneShotDeliveryAndBoundedStatus]: ../Core/Tests/VaultCoreTests/SignedCommandRunnerTests.swift#L23
 [testPaletteChoiceExpiresOnDeletionLockAndSessionReplacement]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L121
 [testPalettePrioritizesWorkspaceNamesInBothLanguages]: ../macOS/Tests/WorkspaceTests/LibraryTests.swift#L667
 [testPaletteWindowRoutesKeysAfterResultChanges]: ../macOS/Tests/WorkspaceTests/LibraryTests.swift#L682
@@ -144,27 +186,28 @@ macOS 全量 XCTest 偶发 `contactsd.persistence` 连接报错。已在 Core �
 [testRebuildingVaultRetiresLocalAccessAndPreservesPendingPasskey]: ../Core/Tests/VaultCoreTests/ProviderTests.swift#L717
 [testRecentNavigationKeepsRowsStableUntilReopening]: ../macOS/Tests/WorkspaceTests/LibraryTests.swift#L260
 [testRecentWindowKeyboardNavigation]: ../macOS/Tests/WorkspaceTests/LibraryTests.swift#L152
-[testRedactionBoundsRepairedTextAtCompleteUTF8Scalars]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L1429
-[testRedactionKeepsReadAheadPrivateEvenWhenTransferEndsInIt]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L1452
 [testReenableAfterCloudRemovalPreservesAuthenticatedUnavailableItems]: ../Core/Tests/VaultCoreTests/SyncBackendTests.swift#L235
+[testRefusesTruncatedOrOversizedFrame]: ../Core/Tests/VaultCoreTests/SignedCommandRunnerTests.swift#L43
 [testRestoreWithDifferentVaultKeyCannotRemoveProviderJournal]: ../Core/Tests/VaultCoreTests/ProviderTests.swift#L775
+[testReturnToActivityRestoresAnOffscreenSelection]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L689
+[testRevocationClosesInputDuringExecution]: ../Core/Tests/VaultCoreTests/SignedCommandRunnerTests.swift#L57
 [testRuleCanBeTracedAndRevokedAfterOriginalApprovalLeavesAudit]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L769
-[testSSHCapabilitiesAndScopeAgreeOnInvalidAndRepeatedPublicKeys]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L2578
-[testSSHHistoryRetainsLatestCompletedRequestsOnceEach]: ../Core/Tests/VaultCoreTests/LocalUnlockTests.swift#L794
-[testSSHScopeCannotFollowReimportOrReunlock]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L2602
+[testSSHCapabilitiesAndScopeAgreeOnInvalidAndRepeatedPublicKeys]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L2610
+[testSSHHistoryRetainsLatestCompletedRequestsOnceEach]: ../Core/Tests/VaultCoreTests/LocalUnlockTests.swift#L842
+[testSSHScopeCannotFollowReimportOrReunlock]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L2634
 [testSameNameBackupReplacementReopensOnlyRestoredContents]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L735
 [testSameNameCloudReplacementRetiresDetachedSessionAndWorkspace]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L764
 [testSameNameCloudVaultsRequireIDAndImportOnlyTheSelectedHistory]: ../Core/Tests/VaultCoreTests/GoogleDriveSyncTests.swift#L928
-[testScopedSSHActivityLinksOnlyItsOwnSigningAttempts]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L1246
-[testScopedSignatureRequiresLivePairAfterUnrelatedEdit]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L2629
+[testScopedSSHActivityLinksOnlyItsOwnSigningAttempts]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L1396
+[testScopedSignatureRequiresLivePairAfterUnrelatedEdit]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L2661
 [testSecretContentAndNotesStayOutOfSearch]: ../macOS/Tests/WorkspaceTests/LibraryTests.swift#L942
 [testSecretEditorMasksSavedValuesAndHidesOnExit]: ../macOS/Tests/WorkspaceTests/LibraryTests.swift#L382
-[testSidebarLeavesLinkedPagesAndKeepsMainActivitySelection]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L208
+[testSidebarLeavesLinkedPagesAndKeepsMainActivitySelection]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L253
 [testStaleBoxCannotReadOrPauseSameNameSync]: ../Core/Tests/VaultCoreTests/SyncBackendTests.swift#L77
 [testStorageFullUsesAppLanguageAndDiscardsFailedExport]: ../macOS/Tests/WorkspaceTests/BackupExportTests.swift#L61
 [testSuspendingProviderDuringSigningDiscardsTheResult]: ../Core/Tests/VaultCoreTests/ProviderTests.swift#L312
 [testUnlockExplainsWhatTheRequestCanDoBeforeFurtherApproval]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L42
 [testUnreadableBoxIsIsolatedDuringDiscoveryButBlocksExclusionChecks]: ../Core/Tests/VaultCoreTests/ProviderTests.swift#L549
-[testUnreadableRulesPreserveRevocationButCannotAuthorizeDelivery]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L978
+[testUnreadableRulesPreserveRevocationButCannotAuthorizeDelivery]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L1010
 [testUnverifiedHistorySuspendsOnlyItsProviderAndRecoversPendingRegistration]: ../Core/Tests/VaultCoreTests/ProviderTests.swift#L232
 [testUnverifiedInventoryKeepsSourceReadOnlyAndAllowsIndependentRecovery]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L488

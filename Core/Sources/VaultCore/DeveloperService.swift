@@ -3,7 +3,7 @@ import Foundation
 import LocalAuthentication
 
 public struct RunRequest: Codable, Sendable {
-    static let protocolVersion = 6
+    static let protocolVersion = 7
     public let version: Int
     public let vault: String
     public let set: String
@@ -22,13 +22,14 @@ public struct RunRequest: Codable, Sendable {
     /// Present for `op == "http"`.
     public let http: HTTPCall?
     public let project: MCPProject?
+    var execution: MCPExecution?
     public var redact: Bool?
 
     var isCLI: Bool {
-        version == Self.protocolVersion && source == "zv" && project == nil && lease == nil && http == nil
+        version == Self.protocolVersion && source == "zv" && execution == nil && project == nil && lease == nil && http == nil
     }
 
-    enum CodingKeys: String, CodingKey { case version, vault, set, argv, cwd, directoryID, delivery, vars, op, source, lease, sshKey = "ssh_key", http, project, redact }
+    enum CodingKeys: String, CodingKey { case version, vault, set, argv, cwd, directoryID, delivery, execution, vars, op, source, lease, sshKey = "ssh_key", http, project, redact }
 
     public init(vault: String, set: String = "", argv: [String] = [], cwd: String = "/", directoryID: String? = nil, vars: [String]? = nil,
                 op: String = "run", source: String = "zv", lease: String? = nil, sshKey: String? = nil, http: HTTPCall? = nil, project: MCPProject? = nil, redact: Bool? = nil) {

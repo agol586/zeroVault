@@ -22,9 +22,12 @@ public struct AccessTrace: Codable, Equatable, Sendable {
     public internal(set) var projectDirectory: String?
     /// A selection may produce zero or more independently approved SSH signatures.
     public internal(set) var sshSelectionID: UUID?
+    public internal(set) var sshItem: UUID?
     public internal(set) var sshFingerprint: String?
     public internal(set) var redact: Bool?
+    public internal(set) var exitCode: Int?
     public internal(set) var httpStatus: Int?
+    public internal(set) var outputWithheld: Bool?
     public internal(set) var returnsOutput: Bool?
 
     mutating func attach(_ pair: MCPPairing) {
@@ -60,5 +63,7 @@ public struct ActiveGrant: Identifiable, Equatable, Sendable {
     public let remainingReads: Int?
     /// The command that requested the grant. Other commands can reuse the same CLI scope.
     public let originalCommand: String?
+    /// Escaped argv for a live MCP grant only. Never written to the audit log or rules.
+    public internal(set) var commandPreview: String? = nil
     public let redact: Bool?
 }

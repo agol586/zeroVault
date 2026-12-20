@@ -13,9 +13,9 @@ import (
 	"time"
 )
 
-func TestFirstHTTPHasIndependentPairingDeadlineAndRetriesOnlyOnRequest(t *testing.T) {
+func TestFirstCatalogHasIndependentPairingDeadlineAndRetriesOnlyOnRequest(t *testing.T) {
 	root := pairedProject(t)
-	args, _ := json.Marshal(map[string]string{"cwd": root, "service": "github", "method": "GET", "path": "/repos/a"})
+	args, _ := json.Marshal(map[string]string{"cwd": root})
 	var denied, approved string
 	calls := 0
 	b := &socketBroker{open: func(req request, budget time.Duration) (net.Conn, error) {
@@ -27,7 +27,7 @@ func TestFirstHTTPHasIndependentPairingDeadlineAndRetriesOnlyOnRequest(t *testin
 		switch calls {
 		case 1, 2:
 			// Simulate 40s each for unlock and pairing without sleeping.
-			if req.Op != "lease" || req.HTTP != nil || budget < 80*time.Second {
+			if req.Op != "lease" || budget < 80*time.Second {
 				t.Fatalf("pairing: %s %s", req.Op, budget)
 			}
 			if calls == 1 {
@@ -41,24 +41,24 @@ func TestFirstHTTPHasIndependentPairingDeadlineAndRetriesOnlyOnRequest(t *testin
 				reply = fmt.Sprintf(`{"ok":true,"version":%d,"returnsOutput":false}`, localProtocol)
 			}
 		case 3, 4:
-			// 40s approval, 30s system authentication and 60s transport.
-			if req.Op != "http" || req.HTTP == nil || req.Lease != approved || budget < 130*time.Second {
+			// The operation receives its own deadline.
+			if req.Op != "describe" || req.Lease != approved || budget < 130*time.Second {
 				t.Fatalf("operation: %s %s", req.Op, budget)
 			}
-			reply = `{"status":200}`
+			reply = `{"sets":[],"ssh_keys":[],"services":[]}`
 		default:
 			t.Fatal("unexpected retry")
 		}
 		return mockHostFrame(t, reply), nil
 	}}
 	server := mcpServer{b: b}
-	if !server.httpRequest(args).IsError || calls != 1 || b.currentLease() != "" {
+	if !server.listCredentials(args).IsError || calls != 1 || b.currentLease() != "" {
 		t.Fatal("denied pairing retained or request sent")
 	}
-	if server.httpRequest(args).IsError || calls != 3 {
+	if server.listCredentials(args).IsError || calls != 3 {
 		t.Fatal("immediate retry failed")
 	}
-	if server.httpRequest(args).IsError || calls != 4 {
+	if server.listCredentials(args).IsError || calls != 4 {
 		t.Fatal("approved lease was not reused")
 	}
 }
@@ -116,7 +116,7 @@ func TestBrokerRejectsLossyRequests(t *testing.T) {
 		{Argv: []string{"/usr/bin/true", invalid}},
 		{Vault: invalid},
 		{SSHKey: invalid},
-		{HTTP: &httpCall{Headers: map[string]string{"Mock": invalid}}},
+		{Project: &mcpProject{Credentials: map[string][]string{"Mock": {invalid}}}},
 	} {
 		payload, err := req.encode()
 		if err == nil || len(payload) != 0 || strings.Contains(err.Error(), "mock-private") {
@@ -126,26 +126,22 @@ func TestBrokerRejectsLossyRequests(t *testing.T) {
 }
 
 func TestBrokerWirePreservesOptionalFields(t *testing.T) {
-	empty := ""
-	for _, body := range []*string{nil, &empty} {
-		for _, vars := range [][]string{nil, {}, {"SAMPLE"}} {
-			req := request{Vars: vars, HTTP: &httpCall{Body: body}, Argv: []string{"mock", "原文\uFFFD"}}
-			wire, err := req.encode()
-			if err != nil {
-				t.Fatal(err)
-			}
-			var got request
-			if err := decodeWire(wire, &got); err != nil {
-				t.Fatal(err)
-			}
-			if got.HTTP == nil || (got.HTTP.Body == nil) != (body == nil) ||
-				(got.Vars == nil) != (vars == nil) || !slices.Equal(got.Vars, vars) || !slices.Equal(got.Argv, req.Argv) {
-				t.Fatal("request fields changed during encoding")
-			}
-			var fields map[string]json.RawMessage
-			if err := decodeWire(wire, &fields); err != nil || fields["redact"] != nil {
-				t.Fatal("unset output mode must be omitted for MCP")
-			}
+	for _, vars := range [][]string{nil, {}, {"SAMPLE"}} {
+		req := request{Vars: vars, Argv: []string{"mock", "原文\uFFFD"}}
+		wire, err := req.encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got request
+		if err := decodeWire(wire, &got); err != nil {
+			t.Fatal(err)
+		}
+		if (got.Vars == nil) != (vars == nil) || !slices.Equal(got.Vars, vars) || !slices.Equal(got.Argv, req.Argv) {
+			t.Fatal("request fields changed during encoding")
+		}
+		var fields map[string]json.RawMessage
+		if err := decodeWire(wire, &fields); err != nil || fields["redact"] != nil {
+			t.Fatal("unset output mode must be omitted for MCP")
 		}
 	}
 }
@@ -161,28 +157,11 @@ func mockHostFrame(t *testing.T, reply string) net.Conn {
 	return client
 }
 
-func TestBrokerRejectsUnapprovedHTTPOutput(t *testing.T) {
-	lease, peer := net.Pipe()
-	defer lease.Close()
-	defer peer.Close()
-	for _, data := range []string{
-		`{"status":200,"headers":{},"body":"mock-private","truncated":false,"redacted":0}`,
-		`{"status":200,"body":"mock-private"}`, `{"status":-1}`, `{"status":600}`,
-	} {
-		b := &socketBroker{leaseC: lease, leaseID: "mock", open: func(request, time.Duration) (net.Conn, error) {
-			return mockHostFrame(t, data), nil
-		}}
-		if reply, err := b.http(request{Lease: "mock"}); err == nil || reply != nil || strings.Contains(err.Error(), "mock-private") {
-			t.Error("status-only pairing accepted an invalid or overbroad response")
-		}
-	}
-}
-
 func TestBrokerRejectsIncompleteCapabilities(t *testing.T) {
 	for _, data := range []string{
 		`{"sets":[]}`, `{"ssh_keys":[]}`, `{"sets":[],"ssh_keys":[]}`,
 		`{"sets":[],"services":[{"name":"mock"}],"ssh_keys":[]}`,
-		`{"sets":[{"name":"mock","variables":[]}],"services":[],"ssh_keys":[]}`,
+		`{"sets":[{"name":"mock","variables":["A"]}],"services":[],"ssh_keys":[]}`,
 	} {
 		b := &socketBroker{open: func(request, time.Duration) (net.Conn, error) {
 			return mockHostFrame(t, data), nil
@@ -193,47 +172,12 @@ func TestBrokerRejectsIncompleteCapabilities(t *testing.T) {
 	}
 }
 
-func TestBrokerBindsHTTPOutputToPairing(t *testing.T) {
-	const full = `{"status":200,"headers":{},"body":"","truncated":false,"redacted":0}`
-	for _, tc := range []struct {
-		output bool
-		data   string
-		valid  bool
-	}{
-		{false, `{"status":204}`, true},
-		{false, full, false},
-		{false, `{"status":200,"headers":null}`, false},
-		{true, full, true},
-		{true, `{"status":429,"headers":{"Retry-After":"30"},"body":"mock","truncated":false,"redacted":1}`, true},
-		{true, `{"status":200,"headers":{},"truncated":false,"redacted":0}`, false},
-		{true, `{"status":200,"headers":{},"body":null,"truncated":false,"redacted":0}`, false},
-		{true, `{"status":200,"body":"","truncated":false,"redacted":0}`, false},
-		{true, `{"status":200,"headers":{},"body":"","truncated":false,"redacted":-1}`, false},
-		{true, `{"status":200,"headers":{"Set-Cookie":"mock-private"},"body":"","truncated":false,"redacted":0}`, false},
-	} {
-		b := &socketBroker{open: func(req request, _ time.Duration) (net.Conn, error) {
-			if req.Op == "lease" {
-				return mockHostFrame(t, fmt.Sprintf(`{"ok":true,"version":%d,"returnsOutput":%t}`, localProtocol, tc.output)), nil
-			}
-			return mockHostFrame(t, tc.data), nil
-		}}
-		id := b.lease(request{Op: "lease"})
-		if id == "" {
-			t.Fatal("pairing failed")
-		}
-		reply, err := b.http(request{Lease: id})
-		if (err == nil) != tc.valid || (reply != nil) != tc.valid || reply != nil && reply.returnsOutput != tc.output ||
-			err != nil && strings.Contains(err.Error(), "mock-private") {
-			t.Errorf("wrong delivery for output=%t, mock frame %s", tc.output, tc.data)
-		}
-	}
-}
-
 func TestBrokerRequiresExplicitOutputDecision(t *testing.T) {
 	for _, ack := range []string{
 		fmt.Sprintf(`{"ok":true,"version":%d}`, localProtocol),
 		fmt.Sprintf(`{"ok":true,"version":%d,"returnsOutput":null}`, localProtocol),
-		fmt.Sprintf(`{"ok":true,"version":%d,"returnsOutput":true}`, localProtocol-1),
+		fmt.Sprintf(`{"ok":true,"version":%d,"returnsOutput":true}`, localProtocol),
+		fmt.Sprintf(`{"ok":true,"version":%d,"returnsOutput":false}`, localProtocol-1),
 	} {
 		b := &socketBroker{open: func(request, time.Duration) (net.Conn, error) {
 			return mockHostFrame(t, ack), nil
@@ -266,6 +210,29 @@ func TestBrokerRejectsInvalidCapabilityNames(t *testing.T) {
 		}}
 		if caps, err := b.describe(request{Source: "zv"}); err == nil || caps != nil || strings.Contains(err.Error(), "mock-private") {
 			t.Error("invalid capability exposed")
+		}
+	}
+}
+
+func TestMCPProjectWireCarriesOnlySelectedNamesAndStartupMode(t *testing.T) {
+	root := pairedProject(t)
+	args, _ := json.Marshal(map[string]string{"cwd": root})
+	for _, clean := range []bool{false, true} {
+		b := &socketBroker{open: func(req request, _ time.Duration) (net.Conn, error) {
+			data, err := req.encode()
+			var got request
+			if err != nil || decodeWire(data, &got) != nil || got.Project == nil || got.Project.Clean != clean || !slices.Equal(got.Project.Credentials["dev"], []string{"API_TOKEN"}) {
+				t.Fatal("missing project scope")
+			}
+			if req.Op == "lease" {
+				return mockHostFrame(t, fmt.Sprintf(`{"ok":true,"version":%d,"returnsOutput":false}`, localProtocol)), nil
+			}
+			return mockHostFrame(t, `{"sets":[{"name":"dev","variables":[]},{"name":"undeclared","variables":[]}],"ssh_keys":[],"services":[]}`), nil
+		}}
+		s := mcpServer{b: b, clean: clean}
+		result := s.listCredentials(args)
+		if result.IsError || result.Content[0]["text"] != `{"credentials":["dev"],"ssh_keys":[]}` {
+			t.Fatal("catalog did not restrict credentials to declared names")
 		}
 	}
 }

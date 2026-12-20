@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 import LocalAuthentication
 
-public enum CLIApprovalDecision: String, Codable, Sendable { case deny, once, session, always, pairStatus, pairOutput }
+public enum CLIApprovalDecision: String, Codable, Sendable { case deny, once, onceOutput, session, always, pairStatus, pairOutput }
 public enum CLIGrantTier: String, Codable, Sendable { case once, session, always }
 
 /// A failed audit never restores access that was already removed.
@@ -59,8 +59,12 @@ public struct CLIApprovalRequest: Identifiable, Sendable {
     public var repeatableRead = false
     public var redact = false
     public var credentialHeader: String?
+    public var keyFingerprint: String?
+    public var selectedSets: [String: [String]] = [:]
+    public var overriddenVariables: [String] = []
     public internal(set) var hasMatchingGrant = false
-    public var allowsSession: Bool { !hasMatchingGrant && (source == "zv" || repeatableRead) }
+    var repeatableCommand = false
+    public var allowsSession: Bool { !hasMatchingGrant && (source == "zv" || repeatableRead || repeatableCommand) }
     public var allowsAlways: Bool { !hasMatchingGrant && !highRisk && source == "zv" }
 }
 
@@ -170,7 +174,9 @@ struct CLISessionGrant {
     let lease: UUID?
     var uses: Int
 
-    var remainingReads: Int? { lease == nil ? nil : max(0, AgentPolicy.readLimit - uses) }
+    var command: MCPCommandBinding?
+    var commandPreview: String?
+    var remainingReads: Int? { command != nil || lease == nil ? nil : max(0, AgentPolicy.readLimit - uses) }
     var canReuse: Bool { remainingReads != 0 }
 }
 
@@ -240,7 +246,10 @@ extension VaultStore {
 
     public nonisolated static func isInterpreter(_ executable: String) -> Bool {
         let name = (executable as NSString).lastPathComponent.lowercased()
-        return interpreters.contains(name) || name.hasPrefix("python") || name.hasPrefix("pypy")
+        // Versioned interpreter binaries may be the resolved target of a system symlink.
+        let base = name.prefix { !$0.isNumber }
+        return interpreters.contains(String(base)) || name.hasPrefix("python") || name.hasPrefix("pypy") ||
+            ["wish", "swift", "jshell", "jrunscript"].contains(String(base))
     }
 
     // MARK: Management
@@ -268,7 +277,10 @@ extension VaultStore {
         if rules?.isEmpty != false && cliGrants[session, default: []].isEmpty {
             return GrantSnapshot(grants: [], rulesUnavailable: rules == nil)
         }
-        let entries = try usable(.environment, session)
+        let all = Self.unconflicted(try heads(session))
+        let entries = all.filter { $0.value?.kind == .environment }
+        let named = entries.named
+        let keys = all.filter { $0.value?.kind == .ssh }.named
         let current = Dictionary(uniqueKeysWithValues: entries.map { ($0.id, $0) })
         var result = (rules ?? []).compactMap { rule -> ActiveGrant? in
             guard rule.source == "zv", let revision = current[rule.revision], revision.item == rule.item,
@@ -285,11 +297,16 @@ extension VaultStore {
             if grant.source != "zv" {
                 guard let pair, pair.session == session, isActiveMCP(pair) else { continue }
             }
-            result.append(ActiveGrant(id: grant.id, item: revision.item, title: entry.title, scope: grant.variables,
+            if let command = grant.command {
+                guard command.revisions.allSatisfy({ named[$0.key]?.id == $0.value }) else { continue }
+                if let key = grant.sshKey, keys[key]?.id != command.keyRevision { continue }
+            }
+            let title = grant.command?.revisions.keys.sorted().joined(separator: " · ") ?? entry.title
+            result.append(ActiveGrant(id: grant.id, item: revision.item, title: title, scope: grant.variables,
                                       location: grant.location.path, directoryID: grant.location.directoryID, sshKey: grant.sshKey,
                                       expires: min(grant.expires, pair?.info.expires ?? .distantFuture),
                                       connection: pair?.info, remainingReads: grant.remainingReads,
-                                      originalCommand: grant.originalCommand, redact: grant.redact))
+                                      originalCommand: grant.originalCommand, commandPreview: grant.commandPreview, redact: grant.redact))
         }
         result.sort { ($0.expires ?? .distantFuture) < ($1.expires ?? .distantFuture) }
         return GrantSnapshot(grants: result, rulesUnavailable: rules == nil)
@@ -379,7 +396,7 @@ extension VaultStore {
         try readLog(CLIRules.self, db: db, box: box)
     }
 
-    private func recordCLI(_ event: CLIAuditEvent, box: Box, updateRules: ((Database) throws -> Void)? = nil) throws {
+    func recordCLI(_ event: CLIAuditEvent, box: Box, updateRules: ((Database) throws -> Void)? = nil) throws {
         try recordCLI([event], box: box, updateRules: updateRules)
     }
 
@@ -425,7 +442,7 @@ extension VaultStore {
         return clean.utf8.count <= limit ? clean : String(decoding: clean.utf8.prefix(limit), as: UTF8.self)
     }
 
-    private func event(_ attempt: Attempt, box: Box, _ result: CLIAuditEvent.Result) -> CLIAuditEvent {
+    func event(_ attempt: Attempt, box: Box, _ result: CLIAuditEvent.Result) -> CLIAuditEvent {
         CLIAuditEvent(id: attempt.id, time: now(), source: attempt.source, trace: attempt.trace, result: result, tier: attempt.tier, box: box.id,
                       item: attempt.item, variables: Array(attempt.variables.prefix(256)),
                       argv0: attempt.argv0, cwd: attempt.cwd)
@@ -442,7 +459,7 @@ extension VaultStore {
                 // Keep the revocation target until every read under this grant has settled.
                 return agentTransfers[lease]?.values.contains { $0.grantID == grant.id } != true
             }
-            if grant.lease == nil { expired.append(grant) }
+            if grant.lease == nil || grant.command != nil { expired.append(grant) }
             return true
         }
         guard !expired.isEmpty else { return }
@@ -451,11 +468,19 @@ extension VaultStore {
             var trace = AccessTrace(started: time)
             trace.grantID = grant.id
             trace.directoryID = grant.location.directoryID
-            return CLIAuditEvent(id: UUID(), time: time, source: "zv_session_expired", trace: trace,
+            if let lease = grant.lease, let pair = mcpPairs[lease] { trace.attach(pair) }
+            let source = grant.command == nil ? "zv_session_expired" : "mcp_session_expired"
+            return CLIAuditEvent(id: UUID(), time: time, source: source, trace: trace,
                                  result: .expired, tier: .session, box: session.box.id, item: grant.item,
                                  variables: [], argv0: grant.originalCommand ?? "", cwd: grant.location.path)
         }
         try? recordCLI(events, box: session.box)
+    }
+
+    func commandGrantActive(_ id: UUID, session: Session) -> Bool {
+        // Observing expiry during execution must be as final as observing it in Access.
+        pruneExpiredGrants(session)
+        return cliGrants[session]?.contains { $0.id == id && $0.command != nil } == true
     }
 
     private func grantIndex(_ session: Session, revision: UUID, scope: CLIScope, matching id: UUID? = nil) -> Int? {
@@ -463,7 +488,7 @@ extension VaultStore {
         return cliGrants[session]?.firstIndex {
             $0.canReuse && (id == nil || $0.id == id) && $0.revision == revision && $0.variables == scope.names && $0.location == scope.location
                 && $0.source == scope.source && $0.sshKey == scope.sshKey && $0.redact == scope.redact
-                && $0.lease == scope.lease
+                && $0.lease == scope.lease && $0.command == scope.command
         }
     }
 
@@ -525,7 +550,7 @@ extension VaultStore {
 
     // Only initial pairing can unlock. A pending operation belongs to the exact
     // connection verified by the socket, even if a new bridge reuses its lease.
-    private func pairedSession(_ pair: MCPPairing, host: CLIHost, attempt: inout Attempt) async throws -> Session {
+    func pairedSession(_ pair: MCPPairing, host: CLIHost, attempt: inout Attempt) async throws -> Session {
         attempt.box = pair.session.box
         attempt.trace.attach(pair)
         guard isActiveMCP(pair), await host.session() == pair.session,
@@ -538,7 +563,7 @@ extension VaultStore {
     func describeCapabilities(vault: String, set: String?, source: String = "zv", cwd: String = "", connection: MCPPairing? = nil, host: CLIHost) async throws -> CLICapabilities {
         guard (source == "zv" && connection == nil) || (source == "mcp" && connection != nil) else { throw CLIError.refused }
         var attempt = Attempt(trace: AccessTrace(started: now()), box: nil, variables: [],
-                              argv0: connection == nil ? "zv vars" : "list_capabilities",
+                              argv0: connection == nil ? "zv vars" : "list_credentials",
                               cwd: Self.displayable(cwd, limit: 2048), source: source + "_describe")
         do {
             let session: Session
@@ -568,13 +593,18 @@ extension VaultStore {
         var services: [CLICapabilities.ServiceName] = []
         var keys: [CLICapabilities.SSHKeyName] = []
         for (name, revision) in entries.filter({ $0.value?.kind == .environment }).named {
-            if let project, !project.services.contains(name) { continue }
+            if let project, !project.services.contains(name), project.credentials?[name] == nil { continue }
             guard let entry = revision.value, let fields = try? EnvironmentSet.parse(entry.secret) else { continue }
+            if let requested = project?.credentials?[name], !entry.isHTTPOnly,
+               requested.allSatisfy({ !MCPExecution.protected($0) && fields[$0] != nil }) {
+                // The paired client learns set names only. Never enumerate the vault's other variables.
+                sets.append(.init(name: name, variables: []))
+            }
             if project == nil, !entry.isHTTPOnly, set == nil || set == "" || name == set {
                 let names = EnvironmentSet.variables(fields).keys.sorted()
                 if !names.isEmpty { sets.append(.init(name: name, variables: names)) }
             }
-            if let service = try? HTTPService.parse(fields) {
+            if project?.services.contains(name) != false, let service = try? HTTPService.parse(fields) {
                 services.append(.init(name: name, base: project == nil ? nil : service.origin,
                                       allow: project == nil ? nil : service.allow.map(\.text)))
             }
@@ -613,6 +643,7 @@ extension VaultStore {
                     argv: request.argv, cwd: request.cwd, highRisk: false, interpreter: false, source: "mcp_ssh",
                     sshKey: name, http: nil, afterUnlock: attempt.afterUnlock)
                 approval.connection = pair.info
+                approval.keyFingerprint = selected.fingerprint
                 approval.requestPreview = try AccessJSON.approval(request.argv)
                 let decision = try await ask(approval, host: host, attempt: &attempt)
                 try Task.checkCancellation()
@@ -693,7 +724,7 @@ extension VaultStore {
     }
 
     /// Everything a standing rule or Session grant is bound to.
-    private struct CLIScope {
+    struct CLIScope {
         let item: UUID
         let names: [String]
         let location: GrantLocation
@@ -701,6 +732,8 @@ extension VaultStore {
         let sshKey: String?
         let pair: MCPPairing?
         var lease: UUID? { pair?.lease }
+        var command: MCPCommandBinding?
+        var commandPreview: String?
         let redact: Bool?
 
         func matches(_ rule: CLIRule, revision: UUID) -> Bool {
@@ -717,7 +750,7 @@ extension VaultStore {
     }
 
     /// Standing rule, live Session grant, or an approval from the host followed by the system prompt.
-    private func authorize(_ session: Session, selected: Revision, scope: CLIScope, approval: CLIApprovalRequest, prompt: String,
+    func authorize(_ session: Session, selected: Revision, scope: CLIScope, approval: CLIApprovalRequest, prompt: String,
                            attempt: inout Attempt, host: CLIHost) async throws {
         guard let entry = selected.value else { throw VaultError.invalid }
         var approval = approval
@@ -754,6 +787,10 @@ extension VaultStore {
         let decision = try await ask(approval, host: host, attempt: &attempt)
         switch decision {
         case .deny, .pairStatus, .pairOutput: throw CLIError.refused
+        case .onceOutput:
+            guard source == "mcp_run" else { throw CLIError.refused }
+            attempt.trace.returnsOutput = true
+            tier = .once
         case .once: tier = .once
         case .session:
             guard approval.allowsSession, source == "zv" || leaseActive else { throw CLIError.refused }
@@ -777,7 +814,7 @@ extension VaultStore {
 
     /// No suspension between the last scope check and delivery. A failed audit must not
     /// publish a grant. Persistent rules share the audit transaction, memory changes follow it.
-    private func commitAuthorization(_ session: Session, selected: Revision, scope: CLIScope,
+    func commitAuthorization(_ session: Session, selected: Revision, scope: CLIScope,
                                      attempt pending: inout Attempt, result: CLIAuditEvent.Result) throws {
         try Task.checkCancellation()
         let current = try usable(.environment, session)
@@ -808,12 +845,13 @@ extension VaultStore {
                 else { throw CLIError.refused }
             }
         case (.session, .approved):
-            let ttl = scope.lease == nil ? Self.cliSessionTTL : AgentPolicy.lifetime
+            let ttl = scope.lease == nil || scope.command != nil ? Self.cliSessionTTL : AgentPolicy.lifetime
             let grant = CLISessionGrant(id: attempt.id, item: selected.item, revision: selected.id, variables: scope.names, location: scope.location,
                                         expires: now().addingTimeInterval(ttl), deadline: .now.advanced(by: .seconds(ttl)),
-                                        originalCommand: scope.source == "zv" ? attempt.argv0 : nil,
+                                        originalCommand: scope.source == "zv" || scope.command != nil ? attempt.argv0 : nil,
                                         source: scope.source, sshKey: scope.sshKey,
-                                        redact: scope.redact, lease: scope.lease, uses: 1)
+                                        redact: scope.redact, lease: scope.lease, uses: 1, command: scope.command,
+                                        commandPreview: scope.commandPreview)
             try recordCLI(audit, box: box) { db in
                 if scope.source == "zv", !entry.isHighRisk,
                    try self.readCLIRules(db, box: box).items.contains(where: { scope.matches($0, revision: selected.id) }) {
@@ -826,7 +864,7 @@ extension VaultStore {
                   let index = grantIndex(session, revision: selected.id, scope: scope, matching: id)
             else { throw CLIError.refused }
             try recordCLI(audit, box: box)
-            if scope.lease != nil {
+            if scope.lease != nil && scope.command == nil {
                 cliGrants[session]![index].uses += 1
             }
         default: throw CLIError.refused

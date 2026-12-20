@@ -846,7 +846,7 @@ struct DeveloperSettings: View {
             Divider()
             SetupValue(title: L("启动参数"), value: "mcp", symbol: "chevron.left.forwardslash.chevron.right", expandable: false)
         }
-        Text(L("在客户端中添加本地 stdio 服务，分别填写命令和参数。请在项目的 .zv.toml 中指定保险箱和允许使用的服务或 SSH 密钥。"))
+        Text(L("在客户端中添加本地 stdio 服务，分别填写命令和参数。请在项目的 .zv.toml 中声明保险箱、环境变量集或 SSH 密钥。"))
             .font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
         Label(L("首次连接时，请在 ZeroVault 中核对项目目录和访问范围后再批准配对。"), systemImage: "checkmark.shield")
             .font(.callout).foregroundStyle(VaultPalette.teal)

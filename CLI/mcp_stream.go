@@ -49,9 +49,9 @@ type toolCall struct {
 	cancel context.CancelFunc
 }
 
-func startTool(parent context.Context, b mcpBroker, req rpcRequest, results chan<- *rpcResponse, queued bool) *toolCall {
+func startTool(parent context.Context, b mcpBroker, req rpcRequest, results chan<- *rpcResponse, queued, clean bool) *toolCall {
 	ctx, cancel := context.WithCancel(parent)
-	server := mcpServer{b: b, ctx: ctx, queued: queued}
+	server := mcpServer{b: b, ctx: ctx, queued: queued, clean: clean}
 	go func() { results <- server.handle(req) }()
 	return &toolCall{id: req.key, ctx: ctx, cancel: cancel}
 }
@@ -72,7 +72,7 @@ func queuedIndex(queue []waitingTool, id string) int {
 	return slices.IndexFunc(queue, func(r waitingTool) bool { return r.key == id })
 }
 
-func runMCP(in io.Reader, out io.Writer, b mcpBroker) error {
+func runMCP(in io.Reader, out io.Writer, b mcpBroker, clean bool) error {
 	// Termination belongs to the bridge for its entire lifetime, including
 	// while git or ssh owns the active tool. Cancelling closes its scope.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
@@ -109,7 +109,7 @@ func runMCP(in io.Reader, out io.Writer, b mcpBroker) error {
 			if active == nil && len(queue) > 0 {
 				next := queue[0]
 				queue = slices.Delete(queue, 0, 1)
-				active = startTool(ctx, b, next.rpcRequest, results, next.behindTool)
+				active = startTool(ctx, b, next.rpcRequest, results, next.behindTool, clean)
 			}
 		} else if written == nil {
 			written = make(chan error, 1)

@@ -640,3 +640,45 @@ extension MenuTests {
         }
     }
 }
+
+extension MenuTests {
+    func testCLIProjectCopiesOnlyNamesAndRechecksHeads() async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let model = try await unlockedMenuModel(clipboard: board)
+        let session = try XCTUnwrap(model.session)
+        let entry = Entry(kind: .environment, title: "mock/\"dev\"", secret: "Z=mock-private\nA=mock-other")
+        let revision = Revision(id: UUID(), item: UUID(), parents: [], value: entry)
+        model.heads = [revision]
+        XCTAssertTrue(model.copyCLIProject(revision, session: session))
+        XCTAssertEqual(board.string(forType: .string), #"vault = "Mock""# + "\n" +
+                       #"set = "mock/\"dev\"""# + "\n" + #"vars = ["A","Z"]"# + "\n")
+        XCTAssertTrue(model.copyCLIProject(revision, session: session, mcp: true))
+        XCTAssertEqual(board.string(forType: .string), #"vault = "Mock""# + "\n[mcp.credentials]\n" +
+                       #""mock/\"dev\"" = ["A","Z"]"# + "\n")
+        for item in [UUID(), revision.item] {
+            model.heads = [revision, Revision(id: UUID(), item: item, parents: [], value: entry)]
+            board.clearContents()
+            XCTAssertFalse(model.copyCLIProject(revision, session: session))
+            XCTAssertNil(board.string(forType: .string))
+        }
+        model.heads = [revision]
+        model.lock()
+        XCTAssertFalse(model.copyCLIProject(revision, session: session))
+        XCTAssertNil(board.string(forType: .string))
+    }
+
+    func testCLIProjectRejectsMissingOrRestrictedVariablesAndOmitsPrivateKey() throws {
+        func declaration(_ entry: Entry) throws -> String {
+            let revision = Revision(id: UUID(), item: UUID(), parents: [], value: entry)
+            return try VaultStore.cliProjectDeclaration(for: revision, vault: "Mock", heads: [revision])
+        }
+        var env = Entry(kind: .environment, title: "mock", secret: "")
+        XCTAssertThrowsError(try declaration(env))
+        env.secret = "TOKEN=mock"
+        env.tags = ["http-only"]
+        XCTAssertThrowsError(try declaration(env))
+        let key = Entry(kind: .ssh, title: "mock-key", secret: try SSHIdentity.generate(.ed25519))
+        XCTAssertEqual(try declaration(key), "vault = \"Mock\"\nssh_key = [\"mock-key\"]\n")
+    }
+}

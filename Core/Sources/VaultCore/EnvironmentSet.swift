@@ -100,3 +100,54 @@ struct CLIEnvironmentDelivery: Codable, Sendable {
         return (scope.sorted(), fields.filter { sources.contains($0.key) })
     }
 }
+
+#if os(macOS)
+extension VaultStore {
+    public enum ProjectDeclarationError: Error {
+        case stale, name, key, variables, restricted
+    }
+
+    /// TOML basic strings and arrays of validated single-line names share JSON's quoting rules.
+    public static func cliProjectDeclaration(for revision: Revision, vault: String, heads: [Revision], mcp: Bool = false) throws -> String {
+        guard let entry = revision.value, heads.filter({ $0.item == revision.item }) == [revision] else {
+            throw ProjectDeclarationError.stale
+        }
+        let candidates = unconflicted(heads).filter { $0.value?.kind == entry.kind }
+        guard candidates.named[entry.title]?.id == revision.id else { throw ProjectDeclarationError.name }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .withoutEscapingSlashes
+        func quoted<T: Encodable>(_ value: T) throws -> String {
+            String(decoding: try encoder.encode(value), as: UTF8.self)
+        }
+        guard AgentPolicy.scopeName(vault) else { throw ProjectDeclarationError.name }
+        if mcp && (entry.title == "*" || !AgentPolicy.scopeName(entry.title, limit: 128)) {
+            throw ProjectDeclarationError.name
+        }
+        let box = try quoted(vault)
+        let name = try quoted(entry.title)
+        let fields: String
+        switch entry.kind {
+        case .ssh:
+            guard sshScopes(candidates)[entry.title]?.first?.revision == revision.id else {
+                throw ProjectDeclarationError.key
+            }
+            fields = "ssh_key = [\(name)]"
+        case .environment:
+            guard !entry.isHTTPOnly else { throw ProjectDeclarationError.restricted }
+            guard let names = try? EnvironmentSet.summary(entry.secret).names, !names.isEmpty,
+                  names.allSatisfy({ $0.utf8.count <= 256 }) else {
+                throw ProjectDeclarationError.variables
+            }
+            guard names.count <= 256, !mcp || !names.contains(where: MCPExecution.protected) else {
+                throw ProjectDeclarationError.variables
+            }
+            fields = mcp ? "[mcp.credentials]\n\(name) = \(try quoted(names))"
+                         : "set = \(name)\nvars = \(try quoted(names))"
+        default: throw ProjectDeclarationError.stale
+        }
+        let text = "vault = \(box)\n\(fields)\n"
+        guard text.utf8.count <= 65536 else { throw ProjectDeclarationError.variables }
+        return text
+    }
+}
+#endif

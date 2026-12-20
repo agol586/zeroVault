@@ -115,6 +115,29 @@ struct DetailAccess {
     }
 }
 
+#if os(macOS)
+extension VaultWorkspace {
+    func copyCLIProject(_ revision: Revision, session expected: Session, mcp: Bool = false) -> Bool {
+        guard session == expected, !hasDamagedRevisions else { return false }
+        do {
+            let text = try VaultStore.cliProjectDeclaration(for: revision, vault: expected.box.name, heads: heads, mcp: mcp)
+            return copySecret(text, from: revision, session: expected)
+        } catch VaultStore.ProjectDeclarationError.name {
+            self.error = L("请检查保险箱和条目名称。编辑同类重名条目后重试。")
+        } catch VaultStore.ProjectDeclarationError.key {
+            self.error = L("请检查 SSH 密钥在本机是否可用，以及公钥是否重复。")
+        } catch VaultStore.ProjectDeclarationError.variables {
+            self.error = L("请编辑环境变量集，检查变量名和配置大小后重试。")
+        } catch VaultStore.ProjectDeclarationError.restricted {
+            self.error = L("仅限 HTTP 代理，zv run 无法读取变量值。")
+        } catch {
+            self.error = L("请重新打开条目，解决版本冲突后重试。")
+        }
+        return false
+    }
+}
+#endif
+
 struct AssetSummary: View {
     let entry: Entry
     let revision: Revision
@@ -482,6 +505,22 @@ struct AssetSummary: View {
     }
 
     var body: some View {
+        #if os(macOS)
+        if (entry.kind == .ssh || entry.kind == .environment), let session = model.session {
+            if singleVersion && !entry.isHTTPOnly {
+                VaultCopyAction(L("复制 CLI 项目声明（.zv.toml）")) {
+                    model.copyCLIProject(revision, session: session)
+                }
+                .disabled(model.hasDamagedRevisions)
+                VaultCopyAction(L("复制 MCP 项目声明（.zv.toml）")) {
+                    model.copyCLIProject(revision, session: session, mcp: true)
+                }
+                .disabled(model.hasDamagedRevisions)
+            } else if !singleVersion {
+                Text(L("请重新打开条目，解决版本冲突后重试。")).foregroundStyle(.secondary)
+            }
+        }
+        #endif
         switch entry.kind {
         case .hardware:
             protectedPanel(hardwareDetail)

@@ -986,7 +986,7 @@ final class WorkspaceIntegrationTests: XCTestCase {
         let ssh = SSHAgentRequest(id: UUID(), box: session.box, process: "ssh", applicationName: "Mock",
                                   purpose: .signature(namespace: "git"), fingerprint: "SHA256:mock", requestID: "mock")
         try check(SSHApprovalView(model: model, request: ssh))
-        for source in ["zv", "mcp_pair", "mcp_ssh"] {
+        for source in ["zv", "mcp_pair", "mcp_ssh", "mcp_run"] {
             var request = CLIApprovalRequest(id: UUID(), box: session.box, set: "Mock", item: UUID(),
                 variables: [], argv: ["/usr/bin/true"], cwd: "/tmp/mock", highRisk: false,
                 interpreter: false, source: source, sshKey: nil, http: nil, afterUnlock: false)
@@ -1071,7 +1071,7 @@ final class WorkspaceIntegrationTests: XCTestCase {
         pairing.bridgePID = 42
         mountApprovalSheet(CLIPromptView(model: model, prompt: .approve(pairing)))
         mountApprovalSheet(AgentSessionsView(access: AccessState(), connectionID: nil, history: { _ in }, refresh: {},
-                                             pause: {}, resume: {}, revoke: { _ in }).frame(width: 460))
+                                             revoke: { _ in }).frame(width: 460))
         for language in [AppLanguage.en, .zhHans] {
             L10n.setOverride(language)
             defer { L10n.setOverride(.system) }
@@ -1082,6 +1082,14 @@ final class WorkspaceIntegrationTests: XCTestCase {
             selection.bridgePID = 42
             mountApprovalSheet(CLIPromptView(model: model, prompt: .approve(selection))
                 .background(Color(nsColor: .windowBackgroundColor)), snapshot: language, variant: "ZV_MCP_SSH_SNAPSHOT")
+            let names = (1...32).map { "mock-environment-\($0)" }
+            var command = CLIApprovalRequest(id: UUID(), box: session.box, set: names.joined(separator: " · "), item: UUID(),
+                variables: [], argv: ["/usr/bin/true", longValue], cwd: "/tmp/mock", highRisk: false,
+                interpreter: false, source: "mcp_run", sshKey: nil, http: nil, afterUnlock: false)
+            command.requestPreview = try AccessJSON.approval(command.argv)
+            command.selectedSets = Dictionary(uniqueKeysWithValues: names.enumerated().map { ($1, ["MOCK_\($0)"]) })
+            command.repeatableCommand = true
+            mountApprovalSheet(CLIPromptView(model: model, prompt: .approve(command)))
             var existing = CLIApprovalRequest(id: UUID(), box: session.box, set: "Mock", item: UUID(),
                                               variables: ["MODE"], argv: ["/usr/bin/env"], cwd: "/tmp/mock",
                                               highRisk: false, interpreter: true, source: "zv",

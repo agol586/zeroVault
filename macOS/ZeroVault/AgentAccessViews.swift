@@ -7,12 +7,15 @@ private struct AgentScopeView: View {
     var compact = false
 
     var body: some View {
-        scope(L("HTTP 服务"), symbol: "globe", items: project.services)
-        if !compact && !project.services.isEmpty {
-            Text(L("配对后，客户端可查看这些服务的地址和允许的请求规则。"))
+        scope(L("SSH 密钥"), symbol: "key", items: project.keys)
+        let sets = project.credentials ?? [:]
+        ForEach(sets.keys.sorted(), id: \.self) { name in
+            scope(name, symbol: "tray", items: sets[name] ?? [])
+        }
+        if !compact {
+            Text(project.clean == true ? L("仅基础环境") : L("执行的命令可读取启动环境中已有的凭证。可用 zv mcp --clean-env 精简环境。"))
                 .font(.callout).foregroundStyle(.secondary)
         }
-        scope(L("SSH 密钥"), symbol: "key", items: project.keys)
     }
 
     @ViewBuilder private func scope(_ title: String, symbol: String, items: [String]) -> some View {
@@ -32,12 +35,14 @@ struct AgentApprovalView: View {
     let request: CLIApprovalRequest
     let deadline: ContinuousClock.Instant?
     let answer: (CLIApprovalDecision) -> Void
-    @State private var shareOutput = false
+    @State private var output = false
+    @State private var reuse = false
+    private var execution: Bool { request.source == "mcp_run" }
 
     private var pairing: Bool { request.project != nil }
     private var title: String {
         if pairing { return L("配对本机 MCP 连接？") }
-        return request.http == nil ? L("允许 MCP 选用 SSH 密钥？") : L("允许 MCP 发送 HTTP 请求？")
+        return execution ? L("允许此命令使用%@？", request.set) : L("允许 MCP 选用 SSH 密钥？")
     }
 
     var body: some View {
@@ -45,66 +50,62 @@ struct AgentApprovalView: View {
             let pid = request.bridgePID ?? request.connection?.pid
             ApprovalHeading(title: title, subtitle: pid.map { "zv mcp · PID " + String($0) } ?? "zv mcp",
                             symbol: pairing ? "link" : "checkmark.shield", deadline: deadline, recordID: request.id)
+                .lineLimit(2)
             Text(L("仅验证本机 zv 进程，无法验证上游模型。")).font(.callout).foregroundStyle(.secondary)
-            if request.http != nil {
-                Label(request.cwd, systemImage: "arrow.up.right.square")
-                    .font(.headline.monospaced()).textSelection(.enabled)
-                if let header = request.credentialHeader {
-                    Text(L("ZeroVault 将凭证写入 %@ 请求头并发送给此服务。", header))
-                        .font(.callout).foregroundStyle(.secondary)
-                }
-            }
             ScrollView {
                 VStack(alignment: .leading, spacing: 9) {
                     LabeledContent(L("保险箱"), value: request.box.name)
-                    LabeledContent(L("工作目录"), value: request.connection?.directory ?? request.cwd)
+                    LabeledContent(L("工作目录"), value: request.cwd)
                     if let project = request.project {
                         AgentScopeView(project: project)
-                    } else if let http = request.http {
-                        LabeledContent(L("服务"), value: request.set)
-                        LabeledContent(L("HTTP 请求"), value: http)
-                        LabeledContent(L("匹配规则"), value: request.variables.joined(separator: ", "))
-                        if let preview = request.requestPreview {
-                            Text(L("请求详情（注入凭证前）")).font(.headline)
-                            Text(verbatim: preview).font(.caption.monospaced())
-                        }
                     } else {
-                        LabeledContent(L("SSH 密钥"), value: request.sshKey ?? "—")
                         Text(L("完整参数")).font(.headline)
                         Text(verbatim: request.requestPreview ?? "—").font(.caption.monospaced())
+                        Text(request.connection?.project.clean == true ? L("仅基础环境") : L("父进程环境"))
+                        if execution {
+                            ForEach(request.selectedSets.keys.sorted(), id: \.self) { set in
+                                LabeledContent(set, value: (request.selectedSets[set] ?? []).joined(separator: ", "))
+                            }
+                            if !request.overriddenVariables.isEmpty {
+                                LabeledContent(L("覆盖同名变量"), value: request.overriddenVariables.joined(separator: ", "))
+                            }
+                        }
+                        if let key = request.sshKey { LabeledContent(L("SSH 密钥"), value: key) }
+                        if let fingerprint = request.keyFingerprint {
+                            Text(verbatim: fingerprint).font(.caption.monospaced())
+                            if execution { Text(L("签名需单独审批。")) }
+                        }
                     }
                 }
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled).padding(12)
             }
-            .frame(height: 174).background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
+            .frame(height: pairing ? 174 : 222).background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
             if pairing {
                 Text(L("配对后可查看以上名称，操作需另行审批。配对最长 30 分钟，锁箱或断开即失效。"))
-                if request.project?.services.isEmpty == false {
-                    Toggle(L("向客户端返回脱敏后的 HTTP 响应"), isOn: $shareOutput)
-                    Text(L("默认只返回状态。响应可能包含业务数据并被发送到模型服务商。"))
-                        .foregroundStyle(shareOutput ? Color.orange : Color.secondary)
+            } else if execution {
+                Label(request.interpreter ? L("解释器可执行脚本。它及其子进程可读取继承的环境变量和获批的保险箱变量。仅返回状态也不限制网络访问。") : L("此命令及其子进程可读取继承的环境变量和获批的保险箱变量。仅返回状态也不限制网络访问。"),
+                      systemImage: "exclamationmark.triangle").foregroundStyle(VaultPalette.warning)
+                Toggle(L("仅本次返回脱敏输出"), isOn: $output)
+                    .onChange(of: output) { _, enabled in if enabled { reuse = false } }
+                if output {
+                    Text(L("输出可能进入模型上下文并发送给模型服务商。继承的凭证和变形后的秘密可能无法脱敏。"))
+                        .foregroundStyle(VaultPalette.warning)
+                } else if request.allowsSession {
+                    Toggle(L("本次会话允许相同命令（最长 10 分钟）"), isOn: $reuse)
+                    Text(L("仅返回退出状态。只在信任程序、工作目录和插件时复用。")).font(.callout)
+                } else {
+                    Text(L("仅返回退出状态")).font(.callout)
                 }
             } else {
-                if request.http != nil {
-                    let output = request.connection?.returnsOutput == true
-                    Label(output ? L("脱敏后的响应可能包含业务数据，并被发送给模型服务商。")
-                                 : L("仅回传 HTTP 状态码，不回传响应头或正文。"),
-                          systemImage: output ? "exclamationmark.triangle" : "arrow.down.circle")
-                        .foregroundStyle(output ? VaultPalette.warning : VaultPalette.steel)
-                } else {
-                    Label(L("仅允许本次选钥。签名需单独审批，MCP 仅回传执行状态。"), systemImage: "signature")
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                if request.highRisk { Label(L("高风险操作，仅限一次"), systemImage: "exclamationmark.triangle").foregroundStyle(.orange) }
-                if request.repeatableRead { Text(L("重复授权仅限此读取请求，配对到期前最多 10 次。")) }
+                Label(L("仅允许本次选钥。签名需单独审批，MCP 仅回传执行状态。"), systemImage: "signature")
+                    .fixedSize(horizontal: false, vertical: true)
             }
             HStack {
                 Button(L("拒绝")) { answer(.deny) }.keyboardShortcut(.cancelAction)
                 Spacer()
-                if request.repeatableRead { Button(L("允许重复读取")) { answer(.session) } }
-                Button(pairing ? L("配对") : L("允许一次")) {
-                    answer(pairing ? (shareOutput ? .pairOutput : .pairStatus) : .once)
+                Button(pairing ? L("配对") : reuse ? L("允许相同命令") : L("允许一次")) {
+                    answer(pairing ? .pairStatus : output ? .onceOutput : reuse ? .session : .once)
                 }.buttonStyle(.borderedProminent)
             }
         }
@@ -148,8 +149,6 @@ struct AgentSessionsView: View {
     let connectionID: UUID?
     let history: (ActivityScope) -> Void
     let refresh: () -> Void
-    let pause: () -> Void
-    let resume: () -> Void
     let revoke: (MCPConnectionInfo) -> Void
 
     var body: some View {
@@ -159,13 +158,6 @@ struct AgentSessionsView: View {
                 Label(L("MCP 连接"), systemImage: "link").font(.headline).accessibilityAddTraits(.isHeader)
                 if !visible.isEmpty { Text(visible.count.formatted()).foregroundStyle(.secondary) }
                 Spacer()
-                if connectionID == nil, let status = access.mcp {
-                    if status.paused {
-                        Button(L("恢复接入"), action: resume)
-                    } else {
-                        Button(L("暂停所有保险箱的 MCP"), action: pause)
-                    }
-                }
             }
             if access.mcp?.paused == true {
                 Text(L("已暂停。恢复后须重新配对。")).foregroundStyle(.secondary)
@@ -188,10 +180,20 @@ struct AgentSessionsView: View {
                 } details: {
                     AgentScopeView(project: pair.project)
                     LabeledContent(L("连接标识"), value: pair.id.uuidString)
+                    let related = access.currentGrants.filter { $0.connectionID == pair.id }
+                    if access.grants == nil {
+                        Text(L("关联授权数量未知"))
+                    } else if related.isEmpty {
+                        Text(L("已配对，暂无有效授权"))
+                    } else {
+                        ForEach(related) { grant in
+                            LabeledContent(grant.title, value: ApprovalReference.short(grant.id))
+                        }
+                    }
                 } revoke: {
-                    Button(L("撤销")) { revoke(pair) }
+                    Button(L("断开")) { revoke(pair) }
                         .keyboardShortcut(connectionID == pair.id ? KeyboardShortcut("r", modifiers: [.command, .option]) : nil)
-                        .accessibilityLabel(L("撤销 MCP 连接，进程号 %@", String(pair.pid)))
+                        .accessibilityLabel(L("断开 MCP 连接，进程号 %@", String(pair.pid)))
                         .accessibilityValue(Text(verbatim: pair.revocationSummary))
                 }
             }

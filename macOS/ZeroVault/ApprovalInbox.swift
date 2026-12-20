@@ -182,16 +182,20 @@ struct ApprovalInbox: View {
             VStack(alignment: .leading, spacing: 10) {
                 Text(L("待审批（%d）", model.pendingApprovalCount)).font(.title3.bold())
                 Text(L("选择请求查看详情。超时后请重新发起请求。")).font(.callout).foregroundStyle(.secondary)
-                if let prompt = model.cliPrompt {
-                    let summary = prompt.inboxSummary
-                    row(summary.title, summary.subtitle, summary.symbol, prompt.id) { model.focusCLI(prompt) }
-                }
-                ForEach(model.sshRequests) { request in
-                    let blocked = model.sshSigningID != nil || (model.sshPresentedID != nil && model.sshPresentedID != request.id)
-                    row(request.approvalPurpose, [request.requestReference, request.selectionSummary, request.applicationName, request.process]
-                        .compactMap { $0 }.joined(separator: " · "), "signature", request.id) {
-                            model.presentSSHRequest(request)
-                        }.disabled(blocked)
+                let ids = model.sshRequests.map(\.id) + (model.cliPrompt.map { [$0.id] } ?? [])
+                let deadlines = model.approvalDeadlines
+                let now = ContinuousClock.now
+                ForEach(ids.sorted { (deadlines[$0] ?? now) < (deadlines[$1] ?? now) }, id: \.self) { id in
+                    if let prompt = model.cliPrompt, prompt.id == id {
+                        let summary = prompt.inboxSummary
+                        row(summary.title, summary.subtitle, summary.symbol, id) { model.focusCLI(prompt) }
+                    } else if let request = model.sshRequests.first(where: { $0.id == id }) {
+                        let blocked = model.sshSigningID != nil || (model.sshPresentedID != nil && model.sshPresentedID != id)
+                        row(request.approvalPurpose, [request.requestReference, request.selectionSummary, request.applicationName, request.process]
+                            .compactMap { $0 }.joined(separator: " · "), "signature", id) {
+                                model.presentSSHRequest(request)
+                            }.disabled(blocked)
+                    }
                 }
                 if model.sshSigningID != nil || model.sshPresentedID != nil {
                     Text(L("请先完成当前 SSH 请求。")).font(.caption).foregroundStyle(.secondary)

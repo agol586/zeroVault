@@ -19,6 +19,9 @@ struct SSHAgentScope: Sendable {
     let revision: UUID
     let blobs: [Data]
     let keyRevisions: Set<UUID>
+    // A combined selection is valid only while the entire command remains authorized.
+    var commandGrantID: UUID?
+    var environmentRevisions: [String: UUID] = [:]
 
     var selection: SSHSelectionReference {
         SSHSelectionReference(id: selectionID, connectionID: pair?.id, bridgePID: pair?.info.pid,
@@ -35,11 +38,16 @@ extension VaultStore {
     }
 
     func isActiveSSHScope(_ scope: SSHAgentScope) -> Bool {
-        isCurrentSession(scope.session) && (scope.pair.map(isActiveMCP) ?? true)
+        guard isCurrentSession(scope.session), scope.pair.map(isActiveMCP) ?? true else { return false }
+        return scope.commandGrantID.map { commandGrantActive($0, session: scope.session) } ?? true
     }
 
     func matchesSSHScope(_ scope: SSHAgentScope) throws -> Bool {
         guard isActiveSSHScope(scope) else { throw CLIError.refused }
+        if !scope.environmentRevisions.isEmpty {
+            let current = try usable(.environment, scope.session).named
+            guard scope.environmentRevisions.allSatisfy({ current[$0.key]?.id == $0.value }) else { return false }
+        }
         let keys = try usable(.ssh, scope.session)
         // Unchanged immutable revisions need no further private key parsing.
         if Set(keys.map(\.id)) == scope.keyRevisions { return true }

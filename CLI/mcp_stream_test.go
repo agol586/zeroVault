@@ -27,7 +27,7 @@ func mcpPipe(t *testing.T, b mcpBroker) (net.Conn, <-chan error) {
 	done := make(chan error, 1)
 	go func() {
 		defer server.Close()
-		done <- runMCP(server, server, b)
+		done <- runMCP(server, server, b, false)
 	}()
 	return client, done
 }
@@ -73,14 +73,14 @@ func TestMCPStreamCancellationAndEOF(t *testing.T) {
 				}
 			}
 			call := func(id string) {
-				write(fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"method":"tools/call","params":{"name":"http_request","arguments":{"cwd":%q,"service":"github","method":"GET","path":"/repos/a"}}}`, id, root))
+				write(fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"method":"tools/call","params":{"name":"list_credentials","arguments":{"cwd":%q}}}`, id, root))
 			}
 			call("-0")
 			var host net.Conn
 			select {
 			case host = <-seen:
 			case <-time.After(3 * time.Second):
-				t.Fatal("missing HTTP request")
+				t.Fatal("missing catalog request")
 			}
 			defer host.Close()
 			host.SetDeadline(time.Now().Add(4 * time.Second))
@@ -135,12 +135,12 @@ func TestMCPStreamCancellationAndEOF(t *testing.T) {
 				case retry := <-seen:
 					defer retry.Close()
 					retry.SetDeadline(time.Now().Add(3 * time.Second))
-					body := `{"status":200}`
+					body := `{"sets":[],"ssh_keys":[],"services":[]}`
 					if _, err := retry.Write(append([]byte{0, 0, 0, byte(len(body))}, body...)); err != nil {
 						t.Fatal(err)
 					}
 					var reply rpcResponse
-					if err := json.NewDecoder(client).Decode(&reply); err != nil || string(reply.ID) != "2" || reply.Error != nil || !strings.Contains(fmt.Sprint(reply.Result), `"status":200`) {
+					if err := json.NewDecoder(client).Decode(&reply); err != nil || string(reply.ID) != "2" || reply.Error != nil || !strings.Contains(fmt.Sprint(reply.Result), `"credentials":[]`) {
 						t.Fatalf("retry failed: %v %+v", err, reply)
 					}
 				case <-time.After(3 * time.Second):
@@ -178,7 +178,7 @@ func TestMCPCancelDuringPairingStopsBeforeOperation(t *testing.T) {
 	server := mcpServer{b: b, ctx: ctx}
 	args, _ := json.Marshal(map[string]string{"cwd": pairedProject(t)})
 	done := make(chan toolResult, 1)
-	go func() { done <- server.listCapabilities(args) }()
+	go func() { done <- server.listCredentials(args) }()
 	select {
 	case result := <-done:
 		if !result.IsError || b.leaseC != nil {
@@ -211,7 +211,7 @@ func TestMCPImmediateRetryWhileCancelledPairingDrains(t *testing.T) {
 	}()
 	call := func(id int, path string) {
 		t.Helper()
-		if _, err := fmt.Fprintf(client, `{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"list_capabilities","arguments":{"cwd":%q}}}`+"\n", id, path); err != nil {
+		if _, err := fmt.Fprintf(client, `{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"list_credentials","arguments":{"cwd":%q}}}`+"\n", id, path); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -267,7 +267,7 @@ func TestQueuedMCPCallDoesNotReopenFailedPairing(t *testing.T) {
 	client, done := mcpPipe(t, b)
 	decoder := json.NewDecoder(client)
 	for i := 1; i <= 2; i++ {
-		_, err := fmt.Fprintf(client, `{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"list_capabilities","arguments":{"cwd":%q}}}`+"\n", i, root)
+		_, err := fmt.Fprintf(client, `{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"list_credentials","arguments":{"cwd":%q}}}`+"\n", i, root)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -319,11 +319,11 @@ func TestMCPBlockedOutput(t *testing.T) {
 			go func() {
 				defer in.Close()
 				defer server.Close()
-				done <- runMCP(in, server, b)
+				done <- runMCP(in, server, b, false)
 			}()
 			call := func(id int) {
 				t.Helper()
-				_, err := fmt.Fprintf(client, `{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"list_capabilities","arguments":{"cwd":%q}}}`+"\n", id, project)
+				_, err := fmt.Fprintf(client, `{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"list_credentials","arguments":{"cwd":%q}}}`+"\n", id, project)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -390,11 +390,11 @@ type stalledReplyBroker struct {
 	ready, finish, checked chan struct{}
 }
 
-func (b *stalledReplyBroker) http(r request) (*httpReply, error) {
+func (b *stalledReplyBroker) describe(r request) (*capabilities, error) {
 	close(b.ready)
 	select {
 	case <-b.finish:
-		return &httpReply{Status: 200, Headers: map[string]string{}, Body: new("mock-private-response"), returnsOutput: true, Redacted: new(0), Truncated: new(false)}, nil
+		return b.caps, nil
 	case <-r.ctx.Done():
 		return nil, r.ctx.Err()
 	}
@@ -425,7 +425,7 @@ func TestMCPRechecksLeaseAfterBlockedPing(t *testing.T) {
 			t.Fatal("tool stopped before delivery")
 		}
 	}
-	fmt.Fprintf(client, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"http_request","arguments":{"cwd":%q,"service":"github","method":"GET","path":"/repos/a"}}}`+"\n", pairedProject(t))
+	fmt.Fprintf(client, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_credentials","arguments":{"cwd":%q}}}`+"\n", pairedProject(t))
 	wait(b.ready)
 	fmt.Fprintln(client, `{"jsonrpc":"2.0","id":2,"method":"ping"}`)
 	// The reader can accept the next line only after dispatching the ping.
@@ -462,7 +462,7 @@ func (b terminationBroker) scope(r request) (sshScope, error) {
 
 func TestMCPTerminationStopsChildAndBacklog(t *testing.T) {
 	if os.Getenv("ZV_TEST_MCP_TERMINATION") == "1" {
-		if err := runMCP(os.Stdin, os.Stdout, terminationBroker{newFake()}); err != nil {
+		if err := runMCP(os.Stdin, os.Stdout, terminationBroker{newFake()}, false); err != nil {
 			t.Fatal(err)
 		}
 		return
@@ -497,7 +497,7 @@ func checkBridgeTermination(t *testing.T, sig syscall.Signal) {
 		args := map[string]any{"cwd": project, "ssh_key": "deploy",
 			"argv": []string{"/usr/bin/git", "-c", "alias.mock=!" + script, "mock"}}
 		data, _ := json.Marshal(args)
-		if _, err := fmt.Fprintf(in, `{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"run_ssh","arguments":%s}}`+"\n", id, data); err != nil {
+		if _, err := fmt.Fprintf(in, `{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"run","arguments":%s}}`+"\n", id, data); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -559,17 +559,16 @@ func TestMCPAmbiguousRequestsNeverReachBroker(t *testing.T) {
 		`"id":1,"method":"ping","method":"tools/call"`,
 		`"id":1,"method":"ping","Method":"tools/call"`,
 	} {
-		line := fmt.Sprintf(`{"jsonrpc":"2.0",%s,"params":{"name":"list_capabilities","arguments":{"cwd":%q}}}`, fields, root)
+		line := fmt.Sprintf(`{"jsonrpc":"2.0",%s,"params":{"name":"list_credentials","arguments":{"cwd":%q}}}`, fields, root)
 		rpc(t, b, line)
 	}
 	for _, fields := range []string{
-		`"name":"run_ssh","name":"list_capabilities","arguments":{"cwd":%q}`,
-		`"name":"list_capabilities","arguments":{"cwd":"/","Cwd":%q}`,
-		`"name":"list_capabilities","arguments":{"cwd":%q,"vault":null}`,
-		`"name":"http_request","arguments":{"cwd":%q,"service":"github","method":"GET","path":"/repos/a","body":null}`,
-		`"name":"http_request","arguments":{"cwd":%q,"service":"github","method":"GET","path":"/repos/a","headers":{"X-Mock":null}}`,
-		`"name":"http_request","arguments":{"cwd":%q,"service":"github","method":"GET","method":"DELETE","path":"/repos/a"}`,
-		`"name":"http_request","arguments":{"cwd":%q,"service":"github","method":"GET","path":"/repos/a","query":{"q":"a","q":"b"}}`,
+		`"name":"run","name":"list_credentials","arguments":{"cwd":%q}`,
+		`"name":"list_credentials","arguments":{"cwd":"/","Cwd":%q}`,
+		`"name":"list_credentials","arguments":{"cwd":%q,"vault":null}`,
+		`"name":"run","arguments":{"cwd":%q,"argv":["git","--version"],"ssh_key":"deploy","clean":true}`,
+		`"name":"run","arguments":{"cwd":%q,"argv":["git","--version"],"ssh_key":"deploy","ssh_key":"other"}`,
+		`"name":"list_credentials","arguments":{"cwd":%q,"clean":false}`,
 	} {
 		line := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{%s}}`, fmt.Sprintf(fields, root))
 		rpc(t, b, line)

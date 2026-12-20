@@ -15,6 +15,8 @@ public struct SSHAgentPeer: Sendable {
         return processAncestry.contains(applicationPID)
     }
 
+    var parentPID: pid_t? { Self.processInfo(pid).map { pid_t($0.pbi_ppid) } }
+
     public var processAncestry: [pid_t] {
         var result: [pid_t] = []
         var current = pid
@@ -57,12 +59,11 @@ public final class DeveloperSockets: @unchecked Sendable {
     private var userInitiatedTests = Set<pid_t>()
     private var stopped = false
     private var bound: [URL] = []
-    private let cliRequirements: [SecRequirement]
+    let cliRequirements: [SecRequirement]
     private let store: VaultStore
     private let publicKeyFiles: SSHPublicKeyFiles
     private let sshReply: @Sendable (Data, SSHAgentPeer) async throws -> Data
     let cli: CLIHost
-    private let httpTransport: HTTPTransport
 
     public convenience init(directory: URL, trustedCLIHashes: Set<String> = [], store: VaultStore, session: Session) throws {
         try self.init(directory: directory, trustedCLIHashes: trustedCLIHashes, store: store,
@@ -80,8 +81,7 @@ public final class DeveloperSockets: @unchecked Sendable {
 
     public init(directory: URL, trustedCLIHashes: Set<String> = [], store: VaultStore,
                 sshReply: @escaping @Sendable (Data, SSHAgentPeer) async throws -> Data,
-                cli: CLIHost, httpTransport: HTTPTransport = .live()) throws {
-        self.httpTransport = httpTransport
+                cli: CLIHost) throws {
         cliRequirements = try trustedCLIHashes.map { hash in
             guard hash.utf8.count == 40, hash.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
                 throw VaultError.authentication
@@ -307,6 +307,10 @@ public final class DeveloperSockets: @unchecked Sendable {
                                 guard self.scopeIsActive(scope, at: url) else { return }
                             } else {
                                 let request = try JSONDecoder().decode(RunRequest.self, from: packet)
+                                guard request.version == RunRequest.protocolVersion, request.http == nil,
+                                      request.project?.services.isEmpty != false, request.op != "http" else {
+                                    throw CLIError.refused
+                                }
                                 if request.op == "lease" {
                                     let pair = try await self.store.pairMCP(request, pid: peer.pid, host: self.cli)
                                     let ack = LeaseAcknowledgment(returnsOutput: pair.info.returnsOutput)
@@ -319,7 +323,16 @@ public final class DeveloperSockets: @unchecked Sendable {
                                     await self.store.endCLILease(pair)
                                     return
                                 }
-                                let pair = request.isCLI ? nil : try await self.store.pairedMCP(request, pid: peer.pid)
+                                // The runner connects directly. Only a signed child of the live paired
+                                // bridge may receive the private command frame on its own socket.
+                                let bridgePID: pid_t
+                                if request.op == "execute" {
+                                    guard let parent = peer.parentPID, parent > 1 else { throw CLIError.refused }
+                                    bridgePID = parent
+                                } else {
+                                    bridgePID = peer.pid
+                                }
+                                let pair = request.isCLI ? nil : try await self.store.pairedMCP(request, pid: bridgePID)
                                 switch request.op {
                                 case "describe":
                                     response = try JSONEncoder().encode(try await self.store.describeCapabilities(
@@ -335,16 +348,27 @@ public final class DeveloperSockets: @unchecked Sendable {
                                     }
                                     self.removeScopedSocket(url, source)
                                     return
-                                case "http":
+                                case "execute":
                                     guard let pair else { throw CLIError.refused }
-                                    let reply = try await self.store.performHTTP(request, connection: pair, host: self.cli,
-                                                                                 transport: self.httpTransport)
-                                    _ = try self.verifyPeer(fd, agent: false)
-                                    if pair.info.returnsOutput {
-                                        response = try JSONEncoder().encode(reply)
-                                    } else {
-                                        response = try JSONEncoder().encode(["status": reply.status])
+                                    var prepared = try await self.store.prepareMCPCommand(request, pair: pair, host: self.cli)
+                                    guard try self.verifyPeer(fd, agent: false).parentPID == pair.info.pid else {
+                                        throw CLIError.refused
                                     }
+                                    let scoped = try prepared.ssh.map { try self.scopedSocket(grant: $0, owner: fd) }
+                                    defer { if let scoped { self.removeScopedSocket(scoped.0, scoped.1) } }
+                                    var payload = try prepared.takePayload(socket: scoped?.0.path)
+                                    let permit = prepared
+                                    let active: @Sendable () async -> Bool = { [self] in
+                                        guard await self.store.commandAuthorized(permit) else { return false }
+                                        return !isStopped && !peerDisconnected(fd) && peer.parentPID == pair.info.pid
+                                    }
+                                    let reply = try await RunnerChannel.exchange(&payload, fd: fd, validate: { [self] in
+                                        await self.store.commandIsActive(permit)
+                                    }, active: active)
+                                    let result = try JSONDecoder().decode(MCPCommandResult.self, from: reply)
+                                    try await self.store.finishMCPCommand(permit, result: result)
+                                    response = try JSONEncoder().encode(result)
+                                    guard await active() else { throw CLIError.refused }
                                 case "run":
                                     let values = try await self.store.releaseEnvironment(request, host: self.cli)
                                     _ = try self.verifyPeer(fd, agent: false)
@@ -427,6 +451,8 @@ public final class DeveloperSockets: @unchecked Sendable {
 
     private func readBytes(_ count: Int, fd: Int32) throws -> Data {
         var data = Data(count: count)
+        var complete = false
+        defer { if !complete { data.resetBytes(in: data.indices) } }
         try data.withUnsafeMutableBytes { buffer in
             var offset = 0
             while offset < count {
@@ -436,6 +462,7 @@ public final class DeveloperSockets: @unchecked Sendable {
                 offset += n
             }
         }
+        complete = true
         return data
     }
     private func sendBytes(_ data: Data, fd: Int32) throws {

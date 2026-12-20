@@ -19,7 +19,7 @@ final class ActivityTests: XCTestCase {
         let box = Box(id: UUID(), name: "Mock")
         for language in [AppLanguage.en, .zhHans] {
             L10n.setOverride(language)
-            for source in ["zv", "mcp_pair", "mcp_http", "mcp_ssh"] {
+            for source in ["zv", "mcp_pair", "mcp_http", "mcp_ssh", "mcp_run"] {
                 var request = CLIApprovalRequest(id: UUID(), box: box, set: "private-name", item: UUID(),
                     variables: ["PRIVATE_VAR"], argv: ["/private/command"], cwd: "/private/path",
                     highRisk: false, interpreter: false, source: source, sshKey: nil, http: nil, afterUnlock: false)
@@ -64,11 +64,14 @@ final class ActivityTests: XCTestCase {
             let mixed = CLIDeliveryPresentation(["--clean-env", "--map A=TOKEN", "--file-var KEY_FILE=B", "C"])
             XCTAssertEqual(mixed.rows.map(\.value), ["A → TOKEN, C", "B → KEY_FILE", L("仅基础环境")])
             XCTAssertEqual(mixed.rows.map(\.label), language == .en
-                ? ["Environment variables (2)", "Variables with pipe paths (1)", "Inherited environment"]
-                : ["环境变量（2 个）", "管道路径变量（1 个）", "继承的环境变量"])
+                ? ["Environment variables (2)", "Variables with pipe paths (1)", "Environment mode"]
+                : ["环境变量（2 个）", "管道路径变量（1 个）", "环境模式"])
             XCTAssertEqual(mixed.scopeLabels, mixed.rows.prefix(2).map(\.label).joined(separator: " · "))
             let pipe = CLIDeliveryPresentation(["--file-var KEY_FILE=B"])
             XCTAssertEqual(pipe.rows.map(\.value), ["B → KEY_FILE", L("父进程环境")])
+            for summary in [mixed, pipe] {
+                XCTAssertTrue(summary.rows.last?.value.contains(language == .en ? "override" : "覆盖") == true)
+            }
             XCTAssertEqual(pipe.scopeLabels, pipe.rows.first?.label)
             XCTAssertFalse(pipe.summary.contains("--file-var"))
             let invalid = CLIDeliveryPresentation(["TOKEN=mock-private-value"])
@@ -109,9 +112,51 @@ final class ActivityTests: XCTestCase {
             let cli = try XCTUnwrap(access("zv_describe").resultExplanation)
             let mcp = try XCTUnwrap(access("mcp_describe").resultExplanation)
             XCTAssertTrue(cli.contains(language == .en ? "Only names" : "仅返回名称"))
-            XCTAssertTrue(mcp.contains(language == .en ? "addresses" : "地址"))
-            XCTAssertTrue(mcp.contains(language == .en ? "request rules" : "请求规则"))
+            XCTAssertTrue(mcp.contains(language == .en ? "environment sets" : "环境变量集"))
+            XCTAssertTrue(mcp.contains(language == .en ? "SSH keys" : "SSH 密钥"))
             XCTAssertNil(access("mcp_describe", result: .denied).resultExplanation)
+        }
+    }
+
+    func testMCPCommandSeparatesApprovalFromDeliveryAndExit() {
+        defer { L10n.setOverride(.system) }
+        for language in [AppLanguage.en, .zhHans] {
+            L10n.setOverride(language)
+            var trace = AccessTrace(started: .now)
+            trace.decide(.approved, at: .now)
+            for code in [0, 23] {
+                trace.exitCode = code
+                trace.returnsOutput = code == 0
+                trace.outputWithheld = code != 0
+                var event = access("mcp_run", result: code == 0 ? .released : .failed)
+                event.trace = trace
+                let row = ActivityRecord.access(event)
+                XCTAssertEqual(row.title, language == .en ? "Run Command" : "运行命令")
+                XCTAssertEqual(row.decisionLabel, L("已批准"))
+                XCTAssertEqual(row.result, (language == .en ? "Exit code " : "退出码 ") + String(code))
+                XCTAssertEqual(row.outcome, code == 0 ? .allowed : .failed)
+                XCTAssertEqual(event.commandOutputMode, code == 0 ? L("返回脱敏输出") : L("仅返回退出状态"))
+                XCTAssertFalse(event.resultExplanation?.contains("HTTP") ?? true)
+            }
+            trace.returnsOutput = true
+            var withheld = access("mcp_run", result: .failed)
+            withheld.trace = trace
+            XCTAssertEqual(withheld.commandOutputMode, L("未能返回脱敏输出，仅返回退出状态"))
+            trace.exitCode = nil
+            trace.outputWithheld = nil
+            for result in [CLIAuditEvent.Result.unfinished, .revoked, .cancelled] {
+                var interrupted = access("mcp_run", result: result)
+                interrupted.trace = trace
+                XCTAssertEqual(interrupted.commandOutputMode, L("已允许脱敏输出，回传结果未记录"))
+                XCTAssertTrue(interrupted.resultExplanation?.contains(language == .en ? "before retrying" : "重试前") == true)
+                XCTAssertNotEqual(ActivityRecord.access(interrupted).outcome, .allowed)
+            }
+            let expired = ActivityRecord.access(access("mcp_session_expired", result: .expired))
+            XCTAssertEqual(expired.source, .mcp)
+            XCTAssertEqual(expired.outcome, .expired)
+            XCTAssertEqual(expired.title, language == .en ? "MCP command access expired" : "MCP 命令授权已到期")
+            let failed = ActivityRecord.access(access("mcp_run", result: .failed))
+            XCTAssertEqual(failed.result, L("命令未启动"))
         }
     }
 
@@ -596,6 +641,51 @@ final class ActivityTests: XCTestCase {
         try await waitForRows(3)
     }
 
+    func testActivityRequestOrderIsIndependentOfCompletionTime() {
+        let start = Date.now
+        var earlier = access("zv", time: start.addingTimeInterval(10))
+        earlier.trace = AccessTrace(started: start)
+        let later = access("mcp_pair", time: start.addingTimeInterval(5))
+        let rows = ActivitySnapshot(ssh: [], access: [earlier, later]).records
+        XCTAssertEqual(rows.map(\.eventID), [later.id, earlier.id])
+        XCTAssertEqual(rows.last?.logTime, start)
+        XCTAssertEqual(rows.last?.time, earlier.time)
+    }
+
+    func testActivityRefreshDoesNotTransferSelectionToAnotherSourceOrRow() {
+        let id = UUID()
+        let original = ActivityRecord.access(access("zv", id: id))
+        let other = ActivityRecord.access(access("mcp_pair", id: id))
+        var state = ActivityNavigation()
+        state.reconcile([original], initial: true)
+        XCTAssertEqual(state.selection, original.id)
+        state.reconcile([other, original], initial: false)
+        XCTAssertEqual(state.selection, original.id)
+        state.reconcile([other], initial: false)
+        XCTAssertNil(state.selection)
+        state.reconcile([other], initial: false)
+        XCTAssertNil(state.selection)
+    }
+
+    func testActivityTableHidesOnlyTheReferenceAtNarrowWidth() async throws {
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 490, height: 320),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        defer { window.contentView = nil }
+        let rows = [ActivityRecord.access(access("zv", time: .now))]
+        for compact in [true, false] {
+            window.setContentSize(NSSize(width: compact ? 490 : 760, height: 320))
+            let host = NSHostingView(rootView: ActivityLogTable(rows: rows, selection: .constant(rows[0].id), compact: compact))
+            window.contentView = host
+            window.displayIfNeeded()
+            let table = try await loadedActivityList(host)
+            XCTAssertEqual(table.numberOfColumns, compact ? 4 : 5)
+            XCTAssertNotNil(table.headerView)
+            let last = table.rect(ofColumn: table.numberOfColumns - 1)
+            XCTAssertTrue(table.visibleRect.intersects(last), "Last column should be visible at \(host.bounds.width)")
+        }
+    }
+
     func testReturnToActivityRestoresAnOffscreenSelection() async throws {
         _ = NSApplication.shared
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -680,6 +770,16 @@ final class ActivityTests: XCTestCase {
         window.displayIfNeeded()
         host.layoutSubtreeIfNeeded()
         let list = try await loadedActivityList(host)
+        var ancestor: NSView? = list
+        while let view = ancestor, (view as? NSSplitView)?.isVertical != false {
+            ancestor = view.superview
+        }
+        let split = try XCTUnwrap(ancestor as? NSSplitView)
+        XCTAssertEqual(split.arrangedSubviews.count, 2)
+        let initialHeight = split.arrangedSubviews[0].frame.height
+        split.setPosition(initialHeight - 32, ofDividerAt: 0)
+        host.layoutSubtreeIfNeeded()
+        XCTAssertLessThan(split.arrangedSubviews[0].frame.height, initialHeight)
         XCTAssertEqual(list.accessibilityRows()?.count, 2)
         XCTAssertTrue(window.makeFirstResponder(list))
         for row in [1, 0] {
@@ -862,6 +962,56 @@ final class ActivityTests: XCTestCase {
         XCTAssertEqual(history.records.map(\.id), [row.id])
     }
 
+    func testMCPCommandRevocationShowsScopeWithoutDisconnectOrHTTPOutput() async throws {
+        let (_, _, _, pair) = try await pairedProject()
+        for clean in [false, true] {
+            let grant = ActiveGrant(id: UUID(), item: UUID(), title: "Mock", scope: clean ? ["TOKEN", "--clean-env"] : ["TOKEN"],
+                                    location: pair.info.directory, directoryID: nil, sshKey: nil,
+                                    expires: pair.info.expires, connection: pair.info, remainingReads: nil,
+                                    originalCommand: "/usr/bin/true", commandPreview: #"["/usr/bin/true","mock arg"]"#, redact: false)
+            let summary = grant.revocationSummary
+            XCTAssertTrue(summary.contains(#""mock arg""#))
+            XCTAssertTrue(summary.contains("/usr/bin/true"))
+            XCTAssertTrue(summary.contains("TOKEN"))
+            XCTAssertTrue(summary.contains(L(clean ? "仅基础环境" : "父进程环境")))
+            XCTAssertTrue(summary.contains(pair.info.displayName))
+            XCTAssertTrue(summary.contains(L("仅返回退出状态")))
+            XCTAssertTrue(summary.contains(L("撤销本条授权后保留 MCP 连接。")))
+            XCTAssertFalse(summary.contains(pair.lease.uuidString))
+            XCTAssertFalse(summary.contains("--clean-env"))
+            XCTAssertFalse(summary.contains(L("原样输出")))
+            XCTAssertFalse(summary.contains("HTTP"))
+        }
+    }
+
+    func testBulkRevocationRejectsStaleScope() async throws {
+        let (store, session, request, pair) = try await pairedProject()
+        var access = AccessState()
+        access.updateGrants(try await store.grantSnapshot(session))
+        access.mcp = try await store.mcpStatus(session)
+        let original = access.scope()
+        let client = CLIHost(session: { session }, unlock: { _ in throw VaultError.locked }, approve: { _ in .pairStatus })
+        let other = RunRequest(vault: session.box.name, cwd: request.cwd, op: "lease", source: "mcp",
+                               lease: UUID().uuidString, project: request.project)
+        let second = try await store.pairMCP(other, pid: 43, host: client)
+        let stale = try await store.revokeConfirmed(original, connection: nil, session: session)
+        XCTAssertFalse(stale)
+        let connected = try await store.mcpStatus(session)
+        XCTAssertEqual(Set(connected.connections.map(\.id)), [pair.id, second.id])
+        let disconnected = try await store.revokeConfirmed(access.scope(for: pair.id), connection: pair.id, session: session)
+        XCTAssertTrue(disconnected)
+        let staleAgain = try await store.revokeConfirmed(original, connection: nil, session: session)
+        XCTAssertFalse(staleAgain)
+        access.mcp = try await store.mcpStatus(session)
+        XCTAssertEqual(access.currentConnections.map(\.id), [second.id])
+        let cleared = try await store.revokeConfirmed(access.scope(), connection: nil, session: session)
+        XCTAssertTrue(cleared)
+        access.mcp = try await store.mcpStatus(session)
+        XCTAssertTrue(access.isEmpty)
+        access.connectionFailed = true
+        XCTAssertFalse(access.isEmpty)
+    }
+
     func testConnectionRevokeButtonPresentsConfirmation() async throws {
         _ = NSApplication.shared
         let (store, session, request, pair) = try await pairedProject()
@@ -873,7 +1023,7 @@ final class ActivityTests: XCTestCase {
         let view = AccessWorkspace(model: model, session: session, target: .connection(pair.id), cleared: .constant(false),
                                    back: {}, setup: {}, history: { _ in })
         let host = NSHostingView(rootView: view)
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 740),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 460, height: 740),
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.alphaValue = 0
         window.ignoresMouseEvents = true
@@ -912,7 +1062,7 @@ final class ActivityTests: XCTestCase {
         try await respond(L("取消"))
         let retained = try await store.mcpStatus(session)
         XCTAssertEqual(Set(retained.connections.map(\.id)), [pair.id, retainedPair.id])
-        try await respond(L("撤销"))
+        try await respond(L("断开"))
         let deadline = ContinuousClock.now + .seconds(3)
         while try await store.mcpStatus(session).connections.count == 2, ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(30))

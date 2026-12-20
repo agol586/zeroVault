@@ -20,7 +20,7 @@ BUILD = ROOT / "build/access-acceptance"
 APP = BUILD / "Build/Products/Debug/ZeroVault Dev.app"
 HOST = APP / "Contents/MacOS/ZeroVault Dev"
 ZV = APP / "Contents/Helpers/zv"
-MCP_TOOLS = ["http_request", "list_capabilities", "run_ssh"]
+MCP_TOOLS = ["list_credentials", "run"]
 REFUSED = object()
 MARKERS = (b"mock-delivery-marker", b"mock-pipe-marker", b"mock-unused-marker", b"mock-http-marker")
 
@@ -84,8 +84,8 @@ def bundle_version(helper):
 
 
 @contextmanager
-def mcp_client(project, env, helper=ZV):
-    with child([helper, "mcp"], cwd=project, env=env) as server:
+def mcp_client(project, env, helper=ZV, *, clean=False):
+    with child([helper, "mcp"] + (["--clean-env"] if clean else []), cwd=project, env=env) as server:
         def call(number, method, params, *, wait=True):
             request = {"jsonrpc": "2.0", "method": method, "params": params}
             if number is not None:
@@ -141,7 +141,7 @@ def check_bundle(app, bundle):
               f"Unexpected bundled socket locations for {bundle}")
         check_argument_encoding(helper, home, env, cli)
         with mcp_client(home, env, helper) as call:
-            params = {"name": "list_capabilities", "arguments": {"cwd": "/", "Cwd": home}}
+            params = {"name": "list_credentials", "arguments": {"cwd": "/", "Cwd": home}}
             result = call(2, "tools/call", params)
             check(result.get("isError") and result["content"][0]["text"] == "参数无效",
                   "Ambiguous arguments not rejected at the protocol boundary")
@@ -155,50 +155,8 @@ def check_tools(call):
     check(sorted(t["name"] for t in tools) == MCP_TOOLS, "MCP tools")
 
 
-async def exercise_http(project, host, env, mode, bootstrap):
-    check(exchange(host, b"http") == b"ready", "HTTP service setup failed")
-    args = {"cwd": str(project)}
-    request = dict(args, service="mock-api", method="GET", path="/items")
-    withheld = {"status": 200, "output_withheld": True}
-
-    async def check_full(client):
-        reply = await client("http_request", request)
-        reply["headers"] = {k.lower(): v for k, v in reply["headers"].items()}
-        check(reply == {"status": 200, "headers": {"content-type": "text/plain"},
-                        "body": "echo [REDACTED:AUTH] and [REDACTED:TOKEN]", "truncated": False, "redacted": 2},
-              "Wrong HTTP output or redaction")
-
-    async with tool_client(mode, project, host, env) as limited, tool_client(mode, project, host, env) as full:
-        await limited("http_request", request, cancel=True)
-        check(await limited("http_request", request) == withheld, "Status-only retry returned output")
-        verify_cancellation(host)
-        await check_full(full)
-        check(await limited("http_request", request) == withheld, "HTTP output permission crossed clients")
-        check(exchange(host, b"revoke-http") == b"revoked", "HTTP grant not revoked")
-        await check_full(full)
-        check(await limited("http_request", request) == withheld, "New grant returned output")
-        for client in (limited, full):
-            caps = await client("list_capabilities", args)
-            check(caps == {"services": [{"name": "mock-api", "base": "https://api.example.com",
-                                         "allow": ["GET /items"]}], "ssh_keys": []},
-                  "Unexpected HTTP project capabilities")
-        check(exchange(host, b"revoke-in-flight") == b"ready", "HTTP audit mismatch")
-        check(await full("http_request", request) is REFUSED, "Revoked transfer returned a result")
-        await check_full(full)
-        digest = exchange(host, b"finish-http")
-        check(host.wait(timeout=5) == 0, "HTTP host did not exit with active grants")
-        with resume_host(project, bootstrap, digest, "--resume-http"):
-            # Keep the original output-enabled client alive. New approval is status-only.
-            for _ in range(2):
-                check(await full("http_request", request) == withheld, "Stale HTTP output scope after restart")
-    print(f"PASS signed MCP HTTP output isolation, mock credential injection, redaction and audit ({mode})")
-    print(f"PASS {mode} HTTP cancellation, retry, scoped reuse, single-grant revocation and fresh approval")
-    print(f"PASS {mode} in-flight grant revocation, late response discarded and new approval on retry")
-    print(f"PASS {mode} HTTP restart, fresh status-only grant, reuse and Activity links")
-
-
 def run_fixture(folder, mode, scenario):
-    scope = 'services = ["mock-api"]' if scenario == "http" else 'ssh_key = ["fixture"]'
+    scope = 'ssh_key = ["fixture"]'
     project = folder / "project"
     project.mkdir(parents=True)
     (project / ".zv.toml").write_text(f'vault = "AccessFixture"\n{scope}\n')
@@ -211,9 +169,7 @@ def run_fixture(folder, mode, scenario):
         check(sockets.is_absolute() and (sockets / "cli.sock").is_socket(), "Host did not start")
         env = {"PATH": "/usr/bin:/bin", "HOME": str(project),
                "ZV_SOCKET": str(sockets / "cli.sock"), "SSH_AUTH_SOCK": str(sockets / "agent.sock")}
-        if scenario == "http":
-            asyncio.run(exercise_http(project, host, env, mode, bootstrap))
-        elif scenario == "panels":
+        if scenario == "panels":
             asyncio.run(exercise_panels(project, host, env, mode))
             check(host.wait(timeout=5) == 0, "Workspace did not stop")
         elif mode == "codex":
@@ -226,12 +182,12 @@ def run_fixture(folder, mode, scenario):
 
 def cancellation_cases(project):
     args = {"cwd": str(project)}
-    yield "list_capabilities", args, args, {"services": [], "ssh_keys": ["fixture"]}
+    yield "list_credentials", args, args, {"credentials": [], "ssh_keys": ["fixture"]}
 
     def ssh(target):
         return dict(args, ssh_key="fixture", argv=["/usr/bin/ssh", "-G", "-F", "/dev/null", target])
 
-    yield "run_ssh", ssh("cancel.invalid"), ssh("fixture.invalid"), {"exit_code": 0, "output_withheld": True}
+    yield "run", ssh("cancel.invalid"), ssh("fixture.invalid"), {"exit_code": 0, "output_withheld": True}
 
 
 @contextmanager
@@ -295,7 +251,7 @@ def exercise_codex(project, host, env, bootstrap):
             verify_cancellation(host)
         check(exchange(host, b"check-mcp") == b"verified", "Codex audit failed")
         print("PASS Codex app-server discovery, pairing and SSH timeout cancellation, retries and audit")
-        query = {"threadId": thread, "server": "zerovault", "tool": "list_capabilities",
+        query = {"threadId": thread, "server": "zerovault", "tool": "list_credentials",
                  "arguments": {"cwd": str(project)}}
         before = call("mcpServer/tool/call", query)
         check(not before.get("isError"), "Lost Codex pairing before restart")
@@ -460,8 +416,8 @@ async def exercise_panels(project, host, env, mode):
             verify_cancellation(host)
         check(await asyncio.to_thread(exchange, host, b"check-mcp") == b"locked", "Panel and Activity records disagree")
         print(f"PASS {mode} native MCP pairing and SSH panels, refocus, cancellation, retry and Activity IDs")
-        caps = await call("list_capabilities", {"cwd": str(project)})
-        check(caps == {"services": [], "ssh_keys": ["fixture"]}, "Project scope changed after lock")
+        caps = await call("list_credentials", {"cwd": str(project)})
+        check(caps == {"credentials": [], "ssh_keys": ["fixture"]}, "Project scope changed after lock")
         check(await asyncio.to_thread(exchange, host, b"check-reconnect") == b"verified", "No fresh audited pairing")
         print(f"PASS {mode} lock, separate unlock and pairing panels, new connection and retained history")
 
@@ -517,7 +473,7 @@ def exercise(project, host, sockets, bootstrap, env):
     check(b"identityagent SSH_AUTH_SOCK" in config, "Scoped agent was not selected")
     print("PASS OpenSSH signing and scoped zv ssh configuration")
 
-    names = invoke(ZV, "vars", "--names-only", "--set", "demo")
+    names = invoke(ZV, "vars", "--json", "--set", "demo")
     check(not contains_marker(names) and json.loads(names) == {
         "vault": "AccessFixture", "sets": [{"name": "demo", "variables": ["SAMPLE"]}],
         "ssh_keys": [{"name": "fixture"}], "services": []},
@@ -527,7 +483,7 @@ def exercise(project, host, sockets, bootstrap, env):
     alias = project.parent / "alias"
     alias.symlink_to(nested, target_is_directory=True)
     (alias.parent / ".zv.toml").write_text('vault = "AccessFixture"\nvars = []\nssh_key = []\n')
-    via_alias = subprocess.run([ZV, "vars", "--names-only", "--set", "demo"], cwd=alias,
+    via_alias = subprocess.run([ZV, "vars", "--json", "--set", "demo"], cwd=alias,
                                env={**env, "PWD": str(alias)}, capture_output=True, timeout=15)
     check(via_alias.returncode == 0 and not contains_marker(via_alias.stdout + via_alias.stderr)
           and json.loads(via_alias.stdout) == json.loads(names), "Directory alias changed the CLI capability list")
@@ -586,10 +542,11 @@ def exercise(project, host, sockets, bootstrap, env):
     previous.rename(project)
     print("PASS replaced working directory cannot reuse CLI authorization")
 
-    with mcp_client(project, env) as call:
+    declaration.write_text(original + '[mcp.credentials]\ndemo = ["SAMPLE"]\nmixed = ["DIRECT"]\nmissing = ["MISSING"]\n')
+    with mcp_client(project, {**env, "SAMPLE": "inherited", "REGION": "west"}) as call:
         check_tools(call)
-        params = {"name": "list_capabilities", "arguments": {"cwd": str(project)}}
-        ambiguous = {"name": "list_capabilities", "arguments": {"cwd": "/", "Cwd": str(project)}}
+        params = {"name": "list_credentials", "arguments": {"cwd": str(project)}}
+        ambiguous = {"name": "list_credentials", "arguments": {"cwd": "/", "Cwd": str(project)}}
         check(call("invalid", "tools/call", ambiguous).get("isError"), "Ambiguous project started pairing")
         call("pair", "tools/call", params, wait=False)
         check(exchange(host) == b"awaiting-cancel", "Missing initial pairing prompt")
@@ -604,12 +561,12 @@ def exercise(project, host, sockets, bootstrap, env):
         check(not result.get("isError"), "Project pairing failed")
         print("PASS cancelled first pairing survives blocked stdout and allows explicit retry")
         caps = json.loads(result["content"][0]["text"])
-        check(caps == {"services": [], "ssh_keys": ["fixture"]},
+        check(caps == {"credentials": ["demo", "mixed"], "ssh_keys": ["fixture"]},
               "Unexpected MCP scope")
         ssh = {"cwd": str(project), "ssh_key": "fixture",
                "argv": ["/usr/bin/ssh", "-G", "-F", "/dev/null", "fixture.invalid"]}
         cancel = dict(ssh, argv=[*ssh["argv"][:-1], "cancel.invalid"])
-        call("pending", "tools/call", {"name": "run_ssh", "arguments": cancel}, wait=False)
+        call("pending", "tools/call", {"name": "run", "arguments": cancel}, wait=False)
         check(exchange(host) == b"awaiting-cancel", "Missing pending SSH approval")
         queued = call("queued", "tools/call", params, wait=False)
         call(None, "notifications/cancelled", {"RequestId": "queued"})
@@ -619,13 +576,57 @@ def exercise(project, host, sockets, bootstrap, env):
         check(queued() == result, "Queued capability query lost the active pairing")
         print("PASS ambiguous project rejected before pairing and malformed cancellation ignored")
         print("PASS queued MCP capability query survives cancellation of a different request")
-        result = call(4, "tools/call", {"name": "run_ssh", "arguments": ssh})
+        result = call(4, "tools/call", {"name": "run", "arguments": ssh})
         check(not result.get("isError") and json.loads(result["content"][0]["text"]) ==
               {"exit_code": 0, "output_withheld": True}, "Scoped MCP command or output boundary failed")
         print("PASS MCP stdio handshake, pairing, capability scope and withheld command output")
         print("PASS MCP cancellation during SSH approval and retry on the same connection")
+        for index, argv in enumerate([
+            ["/bin/sh", "-c", 'echo "$SAMPLE" >&2; test "$REGION" = west && test "${#SAMPLE}" = 20'],
+            ["/usr/bin/awk", 'BEGIN { print ENVIRON["SAMPLE"]; exit (length(ENVIRON["SAMPLE"]) != 20) }'],
+        ]):
+            args = {"cwd": str(project), "argv": argv, "credentials": ["demo"]}
+            answer = call("execute-" + str(index), "tools/call", {"name": "run", "arguments": args})
+            if answer.get("isError"):
+                text = answer["content"][0]["text"]
+                stage = json.loads(text).get("stage") if text.startswith("{") else None
+                print("command", index, "failure stage", stage if stage in ("input", "directory", "project", "variables", "environment", "executable", "identity", "socket", "launch") else "unknown")
+            check(tool_payload(answer) == {"exit_code": 0, "output_withheld": True},
+                  "Unexpected MCP command result")
+        print("PASS signed one-shot MCP variable injection, inheritance, override and hidden stdout/stderr")
+        def execute(label, argv, credentials, **options):
+            args = dict(cwd=str(project), credentials=credentials, argv=argv, **options)
+            return tool_payload(call(label, "tools/call", {"name": "run", "arguments": args}))
+
+        status = {"exit_code": 0, "output_withheld": True}
+        both = ["demo", "mixed"]
+        check(execute("combined", ["/bin/sh", "-c", 'test -n "$SAMPLE" && test -n "$DIRECT" && test -z "$UNSELECTED"'], both) == status,
+              "Combined credential sets failed")
+        check(execute("scoped", ["/usr/bin/git", "-c", 'alias.check=!test -S "$SSH_AUTH_SOCK" && test -n "$SAMPLE"', "check"],
+                      ["demo"], ssh_key="fixture") == status, "Combined Git scope failed")
+        print("PASS multiple sets and credential plus scoped Git agent")
+        output_command = ["/bin/sh", "-c", 'printf "%s" "$SAMPLE"; printf "%s" "$DIRECT" >&2']
+        check(execute("status", output_command, both) == status, "Output before one-time approval")
+        check(execute("output", output_command, both) ==
+              {"exit_code": 0, "output_withheld": False, "stdout": "[REDACTED:DIRECT]",
+               "stderr": "[REDACTED:DIRECT]", "truncated": False}, "Output not redacted")
+        print("PASS one-time redacted stdout and stderr")
+        for label in ["grant", "reuse"]:
+            check(execute(label, ["/usr/bin/true"], ["demo"]) == status, "MCP command grant failed")
+        check(exchange(host, b"revoke-command") == b"command-revoked", "MCP grant revocation failed")
+        check(execute("revoked", ["/usr/bin/true"], ["demo"]) == REFUSED, "Revoked command was reused")
+        print("PASS exact session reuse and independent revocation")
         check(exchange(host, b"check-mcp") == b"verified", "MCP audit failed")
+        pending = {"argv": ["/bin/sh", "-c", 'printf "%s" "$DIRECT"; touch running; sleep 15; touch late'],
+                   "credentials": both, "cwd": str(project)}
+        receive = call("in-flight", "tools/call", {"name": "run", "arguments": pending}, wait=False)
+        deadline = time.monotonic() + 5
+        while not (project / "running").exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        check((project / "running").exists(), "Command never started")
         check(exchange(host, b"revoke") == b"revoked", "Revocation failed")
+        check(tool_payload(receive()) == REFUSED and not (project / "late").exists(), "Late result after revocation")
+        print("PASS revocation during output capture discards the pending response")
         invoke(*run, denied=True)
         check(call(5, "tools/call", params).get("isError"), "Revoked connection returned a result")
     with mcp_client(project, env) as call:
@@ -636,7 +637,12 @@ def exercise(project, host, sockets, bootstrap, env):
 
 def verify_restart(project, host, bootstrap, env, params, caps):
     check(exchange(host, b"prepare-restart") == b"ready", "Host not ready for interrupted approval")
-    with mcp_client(project, env) as call:
+    with mcp_client(project, {**env, "REGION": "west", "SAMPLE": "inherited"}, clean=True) as call:
+        command = {"argv": ["/bin/sh", "-c", 'test -z "${REGION+x}" && test "${#SAMPLE}" = 20'],
+                   "credentials": ["demo"], "cwd": str(project)}
+        result = call("clean", "tools/call", {"name": "run", "arguments": command})
+        check(tool_payload(result) == {"exit_code": 0, "output_withheld": True}, "Clean environment failed")
+        print("PASS signed clean environment omits inherited variables and injects approved credentials")
         before = call(2, "tools/call", params)
         check(not before.get("isError") and json.loads(before["content"][0]["text"]) == caps, "Missing live pairing")
         with restart_host(project, host, env, bootstrap) as restarted:
@@ -699,7 +705,6 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="zv-signed-", dir="/private/tmp") as folder:
         if args.client != "sdk":
             run_fixture(Path(folder), args.client, "restart")
-        for scenario in ("panels", "http"):
-            run_fixture(Path(folder) / scenario, args.client, scenario)
-            if args.client == "codex":
-                run_fixture(Path(folder) / ("turn-" + scenario), "turn", scenario)
+        run_fixture(Path(folder) / "panels", args.client, "panels")
+        if args.client == "codex":
+            run_fixture(Path(folder) / "turn-panels", "turn", "panels")

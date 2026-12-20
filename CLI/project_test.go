@@ -151,7 +151,7 @@ func (b changedProjectBroker) lease(req request) string {
 	return b.fakeBroker.lease(req)
 }
 
-func TestMCPProjectChangedDuringPairingStopsBeforeHTTP(t *testing.T) {
+func TestMCPProjectChangedDuringPairingStopsBeforeListing(t *testing.T) {
 	root := pairedProject(t)
 	b := changedProjectBroker{newFake(), func() {
 		if err := os.Remove(filepath.Join(root, projectConfigName)); err != nil {
@@ -159,9 +159,9 @@ func TestMCPProjectChangedDuringPairingStopsBeforeHTTP(t *testing.T) {
 		}
 	}}
 	server := mcpServer{b: b}
-	args, _ := json.Marshal(map[string]string{"cwd": root, "service": "github", "method": "GET", "path": "/repos/a"})
-	if !server.httpRequest(args).IsError || len(b.calls) != 0 {
-		t.Fatal("sent HTTP request after project declaration disappeared")
+	args, _ := json.Marshal(map[string]string{"cwd": root})
+	if !server.listCredentials(args).IsError || len(b.requests) != 0 {
+		t.Fatal("queried credentials after project declaration disappeared")
 	}
 }
 
@@ -178,11 +178,11 @@ func TestProjectConfigReadLimit(t *testing.T) {
 }
 
 func TestMCPRechecksProjectBeforeDelivery(t *testing.T) {
-	for _, change := range []string{"service", "key", "vault", "missing", "unchanged"} {
+	for _, change := range []string{"credential", "key", "vault", "missing", "unchanged"} {
 		t.Run(change, func(t *testing.T) {
 			root := pairedProject(t)
 			server := mcpServer{b: newFake()}
-			req, err := server.projectRequest(root, "", "http", "github")
+			req, err := server.projectRequest(root, "", "describe", "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -193,8 +193,8 @@ func TestMCPRechecksProjectBeforeDelivery(t *testing.T) {
 			}
 			text := string(data)
 			switch change {
-			case "service":
-				text = strings.ReplaceAll(text, "github", "other")
+			case "credential":
+				text = strings.ReplaceAll(text, "API_TOKEN", "OTHER")
 			case "key":
 				text = strings.ReplaceAll(text, "deploy", "other")
 			case "vault":
@@ -354,7 +354,7 @@ func TestCLIAndMCPUsePhysicalProjectThroughDirectoryAlias(t *testing.T) {
 	}
 	for dir, declaration := range map[string]string{
 		root:    "vault = 'outer'\nssh_key = 'deploy'\n",
-		project: "vault = 'inner'\nservices = ['github']\nssh_key = []\nvars = []\n",
+		project: "vault = 'inner'\nmcp.credentials.dev = ['API_TOKEN']\nssh_key = []\nvars = []\n",
 	} {
 		if err := os.WriteFile(filepath.Join(dir, projectConfigName), []byte(declaration), 0600); err != nil {
 			t.Fatal(err)
@@ -372,7 +372,7 @@ func TestCLIAndMCPUsePhysicalProjectThroughDirectoryAlias(t *testing.T) {
 		t.Fatalf("CLI read the wrong project: %+v, %v", view, err)
 	}
 	server := mcpServer{b: b}
-	req, err := server.projectRequest(alias, "", "http", "github")
+	req, err := server.projectRequest(alias, "", "describe", "")
 	if err != nil || req.Vault != view.Vault || req.Cwd != b.requests[0].Cwd {
 		t.Fatalf("CLI and MCP disagree on the project: %v", err)
 	}
@@ -405,15 +405,15 @@ func TestEmptyScopeNeverSelectsDefaults(t *testing.T) {
 		t.Fatal("invalid scope triggered pairing")
 	}}}
 	for _, arg := range []string{`{"cwd":""}`, `{"vault":""}`, `{"vault":"  "}`, `{"cwd":null}`, `{"vault":null}`} {
-		if !server.listCapabilities([]byte(arg)).IsError {
+		if !server.listCredentials([]byte(arg)).IsError {
 			t.Errorf("accepted invalid capability scope %s", arg)
 		}
 	}
-	if !server.httpRequest([]byte(`{"cwd":"","service":"github","method":"GET","path":"/items"}`)).IsError || len(b.requests) != 0 {
+	if len(b.requests) != 0 {
 		t.Fatal("invalid scope fell back to the paired project")
 	}
 	server.b = b
-	if server.listCapabilities(nil).IsError || server.httpRequest([]byte(`{"service":"github","method":"GET","path":"/items"}`)).IsError {
+	if server.listCredentials(nil).IsError {
 		t.Fatal("omitted scope must still use the current project")
 	}
 }
@@ -536,5 +536,35 @@ ssh_key='work'`
 	inspectProject(&out)
 	if !strings.Contains(out.String(), "[github]  host=m…e set=已隐藏 token_var=M…N ssh_key=w…k") || strings.Contains(out.String(), "/mock") || strings.Contains(out.String(), "MOCK_TOKEN") {
 		t.Fatalf("unexpected summary: %q", out.String())
+	}
+}
+
+func TestMCPCredentialsRequireExplicitVariableNames(t *testing.T) {
+	for _, declaration := range []string{
+		"mcp.clean = true", "mcp.credentials = []", "mcp.credentials.set = 'MOCK'",
+		"mcp.credentials.set = []", "mcp.credentials.set = ['MOCK','MOCK']",
+		"mcp.credentials.set = ['ZV_HTTP_AUTH']", "mcp.credentials.set = ['KEY=mock-private']",
+		"mcp.credentials.set = ['MOCK','PATH']", "mcp.credentials.set = ['SSH_AUTH_SOCK']",
+		"mcp.credentials.set = ['GIT_SSH_COMMAND']", "mcp.credentials.set = ['GIT_SSH_VARIANT']",
+		"mcp.credentials.set = ['DYLD_MOCK']", "mcp.credentials.set = ['LD_MOCK']",
+		"mcp.credentials.'*' = ['MOCK']", "mcp.credentials.set = ['" + strings.Repeat("A", 257) + "']",
+	} {
+		if _, err := parseProjectConfig(declaration); err == nil || strings.Contains(err.Error(), "mock-private") {
+			t.Fatal("invalid declaration accepted or included in diagnostic")
+		}
+	}
+}
+
+func TestMCPCredentialScopeCannotExpandDuringPairing(t *testing.T) {
+	root := pairedProject(t)
+	b := changedProjectBroker{newFake(), func() {
+		if err := os.WriteFile(filepath.Join(root, projectConfigName), []byte("vault='合成箱'\nservices=['github']\nssh_key='deploy'\n[mcp.credentials]\ndev=['API_TOKEN','OTHER']\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}}
+	s := mcpServer{b: b}
+	args, _ := json.Marshal(map[string]string{"cwd": root})
+	if !s.listCredentials(args).IsError || len(b.requests) != 0 {
+		t.Fatal("expanded project scope used the previous pairing")
 	}
 }

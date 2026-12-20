@@ -40,7 +40,26 @@ extension CLIAuditEvent {
         }
     }
 
+    var commandOutputMode: String? {
+        guard source == "mcp_run", let enabled = trace?.returnsOutput else { return nil }
+        guard enabled else { return L("仅返回退出状态") }
+        switch trace?.outputWithheld {
+        case true: return L("未能返回脱敏输出，仅返回退出状态")
+        case false: return L("返回脱敏输出")
+        case nil: return L("已允许脱敏输出，回传结果未记录")
+        }
+    }
+
     var resultExplanation: String? {
+        if source == "mcp_run" {
+            if trace?.exitCode != nil {
+                return L("已向命令交付凭证。退出码仅表示本机进程的执行结果。")
+            }
+            if result == .unfinished || result == .revoked || result == .cancelled {
+                return L("未收到退出码，无法确认命令是否执行。重试前请核对执行结果。")
+            }
+            if result == .failed { return L("命令未启动。") }
+        }
         if result != .released, trace?.httpStatus != nil {
             return L("已收到服务响应，但未回传给客户端。重试前请核对服务端的执行结果。")
         }
@@ -60,7 +79,7 @@ extension CLIAuditEvent {
         case "mcp_ssh", "zv_ssh": return L("已允许选用这把密钥。签名需要单独审批，结果请查看 SSH 签名记录。")
         case "mcp_pair": return nil
         case "zv_describe": return L("仅返回名称，未交付凭证。")
-        case "mcp_describe": return L("项目能力可包含服务名、地址、请求规则和 SSH 密钥名，未交付凭证。")
+        case "mcp_describe": return L("仅列出项目允许的环境变量集和 SSH 密钥名称，未交付凭证。")
         default: return L("放行仅表示通过本机检查，命令执行结果未知。")
         }
     }
@@ -99,6 +118,7 @@ enum ActivitySource: String, CaseIterable {
         switch source {
         case "mcp_pair": L("配对")
         case "mcp_describe": L("查看项目能力")
+        case "mcp_run": L("运行命令")
         case "zv_describe": L("查看可用名称")
         case "mcp_http": L("HTTP 请求")
         case "mcp_ssh", "zv_ssh": L("SSH 选钥")
@@ -167,6 +187,14 @@ struct ActivityNavigation {
     var source: ActivitySource?
     var outcome: ActivityOutcome?
     var selection: ActivityRecord.ID?
+
+    mutating func reconcile(_ rows: [ActivityRecord], initial: Bool) {
+        if let selection {
+            if !rows.contains(where: { $0.id == selection }) { self.selection = nil }
+        } else if initial {
+            selection = rows.first?.id
+        }
+    }
 }
 
 enum ActivityScope: Hashable {
@@ -221,6 +249,10 @@ enum ActivityRecord: Identifiable {
             guard let id = event.trace?.sshSelectionID else { return nil }
             return .sshSelection(id, item: event.item, connection: event.trace?.connectionID)
         case .access(let event):
+            if event.source == "mcp_run", let key = event.trace?.sshItem,
+               event.trace?.exitCode != nil || event.result == .unfinished {
+                return .sshSelection(event.id, item: key, connection: event.trace?.connectionID)
+            }
             guard event.result == .released, let item = event.item,
                   event.source == "zv_ssh" || event.source == "mcp_ssh" else { return nil }
             return .sshSelection(event.id, item: item, connection: event.trace?.connectionID)
@@ -287,6 +319,9 @@ enum ActivityRecord: Identifiable {
 
     var id: String { source.rawValue + "/" + eventID.uuidString }
 
+    // Keep the log row in request order even if approval finishes much later.
+    var logTime: Date { trace?.started ?? time }
+
     var time: Date {
         switch self {
         case .signature(let event): event.time
@@ -301,6 +336,7 @@ enum ActivityRecord: Identifiable {
             switch event.source {
             case "mcp_revoke", "zv_session_revoke": return L("撤销会话授权")
             case "zv_session_expired": return L("CLI 会话授权已到期")
+            case "mcp_session_expired": return L("MCP 命令授权已到期")
             case "zv_revoke": return event.trace?.grantID == nil ? L("撤销本箱全部授权") : L("撤销长期规则")
             default: return event.pairAction ?? ActivitySource.operationTitle(event.source)
             }
@@ -323,7 +359,11 @@ enum ActivityRecord: Identifiable {
         switch self {
         case .signature(let event): event.result.sshLabel
         case .access(let event):
-            if failedRuleRemoval { event.trace?.grantID == nil ? L("未能清除全部长期规则") : L("未能撤销长期规则") }
+            if event.source == "mcp_run", let code = event.trace?.exitCode {
+                L("退出码 %@", String(code))
+            } else if event.source == "mcp_run", event.result == .failed {
+                L("命令未启动")
+            } else if failedRuleRemoval { event.trace?.grantID == nil ? L("未能清除全部长期规则") : L("未能撤销长期规则") }
             else if event.blockedAfterAuthorization { event.trace?.httpStatus == nil ? L("复核未通过") : L("响应未回传") }
             else if let status = event.trace?.httpStatus, event.result == .released { "HTTP " + String(status) }
             else { event.result.activityLabel }
@@ -352,7 +392,8 @@ enum ActivityRecord: Identifiable {
             case .revoked, .paused: .revoked
             case .expired: .expired
             case .released:
-                if let status = event.trace?.httpStatus, status >= 400 { .failed }
+                if event.source == "mcp_run", let code = event.trace?.exitCode, code != 0 { .failed }
+                else if let status = event.trace?.httpStatus, status >= 400 { .failed }
                 else { .allowed }
             case .denied where event.blockedAfterAuthorization: .failed
             case .denied, .rateLimited, .httpOnly: .denied
@@ -442,7 +483,7 @@ struct ActivitySnapshot {
         let combined = (ssh ?? []).map(ActivityRecord.signature) + (access ?? []).map(ActivityRecord.access)
         var seen = Set<String>()
         records = combined.sorted {
-            $0.time == $1.time ? $0.id < $1.id : $0.time > $1.time
+            $0.logTime == $1.logTime ? $0.id < $1.id : $0.logTime > $1.logTime
         }.filter { seen.insert($0.id).inserted }
     }
 
@@ -529,12 +570,13 @@ struct ActivityWorkspace<Sidebar: View>: View {
     @State private var refresh = UUID()
     @State private var returningTo: ActivityRecord.ID?
     @FocusState private var listFocused: Bool
+    @State private var showsTimeline = true
 
     var body: some View {
         let rows = snapshot?.filtered(source: state.source, outcome: state.outcome, scope: scope) ?? []
         NavigationSplitView {
             sidebar()
-        } content: {
+        } detail: {
             VStack(spacing: 0) {
                 header(count: rows.count)
                 Divider()
@@ -563,23 +605,22 @@ struct ActivityWorkspace<Sidebar: View>: View {
                     if rows.isEmpty {
                         empty(snapshot)
                     } else {
-                        activityList(rows)
+                        VSplitView {
+                            activityList(rows).frame(minHeight: 128)
+                            if showsTimeline, let row = rows.first(where: { $0.id == state.selection }) {
+                                ActivityDetail(row: row, links: snapshot.links(for: row), manage: manage,
+                                               history: scope == row.selectionScope ? nil : history)
+                                    .id(row.id)
+                                    .contentMargins(.bottom, bottomMargin, for: .scrollContent)
+                                    .frame(minHeight: 116, idealHeight: 216)
+                            }
+                        }
                     }
                 } else {
                     ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
             .background(VaultPalette.library)
-            .navigationSplitViewColumnWidth(min: 280, ideal: 330, max: 460)
-        } detail: {
-            if let snapshot, let row = rows.first(where: { $0.id == state.selection }) {
-                ActivityDetail(row: row, links: snapshot.links(for: row), manage: manage,
-                               history: scope == row.selectionScope ? nil : history)
-                    .id(row.id)
-                    .contentMargins(.bottom, bottomMargin, for: .scrollContent)
-            } else {
-                ContentUnavailableView(L("选择一条活动查看详情"), systemImage: "list.bullet.rectangle")
-            }
         }
         .navigationSplitViewStyle(.balanced)
         .sheet(item: $repair) { preview in
@@ -606,10 +647,11 @@ struct ActivityWorkspace<Sidebar: View>: View {
                     readSSH: now >= retrySSH, readAccess: now >= retryAccess, previousDamage: snapshot?.damage ?? [:])
                 guard !Task.isCancelled, model.session == session else { return }
                 let filtered = next.filtered(source: state.source, outcome: state.outcome, scope: scope)
-                let retained = filtered.contains { $0.id == state.selection }
-                if snapshot == nil && retained { returningTo = state.selection }
+                let initial = snapshot == nil
+                let previous = state.selection
+                state.reconcile(filtered, initial: initial)
+                if initial, state.selection == previous { returningTo = previous }
                 snapshot = next
-                if !retained { state.selection = filtered.first?.id }
                 if next.sshFailed && now >= retrySSH { retrySSH = now + .seconds(30) }
                 if next.accessFailed && now >= retryAccess { retryAccess = now + .seconds(30) }
                 let wake = next.sshFailed && next.accessFailed ? min(retrySSH, retryAccess) : .now + .seconds(5)
@@ -620,13 +662,9 @@ struct ActivityWorkspace<Sidebar: View>: View {
 
     private func activityList(_ rows: [ActivityRecord]) -> some View {
         ScrollViewReader { proxy in
-            List(rows, selection: $state.selection) { row in
-                ActivityRow(row: row, selected: state.selection == row.id)
-                    .tag(row.id)
+            GeometryReader { geometry in
+                ActivityLogTable(rows: rows, selection: $state.selection, compact: geometry.size.width < 640)
             }
-            .listStyle(.inset)
-            .scrollContentBackground(.hidden)
-            .contentMargins(.bottom, bottomMargin, for: .scrollContent)
             .accessibilityIdentifier("activity.list")
             .focused($listFocused)
             .task {
@@ -676,6 +714,11 @@ struct ActivityWorkspace<Sidebar: View>: View {
                     Text(count.formatted()).monospacedDigit().foregroundStyle(.secondary)
                 }
                 Spacer()
+                Toggle(isOn: $showsTimeline) {
+                    Label(L("时间线"), systemImage: "rectangle.bottomthird.inset.filled")
+                }
+                .toggleStyle(.button).labelsHidden().help(L("时间线"))
+                .accessibilityIdentifier("activity.timeline")
                 Button(L("刷新"), systemImage: "arrow.clockwise") { refresh = UUID() }
                     .keyboardShortcut("r", modifiers: .command)
                     .labelStyle(.iconOnly).buttonStyle(.borderless).help(L("刷新"))
@@ -734,48 +777,45 @@ struct ActivityWorkspace<Sidebar: View>: View {
     }
 }
 
-struct ActivityRow: View {
+struct ActivityLogTable: View {
     @Environment(\.locale) private var locale
-    let row: ActivityRecord
-    let selected: Bool
+    let rows: [ActivityRecord]
+    @Binding var selection: ActivityRecord.ID?
+    let compact: Bool
 
     var body: some View {
-        HStack(spacing: 10) {
-            VaultGlyph(symbol: row.source.symbol, color: row.source.color, size: 32)
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(row.title).fontWeight(.semibold).lineLimit(2)
-                    Spacer(minLength: 4)
-                    let stamp: Date.FormatStyle = Calendar.current.isDateInToday(row.time)
-                        ? .dateTime.hour().minute()
-                        : .dateTime.month(.defaultDigits).day().hour().minute()
-                    Text(row.time, format: stamp.locale(locale))
-                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
-                }
-                HStack(spacing: 5) {
-                    Text(row.source.rawValue).font(.caption.weight(.semibold))
-                    if let context = row.context, !context.isEmpty {
-                        Text("·")
-                        Text(verbatim: context).font(.callout).lineLimit(1).truncationMode(.middle)
-                    }
-                    Spacer(minLength: 0)
-                    ApprovalReference(id: row.eventID)
-                }.foregroundStyle(.secondary)
+        Table(rows, selection: $selection) {
+            TableColumn(L("时间")) { row in
+                let sameDay = Calendar.current.isDateInToday(row.logTime)
+                let stamp: Date.FormatStyle = sameDay ? .dateTime.hour().minute().second()
+                    : .dateTime.month(.defaultDigits).day().hour().minute()
+                Text(row.logTime, format: stamp.locale(locale))
+                    .monospacedDigit().frame(maxWidth: .infinity, alignment: .trailing)
+            }.width(compact ? 90 : 116)
+            TableColumn(L("来源")) { row in
+                Text(row.source.rawValue).fontWeight(.medium)
+            }.width(compact ? 49 : 58)
+            TableColumn(L("操作与对象")) { row in
                 HStack(spacing: 6) {
-                    Label(row.result, systemImage: row.outcome.symbol)
-                        .fontWeight(.medium)
-                        .foregroundStyle(selected ? Color.primary : row.outcome.color)
-                    if let decision = row.rowDecision { Text(decision).foregroundStyle(.secondary) }
-                }
-                .font(.caption)
+                    Text(row.title).layoutPriority(1)
+                    if let context = row.context, !context.isEmpty {
+                        Text(verbatim: context).foregroundStyle(.secondary).truncationMode(.middle)
+                    }
+                }.lineLimit(1).help(row.spokenSummary)
+            }.width(min: 78, ideal: 168, max: .infinity)
+            TableColumn(L("结果")) { row in
+                Label(row.result, systemImage: row.outcome.symbol)
+                    .foregroundStyle(selection == row.id ? Color.primary : row.outcome.color)
+                    .lineLimit(1).help(row.spokenSummary)
+            }.width(compact ? 96 : 132)
+            if !compact {
+                TableColumn(L("记录编号")) { row in
+                    ApprovalReference(id: row.eventID)
+                }.width(92)
             }
         }
-        .padding(.vertical, 6)
-        .contentShape(Rectangle())
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text(verbatim: row.spokenSummary))
-        .accessibilityValue(Text(verbatim: [row.time.formatted(Date.FormatStyle(date: .numeric, time: .standard, locale: locale)),
-                                            row.context, ApprovalReference.short(row.eventID)].compactMap { $0 }.joined(separator: " · ")))
+        .tableStyle(.inset(alternatesRowBackgrounds: true))
+        .id(compact)
     }
 }
 
@@ -787,58 +827,60 @@ struct ActivityDetail: View {
     var history: ((ActivityScope) -> Void)? = nil
 
     var body: some View {
-        VaultDetailSurface {
-            HStack {
-                let date = row.time.formatted(Date.FormatStyle(date: .abbreviated, time: .standard, locale: locale))
-                VaultHeading(title: row.title, subtitle: row.source.rawValue + " · " + date,
-                             symbol: row.source.symbol, color: row.source.color)
-                ApprovalReference(id: row.eventID)
-            }
+        ScrollView {
             VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(row.source.rawValue).fontWeight(.medium).foregroundStyle(.secondary)
+                    Text(row.title).font(.headline)
+                    Spacer(minLength: 4)
+                    ApprovalReference(id: row.eventID)
+                }
                 Label(row.result, systemImage: row.outcome.symbol)
-                    .font(.headline).foregroundStyle(row.outcome.color)
+                    .fontWeight(.medium).foregroundStyle(row.outcome.color)
                 if let explanation {
                     Text(explanation).font(.callout).foregroundStyle(.secondary)
                 }
-                context
                 actions
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(14).background(VaultPalette.card, in: RoundedRectangle(cornerRadius: 12))
-
-            if row.outcome != .revoked && row.outcome != .expired && !row.failedRuleRemoval {
-                VaultDetailSection(title: L("处理过程")) {
-                    milestone("tray.and.arrow.down", L("收到申请"), row.trace?.started)
-                    let decision = row.decisionStep
-                    milestone(decision.symbol, decision.label, decision.time)
-                    if row.showsExecutionResult {
-                        milestone(row.outcome.symbol, row.result, row.time)
+                if row.outcome != .revoked && row.outcome != .expired && !row.failedRuleRemoval {
+                    VStack(alignment: .leading, spacing: 0) {
+                        milestone("tray.and.arrow.down", L("收到申请"), row.trace?.started)
+                        let decision = row.decisionStep
+                        milestone(decision.symbol, decision.label, decision.time)
+                        if row.showsExecutionResult {
+                            milestone(row.outcome.symbol, row.result, row.time)
+                        }
+                    }
+                }
+                context
+                Divider()
+                DisclosureGroup(L("技术详情")) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        technicalFields
+                    }.textSelection(.enabled)
+                }
+                .accessibilityIdentifier("activity.details")
+                if let id = row.trace?.grantID, id != row.eventID {
+                    DisclosureGroup(L("原授权申请")) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            field(L("原授权申请"), id.uuidString)
+                            if let original = links.original {
+                                milestone("tray.and.arrow.down", L("收到申请"), original.trace?.started)
+                                let approval = ActivityRecord.access(original).decisionStep
+                                milestone(approval.symbol, approval.label, approval.time)
+                                accessFields(original)
+                            } else {
+                                Text(L("当前活动记录中没有原申请。")).font(.callout).foregroundStyle(.secondary)
+                            }
+                        }.textSelection(.enabled)
                     }
                 }
             }
-            Divider()
-            DisclosureGroup(L("技术详情")) {
-                VStack(alignment: .leading, spacing: 0) {
-                    technicalFields
-                }.textSelection(.enabled)
-            }
-            .accessibilityIdentifier("activity.details")
-            if let id = row.trace?.grantID, id != row.eventID {
-                DisclosureGroup(L("原授权申请")) {
-                    VaultDetailSection {
-                        field(L("原授权申请"), id.uuidString)
-                        if let original = links.original {
-                            milestone("tray.and.arrow.down", L("收到申请"), original.trace?.started)
-                            let approval = ActivityRecord.access(original).decisionStep
-                            milestone(approval.symbol, approval.label, approval.time)
-                            accessFields(original)
-                        } else {
-                            Text(L("当前活动记录中没有原申请。")).font(.callout).foregroundStyle(.secondary)
-                        }
-                    }.textSelection(.enabled)
-                }
-            }
+            .labeledContentStyle(VaultDetailFieldStyle())
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
         }
+        .background(VaultPalette.detail)
         .accessibilityIdentifier("activity.detail")
     }
 
@@ -880,7 +922,8 @@ struct ActivityDetail: View {
                 }
                 if !event.cwd.isEmpty { summary("folder", L("工作目录"), event.cwd) }
             }
-            if event.source == "zv", !event.variables.isEmpty {
+            if let mode = event.commandOutputMode { summary("terminal", L("输出模式"), mode) }
+            if ["zv", "mcp_run"].contains(event.source), !event.variables.isEmpty {
                 let scope = CLIDeliveryPresentation(event.variables).scopeLabels
                 if !scope.isEmpty { Label(scope, systemImage: "tray").font(.callout) }
             }
@@ -963,9 +1006,10 @@ struct ActivityDetail: View {
             field(L("工作目录"), event.cwd)
         } else if event.result != .revoked && event.result != .paused && !ActivityRecord.access(event).failedRuleRemoval {
             field(L("命令"), event.argv0)
+            if let mode = event.commandOutputMode { field(L("输出模式"), mode) }
             if let redact = event.trace?.redact { CLIOutputMode(redact: redact) }
             if !event.variables.isEmpty {
-                if event.source == "zv" {
+                if ["zv", "mcp_run"].contains(event.source) {
                     CLIDeliveryDetails(scope: event.variables)
                 } else {
                     field(L("变量名"), event.variables.joined(separator: ", "))
@@ -981,17 +1025,24 @@ struct ActivityDetail: View {
     }
 
     private func milestone(_ symbol: String, _ label: String, _ date: Date?) -> some View {
-        HStack(alignment: .firstTextBaseline) {
-            Image(systemName: symbol).frame(width: 18).foregroundStyle(.secondary).accessibilityHidden(true)
-            Text(label)
-            Spacer(minLength: 4)
-            if let date {
-                let sameDay = Calendar.current.isDate(date, inSameDayAs: row.time)
-                Text(date, format: Date.FormatStyle(date: sameDay ? .omitted : .numeric, time: .standard, locale: locale))
-                    .monospacedDigit().foregroundStyle(.secondary)
-            } else {
-                Text(L("未记录")).foregroundStyle(.secondary)
+        HStack(spacing: 10) {
+            Group {
+                if let date {
+                    let today = Calendar.current.isDateInToday(date)
+                    Text(date, format: Date.FormatStyle(date: today ? .omitted : .numeric, time: .standard, locale: locale))
+                } else {
+                    Text(L("未记录"))
+                }
             }
+            .monospacedDigit().foregroundStyle(.secondary)
+            .frame(width: Calendar.current.isDateInToday(row.time) ? 92 : 144, alignment: .trailing)
+            Image(systemName: symbol)
+                .frame(width: 18).foregroundStyle(.secondary)
+                .background(VaultPalette.detail)
+                .padding(.vertical, 5)
+                .background { Rectangle().fill(.separator).frame(width: 1) }
+                .accessibilityHidden(true)
+            Text(label)
         }
         .font(.callout)
         .accessibilityElement(children: .combine)

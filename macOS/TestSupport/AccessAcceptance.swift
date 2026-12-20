@@ -15,22 +15,6 @@ enum AccessAcceptance {
 
     private actor Decisions {
         private var revoked = false
-        private var httpPairs = 0
-        private var httpPrompts = 0
-        private var httpSends = 0
-        private let cancelFirstHTTP: Bool
-        init(cancelFirstHTTP: Bool = true) { self.cancelFirstHTTP = cancelFirstHTTP }
-        private var onSend: (@Sendable () async throws -> Void)?
-        func onNextSend(_ action: @escaping @Sendable () async throws -> Void) { onSend = action }
-        func sentHTTP() async throws {
-            httpSends += 1
-            let action = onSend
-            onSend = nil
-            try await action?()
-        }
-        func checkHTTPCounts(pairs: Int, prompts: Int, sends: Int) -> Bool {
-            httpPairs == pairs && httpPrompts == prompts && httpSends == sends
-        }
         private var approvedDelivery = false
         private enum NextPair { case normal, awaitCancellation, awaitDenial, permitOnce }
         private var nextPair: NextPair = .awaitCancellation
@@ -53,21 +37,38 @@ enum AccessAcceptance {
             return .deny
         }
 
+        private var grantedCommand = false
+        private var outputRequests = 0
+
         func approve(_ request: CLIApprovalRequest) async throws -> CLIApprovalDecision {
             if !request.argv.isEmpty {
                 guard let preview = request.requestPreview, !preview.contains("\u{202E}"),
                       try JSONDecoder().decode([String].self, from: Data(preview.utf8)) == request.argv
                 else { throw Failure.unexpectedState }
             }
-            if !revoked, request.source == "mcp_pair", request.project?.services == ["mock-api"] {
-                httpPairs += 1
-                return httpPairs == 2 ? .pairOutput : .pairStatus
+            if request.source == "mcp_run", request.connection?.project.clean == true,
+               request.variables == ["--clean-env", "SAMPLE"], request.overriddenVariables.isEmpty,
+               request.set == "demo", request.argv.first == "/bin/sh" { return .once }
+            if !revoked, request.source == "mcp_run", request.overriddenVariables == ["SAMPLE"] {
+                if request.selectedSets == ["demo": ["SAMPLE"], "mixed": ["DIRECT"]],
+                   request.argv.first == "/bin/sh", !request.allowsSession {
+                    if request.argv.last?.contains("printf") == true {
+                        outputRequests += 1
+                        return outputRequests == 1 ? .once : .onceOutput
+                    }
+                    return .once
+                }
+                if request.set == "demo", request.sshKey == "fixture", request.keyFingerprint != nil,
+                   request.argv.first == "/usr/bin/git" { return .once }
+                if request.set == "demo", request.argv == ["/usr/bin/true"], request.allowsSession, !grantedCommand {
+                    grantedCommand = true
+                    return .session
+                }
             }
-            if !revoked, request.source == "mcp_http", request.connection?.project.services == ["mock-api"],
-               request.set == "mock-api", request.repeatableRead {
-                httpPrompts += 1
-                if cancelFirstHTTP && httpPrompts == 1 { return try await waitForCancellation() }
-                return .session
+            if !revoked, request.source == "mcp_run", request.set == "demo",
+               request.variables == ["SAMPLE"], request.overriddenVariables == ["SAMPLE"],
+               ["/bin/sh", "/usr/bin/awk"].contains(request.argv.first ?? "") {
+                return .once
             }
             if request.source == "mcp_pair", request.project?.keys == ["fixture"] {
                 prompts += 1
@@ -141,7 +142,7 @@ enum AccessAcceptance {
         encoder.outputFormatting = .sortedKeys
         let run = RunRequest(vault: "AccessFixture", set: "demo", argv: ["/usr/bin/env"], cwd: "/tmp", directoryID: String(repeating: "a", count: 32))
         let arguments = CommandLine.arguments.dropFirst()
-        if arguments == ["--resume"] || arguments == ["--resume-http"] {
+        if arguments == ["--resume"] {
             let reopened = try VaultStore(directory: directory, directoryKey: directoryKey, deviceUnlock: device)
             let boxes = try await reopened.list()
             guard boxes.count == 1, let box = boxes.first, box.name == "AccessFixture" else { throw Failure.unexpectedState }
@@ -152,11 +153,6 @@ enum AccessAcceptance {
             guard try await reopened.activeGrants(fresh).isEmpty,
                   try await reopened.mcpStatus(fresh).connections.isEmpty else { throw Failure.unexpectedState }
             let digest = Data(SHA256.hash(data: try encoder.encode(events) + encoder.encode(ssh))).base64EncodedString()
-            if arguments == ["--resume-http"] {
-                defer { try? FileManager.default.removeItem(at: root) }
-                try await verifyHTTPRestart(root, reopened, fresh, history: events, digest: digest)
-                return
-            }
             // The same scope must reach a fresh decision, even if the previous host exited mid-approval.
             let client = CLIHost(session: { fresh }, unlock: { _ in throw Failure.unexpectedState },
                                  approve: { _ in .deny })
@@ -197,39 +193,6 @@ enum AccessAcceptance {
         report(root.path)
         for try await command in FileHandle.standardInput.bytes.lines {
             switch command {
-            case "http":
-                let service = Entry(kind: .environment, title: "mock-api", secret: """
-                    TOKEN=mock-http-marker
-                    ZV_HTTP_BASE=https://api.example.com
-                    ZV_HTTP_AUTH=Authorization: Bearer {TOKEN}
-                    ZV_HTTP_ALLOW=GET /items
-                    """)
-                try await store.save(service, item: UUID(), parents: [], session: session)
-                report("ready")
-            case "revoke-http":
-                let pairs = try await store.mcpStatus(session).connections
-                let grants = try await store.activeGrants(session)
-                guard pairs.count == 2, grants.count == 2,
-                      let limited = pairs.first(where: { !$0.returnsOutput }),
-                      let grant = grants.first(where: { $0.connectionID == limited.id })
-                else { throw Failure.unexpectedState }
-                try await store.revokeGrant(grant.id, session: session)
-                report("revoked")
-            case "revoke-in-flight":
-                try await verifyHTTP(store, session, policy)
-                guard let target = try await store.activeGrants(session).first(where: { $0.connection?.returnsOutput == true })
-                else { throw Failure.unexpectedState }
-                await policy.onNextSend {
-                    try await store.revokeGrant(target.id, session: session)
-                }
-                report("ready")
-            case "finish-http":
-                try await verifyTransferRevocation(store, session, policy)
-                let events = try await store.cliAudit(session)
-                let ssh = try await store.sshAudit(session)
-                report(Data(SHA256.hash(data: try encoder.encode(events) + encoder.encode(ssh))).base64EncodedString())
-                restarting = true
-                return
             case "allow-once":
                 policy.answer.continuation.yield(true)
                 report("allowed")
@@ -242,6 +205,13 @@ enum AccessAcceptance {
                 guard await policy.prompts == 2 else { throw Failure.unexpectedState }
                 try await verifyMCP(store, session)
                 report("verified")
+            case "revoke-command":
+                let grants = try await store.activeGrants(session).filter { $0.connection != nil }
+                guard grants.count == 1, let grant = grants.first,
+                      let event = try await store.cliAudit(session).first, event.trace?.decision == .sessionReuse,
+                      event.trace?.grantID == grant.id else { throw Failure.unexpectedState }
+                try await store.revokeGrant(grant.id, session: session)
+                report("command-revoked")
             case "revoke":
                 let pairs = try await store.mcpStatus(session).connections
                 let grants = try await store.activeGrants(session)
@@ -265,7 +235,7 @@ enum AccessAcceptance {
                       events.contains(where: { $0.argv0 == "/usr/bin/touch" && $0.tier == .once && $0.result == .released }),
                       events.contains(where: { $0.trace?.decision == .sessionReuse }),
                       events.filter({ $0.source == "mcp_ssh" }).map(\.result) == [.released, .cancelled],
-                      events.filter({ $0.result == .revoked }).count == 2,
+                      events.filter({ $0.result == .revoked }).count == 3,
                       events.contains(where: { $0.source == "mcp_pair" && $0.result == .denied }),
                       try await store.activeGrants(session).isEmpty,
                       try await store.mcpStatus(session).connections.isEmpty,
@@ -460,112 +430,12 @@ enum AccessAcceptance {
         await reopened.lockAll()
     }
 
-    private static func verifyHTTP(_ store: VaultStore, _ session: Session, _ policy: Decisions) async throws {
-        let events = try await store.cliAudit(session)
-        let pairs = try await store.mcpStatus(session).connections
-        let grants = try await store.activeGrants(session)
-        // Each connection pairs and lists once. Six requests and one revocation complete the audit.
-        guard await policy.checkHTTPCounts(pairs: 2, prompts: 4, sends: 5), pairs.count == 2, grants.count == 2,
-              events.count == 2 * pairs.count + 6 + 1,
-              Set(events.map(\.id)).count == events.count,
-              !String(decoding: try JSONEncoder().encode(events), as: UTF8.self).contains("mock-http-marker")
-        else { throw Failure.unexpectedState }
-
-        for pair in pairs {
-            let linked = events.reversed().filter { $0.trace?.connectionID == pair.id }
-            guard linked.filter({ $0.source == "mcp_pair" }).count == 1,
-                  linked.filter({ $0.source == "mcp_describe" }).count == 1,
-                  let active = grants.first(where: { $0.connection == pair })
-            else { throw Failure.unexpectedState }
-
-            let calls = linked.filter { $0.source == "mcp_http" }
-            let sent = calls.filter { $0.result == .released }
-            let revoked = linked.filter { $0.source == "mcp_revoke" }
-            guard calls.allSatisfy({ $0.item == active.item && $0.trace?.returnsOutput == pair.returnsOutput }),
-                  sent.allSatisfy({ $0.trace?.httpStatus == 200 }),
-                  sent.count >= 2, sent[0].trace?.decision == .approved, sent[0].trace?.grantID == sent[0].id,
-                  sent[1].trace?.decision == .sessionReuse, sent[1].trace?.grantID == sent[0].id
-            else { throw Failure.unexpectedState }
-
-            if pair.returnsOutput {
-                guard calls.count == 2, revoked.isEmpty, active.id == sent[0].id,
-                      active.remainingReads == AgentPolicy.readLimit - 2 else { throw Failure.unexpectedState }
-            } else {
-                guard calls.count == 4, calls.first?.result == .cancelled, calls.first?.trace?.grantID == nil,
-                      calls.first?.trace?.httpStatus == nil, revoked.count == 1, revoked[0].result == .revoked,
-                      revoked[0].item == active.item, revoked[0].trace?.grantID == sent[0].id,
-                      sent.count == 3, sent[2].trace?.decision == .approved, sent[2].trace?.grantID == active.id,
-                      active.id == sent[2].id, active.id != sent[0].id,
-                      active.remainingReads == AgentPolicy.readLimit - 1 else { throw Failure.unexpectedState }
-            }
-        }
-    }
-
-    private static func verifyTransferRevocation(_ store: VaultStore, _ session: Session, _ policy: Decisions) async throws {
-        let recent = try await store.cliAudit(session).prefix(3)
-        let grants = try await store.activeGrants(session)
-        let pairs = try await store.mcpStatus(session).connections
-        guard await policy.checkHTTPCounts(pairs: 2, prompts: 5, sends: 7),
-              pairs.count == 2, grants.count == 2, let pair = pairs.first(where: { $0.returnsOutput }),
-              let grant = grants.first(where: { $0.connectionID == pair.id }),
-              recent.allSatisfy({ $0.trace?.connectionID == pair.id }),
-              let retry = recent.first, retry.id == grant.id, retry.result == .released,
-              retry.trace?.decision == .approved, retry.trace?.grantID == grant.id,
-              let cancelled = recent.first(where: { $0.source == "mcp_http" && $0.result == .cancelled }),
-              cancelled.trace?.decision == .sessionReuse, cancelled.trace?.httpStatus == nil,
-              let prior = cancelled.trace?.grantID, prior != grant.id,
-              recent.contains(where: { $0.result == .revoked && $0.trace?.grantID == prior })
-        else { throw Failure.unexpectedState }
-    }
-
-    private static func verifyHTTPRestart(_ root: URL, _ store: VaultStore, _ session: Session,
-                                          history: [CLIAuditEvent], digest: String) async throws {
-        let policy = Decisions(cancelFirstHTTP: false)
-        let sockets = try listen(root, store, session, policy)
-        defer { sockets.stop() }
-        report(digest)
-        var commands = FileHandle.standardInput.bytes.lines.makeAsyncIterator()
-        guard try await commands.next() == "verify",
-              await policy.checkHTTPCounts(pairs: 1, prompts: 1, sends: 2) else { throw Failure.unexpectedState }
-        let connections = try await store.mcpStatus(session).connections
-        let grants = try await store.activeGrants(session)
-        let activity = await ActivitySnapshot.read(store, session: session)
-        let previous = Set(history.map(\.id))
-        let current = activity.records.filter { !previous.contains($0.eventID) }
-        guard connections.count == 1, let pair = connections.first, !pair.returnsOutput,
-              grants.count == 1, let grant = grants.first, grant.connectionID == pair.id,
-              grant.remainingReads == AgentPolicy.readLimit - 2,
-              activity.records.count == previous.count + 3, current.count == 3,
-              current.allSatisfy({ activity.links(for: $0).connection == pair.id }),
-              let approved = current.first(where: { $0.eventID == grant.id }),
-              approved.trace?.decision == .approved, activity.links(for: approved).grant == grant.id,
-              let reuse = current.first(where: { $0.trace?.decision == .sessionReuse }),
-              activity.links(for: reuse).original?.id == grant.id, activity.links(for: reuse).grant == grant.id
-        else { throw Failure.unexpectedState }
-        for row in activity.records where previous.contains(row.eventID) {
-            let links = activity.links(for: row)
-            guard links.grant == nil, links.connection == nil else { throw Failure.unexpectedState }
-        }
-        report("verified")
-    }
-
     private static func listen(_ root: URL, _ store: VaultStore, _ session: Session,
                                _ policy: Decisions) throws -> DeveloperSockets {
-        let transport = HTTPTransport(resolve: { _ in ["93.184.216.34"] }, send: { request, _ in
-            guard let url = request.url, url.absoluteString == "https://api.example.com/items",
-                  request.httpMethod == "GET", let auth = request.value(forHTTPHeaderField: "Authorization"),
-                  auth == "Bearer mock-http-marker",
-                  let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
-                      headerFields: ["Content-Type": "text/plain", "Set-Cookie": auth])
-            else { throw Failure.unexpectedState }
-            // Deliberately return the upstream response even when the grant was revoked during the send.
-            try await policy.sentHTTP()
-            return (response, Data("echo \(auth) and mock-http-marker".utf8), false)
-        })
         return try DeveloperSockets(directory: root, trustedCLIHashes: BundledCLIIdentity.cdHashes, store: store,
             sshReply: { packet, peer in try await store.agentReply(packet, session: session, peer: peer.identifier, selection: peer.selection) },
             cli: CLIHost(session: { session }, unlock: { _ in throw VaultError.locked },
-                         approve: { request in try await policy.approve(request) }), httpTransport: transport)
+                         approve: { request in try await policy.approve(request) }))
     }
 }
 #endif

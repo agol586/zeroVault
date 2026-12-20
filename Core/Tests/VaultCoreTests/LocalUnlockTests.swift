@@ -667,6 +667,54 @@ final class LocalUnlockIntegrationTests: XCTestCase {
         XCTAssertFalse(backup.isEmpty)
     }
 
+    func testGitAndLoginWithScopedAgent() async throws {
+        // Apple's sshd requires a privileged audit session even in stdio mode.
+        guard let bin = ProcessInfo.processInfo.environment["ZV_OPENSSH_DIR"] else {
+            throw XCTSkip("Set ZV_OPENSSH_DIR to the OpenSSH 10.6p1 build")
+        }
+        let vault = try store(at: directory(), access: .biometryCurrentSet)
+        let session = try await fixture(vault)
+        try await vault.enableBiometrics(session, password: password)
+        let item = UUID()
+        let entry = try Entry(kind: .ssh, title: "mock", secret: SSHIdentity.generate(.ed25519))
+        let identity = try SSHIdentity(entry.secret)
+        try await vault.save(entry, item: item, parents: [], session: session)
+        let other = try Entry(kind: .ssh, title: "other", secret: SSHIdentity.generate(.ed25519))
+        try await vault.save(other, item: UUID(), parents: [], session: session)
+
+        let root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let sockets = try DeveloperSockets(directory: root.appendingPathComponent("s"), store: vault, session: session)
+        defer { sockets.stop() }
+        try await sockets.testSignature(publicKey: identity.authorizedKey, userInitiated: true)
+
+        var owner = [Int32](repeating: -1, count: 2)
+        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &owner) == 0 else { throw VaultError.io }
+        defer { owner.forEach { close($0) } }
+        let request = RunRequest(vault: session.box.name, op: "ssh", sshKey: entry.title)
+        let grant = try await vault.prepareSSHScope(request, host: sockets.cli)
+        let (limited, listener) = try sockets.scopedSocket(grant: grant, owner: owner[0])
+        defer { sockets.removeScopedSocket(limited, listener) }
+
+        try Data((identity.authorizedKey + "\n").utf8).write(to: root.appendingPathComponent("mock.pub"))
+        let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("scripts/test-ssh-git.sh")
+        let run = Process()
+        run.executableURL = URL(fileURLWithPath: "/bin/sh")
+        run.currentDirectoryURL = root
+        run.environment = ["ZV_OPENSSH_DIR": bin, "SSH_AUTH_SOCK": limited.path, "PATH": "/usr/bin:/bin", "HOME": root.path]
+        run.arguments = [script.path]
+        try run.run()
+        run.waitUntilExit()
+        XCTAssertEqual(run.terminationStatus, 0)
+        let events = try await vault.sshAudit(session)
+        XCTAssertEqual(events.map(\.process), ["com.apple.ssh", "com.apple.ssh", "com.apple.ssh-keygen", "com.apple.ssh-add"])
+        XCTAssertEqual(events.prefix(3).map(\.purpose), [.login, .login, .git])
+        XCTAssertEqual(events.compactMap(\.trace?.sshSelectionID), Array(repeating: grant.selectionID, count: 3))
+        XCTAssertTrue(events.allSatisfy { $0.item == item && $0.fingerprint == identity.fingerprint && $0.result == .signed })
+    }
+
     func testCompositeAgentRefusesCancelledChangedAndLockedRequests() async throws {
         let vault = try store(at: directory(), access: .biometryCurrentSet)
         let session = try await fixture(vault)

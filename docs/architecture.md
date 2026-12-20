@@ -11,7 +11,7 @@
 | [SwiftUI 客户端](../macOS/ZeroVault) | 浏览和编辑条目，确认操作、处理冲突。[云端界面](../macOS/ZeroVault/CloudVaultViews.swift)负责账号选择、逐箱同步和按 ID 导入。 |
 | SSH Agent 与 [Go CLI](../CLI) | 核验本机进程，把请求交给 Swift 授权服务。Agent 返回签名，CLI 把选定变量交给获批的进程。 |
 | [MCP 授权](#mcp-授权分层) | 校验桥接进程与配对范围，隔离普通 CLI 的明文交付接口。 |
-| [受限 HTTP 请求](../Core/Sources/VaultCore/BoundedHTTPClient.swift) | 泄露查询、Google Drive 和 Agent 代理共用传输层。禁用自动重定向、缓存、Cookie 和系统凭据存储。按调用方上限接收响应，只有 Agent 代理可返回标注截断的结果。 |
+| [受限 HTTP 请求](../Core/Sources/VaultCore/BoundedHTTPClient.swift) | 泄露查询和 Google Drive 使用受限传输层。禁用自动重定向、缓存、Cookie 和系统凭据存储。MCP 不代发 HTTP 请求。 |
 | 系统凭据扩展 | 只索引已授权的个人箱。设备认证前后核对凭据修订与授权，密码和验证码按需填充，通行密钥仅用于签名。 |
 
 新建、恢复和云端导入成功提交后，工作区再更新目录和会话。侧栏、列表和详情共用条目索引。浏览时可跳过不可读文件，自动判断备份合并目标需要完整目录。[首次打开与目录恢复](design.md#首次打开与目录恢复)
@@ -67,9 +67,13 @@ flowchart LR
     V -->|连接摘要和审批请求| U[macOS 访问管理]
     U -->|审批决定或撤销编号| V
     V --> D[本机加密审计]
-    V --> H[Swift HTTP 代理]
+    B -->|申请及启动环境| E[一次性执行进程]
+    E -->|独立连接| C
+    V -->|获批的变量和可选代理路径| E
+    E -->|环境变量注入| T[本机命令]
+    T -->|退出状态或脱敏输出| E
+    E -->|宿主确认的结果| B
     V -->|选钥申请编号| K[限钥 SSH 代理]
-    H -->|状态或脱敏响应| C
     K -->|逐次审批| R[SSH 签名]
     R -->|签名结果与选钥申请编号| D
     R -->|签名| S[系统 SSH]
@@ -78,15 +82,15 @@ flowchart LR
 
 - **入口**　[stdio 调度](../CLI/mcp_stream.go)串行执行工具，最多排队 8 条。回复由单独的写入任务按序发送。输出阻塞时暂停调度，继续按编号处理取消和断连。待写回复超过 8 条时终止连接。[请求层](../CLI/mcp_request.go)核对项目目录和能力声明，使用的 `mcpBroker` 接口没有获取变量值的方法。
 - **输入与展示**　Go 子命令共用 `flag.FlagSet` 和安全错误提示。[协议编解码](../CLI/wire.go)统一使用 `encoding/json/v2`。发往宿主的请求在连接前校验 UTF-8，保留省略与显式空值的区别。读取 MCP 请求和宿主响应时拒绝重复字段、未知字段和无效空值。Swift 通过 [AccessJSON](../Core/Sources/VaultCore/AgentAccess/AgentPolicy.swift) 生成审批预览，执行仍使用原始请求。
-- **身份与会话**　[本机套接字](../Core/Sources/VaultCore/DeveloperSockets.swift)核验进程签名与 PID。[Go 客户端](../CLI/broker.go)与 [Swift 宿主](../Core/Sources/VaultCore/DeveloperService.swift)使用相同协议版本，请求须指定来源和操作。[会话管理](../Core/Sources/VaultCore/AgentAccess/AgentSession.swift)在用户批准项目快照后登记连接。解锁与配对共用 120 秒，后续 HTTP 请求独立计时 150 秒。
-- **决策与执行**　[策略](../Core/Sources/VaultCore/AgentAccess/AgentPolicy.swift) 校验请求形状和限次读取资格。[授权服务](../Core/Sources/VaultCore/CLIAuthorization.swift) 核对条目修订并写本机加密审计。HTTP 凭证在 Swift 内注入，SSH 继续依赖独立的签名策略。
-- **交互与结果**　[配对和会话面板](../macOS/ZeroVault/AgentAccessViews.swift) 展示来源、项目和回传范围。HTTP 状态模式在 Swift 端移除正文。Go 丢弃命令输出，仅传递退出状态。参见[操作与撤销流程](developer-assets.md#mcp-服务)。
+- **身份与会话**　[本机套接字](../Core/Sources/VaultCore/DeveloperSockets.swift)核验进程签名与 PID。[Go 客户端](../CLI/broker.go)与 [Swift 宿主](../Core/Sources/VaultCore/DeveloperService.swift)使用相同协议版本，请求须指定来源和操作。[会话管理](../Core/Sources/VaultCore/AgentAccess/AgentSession.swift)在用户批准项目快照后登记连接。解锁与配对共用 120 秒，配对最长 30 分钟。
+- **决策与执行**　[策略](../Core/Sources/VaultCore/AgentAccess/AgentPolicy.swift)验证申请形状与配对范围。只选 SSH 密钥时桥接进程使用限钥代理运行 SSH 或 Git。使用环境变量集时由桥接进程启动[独立执行进程](../CLI/runner.go)。[授权服务](../Core/Sources/VaultCore/AgentAccess/MCPExecution.swift)核对各条目修订，提交审计后通过专用连接直接交付保险箱变量。组合调用的 SSH 签名仍需单独审批。
+- **交互与结果**　[配对和审批面板](../macOS/ZeroVault/AgentAccessViews.swift)显示项目、环境模式及申请范围。仅选钥时只返回退出状态。变量交付默认也只返回退出状态。单次批准返回脱敏输出时，标准输出与错误输出分别限制为 64 KiB。参见[调用流程](developer-assets.md#mcp-服务)和[执行边界](adr/mcp-command-execution.md)。
 
-项目绑定按请求核对目录及能力声明，不监控文件的实时变化，也不提供进程或网络沙盒。配对不持久化。套接字验证进程后，将原配对传给能力查询、SSH 和 HTTP。读取宿主会话后复核配对编号与会话，旧请求不能按租约重新绑定或触发解锁。
+项目绑定按请求核对目录及有效声明，不监控文件的实时变化，不提供进程或网络沙箱。配对不持久化。执行进程的直接父进程须为原配对桥接进程，宿主还核验连接、租约和会话。旧请求不能触发解锁或借用其他连接。当前本机套接字拒绝 HTTP 操作及非空的 HTTP 服务声明。
 
 ## 访问管理与活动记录
 
-[macOS V1 规划](../specs/agent-credentials/spec.md)沿用现有 Swift 和 Go 模块。三个工作区共用当前箱与解锁会话，无需拆分进程。Swift 核心负责授权，界面展示核心生成的操作摘要。各接入方式保留独立策略。
+[macOS V1 规划](../specs/agent-credentials/spec.md)沿用现有 Swift 和 Go 模块。三个工作区共用当前箱与解锁会话。Swift 核心负责授权，界面展示核心生成的操作摘要。各接入方式保留独立策略。
 
 ### 申请与交付
 
@@ -110,13 +114,13 @@ flowchart TD
     F -->|审计可写| E
 ```
 
-CLI 和 MCP 以条目类型和名称查找能力。列表隐藏存在修订冲突、名称无效或同类重名的条目。审批后须按同一名称重新定位到原修订，才能交付变量、代发 HTTP 或开放限钥代理。[限钥代理](../Core/Sources/VaultCore/AgentAccess/SSHAgentScope.swift)绑定解锁会话、条目和修订，MCP 还绑定原配对。接收请求和返回签名前均复核范围。HTTP 在授权提交成功后才扣减请求额度。[撤权与重试](developer-assets.md#mcp-服务)
+CLI 和 MCP 以条目类型和名称查找能力。列表隐藏存在修订冲突、名称无效或同类重名的条目。审批后须按同一名称重新定位到原修订，才能交付变量或开放限钥代理。[限钥代理](../Core/Sources/VaultCore/AgentAccess/SSHAgentScope.swift)绑定解锁会话、条目和修订，MCP 还绑定原配对。接收请求和返回签名前均复核范围。[撤权与重试](developer-assets.md#mcp-服务)
 
-**审批与复用**　倒计时从首次入队开始，单次批准只恢复对应编号的请求。CLI 请求触发解锁时，已有同范围授权也须单次确认。创建可复用授权前再次核对范围，重叠审批只保留先提交的一条，后提交的请求不交付。MCP 在解锁前按请求编号和规范化箱名登记待配对申请。客户端取消配对时，桥接进程用取消通知划分前后两批请求。旧队列不能重新配对，新请求可立即排队。调用套接字先关闭写入端，等宿主清理审批卡并断开，最多等待 1 秒。全部撤销只取消本箱待配对和待审批的 CLI 请求，全局暂停取消所有箱的待配对。单独撤销 MCP 读取授权时，按授权编号取消传输并丢弃迟到响应，保留其他授权和配对。
+**审批与复用**　倒计时从首次入队开始，单次批准只恢复对应编号的请求。CLI 请求触发解锁时，已有同范围授权也须单次确认。创建可复用授权前再次核对范围，重叠审批只保留先提交的一条，后提交的请求不交付。MCP 在解锁前按请求编号和规范化箱名登记待配对申请。客户端取消配对时，桥接进程用取消通知划分前后两批请求。旧队列不能重新配对，新请求可立即排队。调用套接字先关闭写入端，等宿主清理审批卡并断开，最多等待 1 秒。全部撤销只取消本箱待配对和待审批的 CLI 请求，全局暂停取消所有箱的待配对。单独撤销 MCP 命令授权时，终止关联执行并丢弃迟到结果，保留其他授权和配对。
 
 **授权提交**　[授权服务](../Core/Sources/VaultCore/CLIAuthorization.swift)在审计落盘后发布权限。系统时间与单调时钟任一达到期限即失效。Access 和 Activity 在读取规则或历史前先清理到期权限，同批 CLI 授权共用一次审计写入。读取或审计失败都不会恢复已清理的权限。[事务和失败恢复](adr/pro-asset-storage.md#cli-和-mcp-授权提交)
 
-**交付边界**　[HTTP 代理](../Core/Sources/VaultCore/HTTPProxy.swift)用独立队列限制并发 DNS 查询。取消请求会立即结束等待，已开始的系统查询自行结束，结果丢弃。仅状态模式下不缓存响应正文。允许回传时按原始字节匹配，超出 1 MiB 的预读区仅用于补全匹配。脱敏和 UTF-8 修复后的正文也限制在 1 MiB 内，截断时保留完整的 Unicode 标量和脱敏标记，并设置 `truncated`。CLI 与 HTTP 均覆盖 JSON 中斜杠和 HTML 特殊字符的常用转义组合。传输失败时不透传可能含请求数据的错误对象。[CLI](../CLI/main.go)按原变量名构建[脱敏规则](../CLI/redact.go)，标准输出和错误输出共用规则、分别缓冲。[变量交付](../Core/Sources/VaultCore/EnvironmentSet.swift)统一生成和解析授权范围。审批、授权和审计使用同一组名称，映射、管道、继承范围与输出模式均参与授权匹配。
+**交付边界**　CLI 和 MCP 共用[环境变量交付](../Core/Sources/VaultCore/EnvironmentSet.swift)与[输出脱敏](../CLI/redact.go)逻辑，按来源独立授权。CLI 授权范围可包含变量映射与管道路径。MCP 命令会话授权按完整请求摘要和关联修订匹配，仅允许返回退出状态。启动环境中的其他秘密不一定能被脱敏。取消、断开或授权失效时尽力终止命令进程组，已脱离进程组的任务和已交付的秘密无法收回。
 
 ### 查询与撤销
 
@@ -138,10 +142,10 @@ flowchart TD
 
 **有效权限**　[Access](../macOS/ZeroVault/AccessWorkspace.swift) 和 [Activity](../macOS/ZeroVault/ActivityWorkspace.swift) 在最近的授权或连接到期时主动刷新。授权先到期时保留有效连接入口。断连后隐藏关联权限，保留历史。重新配对不能沿用旧连接编号。撤销由 VaultStore 按编号执行，先停止使用，再写审计。
 
-**历史查询**　SSH 与 CLI／MCP 分别读取、独立报告错误。Activity 按来源和事件编号去重，按时间排序。条目用 UUID 筛选，授权同时核对授权编号和所属连接编号。保留上限取自 VaultCore，先判断是否达到上限，再筛选。原申请移出历史不会撤销授权。Access 与 Activity 共用授权快照。长期规则不可读时仍按当前修订、连接和期限核对会话授权。审批、授权卡与连接列表共用 `MCPConnectionInfo`。配对租约及其会话留在 VaultCore，界面只能按编号申请撤销。锁箱、切箱或会话变化后丢弃旧查询结果。
+**历史查询**　SSH 与 CLI／MCP 分别读取、独立报告错误。Activity 按来源和事件编号去重。日志按申请开始时间倒序，没有开始时间时使用事件时间。选中后按阶段展开时间线。条目用 UUID 筛选，授权同时核对授权编号和所属连接编号。保留上限取自 VaultCore，先判断是否达到上限，再筛选。原申请移出历史不会撤销授权。Access 与 Activity 共用授权快照。长期规则不可读时仍按当前修订、连接和期限核对会话授权。审批、授权卡与连接列表共用 `MCPConnectionInfo`。配对租约及其会话留在 VaultCore，界面只能按编号申请撤销。锁箱、切箱或会话变化后丢弃旧查询结果。
 
 ### 审计与恢复
 
-**事件关联**　CLI 和 MCP 弹出解锁提示前先写入目标箱，后续审批和结果按同一个 UUID 更新。工作区按窗口编号管理决定与倒计时。[窗口展示](../macOS/ZeroVault/ApprovalInbox.swift)复用当前卡片，关闭时释放内容。解锁与审批共用申请编号，窗口编号各自独立。中途退出时保留「结果未知」。[AccessTrace](../Core/Sources/VaultCore/AccessTrace.swift) 保存申请时间、决定与关联编号，最终结果由各通道记录。会话授权和长期规则沿用首次申请编号，供复用和撤销时核对。桥接进程号来自套接字对端，只用于展示。配对通过后才记录连接编号，HTTP 项目目录与服务地址分别保存。限钥代理把选钥申请编号带入每次独立的 SSH 签名记录。Activity 同时匹配申请、条目和连接编号。普通代理不关联选钥记录。历史编号不参与授权。
+**事件关联**　CLI 和 MCP 弹出解锁提示前先写入目标箱，后续审批和结果按同一个 UUID 更新。工作区按窗口编号管理决定与倒计时。[窗口展示](../macOS/ZeroVault/ApprovalInbox.swift)复用当前卡片，关闭时释放内容。解锁与审批共用申请编号，窗口编号各自独立。中途退出时保留「结果未知」。[AccessTrace](../Core/Sources/VaultCore/AccessTrace.swift) 保存申请时间、决定与关联编号，最终结果由各通道记录。会话授权和长期规则沿用首次申请编号，供复用和撤销时核对。桥接进程号来自套接字对端，只用于展示。配对通过后才记录连接编号。使用环境变量集的 MCP 命令记录审批决定、输出模式与已知退出码。单独选钥只记录选钥和签名结果。限钥代理把选钥申请编号带入每次独立的 SSH 签名记录。Activity 同时匹配申请、条目和连接编号。普通代理不关联选钥记录。历史编号不参与授权。
 
 [本机审计](../Core/Sources/VaultCore/LocalAudit.swift)按箱加密摘要，排除秘密、完整参数、请求体、响应和对话。敏感发送和交付前复核授权，审计失败时停止交付，仍允许撤销。[修复](developer-assets.md#本机活动记录损坏时)只归档并重建受损历史，保留当前授权。修复或重启均不重放请求。

@@ -20,7 +20,6 @@ type fakeBroker struct {
 	caps      *capabilities
 	requests  []request
 	released  int
-	calls     []*httpCall
 	leaseName string
 }
 
@@ -44,10 +43,9 @@ func (f *fakeBroker) values(r request) (map[string]string, error) {
 	return out, nil
 }
 
-func (f *fakeBroker) http(r request) (*httpReply, error) {
+func (f *fakeBroker) execute(r request) ([]byte, error) {
 	f.requests = append(f.requests, r)
-	f.calls = append(f.calls, r.HTTP)
-	return &httpReply{Status: 200, Headers: map[string]string{}, Body: new("ok [REDACTED:TOKEN]"), returnsOutput: true, Redacted: new(0), Truncated: new(false)}, nil
+	return []byte(`{"exit_code":0,"output_withheld":true}`), nil
 }
 
 func (f *fakeBroker) scope(r request) (sshScope, error) {
@@ -130,15 +128,11 @@ func TestEmptyProjectSelectionsDoNotRequestUndeclaredCapabilities(t *testing.T) 
 		if err != nil {
 			t.Fatal(err)
 		}
-		if result := server.runSSH(payload); !result.IsError {
+		if result := server.runCommand(payload); !result.IsError {
 			t.Fatal("empty declaration allowed a command")
 		}
 	}
-	payload, err := json.Marshal(map[string]string{"service": "github", "method": "GET", "path": "/repos/a", "cwd": root})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result := server.httpRequest(payload); !result.IsError || len(b.requests) != 1 {
+	if len(b.requests) != 1 {
 		t.Fatal("empty declaration reached the broker")
 	}
 }
@@ -255,7 +249,7 @@ func TestMCPHandshakeAndToolsExposeNoSecretGetter(t *testing.T) {
 	for _, tool := range replies[1]["result"].(map[string]any)["tools"].([]any) {
 		names = append(names, tool.(map[string]any)["name"].(string))
 	}
-	if !reflect.DeepEqual(names, []string{"list_capabilities", "run_ssh", "http_request"}) {
+	if !reflect.DeepEqual(names, []string{"list_credentials", "run"}) {
 		t.Fatalf("%v", names)
 	}
 	if replies[2]["error"] == nil {
@@ -272,26 +266,28 @@ func pairedProject(t *testing.T) string {
 	if err := os.WriteFile(filepath.Join(root, ".zv.toml"), []byte(`vault = "合成箱"
 services = ["github"]
 ssh_key = "deploy"
+[mcp.credentials]
+dev = ["API_TOKEN"]
 `), 0600); err != nil {
 		t.Fatal(err)
 	}
 	return root
 }
 
-func TestMCPListCapabilitiesReturnsOnlyDeclaredServicesAndKeyNames(t *testing.T) {
+func TestMCPListCredentialsReturnsOnlyDeclaredNames(t *testing.T) {
 	root := pairedProject(t)
 	b := newFake()
-	call := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_capabilities","arguments":{"cwd":"` + root + `","vault":"合成箱"}}}`
+	call := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_credentials","arguments":{"cwd":"` + root + `","vault":"合成箱"}}}`
 	text, isError := toolText(t, rpc(t, b, call)[0])
 	if len(b.requests) != 1 || b.requests[0].Source != "mcp" || b.requests[0].Cwd != root {
 		t.Fatalf("missing MCP source or project directory: %+v", b.requests)
 	}
 	var view struct {
-		Services []serviceView `json:"services"`
-		SSHKeys  []string      `json:"ssh_keys"`
+		Credentials []string `json:"credentials"`
+		SSHKeys     []string `json:"ssh_keys"`
 	}
 	if isError || decodeWire([]byte(text), &view) != nil ||
-		!reflect.DeepEqual(view.Services, b.caps.Services[:1]) || !reflect.DeepEqual(view.SSHKeys, []string{"deploy"}) {
+		!reflect.DeepEqual(view.Credentials, []string{"dev"}) || !reflect.DeepEqual(view.SSHKeys, []string{"deploy"}) {
 		t.Fatal("incorrect MCP capability scope")
 	}
 }
@@ -302,13 +298,13 @@ func TestMCPNoPlaintextOrLeaseFallback(t *testing.T) {
 	root := pairedProject(t)
 	for _, field := range []string{"vars", "file_vars", "clean_env", "map"} {
 		args, _ := json.Marshal(map[string]any{"cwd": root, "argv": []string{"/usr/bin/git", "--version"}, "ssh_key": "deploy", field: nil})
-		if !server.runSSH(args).IsError {
+		if !server.runCommand(args).IsError {
 			t.Fatal(field)
 		}
 	}
 	b.leaseName = ""
 	args, _ := json.Marshal(map[string]string{"cwd": root})
-	if !server.listCapabilities(args).IsError || len(b.requests) != 0 {
+	if !server.listCredentials(args).IsError || len(b.requests) != 0 {
 		t.Fatal("unexpected fallback")
 	}
 }
@@ -322,7 +318,7 @@ func TestMCPRejectsInvalidSSHArguments(t *testing.T) {
 		`{"argv":["git","--version"],"cwd":"relative","ssh_key":"deploy"}`,
 		`{"argv":["git","--version"],"cwd":"` + root + `","ssh_key":"deploy","secret":"x"}`,
 	} {
-		text, isError := toolText(t, rpc(t, b, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_ssh","arguments":`+arguments+`}}`)[0])
+		text, isError := toolText(t, rpc(t, b, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run","arguments":`+arguments+`}}`)[0])
 		if !isError {
 			t.Fatalf("accepted %s: %s", arguments, text)
 		}
@@ -339,7 +335,7 @@ func TestMCPSSHKeyMustBeDeclared(t *testing.T) {
 	}
 	b := newFake()
 	call := func(key string) bool {
-		_, isError := toolText(t, rpc(t, b, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_ssh","arguments":{"argv":["/usr/bin/git","--version"],"cwd":"`+root+`","ssh_key":"`+key+`"}}}`)[0])
+		_, isError := toolText(t, rpc(t, b, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run","arguments":{"argv":["/usr/bin/git","--version"],"cwd":"`+root+`","ssh_key":"`+key+`"}}}`)[0])
 		return isError
 	}
 	if !call("other") {
@@ -350,49 +346,6 @@ func TestMCPSSHKeyMustBeDeclared(t *testing.T) {
 	}
 	if b.released != 1 || b.requests[len(b.requests)-1].SSHKey != "deploy" {
 		t.Fatalf("%d %+v", b.released, b.requests)
-	}
-}
-
-func TestMCPHTTPPreservesExplicitEmptyBody(t *testing.T) {
-	root := pairedProject(t)
-	b := newFake()
-	for _, body := range []string{"", `,"body":""`} {
-		args := fmt.Sprintf(`{"service":"github","method":"GET","path":"/repos/a","cwd":%q%s}`, root, body)
-		server := mcpServer{b: b}
-		if server.httpRequest(json.RawMessage(args)).IsError {
-			t.Fatal("mock broker did not receive HTTP request")
-		}
-		wire, err := json.Marshal(b.calls[len(b.calls)-1])
-		if err != nil || strings.Contains(string(wire), `"body":""`) != (body != "") {
-			t.Fatal("body presence changed on the way to the authorization service")
-		}
-	}
-}
-
-func TestMCPHTTPRequestForwardsWithoutCredentials(t *testing.T) {
-	root := pairedProject(t)
-	t.Setenv("ZV_VAULT", "合成箱")
-	b := newFake()
-	call := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":{"progressToken":1},"name":"http_request","arguments":{"service":"github","method":"GET","path":"/repos/a","query":{"q":"x","Q":"y"},"cwd":"` + root + `"}}}`
-	text, isError := toolText(t, rpc(t, b, call)[0])
-	if isError || !strings.Contains(text, "[REDACTED:TOKEN]") {
-		t.Fatalf("%v %s", isError, text)
-	}
-	r := b.requests[0]
-	if r.HTTP == nil || r.HTTP.Query["q"] != "x" || r.HTTP.Query["Q"] != "y" || r.Op != "http" || r.Version != localProtocol || r.Project == nil || r.DirectoryID != "" ||
-		r.Project.DirectoryID != directoryID(root) || r.Cwd != root || r.Source != "mcp" || r.Lease != b.leaseName || r.HTTP.Service != "github" || r.HTTP.Path != "/repos/a" || r.Vault != "合成箱" {
-		t.Fatalf("%+v", r)
-	}
-	// .zv.toml 声明了 services 时，未声明的服务不得转发。
-	if err := os.WriteFile(filepath.Join(root, ".zv.toml"), []byte("services = [\"stripe\"]\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, isError := toolText(t, rpc(t, b, call)[0]); !isError || len(b.calls) != 1 {
-		t.Fatal("undeclared service forwarded")
-	}
-	bad := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"http_request","arguments":{"service":"github","method":"GET","path":"repos"}}}`
-	if _, isError := toolText(t, rpc(t, b, bad)[0]); !isError || len(b.calls) != 1 {
-		t.Fatal("relative path accepted")
 	}
 }
 
@@ -411,7 +364,7 @@ func TestRedactedTimeoutReturnsWhenGrandchildHoldsPipes(t *testing.T) {
 func TestMCPRejectsOversizedFrame(t *testing.T) {
 	var out bytes.Buffer
 	huge := strings.Repeat("a", maxMCPFrameBytes+128)
-	err := runMCP(strings.NewReader(huge), &out, newFake())
+	err := runMCP(strings.NewReader(huge), &out, newFake(), false)
 	if err == nil || !strings.Contains(err.Error(), "exceeds") {
 		t.Fatalf("expected frame size error, got %v", err)
 	}
@@ -437,7 +390,7 @@ func TestPrepareRejectsConflictingDestinationsBeforeApproval(t *testing.T) {
 func TestMCPInvalidRequestDoesNotReachBrokerAndNextPingWorks(t *testing.T) {
 	b := newFake()
 	replies := rpc(t, b,
-		`{"jsonrpc":"1.0","id":1,"method":"tools/call","params":{"name":"list_capabilities","arguments":{"vault":"fixture"}}}`,
+		`{"jsonrpc":"1.0","id":1,"method":"tools/call","params":{"name":"list_credentials","arguments":{"vault":"fixture"}}}`,
 		`{"jsonrpc":"2.0","id":{},"method":"ping"}`,
 		`{"jsonrpc":"2.0","id":"next","method":"ping"}`)
 	if len(b.requests) != 0 || len(replies) != 3 || replies[2]["id"] != "next" || replies[2]["result"] == nil {
@@ -498,24 +451,9 @@ func TestMCPRejectsNonSystemCommand(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	result := server.runSSH(args)
+	result := server.runCommand(args)
 	if !result.IsError || len(b.requests) != 0 {
 		t.Fatalf("unexpected relative command: %v, %+v", result.Content, b.requests)
-	}
-}
-
-type statusBroker struct{ *fakeBroker }
-
-func (b statusBroker) http(r request) (*httpReply, error) {
-	return &httpReply{Status: 403, Body: new("mock-business-data")}, nil
-}
-func TestMCPStatusOnlyDropsBodyEvenOnError(t *testing.T) {
-	args, _ := json.Marshal(map[string]string{"cwd": pairedProject(t), "service": "github", "method": "GET", "path": "/repos/a"})
-	server := mcpServer{b: statusBroker{newFake()}}
-	result := server.httpRequest(args)
-	data, _ := json.Marshal(result)
-	if !result.IsError || !strings.Contains(string(data), "output_withheld") || strings.Contains(string(data), "mock-business-data") {
-		t.Fatal(string(data))
 	}
 }
 
@@ -572,7 +510,7 @@ func TestChildRefusesRevokedScope(t *testing.T) {
 func TestMCPLateResponseDiscarded(t *testing.T) {
 	b := newFake()
 	server := mcpServer{b: b}
-	req, err := server.projectRequest(pairedProject(t), "", "http", "github")
+	req, err := server.projectRequest(pairedProject(t), "", "describe", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -667,8 +605,18 @@ func TestMCPConnectionGuidanceIsVisibleToClients(t *testing.T) {
 	for _, raw := range replies[1]["result"].(map[string]any)["tools"].([]any) {
 		tool := raw.(map[string]any)
 		description, _ := tool["description"].(string)
-		if !strings.Contains(description, "连接") || (tool["name"] != "list_capabilities" && !strings.Contains(description, "cwd")) {
+		if !strings.Contains(description, "连接") || (tool["name"] != "list_credentials" && !strings.Contains(description, "cwd")) {
 			t.Errorf("%v does not describe project connection reuse", tool["name"])
+		}
+	}
+}
+
+func TestRetiredMCPToolsNeverReachBroker(t *testing.T) {
+	b := newFake()
+	for _, name := range []string{"list_capabilities", "run_ssh", "http_request"} {
+		call := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":%q,"arguments":{}}}`, name)
+		if rpc(t, b, call)[0]["error"] == nil || len(b.requests) != 0 {
+			t.Fatal("retired tool accepted", name)
 		}
 	}
 }
