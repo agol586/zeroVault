@@ -471,6 +471,13 @@ final class MenuTests: XCTestCase {
         }
         let pending = configured(nil)
         let disabled = configured(false)
+        XCTAssertEqual(disabled["autofill"]?.showsAutoFillSettings, true)
+        XCTAssertEqual(configured(false, enrolled: nil)["autofill"]?.showsAutoFillSettings, true)
+        XCTAssertEqual(disabled["passkey-registration"]?.showsAutoFillSettings, false)
+        XCTAssertNotEqual(disabled["passkey-registration"]?.summary, disabled["autofill"]?.summary)
+        for items in [localItems, pending, configured(true), configured(false, issue: "mock paused")] {
+            XCTAssertEqual(items["autofill"]?.showsAutoFillSettings, false)
+        }
         let paused = configured(true, issue: "mock paused")
         for id in ["autofill", "passkey-registration"] {
             XCTAssertEqual(paused[id]?.supported, false)

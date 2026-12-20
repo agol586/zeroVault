@@ -196,6 +196,7 @@ struct SystemEnvironmentCheckItem: Identifiable, Equatable {
     let title: String
     let supported: Bool?
     let summary: String
+    var showsAutoFillSettings = false
 }
 
 struct SystemEnvironmentSection: Identifiable, Equatable {
@@ -231,6 +232,7 @@ struct SystemEnvironmentReport: Equatable {
             L("未配置 ZV_APP_GROUP 或 ZV_KEYCHAIN_GROUP，开发构建默认不启用共享扩展。")
         }
 
+        let needsAutoFillSettings = groupsConfigured && systemAutoFillEnabled == false && autoFillIssue == nil
         let (autoFillSupported, autoFillSummary): (Bool?, String) = {
             guard groupsConfigured else {
                 return (false, L("需先配置 App Group 与签名，再在系统设置中开启 ZeroVault 自动填充。"))
@@ -238,7 +240,11 @@ struct SystemEnvironmentReport: Equatable {
             if let autoFillIssue { return (false, autoFillIssue) }
             guard let systemAutoFillEnabled else { return (nil, L("正在检查系统自动填充…")) }
             guard systemAutoFillEnabled else {
+                #if os(macOS)
+                return (false, L("在“系统设置” → “通用” → “自动填充与密码”中，打开“自动填充密码和通行密钥”，并启用 ZeroVault。"))
+                #else
                 return (false, L("应用已具备扩展配置，请在系统设置中开启 ZeroVault 自动填充。"))
+                #endif
             }
             guard hasUnlockedBox else {
                 return (false, L("系统设置已开启，解锁保险箱后可配置本箱填充。"))
@@ -295,6 +301,9 @@ struct SystemEnvironmentReport: Equatable {
             guard groupsConfigured else {
                 return L("需由网站或其它 App 通过系统凭据扩展发起注册（不可手动新建）；请先配置 App Group 与签名。")
             }
+            #if os(macOS)
+            if needsAutoFillSettings { return L("请先在上方启用 ZeroVault 系统自动填充。") }
+            #endif
             guard autoFillSupported == true else { return autoFillSummary }
             return L("可由网站或其它 App 通过系统凭据扩展注册通行密钥（不可在应用内手动新建）。")
         }()
@@ -311,7 +320,8 @@ struct SystemEnvironmentReport: Equatable {
                     id: "autofill",
                     title: L("系统自动填充（AutoFill）"),
                     supported: autoFillSupported,
-                    summary: autoFillSummary
+                    summary: autoFillSummary,
+                    showsAutoFillSettings: needsAutoFillSettings
                 ),
                 SystemEnvironmentCheckItem(
                     id: "passkey-registration",
@@ -389,6 +399,9 @@ struct SystemEnvironmentSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var phase
     @State private var systemAutoFillEnabled: Bool?
+    #if os(macOS)
+    @State private var settingsOpenFailed = false
+    #endif
     @State private var biometricsAvailable = VaultStore.biometricsAvailable
     @State private var refreshToken = UUID()
 
@@ -436,6 +449,26 @@ struct SystemEnvironmentSheet: View {
                                         .font(.footnote)
                                         .foregroundStyle(.secondary)
                                         .fixedSize(horizontal: false, vertical: true)
+                                    #if os(macOS)
+                                    if item.showsAutoFillSettings {
+                                        Button {
+                                            settingsOpenFailed = false
+                                            Task {
+                                                do { try await ASSettingsHelper.openCredentialProviderAppSettings() }
+                                                catch { settingsOpenFailed = true }
+                                            }
+                                        } label: {
+                                            Label(L("打开自动填充设置"), systemImage: "arrow.up.forward.app")
+                                        }
+                                        .buttonStyle(.link)
+                                        .padding(.top, 4)
+                                        if settingsOpenFailed {
+                                            Text(L("无法打开系统设置，请按上方路径手动开启。"))
+                                                .font(.footnote)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    #endif
                                 }
                                 Spacer(minLength: 0)
                                 if item.id == "autofill", environmentConfigured, model.session != nil {

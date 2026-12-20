@@ -345,6 +345,10 @@
 "已验证备份 · %@" = "Verified Backup · %@";
 "常用" = "Quick Access";
 "序列号" = "Serial Number";
+"在“系统设置” → “通用” → “自动填充与密码”中，打开“自动填充密码和通行密钥”，并启用 ZeroVault。" = "In System Settings → General → AutoFill & Passwords, turn on AutoFill Passwords and Passkeys and enable ZeroVault.";
+"请先在上方启用 ZeroVault 系统自动填充。" = "Enable ZeroVault for AutoFill using the settings above first.";
+"打开自动填充设置" = "Open AutoFill Settings";
+"无法打开系统设置，请按上方路径手动开启。" = "Couldn’t open System Settings. Follow the steps above to enable AutoFill manually.";
 "应用已具备扩展配置，请在系统设置中开启 ZeroVault 自动填充。" = "The AutoFill extension is ready. Enable ZeroVault in your device’s AutoFill settings.";
 "应用配置与系统能力" = "App and System Support";
 "开发" = "Developer";
