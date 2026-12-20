@@ -51,7 +51,7 @@
 | SSH 文件导入 | 使用[配套的 OpenSSH 文件][testSSHFileImportReadsMatchingOpenSSHFiles]核对私钥、公钥和证书。[同路径重试、重新打开表单或锁箱][testSSHFileImportRejectsLateResultsAfterRetryReopenAndLock]后忽略旧请求的结果。 |
 | SSH 身份 | [标题与证书标记][testSSHApprovalTitleAndCertificatePrivacy]遵循锁箱限制。[系统签名程序][testSystemSSHKeygenSignsAndVerifiesThroughBothAgents]经两类代理签名和验签。[ECDSA 公钥][testGitSigningAcceptsECDSAKeysWithoutCopyingComments]生成 Git 配置时移除注释。[损坏条目][testAgentStartsWithDamagedKeyAndRefreshesAfterRemoval]不阻塞代理启动和其他选钥文件。[CLI 与 MCP][testSSHCapabilitiesAndScopeAgreeOnInvalidAndRepeatedPublicKeys]排除无法唯一匹配的公钥。[认证中新增相同公钥][testAgentIsolatesInvalidKeysAndRefusesDuplicateDuringAuthentication]时不交付签名，清除重复后可重试。 |
 | 限钥连接 | [只列批准的公钥][testAgentScopeFiltersIdentitiesAndSignatures]，省略注释。改名、[重新导入或重新解锁][testSSHScopeCannotFollowReimportOrReunlock]后旧连接失效。修改其他密钥无影响，[签名期间撤销配对][testScopedSignatureRequiresLivePairAfterUnrelatedEdit]不交付结果。 |
-| 机密信息与登录凭据 | [备份恢复][testCredentialBackupKeepsMultilineSecretAndPublishesOnlyLoginDomain]保留多行原文和备注，自动填充只收录登录域名。[编辑器][testSecretEditorMasksSavedValuesAndHidesOnExit]在离开前台时隐藏内容。[搜索][testSecretContentAndNotesStayOutOfSearch]排除正文和备注。 |
+| 私密文本与登录凭据 | [备份恢复][testCredentialBackupKeepsMultilineSecretAndPublishesOnlyLoginDomain]保留多行原文和备注，自动填充只收录登录域名。[编辑器][testSecretEditorMasksSavedValuesAndHidesOnExit]在离开前台时隐藏内容。[搜索][testSecretContentAndNotesStayOutOfSearch]排除正文和备注。 |
 | [环境变量集](../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift) | [编辑器](../macOS/Tests/WorkspaceTests/LibraryTests.swift)默认隐藏已有值。模板只展开一次，检查空引用和字节上限。失效的[详情与菜单](../macOS/Tests/WorkspaceTests/MenuTests.swift)不能复制旧值。 |
 | [CLI](../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift) | [参数错误](../CLI/main_test.go)不回显输入。[同名条目][testDuplicateDuringApprovalStopsDeliveryAndGrant]阻止交付。核对[空环境和管道](../CLI/p2_test.go)、[授权范围](../CLI/broker_pairing_test.go)、[分块脱敏][TestRedactorJSONVariantsAcrossEverySplit]与交付方式变更后重新审批。 |
 | [GitHub CLI](developer-assets.md#用-zv-gh-运行-github-cli) | 使用 mock broker 和 mock 凭证，真实启动 mock `gh` 脚本，核对[单变量映射与继承清理][TestGHSingleTokenEnvironment]、[限钥代理和 Git 签名配置][TestGHSSHLinkage]、[双路输出脱敏与退出码][TestGHTTYRedaction]。有控制终端时检查[子进程的终端和管道][TestGHOutputDescriptors]。申请前[拦截打印 Token 的命令][TestGHRefusesTokenOutputBeforeBroker]，审批后[复核声明与命令文件][TestGHRechecksProjectAndExecutable]。 |
@@ -131,8 +131,8 @@ macOS 全量 XCTest 偶发 `contactsd.persistence` 连接报错。已在 Core �
 [testAutomaticSyncOnlyRetriesTransientFailures]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L2806
 [testBlockedAfterApprovalIsNotPresentedAsUserDenial]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L369
 [testBulkRevocationRejectsStaleScope]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L1010
-[testCLIProjectCopiesOnlyNamesAndRechecksHeads]: ../macOS/Tests/WorkspaceTests/MenuTests.swift#L645
-[testCLIProjectRejectsMissingOrRestrictedVariablesAndOmitsPrivateKey]: ../macOS/Tests/WorkspaceTests/MenuTests.swift#L671
+[testCLIProjectCopiesOnlyNamesAndRechecksHeads]: ../macOS/Tests/WorkspaceTests/MenuTests.swift#L652
+[testCLIProjectRejectsMissingOrRestrictedVariablesAndOmitsPrivateKey]: ../macOS/Tests/WorkspaceTests/MenuTests.swift#L678
 [testCancelDuringBackpressureAndPeerExit]: ../Core/Tests/VaultCoreTests/SignedCommandRunnerTests.swift#L86
 [testCancellationAfterFirstMergeWriteRollsBackSQLiteAndRetries]: ../Core/Tests/VaultCoreTests/VaultStoreTests.swift#L839
 [testCancellationDuringRevisionCheckPreventsDelivery]: ../Core/Tests/VaultCoreTests/SignedCommandRunnerTests.swift#L71

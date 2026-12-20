@@ -163,7 +163,7 @@ extension Entry.Kind {
     var creationLabel: String {
         switch self {
         case .ssh: L("SSH 密钥")
-        case .seed: L("离线 BIP-39 钱包")
+        case .seed: L("钱包助记词")
         default: localizedLabel
         }
     }

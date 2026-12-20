@@ -150,7 +150,7 @@ final class MenuTests: XCTestCase {
         let other = Revision(id: UUID(), item: item, parents: [], value: nil)
         model.heads = [first]
         let actions = menu(VaultWindow(model: model).entryContextMenu(group: (item, [first])))
-        let index = actions.indexOfItem(withTitle: L("复制机密信息"))
+        let index = actions.indexOfItem(withTitle: L("复制私密文本"))
         XCTAssertGreaterThanOrEqual(index, 0)
         guard index >= 0 else { return }
         actions.performActionForItem(at: index)
@@ -289,7 +289,7 @@ final class MenuTests: XCTestCase {
         model.heads = versions
         let window = VaultWindow(model: model)
         let single = menu(window.entryContextMenu(group: (item, [versions[0]])))
-        XCTAssertNotNil(single.item(withTitle: L("复制机密信息")))
+        XCTAssertNotNil(single.item(withTitle: L("复制私密文本")))
         let conflict = menu(window.entryContextMenu(group: (item, versions)))
         XCTAssertEqual(conflict.items.map(\.title), [L("版本历史…")])
         conflict.performActionForItem(at: 0)

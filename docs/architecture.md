@@ -18,13 +18,13 @@
 
 通行密钥注册先生成凭据 ID 和公开证明，再写入加密的待导入记录，最后由扩展答复系统。主应用导入时保留登记时间，与同步摘要一起提交后再清除待导入标记。提交后系统中断的场景待真机验收。
 
-### 机密信息与登录凭据
+### 私密文本与登录凭据
 
-[条目表单](../macOS/ZeroVault/VaultForm.swift)共用名称、URI、凭据值、备注和标签。[VaultCore](../Core/Sources/VaultCore/Model.swift)按类型校验地址。URI 不授予访问权。个人箱的机密信息、登录凭据与共享笔记草稿彼此独立，已保存条目不能在编辑器中更换类型。
+[条目表单](../macOS/ZeroVault/VaultForm.swift)共用名称、URI、凭据值、备注和标签。[VaultCore](../Core/Sources/VaultCore/Model.swift)按类型校验地址。URI 不授予访问权。个人箱的私密文本、登录凭据与共享笔记草稿彼此独立，已保存条目不能在编辑器中更换类型。
 
 ```mermaid
 flowchart LR
-    editor["新建或编辑"] --> secret["机密信息 Secret"]
+    editor["新建或编辑"] --> secret["私密文本 Secret"]
     editor --> login["登录凭据 Login"]
     secret --> vault["加密修订"]
     login --> vault

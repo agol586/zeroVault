@@ -161,7 +161,7 @@ struct SensitiveTextEditor<Trailing: View>: View {
     private var actionLabel: String {
         switch purpose {
         case .environment: revealed ? L("隐藏变量值") : L("显示并编辑变量值")
-        case .secret: revealed ? L("隐藏机密信息") : L("显示并编辑机密信息")
+        case .secret: revealed ? L("隐藏私密文本") : L("显示并编辑私密文本")
         }
     }
 
@@ -169,7 +169,7 @@ struct SensitiveTextEditor<Trailing: View>: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 if purpose == .secret {
-                    Text(L("机密信息"))
+                    Text(L("私密文本"))
                     Spacer()
                     VaultIconAction(actionLabel, systemImage: revealed ? "eye.slash" : "eye") {
                         revealRequested.toggle()
@@ -189,12 +189,12 @@ struct SensitiveTextEditor<Trailing: View>: View {
                             .padding(4)
                             .overlay(alignment: .topLeading) {
                                 if text.isEmpty {
-                                    Text(L("输入 API Key、Token 或多行文本")).foregroundStyle(.tertiary)
+                                    Text(L("输入 API Key、Token、恢复码或多行文本")).foregroundStyle(.tertiary)
                                         .padding(8).allowsHitTesting(false).accessibilityHidden(true)
                                 }
                             }
                             .overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary))
-                            .accessibilityLabel(L("机密信息"))
+                            .accessibilityLabel(L("私密文本"))
                             .accessibilityIdentifier("entry.secret")
                     } else {
                         TextField(L("每行一个 NAME=value"), text: $text, axis: .vertical)

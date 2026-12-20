@@ -21,7 +21,7 @@ MCP 提供 `list_credentials` 和 `run`。配对后可按项目申请环境变�
 支持 macOS 15、iOS 18 和 iPadOS 18 及以上版本。构建 Mac 版需要 Go 1.27 或更高版本（使用标准库 `encoding/json/v2`）。首次打开 Xcode 工程或直接运行 SwiftPM 前，在仓库根目录执行 `python3 -B scripts/prepare-dependencies.py`。脚本下载固定版本的 Argon2、Trezor Crypto 和 libcrux，校验后存放在 `~/Library/Caches/ZeroVault`。仓库仅保留版本、文件清单、许可证和本地修正，生成的依赖链接由 Git 忽略。Mac 版首次构建前还需执行 `(cd CLI && go mod download)` 缓存锁定的 TOML 解析库。Xcode 构建保持离线，回归脚本会自动准备依赖。
 
 1. 在 Xcode 打开工程，选 `ZeroVault` scheme 和目标设备，按 `⌘R`。[ZeroVault.xcodeproj](macOS/ZeroVault.xcodeproj)
-2. 创建保险箱并设置主密码。解锁后点「新建条目」，用「登录凭据」保存账号和密码，用「机密信息」保存 API Key、Token、恢复码或多行文本。
+2. 创建保险箱并设置主密码。解锁后点「新建条目」，用「登录凭据」保存账号和密码，用「私密文本」保存 API Key、Token、恢复码或多行文本。
 3. 要导出或恢复 `.zvbackup`，打开右上角的「保险箱操作」，在「备份与恢复」分组中选择操作。[合并和独立恢复](docs/vault-format.md#备份与恢复)
 
 在 Mac 上试界面时，可给 Debug 版加 `--tag-sample` 或 `--pro-sample`。这两个示例箱的密码分别是 `tag-demo-passphrase` 和 `pro-demo-passphrase`，示例钱包使用占位地址。

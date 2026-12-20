@@ -113,7 +113,7 @@ extension VaultWindow {
                 }
                 if !entry.secret.isEmpty {
                     Button { model.copySecret(entry.secret, from: revision, session: session) } label: {
-                        Label(entry.kind == .login ? L("复制密码") : L("复制机密信息"), systemImage: "doc.on.doc")
+                        Label(entry.kind == .login ? L("复制密码") : L("复制私密文本"), systemImage: "doc.on.doc")
                     }
                 }
             case .ssh:

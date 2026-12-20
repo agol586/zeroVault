@@ -202,7 +202,7 @@ struct CredentialValueField: View {
     }
 
     private var copyButton: some View {
-        VaultCopyAction(isLogin ? L("复制当前输入的密码") : L("复制机密信息")) { copy(password) }
+        VaultCopyAction(isLogin ? L("复制当前输入的密码") : L("复制私密文本")) { copy(password) }
             .id(feedbackID)
             .disabled(password.isEmpty)
     }
@@ -238,7 +238,7 @@ struct CredentialValueField: View {
             Button(L("24 位字母、数字和符号")) { requestPassword(symbols: true) }
             Button(L("24 位字母和数字")) { requestPassword(symbols: false) }
         }
-        .confirmationDialog(isLogin ? L("替换编辑框中的密码？") : L("替换当前机密信息？"), isPresented: $replacing) {
+        .confirmationDialog(isLogin ? L("替换编辑框中的密码？") : L("替换当前私密文本？"), isPresented: $replacing) {
             Button(L("生成并替换")) { password = LoginPasswordGenerator.generate(includingSymbols: includeSymbols) }
             Button(L("取消"), role: .cancel) {}
         } message: { Text(isLogin ? L("保存更改后才会更新保险箱条目。网站密码需在对应服务中修改。") : L("生成的随机值不会更新外部服务的密钥。")) }

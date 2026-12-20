@@ -68,7 +68,7 @@ public struct Entry: Codable, Equatable, Sendable {
             case .ssh: "SSH 私钥"
             case .sshPublic: "SSH 公钥或用户证书"
             case .seed: "助记词"
-            case .secret: "机密信息"
+            case .secret: "私密文本"
             case .passkey: "通行密钥"
             }
         }

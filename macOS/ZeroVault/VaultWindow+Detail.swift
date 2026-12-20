@@ -372,8 +372,8 @@ extension VaultWindow {
 
     private func credentialValue(_ entry: Entry, revision: Revision, singleVersion: Bool) -> some View {
         let login = entry.kind == .login
-        let show = login ? L("显示密码") : L("显示机密信息")
-        let hide = login ? L("隐藏密码") : L("隐藏机密信息")
+        let show = login ? L("显示密码") : L("显示私密文本")
+        let hide = login ? L("隐藏密码") : L("隐藏私密文本")
         let detailID = model.detailID
         let revealed = phase == .active && revealedCredential?.visible(revision.id, in: detailID) == true
         return HStack(spacing: 4) {
@@ -397,7 +397,7 @@ extension VaultWindow {
             }
             .accessibilityHint(L("20 秒后自动隐藏"))
             if singleVersion, !entry.secret.isEmpty, let session = model.session {
-                VaultCopyAction(login ? L("复制密码") : L("复制机密信息")) {
+                VaultCopyAction(login ? L("复制密码") : L("复制私密文本")) {
                     model.copySecret(entry.secret, from: revision, session: session)
                 }
             }
@@ -437,7 +437,7 @@ extension VaultWindow {
             }
         }
         if entry.kind == .secret {
-            LabeledContent(L("机密信息")) {
+            LabeledContent(L("私密文本")) {
                 credentialValue(entry, revision: revision, singleVersion: singleVersion)
             }
         } else if entry.secret.isEmpty {
