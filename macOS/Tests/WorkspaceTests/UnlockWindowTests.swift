@@ -2196,6 +2196,95 @@ final class WorkspaceIntegrationTests: XCTestCase {
         XCTAssertEqual(events.map { $0.trace?.decision }, [.approved, .approved, nil])
     }
 
+    private func narrowAccess(_ model: VaultWorkspace, session: Session, target: AccessTarget?) -> NSWindow {
+        // Unhosted XCTest can receive keyboard focus without activating a regular application.
+        let window = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 420, height: 650),
+                             styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false)
+        window.alphaValue = 0
+        window.ignoresMouseEvents = true
+        window.contentView = NSHostingView(rootView: AccessWorkspace(model: model, session: session,
+            target: target, cleared: .constant(false), back: {}, setup: {}, history: { _ in }))
+        window.orderFront(nil)
+        addTeardownBlock { @MainActor in
+            if let sheet = window.attachedSheet { window.endSheet(sheet) }
+            window.orderOut(nil)
+            window.contentView = nil
+        }
+        return window
+    }
+
+    private func refreshAccess(_ window: NSWindow, revoke: Bool = false) throws -> Bool {
+        let key = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero,
+            modifierFlags: revoke ? [.command, .option] : .command, timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: window.windowNumber, context: nil, characters: "r", charactersIgnoringModifiers: "r",
+            isARepeat: false, keyCode: 15))
+        return window.performKeyEquivalent(with: key)
+    }
+
+    func testNarrowAccessRevokesOnlyTargetMCPCommandAndKeepsBothConnections() async throws {
+        _ = NSApplication.shared
+        let deviceKey = OSAllocatedUnfairLock(initialState: SymmetricKey(size: .bits256))
+        let device = DeviceUnlockOperations(evaluate: { _, _, _ in true },
+            unwrap: { _, _, _, _ in deviceKey.withLock { $0 } }, supportsEnvelope: { _, _ in true })
+        let (model, store, session) = try await fixture(deviceUnlock: device)
+        defer { model.lock() }
+        let key = try await store.key(session)
+        deviceKey.withLock { $0 = key }
+        try await store.saveDeviceEnvelope(DeviceEnvelope(version: 1, boxID: session.box.id, protectedKey: Data(),
+            peer: Data(), wrapped: Data()), for: session.box)
+        try await store.save(Entry(kind: .environment, title: "mock", secret: "TOKEN=mock-value"),
+                             item: UUID(), parents: [], session: session)
+        let host = CLIHost(session: { session }, unlock: { _ in throw VaultError.locked },
+                           approve: { $0.source == "mcp_pair" ? .pairStatus : .session })
+        let project = MCPProject(directoryID: "123", services: [], keys: [], credentials: ["mock": ["TOKEN"]], clean: false)
+        var connections = [UUID]()
+        for pid: Int32 in [42, 43] {
+            let lease = UUID().uuidString
+            let request = RunRequest(vault: session.box.name, cwd: "/tmp/mock", op: "lease",
+                                     source: "mcp", lease: lease, project: project)
+            let pair = try await store.pairMCP(request, pid: pid, host: host)
+            connections.append(pair.id)
+            var command = RunRequest(vault: session.box.name, argv: ["/usr/bin/git", "--version"],
+                                     cwd: request.cwd, op: "execute", source: "mcp", lease: lease, project: project)
+            command.execution = MCPExecution(sets: ["mock"], environment: [], identity: String(repeating: "a", count: 64))
+            let permit = try await store.prepareMCPCommand(command, pair: pair, host: host)
+            try await store.finishMCPCommand(permit, result: MCPCommandResult(exitCode: 0, outputWithheld: true, error: nil))
+        }
+        let grants = try await store.activeGrants(session)
+        XCTAssertEqual(grants.count, 2)
+        let target = try XCTUnwrap(grants.first { $0.connectionID == connections[1] })
+        let retained = try XCTUnwrap(grants.first { $0.connectionID == connections[0] })
+        XCTAssertEqual(grants.filter(AccessTarget.connection(connections[1]).matches), [target])
+        XCTAssertTrue(target.revocationSummary.contains("PID 43"))
+        XCTAssertFalse(target.revocationSummary.contains("PID 42"))
+        let window = narrowAccess(model, session: session, target: .grant(target.id))
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !(try refreshAccess(window, revoke: true)) {
+            guard ContinuousClock.now < deadline else { return XCTFail("Missing command grant shortcut") }
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        while window.attachedSheet == nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        XCTAssertEqual(window.contentView?.bounds.width, 420)
+        func revokeButton(_ view: NSView) -> NSButton? {
+            if let button = view as? NSButton, button.title == L("撤销") { return button }
+            return view.subviews.lazy.compactMap(revokeButton).first
+        }
+        let sheet = try XCTUnwrap(window.attachedSheet?.contentView)
+        try XCTUnwrap(revokeButton(sheet)).performClick(nil)
+        var remaining = try await store.activeGrants(session)
+        while remaining.count == 2 && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(30))
+            remaining = try await store.activeGrants(session)
+        }
+        XCTAssertEqual(remaining, [retained])
+        let status = try await store.mcpStatus(session)
+        XCTAssertEqual(Set(status.connections.map(\.id)), Set(connections))
+        let audit = try await store.cliAudit(session)
+        XCTAssertEqual(audit.first { $0.result == .revoked }?.trace?.grantID, target.id)
+    }
+
     func testConcurrentSSHRequestsReuseInboxAndClearOnDisconnectAndSwitch() async throws {
         let (model, store, session) = try await fixture()
         let root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent(UUID().uuidString)
@@ -2239,8 +2328,21 @@ final class WorkspaceIntegrationTests: XCTestCase {
         XCTAssertEqual(model.sshPresentedID, requests.first?.id)
         let unlock = CLIUnlockRequest(id: UUID(), source: "zv", vault: session.box.name, set: "Mock",
                                       argv0: "/usr/bin/true", cwd: "/tmp/mock")
+        let access = narrowAccess(model, session: session, target: nil)
+        access.makeKeyAndOrderFront(nil)
+        access.makeKey()
+        XCTAssertTrue(access.makeFirstResponder(access.contentView))
+        try await Task.sleep(for: .milliseconds(100))
+        let focused = try XCTUnwrap(access.firstResponder)
+        XCTAssertTrue(focused === access.contentView)
+        XCTAssertTrue(access.isKeyWindow)
+        XCTAssertTrue(try refreshAccess(access))
         let cli = Task { try await sockets.cli.unlock(unlock) }
         try await waitForCount(3)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertTrue(access.isKeyWindow)
+        XCTAssertTrue(access.firstResponder === focused)
+        XCTAssertTrue(try refreshAccess(access))
         let prompt = try XCTUnwrap(model.cliPrompt)
         XCTAssertFalse(NSApp.windows.contains { $0.title == L("zv 请求") && $0.isVisible })
         XCTAssertEqual(model.sshPresentedID, requests.first?.id)
@@ -2261,7 +2363,15 @@ final class WorkspaceIntegrationTests: XCTestCase {
         let retryPrompt = try XCTUnwrap(model.cliPrompt)
         model.focusCLI(prompt)
         XCTAssertEqual(model.cliPrompt?.id, retryPrompt.id)
+        access.makeKeyAndOrderFront(nil)
+        access.makeKey()
+        XCTAssertTrue(access.makeFirstResponder(focused))
+        XCTAssertTrue(access.isKeyWindow)
         model.focusCLI(retryPrompt, at: try XCTUnwrap(model.approvalDeadlines[retryPrompt.id]))
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertTrue(access.isKeyWindow)
+        XCTAssertTrue(access.firstResponder === focused)
+        XCTAssertTrue(try refreshAccess(access))
         guard model.cliPrompt == nil else {
             late.cancel()
             return XCTFail("Expired CLI prompt remained active")

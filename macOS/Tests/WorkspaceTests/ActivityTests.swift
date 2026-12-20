@@ -250,6 +250,29 @@ final class ActivityTests: XCTestCase {
         XCTAssertEqual(nav.current.activity.outcome, .allowed)
     }
 
+    func testAccessReturnRestoresOnlyTheOriginatingCardAndDetails() {
+        let grant = UUID(), connection = UUID()
+        let card = ActivityScope.grant(grant, connection: connection)
+        var nav = DesktopNavigation(.activity)
+        nav.current.activity.selection = "mock-record"
+        nav.current.activity.details.technical = true
+        nav.openAccess(.grant(grant))
+        nav.current.access.expanded.insert(card)
+        nav.openConnection(connection, from: grant)
+        XCTAssertEqual(nav.current.destination, .access(.connection(connection)))
+        XCTAssertTrue(nav.current.access.expanded.isEmpty)
+        nav.openActivity(.connection(connection))
+        nav.back()
+        XCTAssertEqual(nav.current.access.returningTo, .connection(connection))
+        nav.back()
+        XCTAssertEqual(nav.current.access.expanded, [card])
+        XCTAssertEqual(nav.current.access.returningTo, card)
+        nav.back()
+        XCTAssertTrue(nav.current.activity.details.technical)
+        nav.current.activity.selection = "mock-other"
+        XCTAssertFalse(nav.current.activity.details.technical)
+    }
+
     func testSidebarLeavesLinkedPagesAndKeepsMainActivitySelection() {
         let item = UUID()
         var nav = DesktopNavigation(.activity)
@@ -1204,6 +1227,33 @@ final class ActivityTests: XCTestCase {
             XCTAssertFalse(window.isVisible)
             XCTAssertEqual(model.session, session)
             try render(host, language: language, variable: snapshot)
+            guard target == .grant(second.id) else { continue }
+            let history = await ActivitySnapshot.read(store, session: session)
+            func invoke(_ key: String, _ code: UInt16, _ modifiers: NSEvent.ModifierFlags = .command) async throws {
+                let deadline = ContinuousClock.now + .seconds(4)
+                repeat {
+                    try await Task.sleep(for: .milliseconds(40))
+                    host.layoutSubtreeIfNeeded()
+                    if try performShortcut(window, key: key, code: code, modifiers: modifiers) {
+                        try await Task.sleep(for: .milliseconds(250))
+                        return
+                    }
+                } while ContinuousClock.now < deadline
+                XCTFail("Missing keyboard action \(code)")
+            }
+            try await invoke("i", 34)
+            try await invoke("k", 40, [.command, .option])
+            try await invoke("\r", 36)
+            let connectionRows = try await loadedActivityList(host)
+            XCTAssertEqual(connectionRows.numberOfRows, history.filtered(source: nil, outcome: nil, scope: .connection(full.id)).count)
+            try await invoke("[", 33)
+            try await invoke("[", 33)
+            try await invoke("\r", 36)
+            let grantRows = try await loadedActivityList(host)
+            XCTAssertEqual(grantRows.numberOfRows, history.filtered(source: nil, outcome: nil, scope: .grant(second.id, connection: full.id)).count)
+            try await invoke("[", 33)
+            try await invoke("i", 34)
+            XCTAssertNil(activityList(host))
         }
         let historyView = VaultWindow(model: model, initialDestination: .activity, languageStore: preferences(language))
         let historyHost = NSHostingView(rootView: historyView.environment(\.scenePhase, .active))

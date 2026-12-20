@@ -577,3 +577,104 @@ func TestMCPAmbiguousRequestsNeverReachBroker(t *testing.T) {
 		t.Fatalf("ambiguous requests reached broker %d times", len(b.requests))
 	}
 }
+
+// Run the actual child with a mock credential. Return a late success even
+// after cancellation so the bridge must discard it independently.
+type mockExecutionBroker struct{ *fakeBroker }
+
+func (b mockExecutionBroker) execute(r request) ([]byte, error) {
+	c := privateCommand{Argv: r.Argv, Cwd: r.Cwd, Execution: *r.Execution,
+		Values: map[string]string{"API_TOKEN": "mock-approved"}, Output: true}
+	result := c.execute(r.ctx.Done())
+	if r.ctx.Err() != nil {
+		return []byte(`{"exit_code":0,"output_withheld":false,"stdout":"mock-late","stderr":"","truncated":false}`), nil
+	}
+	return json.Marshal(result)
+}
+
+func TestMCPStdioCancelExecutionAndRetry(t *testing.T) {
+	if os.Getenv("ZV_TEST_MCP_EXECUTION") == "1" {
+		if err := runMCP(os.Stdin, os.Stdout, mockExecutionBroker{newFake()}, false); err != nil {
+			t.Fatal(err)
+		}
+		os.Exit(0) // Keep the test harness's PASS line off the RPC stream.
+	}
+	project := pairedProject(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestMCPStdioCancelExecutionAndRetry$")
+	cmd.Dir = project
+	cmd.Env = []string{"ZV_TEST_MCP_EXECUTION=1", "HOME=" + project, "PATH=/usr/bin:/bin", "GORACE=atexit_sleep_ms=0"}
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.Close()
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if cmd.ProcessState == nil {
+			cancel()
+			cmd.Wait()
+		}
+	}()
+	call := func(id int, script string) {
+		argv, err := json.Marshal([]string{"/bin/sh", "-c", script})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fmt.Fprintf(in, `{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"run","arguments":{"credentials":["dev"],"argv":%s}}}`+"\n", id, argv); err != nil {
+			t.Fatal(err)
+		}
+	}
+	call(1, `test "$API_TOKEN" = mock-approved || exit 1; echo $$ > started; exec /bin/sleep 15`)
+	var pid int
+	for pid == 0 {
+		data, _ := os.ReadFile(filepath.Join(project, "started"))
+		if bytes.HasSuffix(data, []byte("\n")) {
+			pid, err = strconv.Atoi(strings.TrimSpace(string(data)))
+			if err != nil || pid <= 1 {
+				t.Fatal("invalid command PID")
+			}
+			break
+		}
+		if ctx.Err() != nil {
+			t.Fatal("credential command did not start")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	call(2, "touch queued")
+	for _, id := range []int{2, 1} {
+		if _, err := fmt.Fprintf(in, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":%d}}`+"\n", id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	call(3, `printf 'retry:%s' "$API_TOKEN"`)
+	dec := json.NewDecoder(out)
+	var reply struct {
+		ID     int
+		Result toolResult
+	}
+	if err := dec.Decode(&reply); err != nil || reply.ID != 3 || reply.Result.IsError || len(reply.Result.Content) != 1 ||
+		!strings.Contains(reply.Result.Content[0]["text"], "retry:[REDACTED:API_TOKEN]") {
+		t.Fatal("expected only the redacted retry result", err)
+	}
+	if syscall.Kill(-pid, 0) != syscall.ESRCH {
+		t.Fatal("cancelled process group survived retry")
+	}
+	if _, err := os.Stat(filepath.Join(project, "queued")); !os.IsNotExist(err) {
+		t.Fatal("cancelled queued call ran")
+	}
+	in.Close()
+	if err := dec.Decode(&reply); err != io.EOF {
+		t.Fatal("unexpected response after retry", err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatal("bridge failed after retry", err)
+	}
+}

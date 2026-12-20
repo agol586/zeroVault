@@ -175,7 +175,10 @@ extension VaultWindow {
                 } detail: {
                     AccessWorkspace(model: model, session: active, target: accessTarget,
                                     cleared: $desktopNavigation.current.cleared, back: { desktopNavigation.back() },
-                                    setup: { showingDeveloper = true }, history: { desktopNavigation.openActivity($0) })
+                                    setup: { showingDeveloper = true }, history: { desktopNavigation.openActivity($0) },
+                                    navigation: desktopNavigation.current.access,
+                                    openConnection: { desktopNavigation.openConnection($0, from: $1) })
+                    .id(ObjectIdentifier(desktopNavigation.current.access))
                     .contentMargins(.bottom, feedbackScrollMargin, for: .scrollContent)
                 }
                     .id(active)

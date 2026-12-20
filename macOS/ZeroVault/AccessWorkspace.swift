@@ -196,9 +196,24 @@ struct RefreshAccessOnExpiry: ViewModifier {
     }
 }
 
+@Observable final class AccessNavigation {
+    var expanded = Set<ActivityScope>()
+    var returningTo: ActivityScope?
+    var origin: ActivityScope?
+}
+
+private extension EnvironmentValues {
+    @Entry var accessScroll: ScrollViewProxy?
+}
+
 struct AccessCard<Summary: View, Details: View, Revoke: View>: View {
     @Environment(\.locale) private var locale
-    @State private var expanded = false
+    @Environment(\.accessScroll) private var scroll
+    @FocusState private var historyFocused: Bool
+    let navigation: AccessNavigation
+    let scope: ActivityScope
+    let targeted: Bool
+    private var expanded: Bool { navigation.expanded.contains(scope) }
     let title: String
     let source: ActivitySource
     let directory: String
@@ -254,16 +269,26 @@ struct AccessCard<Summary: View, Details: View, Revoke: View>: View {
         }
         .padding(14)
         .background(VaultPalette.card, in: RoundedRectangle(cornerRadius: 12))
+        .task(id: navigation.returningTo) {
+            guard navigation.returningTo == scope else { return }
+            await Task.yield()
+            guard !Task.isCancelled, navigation.returningTo == scope else { return }
+            navigation.returningTo = nil
+            scroll?.scrollTo(scope, anchor: .center)
+            historyFocused = true
+        }
     }
 
     private var disclosure: some View {
         Button {
-            expanded.toggle()
+            if expanded { navigation.expanded.remove(scope) }
+            else { navigation.expanded.insert(scope) }
         } label: {
             Label(connection ? L("连接详情") : L("授权详情"),
                   systemImage: expanded ? "chevron.down" : "chevron.right")
         }
         .buttonStyle(.borderless).foregroundStyle(.secondary)
+        .keyboardShortcut(targeted ? KeyboardShortcut("i", modifiers: .command) : nil)
         .accessibilityValue(expanded ? L("已展开") : L("已收起"))
         .accessibilityIdentifier(connection ? "access.connection.details" : "access.grant.details")
     }
@@ -272,6 +297,9 @@ struct AccessCard<Summary: View, Details: View, Revoke: View>: View {
         HStack(spacing: 14) {
             Button(L("查看关联活动"), action: history)
                 .buttonStyle(.link)
+                .focused($historyFocused)
+                .keyboardShortcut(targeted ? KeyboardShortcut(.return, modifiers: .command) : nil)
+                .id(scope)
                 .accessibilityIdentifier(connection ? "access.connection.activity" : "access.grant.activity")
             revoke()
         }
@@ -287,6 +315,8 @@ struct AccessWorkspace: View {
     let setup: () -> Void
     let history: (ActivityScope) -> Void
 
+    var navigation = AccessNavigation()
+    var openConnection: (UUID, UUID) -> Void = { _, _ in }
     @State private var access = AccessState()
     @State private var revocationWarning: String?
     @State private var confirmation: Revocation?
@@ -325,12 +355,34 @@ struct AccessWorkspace: View {
 
     private var filter: AccessTarget? { cleared ? nil : target?.filter }
 
+    // A return into an unfiltered list must not silently land on a different card.
+    private var missingCard: String? {
+        guard !access.connectionFailed, access.mcp != nil else { return nil }
+        switch navigation.returningTo {
+        case .grant(let id, let connection) where filter != .grant(id):
+            guard access.grants != nil, access.grantIssue == nil,
+                  !access.currentGrants.contains(where: { $0.id == id && $0.connectionID == connection })
+            else { return nil }
+            return AccessTarget.grant(id).label + " · " + L("没有匹配的有效权限")
+        case .connection(let id) where filter == nil:
+            guard !access.currentConnections.contains(where: { $0.id == id }) else { return nil }
+            return AccessTarget.connection(id).label + " · " + L("连接已结束")
+        default: return nil
+        }
+    }
+
     var body: some View {
+        ScrollViewReader { proxy in
+            content.environment(\.accessScroll, proxy)
+        }
+    }
+
+    private var content: some View {
         VaultDetailSurface {
             if let target {
                 HStack {
                     Button(action: back) {
-                        Label(target.fromActivity ? L("返回活动记录") : L("返回条目"), systemImage: "chevron.left")
+                        Label(navigation.origin != nil ? L("返回访问管理") : target.fromActivity ? L("返回活动记录") : L("返回条目"), systemImage: "chevron.left")
                     }
                     .keyboardShortcut("[", modifiers: .command)
                     .accessibilityIdentifier("access.back")
@@ -352,6 +404,9 @@ struct AccessWorkspace: View {
             if let revocationWarning {
                 Label(revocationWarning, systemImage: "exclamationmark.triangle")
                     .foregroundStyle(VaultPalette.warning)
+            }
+            if let missingCard {
+                Label(missingCard, systemImage: "clock").foregroundStyle(.secondary)
             }
             if case .item(_, _, true) = filter {
                 Label(L("SSH 签名逐次验证，不保留可复用的签名授权。"), systemImage: "signature")
@@ -437,7 +492,7 @@ struct AccessWorkspace: View {
     }
 
     private func connections(_ id: UUID?) -> some View {
-        AgentSessionsView(access: access, connectionID: id, history: history,
+        AgentSessionsView(navigation: navigation, access: access, connectionID: id, history: history,
                           refresh: { refresh = UUID() }, revoke: { confirmation = .connection($0, access.scope(for: $0.id)) })
             .disabled(busy)
     }
@@ -468,7 +523,8 @@ struct AccessWorkspace: View {
     }
 
     private func grantRow(_ grant: ActiveGrant) -> some View {
-        AccessCard(title: grant.title, source: grant.connectionID == nil ? .cli : .mcp,
+        AccessCard(navigation: navigation, scope: .grant(grant.id, connection: grant.connectionID),
+                   targeted: filter == .grant(grant.id), title: grant.title, source: grant.connectionID == nil ? .cli : .mcp,
                    directory: grant.connection?.directory ?? grant.location,
                    expires: grant.expires, connection: false,
                    history: { history(.grant(grant.id, connection: grant.connectionID)) }) {
@@ -483,8 +539,18 @@ struct AccessWorkspace: View {
                     Text(verbatim: grant.scopeSummary).font(.callout.monospaced()).lineLimit(2)
                     ResponseScope(returnsOutput: connection.returnsOutput)
                 }
-                Label(connection.displayName, systemImage: "link")
-                    .foregroundStyle(.secondary).help(connection.id.uuidString)
+                Button {
+                    if filter == nil || filter == .connection(connection.id) {
+                        navigation.returningTo = .connection(connection.id)
+                    } else {
+                        openConnection(connection.id, grant.id)
+                    }
+                } label: {
+                    Label(connection.displayName, systemImage: "link")
+                }
+                .buttonStyle(.link).help(connection.id.uuidString)
+                .keyboardShortcut(filter == .grant(grant.id) ? KeyboardShortcut("k", modifiers: [.command, .option]) : nil)
+                .accessibilityIdentifier("access.grant.connection")
             } else {
                 let delivery = CLIDeliveryPresentation(grant.scope)
                 if !delivery.scopeLabels.isEmpty { Label(delivery.scopeLabels, systemImage: "tray") }

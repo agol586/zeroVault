@@ -1,5 +1,6 @@
 #if os(macOS) && DEBUG && ZV_ACCESS_ACCEPTANCE
 import AppKit
+import SwiftUI
 import CryptoKit
 import Foundation
 @testable import VaultCore
@@ -127,7 +128,32 @@ enum AccessAcceptance {
         FileHandle.standardOutput.write(Data((value + "\n").utf8))
     }
 
+    #if ZV_WINDOW_REVIEW
+    // A visible SwiftUI window needs AppKit's event loop on the main thread.
+    @MainActor
+    static func main() {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.regular)
+        let delegate = ReviewDelegate()
+        app.delegate = delegate
+        Task {
+            do {
+                try await runFixture()
+                exit(EXIT_SUCCESS)
+            } catch {
+                FileHandle.standardError.write(Data("Signed review failed: \(type(of: error))\n".utf8))
+                exit(EXIT_FAILURE)
+            }
+        }
+        withExtendedLifetime(delegate) { app.run() }
+    }
+    #else
     static func main() async throws {
+        try await runFixture()
+    }
+    #endif
+
+    private static func runFixture() async throws {
         // Only accept random fixture IDs over the private pipe, never arbitrary paths or real vault keys.
         guard let id = UUID(uuidString: readLine() ?? ""),
               let seed = UUID(uuidString: readLine() ?? "") else { throw Failure.unexpectedState }
@@ -183,8 +209,8 @@ enum AccessAcceptance {
         try await store.save(Entry(kind: .environment, title: "mixed",
                                    secret: "DIRECT=mock-delivery-marker\nPIPE_KEY=mock-pipe-marker\nUNSELECTED=mock-unused-marker"),
                              item: UUID(), parents: [], session: session)
-        if CommandLine.arguments.dropFirst() == ["--panels"] {
-            try await exercisePanels(root, store, session, password: password)
+        if arguments == ["--panels"] || arguments == ["--panels", "--system-sleep"] {
+            try await exercisePanels(root, store, session, password: password, liveSleep: arguments.contains("--system-sleep"))
             return
         }
         let policy = Decisions()
@@ -270,7 +296,7 @@ enum AccessAcceptance {
 
     /// Run the normal workspace and signed sockets. Keep the test panels off the user's desktop.
     @MainActor
-    private static func exercisePanels(_ root: URL, _ store: VaultStore, _ session: Session, password: String) async throws {
+    private static func exercisePanels(_ root: URL, _ store: VaultStore, _ session: Session, password: String, liveSleep: Bool) async throws {
         _ = NSApplication.shared
         let board = NSPasteboard.withUniqueName()
         var shown = [NSPanel]()
@@ -281,8 +307,9 @@ enum AccessAcceptance {
             panel.contentView?.layoutSubtreeIfNeeded()
             shown.append(panel)
         }
+        let workspaceEvents = liveSleep ? NSWorkspace.shared.notificationCenter : NotificationCenter()
         let model = VaultWorkspace(clipboard: board, distributed: NotificationCenter(),
-                                   workspace: NotificationCenter(), cliPresenter: presenter)
+                                   workspace: workspaceEvents, cliPresenter: presenter)
         defer {
             model.stopSockets()
             model.lock()
@@ -371,7 +398,8 @@ enum AccessAcceptance {
               try await store.activeGrants(fresh).isEmpty, try await store.mcpStatus(fresh).connections.isEmpty
         else { throw Failure.unexpectedState }
         model.answerCLI(pair, .pairStatus)
-        guard try await commands.next() == "check-reconnect", !pairPanel.isVisible,
+        let reconnect = try await commands.next()
+        guard reconnect == "check-reconnect" || reconnect == "check-lifecycle", !pairPanel.isVisible,
               pairPanel.contentViewController == nil, model.pendingApprovalCount == 0 else { throw Failure.unexpectedState }
         let restored = await ActivitySnapshot.read(store, session: fresh)
         let connections = try await store.mcpStatus(fresh).connections
@@ -382,6 +410,150 @@ enum AccessAcceptance {
               restored.records.filter({ $0.trace?.connectionID == original }).allSatisfy({ restored.links(for: $0).connection == nil })
         else { throw Failure.unexpectedState }
         report("verified")
+        guard reconnect == "check-lifecycle" else { return }
+
+        // The interactive mode observes real workspace events and never posts to the
+        // system notification center. Normal CI uses a private event source.
+        let other = try await store.create(name: "OtherFixture", password: password)
+        model.boxes.append(other)
+        for sleeping in [true, false] {
+            let (grant, grantPanel) = try await nextPrompt()
+            guard case .approve(let command) = grant, command.source == "mcp_run",
+                  command.argv == ["/usr/bin/true"], command.selectedSets == ["demo": ["SAMPLE"]],
+                  command.allowsSession, let before = model.session, let prior = command.connection?.id
+            else { throw Failure.unexpectedState }
+            model.answerCLI(grant, .session)
+            let check = try await commands.next()
+            guard check == "check-grant" || check == "review-window", !grantPanel.isVisible,
+                  try await store.activeGrants(before).map(\.id) == [grant.eventID],
+                  model.copySecret("mock-clipboard", session: before),
+                  board.string(forType: .string) == "mock-clipboard" else { throw Failure.unexpectedState }
+
+            if check == "review-window" {
+                model.clearClipboard()
+                try await reviewWindow(model)
+                return
+            }
+            var interruptedID: UUID?
+            if sleeping && liveSleep {
+                let events = AsyncStream.makeStream(of: String.self)
+                let observers = [NSWorkspace.willSleepNotification, NSWorkspace.didWakeNotification].map { name in
+                    workspaceEvents.addObserver(forName: name, object: nil, queue: .main) { _ in
+                        events.continuation.yield(name.rawValue)
+                    }
+                }
+                defer {
+                    for token in observers { workspaceEvents.removeObserver(token) }
+                    events.continuation.finish()
+                }
+                var next = events.stream.makeAsyncIterator()
+                report("sleep-ready")
+                guard await next.next() == NSWorkspace.willSleepNotification.rawValue,
+                      await next.next() == NSWorkspace.didWakeNotification.rawValue else { throw Failure.unexpectedState }
+                try await waitUntil { model.session == nil }
+            } else {
+                report("grant-active")
+                let (pending, panel) = try await nextPrompt()
+                guard case .approve(let request) = pending, request.source == "mcp_ssh",
+                      request.sshKey == "fixture", request.connection?.id == prior else { throw Failure.unexpectedState }
+                interruptedID = pending.eventID
+                if sleeping {
+                    workspaceEvents.post(name: NSWorkspace.willSleepNotification, object: nil)
+                } else {
+                    model.select(other)
+                }
+                try await waitUntil { model.session == nil && model.pendingApprovalCount == 0 }
+                model.answerCLI(pending, .once)
+                guard !panel.isVisible, panel.contentViewController == nil,
+                      model.approvalDeadlines[pending.id] == nil else { throw Failure.unexpectedState }
+            }
+            guard model.heads.isEmpty, model.pendingApprovalCount == 0, board.string(forType: .string) == nil
+            else { throw Failure.unexpectedState }
+            if sleeping {
+                if !liveSleep {
+                    report("sleeping")
+                    guard try await commands.next() == "wake", model.cliPrompt == nil, shown.isEmpty else {
+                        throw Failure.unexpectedState
+                    }
+                    workspaceEvents.post(name: NSWorkspace.didWakeNotification, object: nil)
+                }
+            } else {
+                guard model.sockets == nil, model.selected == other else { throw Failure.unexpectedState }
+                model.unlock(model.unlockSelection, password: password)
+                try await waitUntil { !model.busy }
+                guard let second = model.session, second.box == other,
+                      try await store.mcpStatus(second).connections.isEmpty,
+                      try await store.activeGrants(second).isEmpty, try await store.cliAudit(second).isEmpty
+                else { throw Failure.unexpectedState }
+                model.select(session.box)
+            }
+            model.unlock(model.unlockSelection, password: password)
+            try await waitUntil { !model.busy }
+            guard let current = model.session, current.box == session.box, current != before,
+                  try await store.activeGrants(current).isEmpty, try await store.mcpStatus(current).connections.isEmpty,
+                  let originalGrant = try await store.cliAudit(current).first(where: { $0.id == grant.eventID }),
+                  originalGrant.trace?.connectionID == prior, originalGrant.result == .released
+            else { throw Failure.unexpectedState }
+            if let interruptedID {
+                guard let event = try await store.cliAudit(current).first(where: { $0.id == interruptedID }),
+                      event.trace?.connectionID == prior, event.result == .cancelled else { throw Failure.unexpectedState }
+            }
+            if !sleeping { model.startSockets(directory: root) }
+            guard model.sockets != nil else { throw Failure.unexpectedState }
+            report("ready-to-pair")
+            let (replacement, newPanel) = try await nextPrompt()
+            guard case .approve(let next) = replacement, next.source == "mcp_pair",
+                  next.box == session.box, next.project?.keys == ["fixture"], replacement.eventID != interruptedID
+            else { throw Failure.unexpectedState }
+            model.answerCLI(replacement, .pairStatus)
+            guard try await commands.next() == "check-pair", !newPanel.isVisible,
+                  let active = try await store.mcpStatus(current).connections.first, active.id != prior,
+                  model.pendingApprovalCount == 0 else { throw Failure.unexpectedState }
+            report("paired")
+        }
+    }
+
+    @MainActor
+    private final class ReviewDelegate: NSObject, NSApplicationDelegate {
+        func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+        func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+            sender.keyWindow?.close()
+            return .terminateCancel
+        }
+    }
+
+    /// Keep the signed client alive until the review window closes.
+    @MainActor
+    private static func reviewWindow(_ model: VaultWorkspace) async throws {
+        let app = NSApplication.shared
+        let suite = "ZeroVaultAcceptance." + UUID().uuidString
+        guard let defaults = UserDefaults(suiteName: suite) else { throw Failure.unexpectedState }
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(AppLanguage.zhHans.rawValue, forKey: AppLanguage.storageKey)
+        let view = VaultWindow(model: model, initialDestination: .activity,
+                               appearanceStore: defaults, languageStore: defaults,
+                               autoFillEnvironmentConfigured: false, autoFillAlgorithms: [])
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 720),
+                              styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.title = "ZeroVault · mock 验收"
+        window.contentView = NSHostingView(rootView: view.environment(\.scenePhase, .active))
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        app.activate(ignoringOtherApps: true)
+        let deadline = ContinuousClock.now + .seconds(480)
+        var ready = false
+        while window.isVisible && model.session != nil && ContinuousClock.now < deadline {
+            if !ready && window.isKeyWindow {
+                ready = true
+                report("window-visible")
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        window.orderOut(nil)
+        window.contentView = nil
+        guard ready, ContinuousClock.now < deadline else { throw Failure.unexpectedState }
+        report("window-closed")
     }
 
     private static func verifyMCP(_ store: VaultStore, _ session: Session) async throws {

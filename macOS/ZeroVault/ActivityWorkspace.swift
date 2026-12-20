@@ -182,11 +182,22 @@ enum ActivityOutcome: CaseIterable {
     }
 }
 
+struct ActivityDisclosure {
+    var technical = false
+    var original = false
+}
+
 struct ActivityNavigation {
     var scope: ActivityScope?
     var source: ActivitySource?
     var outcome: ActivityOutcome?
-    var selection: ActivityRecord.ID?
+    var selection: ActivityRecord.ID? {
+        didSet {
+            if oldValue != selection { details = ActivityDisclosure() }
+        }
+    }
+    var showsTimeline = true
+    var details = ActivityDisclosure()
 
     mutating func reconcile(_ rows: [ActivityRecord], initial: Bool) {
         if let selection {
@@ -570,7 +581,6 @@ struct ActivityWorkspace<Sidebar: View>: View {
     @State private var refresh = UUID()
     @State private var returningTo: ActivityRecord.ID?
     @FocusState private var listFocused: Bool
-    @State private var showsTimeline = true
 
     var body: some View {
         let rows = snapshot?.filtered(source: state.source, outcome: state.outcome, scope: scope) ?? []
@@ -607,9 +617,9 @@ struct ActivityWorkspace<Sidebar: View>: View {
                     } else {
                         VSplitView {
                             activityList(rows).frame(minHeight: 128)
-                            if showsTimeline, let row = rows.first(where: { $0.id == state.selection }) {
+                            if state.showsTimeline, let row = rows.first(where: { $0.id == state.selection }) {
                                 ActivityDetail(row: row, links: snapshot.links(for: row), manage: manage,
-                                               history: scope == row.selectionScope ? nil : history)
+                                               history: scope == row.selectionScope ? nil : history, details: $state.details)
                                     .id(row.id)
                                     .contentMargins(.bottom, bottomMargin, for: .scrollContent)
                                     .frame(minHeight: 116, idealHeight: 216)
@@ -714,7 +724,7 @@ struct ActivityWorkspace<Sidebar: View>: View {
                     Text(count.formatted()).monospacedDigit().foregroundStyle(.secondary)
                 }
                 Spacer()
-                Toggle(isOn: $showsTimeline) {
+                Toggle(isOn: $state.showsTimeline) {
                     Label(L("时间线"), systemImage: "rectangle.bottomthird.inset.filled")
                 }
                 .toggleStyle(.button).labelsHidden().help(L("时间线"))
@@ -825,6 +835,7 @@ struct ActivityDetail: View {
     var links = ActivityLinks()
     var manage: ((AccessTarget) -> Void)? = nil
     var history: ((ActivityScope) -> Void)? = nil
+    var details: Binding<ActivityDisclosure> = .constant(ActivityDisclosure())
 
     var body: some View {
         ScrollView {
@@ -853,14 +864,14 @@ struct ActivityDetail: View {
                 }
                 context
                 Divider()
-                DisclosureGroup(L("技术详情")) {
+                DisclosureGroup(L("技术详情"), isExpanded: details.technical) {
                     VStack(alignment: .leading, spacing: 0) {
                         technicalFields
                     }.textSelection(.enabled)
                 }
                 .accessibilityIdentifier("activity.details")
                 if let id = row.trace?.grantID, id != row.eventID {
-                    DisclosureGroup(L("原授权申请")) {
+                    DisclosureGroup(L("原授权申请"), isExpanded: details.original) {
                         VStack(alignment: .leading, spacing: 6) {
                             field(L("原授权申请"), id.uuidString)
                             if let original = links.original {

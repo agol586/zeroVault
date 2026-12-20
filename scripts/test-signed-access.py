@@ -22,6 +22,9 @@ HOST = APP / "Contents/MacOS/ZeroVault Dev"
 ZV = APP / "Contents/Helpers/zv"
 MCP_TOOLS = ["list_credentials", "run"]
 REFUSED = object()
+UNPAIRED = object()
+PAIRING_ERROR = ("配对未完成。请核对项目请求的保险箱名称与 ZeroVault 当前保险箱是否一致，"
+                 "并确认本机代理已启动、MCP 未暂停。需要继续时请重新申请配对。")
 MARKERS = (b"mock-delivery-marker", b"mock-pipe-marker", b"mock-unused-marker", b"mock-http-marker")
 
 
@@ -69,7 +72,7 @@ def exchange(proc, request=None, *, timeout=15):
         check(remaining > 0 and select.select([proc.stdout], [], [], remaining)[0],
               "Timed out waiting for a complete local response")
         chunk = proc.stdout.read(min(8192, limit - len(pending)))
-        check(chunk, "Unexpected EOF before the end of a response")
+        check(chunk, f"Unexpected EOF before the end of a response (exit {proc.poll()})")
         pending.extend(chunk)
 
 
@@ -155,14 +158,18 @@ def check_tools(call):
     check(sorted(t["name"] for t in tools) == MCP_TOOLS, "MCP tools")
 
 
-def run_fixture(folder, mode, scenario):
+def run_fixture(folder, mode, scenario, *, live_sleep=False, review=False):
     scope = 'ssh_key = ["fixture"]'
+    if mode == "stdio" and scenario == "panels":
+        scope += '\n[mcp.credentials]\ndemo = ["SAMPLE"]'
     project = folder / "project"
     project.mkdir(parents=True)
     (project / ".zv.toml").write_text(f'vault = "AccessFixture"\n{scope}\n')
     fixture = uuid.uuid4()
     bootstrap = f"{fixture}\n{uuid.uuid4()}".encode()
     command = [HOST, "--panels"] if scenario == "panels" else [HOST]
+    if live_sleep:
+        command.append("--system-sleep")
     with child(command, cwd=project) as host:
         sockets = Path(exchange(host, bootstrap).decode())
         check(sockets.name == "zv-" + str(fixture).upper()[:12], "Unexpected fixture directory")
@@ -170,7 +177,7 @@ def run_fixture(folder, mode, scenario):
         env = {"PATH": "/usr/bin:/bin", "HOME": str(project),
                "ZV_SOCKET": str(sockets / "cli.sock"), "SSH_AUTH_SOCK": str(sockets / "agent.sock")}
         if scenario == "panels":
-            asyncio.run(exercise_panels(project, host, env, mode))
+            asyncio.run(exercise_panels(project, host, env, mode, live_sleep, review))
             check(host.wait(timeout=5) == 0, "Workspace did not stop")
         elif mode == "codex":
             exercise_codex(project, host, env, bootstrap)
@@ -180,9 +187,9 @@ def run_fixture(folder, mode, scenario):
     check(not sockets.exists(), "Host cleanup failed")
 
 
-def cancellation_cases(project):
+def cancellation_cases(project, credentials=()):
     args = {"cwd": str(project)}
-    yield "list_credentials", args, args, {"credentials": [], "ssh_keys": ["fixture"]}
+    yield "list_credentials", args, args, {"credentials": list(credentials), "ssh_keys": ["fixture"]}
 
     def ssh(target):
         return dict(args, ssh_key="fixture", argv=["/usr/bin/ssh", "-G", "-F", "/dev/null", target])
@@ -378,6 +385,10 @@ async def tool_client(mode, project, host, env):
                 number = str(uuid.uuid4())
                 result = call(number, "tools/call", {"name": name, "arguments": arguments}, wait=not cancel)
                 if not cancel:
+                    if name == "list_credentials" and result.get("isError") and result.get("content") == [
+                        {"type": "text", "text": PAIRING_ERROR}
+                    ] and result.get("structuredContent") is None:
+                        return UNPAIRED
                     return tool_payload(result)
                 check(exchange(host) == b"awaiting-cancel", "No pending approval")
                 call(None, "notifications/cancelled", {"requestId": number})
@@ -408,18 +419,50 @@ async def tool_client(mode, project, host, env):
         yield sdk_request
 
 
-async def exercise_panels(project, host, env, mode):
+async def exercise_panels(project, host, env, mode, live_sleep, review):
+    credentials = ["demo"] if mode == "stdio" else []
     async with tool_client(mode, project, host, env) as call:
-        for name, arguments, retry, expected in cancellation_cases(project):
+        for name, arguments, retry, expected in cancellation_cases(project, credentials):
             await call(name, arguments, cancel=True)
             check(await call(name, retry) == expected, f"Unexpected {mode} result for {name}")
             verify_cancellation(host)
         check(await asyncio.to_thread(exchange, host, b"check-mcp") == b"locked", "Panel and Activity records disagree")
         print(f"PASS {mode} native MCP pairing and SSH panels, refocus, cancellation, retry and Activity IDs")
         caps = await call("list_credentials", {"cwd": str(project)})
-        check(caps == {"credentials": [], "ssh_keys": ["fixture"]}, "Project scope changed after lock")
-        check(await asyncio.to_thread(exchange, host, b"check-reconnect") == b"verified", "No fresh audited pairing")
+        check(caps == {"credentials": credentials, "ssh_keys": ["fixture"]}, "Project scope changed after lock")
+        followup = b"check-lifecycle" if mode == "stdio" else b"check-reconnect"
+        check(await asyncio.to_thread(exchange, host, followup) == b"verified", "No fresh audited pairing")
         print(f"PASS {mode} lock, separate unlock and pairing panels, new connection and retained history")
+        if mode == "stdio":
+            _, _, ssh, _ = list(cancellation_cases(project))[-1]
+            for event in ("sleep", "switch"):
+                command = {"cwd": str(project), "credentials": credentials, "argv": ["/usr/bin/true"]}
+                check(await call("run", command) == {"exit_code": 0, "output_withheld": True}, "Missing command approval")
+                if review:
+                    for _ in range(3):
+                        check(await call("run", command) == {"exit_code": 0, "output_withheld": True}, "Missing session reuse")
+                    check(exchange(host, b"review-window", timeout=30) == b"window-visible", "Review window unavailable")
+                    print("READY Review the signed mock workspace, then close the window.", flush=True)
+                    check(exchange(host, timeout=490) == b"window-closed", "Review window timed out")
+                    print("PASS signed mock window closed. Record manual observations separately.")
+                    return
+                ready = exchange(host, b"check-grant")
+                if live_sleep and event == "sleep":
+                    check(ready == b"sleep-ready", "Workspace was not ready for sleep")
+                    print("READY Put this Mac to sleep and wake it within ten minutes.", flush=True)
+                    check(exchange(host, timeout=600) == b"ready-to-pair", "No wake notification")
+                else:
+                    check(ready == b"grant-active", "Missing active grant")
+                    check(await call("run", ssh) is REFUSED, "Interrupted SSH selection returned a result")
+                    if event == "sleep":
+                        check(exchange(host) == b"sleeping", "Workspace did not lock on sleep")
+                        check(await call("list_credentials", {"cwd": str(project)}) is UNPAIRED,
+                              "A sleeping workspace disclosed a credential list")
+                    check(exchange(host, b"wake" if event == "sleep" else None) == b"ready-to-pair",
+                          "Workspace retained stale access")
+                check(await call("list_credentials", {"cwd": str(project)}) == caps, "Pairing retry failed")
+                check(exchange(host, b"check-pair") == b"paired", "Old pairing survived")
+                print(f"PASS signed workspace {event}, grant and clipboard cleanup, fresh pairing")
 
 
 def exercise(project, host, sockets, bootstrap, env):
@@ -692,19 +735,26 @@ if __name__ == "__main__":
                        help="Test timeouts and interrupted turns with an isolated Codex app-server and local mock model")
     modes.add_argument("--bundled", nargs=2, metavar=("APP", "BUNDLE_ID"),
                         help="Test an existing regular app's helper without starting the mock host")
+    modes.add_argument("--system-sleep", action="store_true",
+                       help="Interactive signed workspace test. Manually sleep and wake the Mac after READY.")
+    modes.add_argument("--review-window", action="store_true",
+                       help="Show the temporary mock workspace for an interactive Access and Activity review.")
     args = parser.parse_args()
     if args.bundled:
         check_bundle(*args.bundled)
         raise SystemExit(0)
+    conditions = "$(inherited) DEBUG ZV_ACCESS_ACCEPTANCE"
+    if args.review_window:
+        conditions += " ZV_WINDOW_REVIEW"
     subprocess.run(["xcodebuild", "-quiet", "-project", "macOS/ZeroVault.xcodeproj", "-scheme", "ZeroVault",
                     "-configuration", "Debug", "-destination", f"platform=macOS,arch={platform.machine()}", "-derivedDataPath", BUILD,
-                    "ENABLE_TESTABILITY=YES", "SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) DEBUG ZV_ACCESS_ACCEPTANCE",
+                    "ENABLE_TESTABILITY=YES", f"SWIFT_ACTIVE_COMPILATION_CONDITIONS={conditions}",
                     "build"], cwd=ROOT, check=True)
     subprocess.run([ROOT / "scripts/verify_signing.py", APP, "Y9L4G2WAGN"], check=True)
     subprocess.run(["python3", "-B", ROOT / "scripts/verify-bundled-cli.py", APP, "--acceptance"], check=True)
     with tempfile.TemporaryDirectory(prefix="zv-signed-", dir="/private/tmp") as folder:
-        if args.client != "sdk":
+        if args.client != "sdk" and not args.system_sleep and not args.review_window:
             run_fixture(Path(folder), args.client, "restart")
-        run_fixture(Path(folder) / "panels", args.client, "panels")
+        run_fixture(Path(folder) / "panels", args.client, "panels", live_sleep=args.system_sleep, review=args.review_window)
         if args.client == "codex":
             run_fixture(Path(folder) / "turn-panels", "turn", "panels")

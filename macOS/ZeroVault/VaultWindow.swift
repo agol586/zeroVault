@@ -44,6 +44,7 @@ struct DesktopNavigation {
     struct Page {
         let destination: DesktopDestination
         var activity = ActivityNavigation()
+        let access = AccessNavigation()
         var cleared = false
     }
 
@@ -66,13 +67,23 @@ struct DesktopNavigation {
         current = Page(destination: .access(target))
     }
 
+    mutating func openConnection(_ id: UUID, from grant: UUID) {
+        openAccess(.connection(id))
+        current.access.origin = .grant(grant, connection: id)
+        current.access.returningTo = .connection(id)
+    }
+
     mutating func openActivity(_ scope: ActivityScope) {
         parents.append(current)
         current = Page(destination: .activity, activity: ActivityNavigation(scope: scope))
     }
 
     mutating func back() {
-        if let previous = parents.popLast() { current = previous }
+        guard let previous = parents.popLast() else { return }
+        if previous.destination.isAccess {
+            previous.access.returningTo = current.access.origin ?? current.activity.scope
+        }
+        current = previous
     }
 }
 #endif

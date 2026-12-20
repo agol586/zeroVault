@@ -145,6 +145,7 @@ struct ResponseScope: View {
 }
 
 struct AgentSessionsView: View {
+    var navigation = AccessNavigation()
     let access: AccessState
     let connectionID: UUID?
     let history: (ActivityScope) -> Void
@@ -172,7 +173,8 @@ struct AgentSessionsView: View {
                 Text(connectionID == nil ? L("当前保险箱没有配对连接") : L("连接已结束")).foregroundStyle(.secondary)
             }
             ForEach(visible) { pair in
-                AccessCard(title: pair.displayName, source: .mcp, directory: pair.directory,
+                AccessCard(navigation: navigation, scope: .connection(pair.id),
+                           targeted: connectionID == pair.id, title: pair.displayName, source: .mcp, directory: pair.directory,
                            expires: pair.expires, connection: true,
                            history: { history(.connection(pair.id)) }) {
                     AgentScopeView(project: pair.project, compact: true)
