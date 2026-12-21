@@ -204,6 +204,7 @@ struct VaultSettingsSheet: View {
                     Text(L("保险箱设置")).font(.title2.bold()).accessibilityAddTraits(.isHeader)
                     Text(verbatim: box.name).foregroundStyle(.secondary)
                         .lineLimit(1).truncationMode(.middle).help(box.name)
+                    VaultIDRow(id: box.id)
                 }
             }
             ViewThatFits(in: .vertical) {
@@ -212,14 +213,9 @@ struct VaultSettingsSheet: View {
             }
             .disabled(busy)
             Divider()
-            HStack(spacing: 8) {
-                Text(L("保险箱 ID"))
-                Text(verbatim: box.id.uuidString).monospaced().textSelection(.enabled)
-                Spacer()
-                Button(L("完成")) { action(.done) }
-                    .font(.body).foregroundStyle(.primary).keyboardShortcut(.cancelAction)
-            }
-            .font(.caption).foregroundStyle(.secondary)
+            Button(L("完成")) { action(.done) }
+                .keyboardShortcut(.cancelAction)
+                .frame(maxWidth: .infinity, alignment: .trailing)
         }
         .padding(22)
         .frame(width: 560)

@@ -1009,7 +1009,7 @@ struct VaultForm: View {
         if let preview {
             Section(L("备份来源")) {
                 LabeledContent(L("箱名"), value: preview.name)
-                DisclosureGroup(L("保险箱 ID")) { Text(preview.sourceID.uuidString).font(.footnote.monospaced()).textSelection(.enabled) }
+                VaultIdentifier(L("保险箱 ID"), preview.sourceID)
                 if let date = preview.exportedAt { LabeledContent(L("备份时间"), value: L10n.timestamp(date, time: .standard)) }
             }
             Section(L("本机目标")) {

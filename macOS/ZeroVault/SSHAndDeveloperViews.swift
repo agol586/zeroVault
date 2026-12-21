@@ -212,9 +212,10 @@ struct CLIPromptView: View {
         .fixedSize(horizontal: false, vertical: true)
     }
 
-    private func details(vault: String, set: String, argv0: String, cwd: String) -> some View {
+    private func details(vault: Box, set: String, argv0: String, cwd: String) -> some View {
         Group {
-            LabeledContent(L("保险箱"), value: vault)
+            LabeledContent(L("保险箱"), value: vault.name)
+            VaultIDRow(id: vault.id)
             if !set.isEmpty { LabeledContent(L("变量集"), value: set) }
             if !argv0.isEmpty { LabeledContent(L("命令"), value: argv0) }
             if !cwd.isEmpty { LabeledContent(L("工作目录"), value: cwd) }
@@ -234,10 +235,8 @@ struct CLIPromptView: View {
                     if let peer = request.peer {
                         LabeledContent(L("调用进程"), value: "\(peer.identifier) · PID \(peer.pid)")
                     }
-                    if let target = request.target {
-                        LabeledContent("UUID", value: target.id.uuidString)
-                    }
                     LabeledContent(L("保险箱"), value: request.vault)
+                    if let target = request.target { VaultIDRow(id: target.id) }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .textSelection(.enabled)
@@ -291,8 +290,7 @@ struct CLIPromptView: View {
                     if let peer = request.peer {
                         LabeledContent(L("调用进程"), value: "\(peer.identifier) · PID \(peer.pid)")
                     }
-                    DisclosureGroup("UUID") { Text(request.box.id.uuidString).font(.callout.monospaced()) }
-                    details(vault: request.box.name, set: request.set, argv0: request.argv.first ?? "", cwd: request.cwd)
+                    details(vault: request.box, set: request.set, argv0: request.argv.first ?? "", cwd: request.cwd)
                     CLIDeliveryDetails(scope: request.variables)
                     if request.argv.count > 1 {
                         LabeledContent(L("完整参数"), value: request.requestPreview ?? "—")

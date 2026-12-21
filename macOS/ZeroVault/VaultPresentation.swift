@@ -230,6 +230,20 @@ struct VaultGlyph: View {
     }
 }
 
+#if os(macOS)
+struct VaultIDRow: View {
+    let id: UUID
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(L("保险箱 ID"))
+            Text(verbatim: id.uuidString).monospaced().textSelection(.enabled).speechSpellsOutCharacters()
+        }
+        .font(.caption).foregroundStyle(.secondary)
+    }
+}
+#endif
+
 struct VaultIdentifier: View {
     let label: String
     let id: UUID
