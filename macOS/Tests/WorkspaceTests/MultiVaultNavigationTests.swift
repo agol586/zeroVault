@@ -43,10 +43,12 @@ final class MultiVaultNavigationTests: XCTestCase {
         let root = NSHostingMenu(rootView: VaultWindow(model: model).sidebarBoxMenu)
         root.update()
         let menu = try XCTUnwrap(root.items.first?.submenu)
-        XCTAssertEqual(menu.items[0].title, first.box.name)
-        XCTAssertEqual(menu.items[1].title, "✓  " + second.name)
-        XCTAssertNotNil(menu.items[0].image)
-        XCTAssertNotNil(menu.items[1].image)
+        let retained = try XCTUnwrap(menu.item(withTitle: first.box.name))
+        let selected = try XCTUnwrap(menu.item(withTitle: second.name))
+        XCTAssertEqual(retained.state, .off)
+        XCTAssertEqual(selected.state, .on)
+        XCTAssertNotNil(retained.image)
+        XCTAssertNotNil(selected.image)
         XCTAssertNotNil(menu.item(withTitle: L("切换时锁定原箱…")))
     }
 
