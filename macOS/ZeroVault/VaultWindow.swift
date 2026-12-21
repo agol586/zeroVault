@@ -460,49 +460,34 @@ struct VaultWindow: View {
             }
             securityTool = nil
         }
-        return VStack(alignment: .leading, spacing: 12) {
-            VaultHeading(title: session.box.name, subtitle: session.box.id.uuidString, symbol: "gearshape")
-            Form {
-                if authorizationReset != nil {
-                    Button(L("修复本机解锁设置…")) { proceed { openTool(.repairLocalAuthorization) } }
-                        .foregroundStyle(VaultPalette.warning)
+        let minutes = Binding(get: { model.autoLockMinutes }, set: {
+            if model.session == session, !session.isExpired { model.autoLockMinutes = $0 }
+        })
+        return VaultSettingsSheet(box: session.box, minutes: minutes, busy: model.busy,
+                                  needsRepair: authorizationReset != nil, enrollment: biometricEnrollment,
+                                  biometricsAvailable: VaultStore.biometricsAvailable,
+                                  autoFillConfigured: autoFillEnvironmentConfigured,
+                                  enrolledAlgorithmID: credentialEnvelopeID, algorithms: model.hasDamagedRevisions ? [] : autoFillAlgorithms,
+                                  autoFillIssue: model.autoFillIssue) { action in
+            switch action {
+            case .password: proceed { model.panel = .password }
+            case .localUnlock: proceed { openTool(.localUnlock) }
+            case .repair: proceed { openTool(.repairLocalAuthorization) }
+            case .enroll: proceed { model.panel = .biometrics }
+            case .diagnostics: proceed { showingEnvironmentCheck = true }
+            case .register(let algorithm): proceed { beginAutoFillEnrollment(algorithm) }
+            case .unregister:
+                guard model.session == session, !session.isExpired, !model.busy else { return }
+                setAutoFill(session, enabled: false)
+            case .disable:
+                guard model.session == session, !session.isExpired, !model.busy else { return }
+                model.run { core in
+                    try await core.disableBiometrics(session)
+                    return { if model.session == session { biometricEnrollment = nil } }
                 }
-                Section(L("安全")) {
-                    Picker(L("自动锁定"), selection: Binding(get: { model.autoLockMinutes }, set: {
-                        if model.session == session { model.autoLockMinutes = $0 }
-                    })) {
-                        ForEach(VaultWorkspace.lockIntervals, id: \.self) { Text(L("%d 分钟", $0)).tag($0) }
-                    }
-                    Button(L("修改主密码…")) { proceed { model.panel = .password } }
-                }
-                if authorizationReset == nil {
-                    Section(L("本机解锁")) {
-                        Button(L("本机解锁设置…")) { proceed { openTool(.localUnlock) } }
-                        if VaultStore.biometricsAvailable {
-                            Button(biometricEnrollment == nil ? L("启用本箱生物识别…") : L("重新设置本箱生物识别…")) {
-                                proceed { model.panel = .biometrics }
-                            }
-                        }
-                        if biometricEnrollment != nil {
-                            Button(L("关闭本箱生物识别"), role: .destructive) {
-                                guard model.session == session else { return }
-                                model.run { core in
-                                    try await core.disableBiometrics(session)
-                                    return { if model.session == session { biometricEnrollment = nil } }
-                                }
-                            }
-                        }
-                    }
-                }
-                Section(L("自动填充")) {
-                    Button(L("管理本箱自动填充…")) { proceed { showingEnvironmentCheck = true } }
-                }
-            }.formStyle(.grouped).disabled(model.busy)
-            HStack {
-                Spacer()
-                Button(L("完成")) { securityTool = nil }.keyboardShortcut(.cancelAction)
+            case .done: securityTool = nil
             }
-        }.padding(22).frame(width: 470, height: 460)
+        }.id(session)
     }
     #else
     func operationsMenu(needsRepair: Bool, enrolled: Bool) -> some View {

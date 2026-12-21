@@ -1047,6 +1047,25 @@ final class WorkspaceIntegrationTests: XCTestCase {
             XCTAssertNoThrow(try image.representation(using: .png, properties: [:])?.write(to: url))
         }
     }
+    func testVaultSettingsFitWithBiometricsAndRepairInBothLanguages() {
+        _ = NSApplication.shared
+        defer { L10n.setOverride(.system) }
+        for language in [AppLanguage.zhHans, .en] {
+            L10n.setOverride(language)
+            for repair in [false, true] {
+                let name = repair ? String(repeating: "Long mock vault name ", count: 6) : "Mock · Work"
+                let box = Box(id: UUID(), name: name)
+                let sheet = VaultSettingsSheet(box: box, minutes: .constant(5), busy: false,
+                    needsRepair: repair, enrollment: BiometricEnrollment(algorithmIdentifier: "mock", isAvailableOnThisDevice: true),
+                    biometricsAvailable: true, autoFillConfigured: !repair,
+                    enrolledAlgorithmID: repair ? nil : DeviceEnvelopeAlgorithm.p256.rawValue,
+                    algorithms: [.p256], autoFillIssue: nil, action: { _ in }, systemEnabled: language == .zhHans)
+                mountApprovalSheet(sheet.environment(\.scenePhase, .inactive).background(Color(nsColor: .windowBackgroundColor)), passwordField: false,
+                                   snapshot: language, variant: repair ? "ZV_REPAIR_SETTINGS_SNAPSHOT" : "ZV_VAULT_SETTINGS_SNAPSHOT")
+            }
+        }
+    }
+
     func testConnectionSetupSectionsWithLocalAgentOnAndOff() async throws {
         _ = NSApplication.shared
         let (model, _, session) = try await fixture()

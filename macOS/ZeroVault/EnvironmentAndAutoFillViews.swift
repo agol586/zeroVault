@@ -473,7 +473,10 @@ struct SystemEnvironmentSheet: View {
                                 }
                                 Spacer(minLength: 0)
                                 if !diagnosticsOnly, item.id == "autofill", environmentConfigured, model.session != nil {
-                                    autoFillControl
+                                    AutoFillEnrollmentControl(enrolledAlgorithmID: enrolledAlgorithmID,
+                                        availableAlgorithms: model.hasDamagedRevisions ? [] : availableAlgorithms,
+                                        onEnrollAutoFill: onEnrollAutoFill, onDisableAutoFill: onDisableAutoFill)
+                                        .disabled(model.busy)
                                 }
                             }
                             .padding(.vertical, 2)
@@ -510,12 +513,18 @@ struct SystemEnvironmentSheet: View {
             systemAutoFillEnabled = enabled
         }
     }
+}
 
-    @ViewBuilder private var autoFillControl: some View {
-        if availableAlgorithms.isEmpty || model.hasDamagedRevisions {
+struct AutoFillEnrollmentControl: View {
+    let enrolledAlgorithmID: String?
+    let availableAlgorithms: [DeviceEnvelopeAlgorithm]
+    let onEnrollAutoFill: (DeviceEnvelopeAlgorithm) -> Void
+    let onDisableAutoFill: () -> Void
+
+    var body: some View {
+        if availableAlgorithms.isEmpty {
             if enrolledAlgorithmID != nil {
                 Button(L("停用"), role: .destructive, action: onDisableAutoFill)
-                    .disabled(model.busy)
             }
         } else {
             Menu(enrolledAlgorithmID == nil ? L("启用…") : L("切换…")) {
@@ -531,7 +540,6 @@ struct SystemEnvironmentSheet: View {
                     Button(L("停用"), role: .destructive, action: onDisableAutoFill)
                 }
             }
-            .disabled(model.busy)
         }
     }
 }

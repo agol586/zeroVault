@@ -1,4 +1,5 @@
 import SwiftUI
+import AuthenticationServices
 import LocalAuthentication
 import VaultCore
 
@@ -169,6 +170,181 @@ final class MacUnlockForm {
                 return { self.failure = L(error) }
             }
         }
+    }
+}
+
+struct VaultSettingsSheet: View {
+    enum Action {
+        case password, localUnlock, repair, enroll, disable, diagnostics, done
+        case register(DeviceEnvelopeAlgorithm), unregister
+    }
+
+    let box: Box
+    @Binding var minutes: Int
+    let busy: Bool
+    let needsRepair: Bool
+    let enrollment: BiometricEnrollment?
+    let biometricsAvailable: Bool
+    let autoFillConfigured: Bool
+    let enrolledAlgorithmID: String?
+    let algorithms: [DeviceEnvelopeAlgorithm]
+    let autoFillIssue: String?
+    let action: (Action) -> Void
+
+    @Environment(\.scenePhase) private var phase
+    @State var systemEnabled: Bool?
+    @State private var settingsFailed = false
+    @State private var confirmingDisable = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 12) {
+                VaultGlyph(symbol: "lock.square.stack", size: 42)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(L("保险箱设置")).font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                    Text(verbatim: box.name).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle).help(box.name)
+                }
+            }
+            ViewThatFits(in: .vertical) {
+                sections.fixedSize(horizontal: false, vertical: true)
+                ScrollView { sections }.scrollBounceBehavior(.basedOnSize)
+            }
+            .disabled(busy)
+            Divider()
+            HStack(spacing: 8) {
+                Text(L("保险箱 ID"))
+                Text(verbatim: box.id.uuidString).monospaced().textSelection(.enabled)
+                Spacer()
+                Button(L("完成")) { action(.done) }
+                    .font(.body).foregroundStyle(.primary).keyboardShortcut(.cancelAction)
+            }
+            .font(.caption).foregroundStyle(.secondary)
+        }
+        .padding(22)
+        .frame(width: 560)
+        .frame(maxHeight: NSScreen.main.map { max(0, $0.visibleFrame.height - 80) })
+        .fixedSize(horizontal: false, vertical: true)
+        .task(id: phase) {
+            guard phase == .active, autoFillConfigured else { return }
+            let enabled = await ASCredentialIdentityStore.shared.state().isEnabled
+            guard !Task.isCancelled else { return }
+            systemEnabled = enabled
+        }
+        .confirmationDialog(L("停用「%@」的生物识别？", box.name), isPresented: $confirmingDisable, titleVisibility: .visible) {
+            Button(L("停用"), role: .destructive) { action(.disable) }
+            Button(L("取消"), role: .cancel) {}
+        }
+    }
+
+    private var sections: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            group(L("安全")) {
+                row("lock", L("自动锁定"), L("仅对此 Mac 上的当前保险箱生效")) {
+                    Picker(L("自动锁定"), selection: $minutes) {
+                        ForEach(VaultWorkspace.lockIntervals, id: \.self) { Text(L("%d 分钟", $0)).tag($0) }
+                    }.labelsHidden().pickerStyle(.menu).fixedSize()
+                }
+                Divider()
+                row("key", L("主密码")) {
+                    Button(L("修改…")) { action(.password) }.accessibilityLabel(L("修改主密码…"))
+                }
+            }
+            group(L("本机解锁")) {
+                if needsRepair {
+                    row("exclamationmark.triangle", L("本机解锁设置需要修复"), color: VaultPalette.warning) {
+                        Button(L("修复…")) { action(.repair) }
+                    }
+                } else {
+                    row("touchid", L("生物识别"), biometricStatus) {
+                        if biometricsAvailable {
+                            Button(enrollment == nil ? L("启用…") : L("重新设置…")) { action(.enroll) }
+                                .accessibilityLabel(enrollment == nil ? L("启用本箱生物识别…") : L("重新设置本箱生物识别…"))
+                        }
+                        if enrollment != nil {
+                            Button(L("停用…"), role: .destructive) { confirmingDisable = true }
+                                .accessibilityLabel(L("关闭本箱生物识别"))
+                        }
+                    }
+                    Divider()
+                    row("macbook", L("Mac 登录密码"), L("解锁权限、SSH 私钥访问与主密码确认周期")) {
+                        Button(L("设置…")) { action(.localUnlock) }.accessibilityLabel(L("本机解锁设置…"))
+                    }
+                }
+            }
+            group(L("自动填充")) {
+                row("switch.2", L("系统自动填充"), systemStatus) {
+                    if autoFillConfigured && systemEnabled == false {
+                        Button(L("打开自动填充设置")) {
+                            settingsFailed = false
+                            Task {
+                                do { try await ASSettingsHelper.openCredentialProviderAppSettings() }
+                                catch { settingsFailed = true }
+                            }
+                        }
+                    }
+                }
+                Divider()
+                row("person.badge.key", L("当前保险箱"), registration) {
+                    if autoFillConfigured {
+                        AutoFillEnrollmentControl(enrolledAlgorithmID: enrolledAlgorithmID,
+                            availableAlgorithms: algorithms, onEnrollAutoFill: { action(.register($0)) },
+                            onDisableAutoFill: { action(.unregister) })
+                    }
+                    if !autoFillConfigured || autoFillIssue != nil {
+                        Button(L("系统环境检测…")) { action(.diagnostics) }
+                    }
+                }
+            }
+        }
+    }
+
+    private var registration: String {
+        if let autoFillIssue { return autoFillIssue }
+        if let id = enrolledAlgorithmID {
+            guard let algorithm = algorithms.first(where: { $0.rawValue == id }) else {
+                return L("本箱系统填充算法（%@）本机不可用", id)
+            }
+            return L("已登记（%@）", algorithm.displayName)
+        }
+        if autoFillConfigured && algorithms.isEmpty { return L("本机不可用") }
+        return L("未登记")
+    }
+
+    private var biometricStatus: String {
+        guard biometricsAvailable, enrollment?.isAvailableOnThisDevice != false else { return L("本机不可用") }
+        return enrollment == nil ? L("未启用") : L("已启用")
+    }
+
+    private var systemStatus: String {
+        guard autoFillConfigured else { return L("系统自动填充不可用（开发构建）") }
+        guard let systemEnabled else { return L("正在检查系统自动填充…") }
+        if systemEnabled { return L("已启用") }
+        return settingsFailed ? L("在“系统设置” → “通用” → “自动填充与密码”中，打开“自动填充密码和通行密钥”，并启用 ZeroVault。") : L("未启用")
+    }
+
+    private func group(_ title: String, @ViewBuilder rows: () -> some View) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.headline).accessibilityAddTraits(.isHeader)
+            GroupBox {
+                VStack(spacing: 0) { rows() }.padding(.horizontal, 6)
+            }
+        }
+    }
+
+    private func row(_ symbol: String, _ title: String, _ detail: String? = nil, color: Color = .accentColor,
+                     @ViewBuilder controls: () -> some View) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: symbol).font(.title3).foregroundStyle(color).frame(width: 22).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                if let detail { Text(detail).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+            }
+            Spacer(minLength: 0)
+            HStack { controls() }.fixedSize()
+        }
+        .padding(.vertical, 8)
+        .accessibilityElement(children: .contain)
     }
 }
 
