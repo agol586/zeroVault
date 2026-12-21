@@ -409,7 +409,7 @@ struct AccessWorkspace: View {
     }
 
     private var content: some View {
-        VaultDetailSurface {
+        VaultDetailSurface(fillsWorkspace: true) {
             if let target {
                 HStack {
                     Button(action: back) {
@@ -452,7 +452,13 @@ struct AccessWorkspace: View {
             if case .item(_, _, true) = filter {
                 Label(L("SSH 签名逐次验证，不保留可复用的签名授权。"), systemImage: "signature")
             } else if filter == nil && access.isEmpty && model.pendingApprovalCount == 0 {
-                ContentUnavailableView(L("暂无待审批请求、有效授权或连接"), systemImage: "checkmark.shield")
+                VStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    ContentUnavailableView(L("暂无待审批请求、有效授权或连接"), systemImage: "checkmark.shield")
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+                .frame(maxWidth: .infinity)
             } else {
                 permissions
             }

@@ -288,24 +288,36 @@ struct VaultHeading: View {
 }
 
 struct VaultDetailSurface<Content: View>: View {
+    var fillsWorkspace = false
     @ViewBuilder var content: Content
 
     var body: some View {
         #if os(macOS)
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) { content }
-                .labeledContentStyle(VaultDetailFieldStyle())
-                .frame(maxWidth: 720, alignment: .leading)
-                .padding(.horizontal, 24)
-                .padding(.vertical, 24)
-                .frame(maxWidth: .infinity, alignment: .leading)
+        if fillsWorkspace {
+            GeometryReader { viewport in
+                scrollContent(minHeight: viewport.size.height)
+            }
+        } else {
+            scrollContent(minHeight: nil)
         }
-        .scrollBounceBehavior(.basedOnSize)
-        .background(VaultPalette.detail)
         #else
         Form { content }.formStyle(.grouped)
         #endif
     }
+
+    #if os(macOS)
+    private func scrollContent(minHeight: CGFloat?) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) { content }
+                .labeledContentStyle(VaultDetailFieldStyle())
+                .frame(maxWidth: fillsWorkspace ? .infinity : 720, alignment: .leading)
+                .padding(24)
+                .frame(maxWidth: .infinity, minHeight: minHeight, alignment: .topLeading)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .background(VaultPalette.detail)
+    }
+    #endif
 }
 
 struct VaultDetailSection<Content: View>: View {
