@@ -682,7 +682,9 @@ final class ActivityTests: XCTestCase {
         ]
         for (record, links, expected) in cases {
             var opened: [AccessTarget] = []
-            window.contentView = NSHostingView(rootView: ActivityDetail(row: record, links: links, manage: { opened.append($0) }))
+            let detail = ActivityDetail(row: record, links: links, manage: { opened.append($0) })
+                .background { ActivityAccessShortcut(resolve: { links.primaryAccess }, manage: { opened.append($0) }) }
+            window.contentView = NSHostingView(rootView: detail)
             window.displayIfNeeded()
             window.layoutIfNeeded()
             try shortcut(window, key: "\r", code: 36)
@@ -1207,7 +1209,14 @@ final class ActivityTests: XCTestCase {
     func testAccessWorkspaceRendersAndFiltersByStableIdentity() async throws {
         defer { L10n.setOverride(.system) }
         for language in [AppLanguage.en, .zhHans] {
-            try await checkAccessWorkspaceRendersAndFiltersByStableIdentity(language)
+            try await checkGrantRevocationAfterSwitch(language, damageRules: true)
+        }
+    }
+
+    func testRapidActivitySwitchRevokesOnlyNewlySelectedGrant() async throws {
+        defer { L10n.setOverride(.system) }
+        for language in [AppLanguage.en, .zhHans] {
+            try await checkGrantRevocationAfterSwitch(language, damageRules: false)
         }
     }
 
@@ -1235,7 +1244,7 @@ final class ActivityTests: XCTestCase {
         return model
     }
 
-    private func checkAccessWorkspaceRendersAndFiltersByStableIdentity(_ language: AppLanguage) async throws {
+    private func checkGrantRevocationAfterSwitch(_ language: AppLanguage, damageRules: Bool) async throws {
         _ = NSApplication.shared
         let (store, session) = try await makeAccessSession()
         let item = UUID()
@@ -1334,22 +1343,32 @@ final class ActivityTests: XCTestCase {
         try await waitFor("cancel") { activityWindow.attachedSheet == nil }
         let unchanged = try await store.activeGrants(session)
         XCTAssertEqual(Set(unchanged.map(\.id)), Set(grants.map(\.id)))
-        // Corrupt only the standing rules before returning to Activity and reopening the grant.
-        let db = try Database(await store.url(session.box.name))
-        try db.setLocalBlob("cli_rules", Data([0, 1]))
+        if damageRules {
+            let db = try Database(await store.url(session.box.name))
+            try db.setLocalBlob("cli_rules", Data([0, 1]))
+        }
         try shortcut(activityWindow, key: "[", code: 33)
         try await waitForSelection(0, focused: true)
         try moveSelection(activityWindow, up: false)
         try await waitForSelection(1, focused: true)
+        // Send Command-Return in the same event cycle, before SwiftUI replaces the old detail.
+        XCTAssertEqual(active.links(for: active.records[1]).grant, other.id)
         try moveSelection(activityWindow, up: true)
-        try await waitForSelection(0, focused: true)
-
+        XCTAssertEqual(activityList(activity)?.selectedRow, 0)
         let confirmed = try await openConfirmation()
         func buttons(_ view: NSView) -> [NSButton] {
             if let button = view as? NSButton { return [button] }
             return view.subviews.flatMap(buttons)
         }
-        let button = try XCTUnwrap(buttons(try XCTUnwrap(confirmed.contentView)).first { $0.title == L("撤销") })
+        let content = try XCTUnwrap(confirmed.contentView)
+        func labels(_ view: NSView) -> [String] {
+            if let field = view as? NSTextField { return [field.stringValue] }
+            return view.subviews.flatMap(labels)
+        }
+        let summary = labels(content).joined()
+        XCTAssertTrue(summary.contains(grant.id.uuidString.prefix(8)))
+        XCTAssertFalse(summary.contains(other.id.uuidString.prefix(8)))
+        let button = try XCTUnwrap(buttons(content).first { $0.title == L("撤销") })
         button.performClick(nil)
         try await waitFor("revocation") { activityWindow.attachedSheet == nil }
         try shortcut(activityWindow, key: "[", code: 33)
@@ -1358,6 +1377,7 @@ final class ActivityTests: XCTestCase {
         try await waitForSelection(retained, focused: true)
         XCTAssertFalse(try performShortcut(activityWindow, key: "\r", code: 36))
         let revoked = try XCTUnwrap(after.filtered(source: .cli, outcome: .revoked).first)
+        XCTAssertEqual(revoked.trace?.grantID, grant.id)
         let itemHistory = after.filtered(source: .cli, outcome: .revoked, scope: .item(item, "Renamed"))
         XCTAssertEqual(itemHistory.map(\.id), [revoked.id])
         let links = after.links(for: revoked)
@@ -1371,8 +1391,15 @@ final class ActivityTests: XCTestCase {
         XCTAssertEqual(after.links(for: remaining).grant, other.id)
         XCTAssertNil(after.links(for: remaining).original)
         XCTAssertNil(ActivitySnapshot(ssh: [], access: []).links(for: revoked).original)
-        XCTAssertEqual(after.grantIssue, .rules)
         XCTAssertFalse(after.accessFailed)
+        if !damageRules {
+            XCTAssertNil(after.grantIssue)
+            let retainedGrants = try await store.activeGrants(session)
+            XCTAssertEqual(retainedGrants, [other])
+            model.lock()
+            return
+        }
+        XCTAssertEqual(after.grantIssue, .rules)
         var failed = access("zv_revoke", box: session.box.id, result: .failed)
         var trace = AccessTrace(started: .now)
         trace.grantID = other.id

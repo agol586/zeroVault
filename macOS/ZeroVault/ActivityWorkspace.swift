@@ -478,6 +478,29 @@ struct ActivityLinks {
     var connection: UUID?
     var relatedSSH: ActivityScope?
     var reviewAccess = false
+
+    var primaryAccess: AccessTarget? {
+        if let grant { return .grant(grant) }
+        if reviewAccess { return .overview }
+        return connection.map(AccessTarget.connection)
+    }
+}
+
+// Keep the shortcut outside the replaceable detail. Its previous buttons can still
+// receive key events after the table has already changed the selection.
+struct ActivityAccessShortcut: View {
+    let resolve: () -> AccessTarget?
+    let manage: (AccessTarget) -> Void
+
+    var body: some View {
+        if resolve() != nil {
+            Button(L("访问管理")) {
+                if let target = resolve() { manage(target) }
+            }
+            .keyboardShortcut(.return, modifiers: .command)
+            .frame(width: 0, height: 0).clipped().opacity(0).accessibilityHidden(true)
+        }
+    }
 }
 
 struct ActivitySnapshot {
@@ -681,8 +704,12 @@ struct ActivityWorkspace<Sidebar: View>: View {
                             VSplitView {
                                 activityList(rows).frame(minHeight: 128)
                                 if state.showsTimeline, let row = rows.first(where: { $0.id == state.selection }) {
-                                    ActivityDetail(row: row, links: snapshot.links(for: row), manage: manage,
-                                                   history: scope == row.selectionScope ? nil : history, details: $state.details)
+                                    ActivityDetail(row: row, links: snapshot.links(for: row), manage: { target in
+                                        guard state.selection == row.id, let links = selectedLinks(),
+                                              links.primaryAccess == target || links.connection.map(AccessTarget.connection) == target
+                                        else { return }
+                                        manage(target)
+                                    }, history: scope == row.selectionScope ? nil : history, details: $state.details)
                                         .id(row.id)
                                         .contentMargins(.bottom, bottomMargin, for: .scrollContent)
                                         .frame(minHeight: min(288, viewport.size.height / 2))
@@ -697,6 +724,9 @@ struct ActivityWorkspace<Sidebar: View>: View {
             .background(VaultPalette.library)
         }
         .navigationSplitViewStyle(.balanced)
+        .background {
+            ActivityAccessShortcut(resolve: { selectedLinks()?.primaryAccess }, manage: manage)
+        }
         .sheet(item: $repair) { preview in
             AuditRepairSheet(model: model, session: session, preview: preview) {
                 repair = nil
@@ -732,6 +762,14 @@ struct ActivityWorkspace<Sidebar: View>: View {
                 do { try await Task.sleep(until: wake, clock: .continuous) } catch { return }
             }
         }
+    }
+
+    private func selectedLinks() -> ActivityLinks? {
+        guard model.session == session, !session.isExpired, state.showsTimeline,
+              let id = state.selection, let snapshot, snapshot.boxID == session.box.id,
+              let row = snapshot.filtered(source: state.source, outcome: state.outcome, scope: scope)
+                .first(where: { $0.id == id }) else { return nil }
+        return snapshot.links(for: row)
     }
 
     private func activityList(_ rows: [ActivityRecord]) -> some View {
@@ -1014,19 +1052,16 @@ struct ActivityDetail: View {
         }
         if let manage, links.reviewAccess {
             Button(L("核对当前权限")) { manage(.overview) }
-                .keyboardShortcut(.return, modifiers: .command)
                 .accessibilityIdentifier("activity.reviewAccess")
         }
         if let manage, links.grant != nil || links.connection != nil {
             VaultBadgeFlow {
                 if let id = links.grant {
                     Button(L("查看关联授权")) { manage(.grant(id)) }
-                        .keyboardShortcut(.return, modifiers: .command)
                         .accessibilityIdentifier("activity.grant")
                 }
                 if let id = links.connection {
                     Button(L("查看关联连接")) { manage(.connection(id)) }
-                        .keyboardShortcut(links.grant == nil && !links.reviewAccess ? KeyboardShortcut(.return, modifiers: .command) : nil)
                         .accessibilityIdentifier("activity.connection")
                 }
             }
