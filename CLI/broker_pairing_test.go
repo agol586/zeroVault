@@ -42,14 +42,14 @@ func TestFirstCatalogHasIndependentPairingDeadlineAndRetriesOnlyOnRequest(t *tes
 				if approved == denied {
 					t.Fatal("denied lease reused")
 				}
-				reply = fmt.Sprintf(`{"ok":true,"version":%d,"returnsOutput":false}`, localProtocol)
+				reply = fmt.Sprintf(`{"ok":true,"version":%d}`, localProtocol)
 			}
 		case 3, 4:
 			// The operation receives its own deadline.
 			if req.Op != "describe" || req.Lease != approved || budget < 130*time.Second {
 				t.Fatalf("operation: %s %s", req.Op, budget)
 			}
-			reply = `{"sets":[],"ssh_keys":[],"services":[]}`
+			reply = `{"sets":[],"ssh_keys":[]}`
 		default:
 			t.Fatal("unexpected retry")
 		}
@@ -88,7 +88,6 @@ func TestBrokerDeliveryRequiresExactSources(t *testing.T) {
 		{"duplicate", nil, "", `{"values":{"A":"mock","A":"second"}}`, false},
 		{"null", nil, "", `{"values":{"A":null}}`, false},
 		{"invalid name", nil, "", `{"values":{"A=B":"mock"}}`, false},
-		{"reserved", nil, "", `{"values":{"ZV_HTTP_AUTH":"mock"}}`, false},
 		{"nul", nil, "", `{"values":{"A":"mock\u0000"}}`, false},
 		{"trailing", nil, "", `{"values":{"A":"mock"}}{}`, false},
 		{"denied", nil, "", `{}`, false},
@@ -163,9 +162,8 @@ func mockHostFrame(t *testing.T, reply string) net.Conn {
 
 func TestBrokerRejectsIncompleteCapabilities(t *testing.T) {
 	for _, data := range []string{
-		`{"sets":[]}`, `{"ssh_keys":[]}`, `{"sets":[],"ssh_keys":[]}`,
-		`{"sets":[],"services":[{"name":"mock"}],"ssh_keys":[]}`,
-		`{"sets":[{"name":"mock","variables":["A"]}],"services":[],"ssh_keys":[]}`,
+		`{"sets":[]}`, `{"ssh_keys":[]}`,
+		`{"sets":[{"name":"mock","variables":["A"]}],"ssh_keys":[]}`,
 	} {
 		b := &socketBroker{open: func(request, time.Duration) (net.Conn, error) {
 			return mockHostFrame(t, data), nil
@@ -176,12 +174,10 @@ func TestBrokerRejectsIncompleteCapabilities(t *testing.T) {
 	}
 }
 
-func TestBrokerRequiresExplicitOutputDecision(t *testing.T) {
+func TestBrokerRequiresValidLeaseAcknowledgment(t *testing.T) {
 	for _, ack := range []string{
-		fmt.Sprintf(`{"ok":true,"version":%d}`, localProtocol),
-		fmt.Sprintf(`{"ok":true,"version":%d,"returnsOutput":null}`, localProtocol),
-		fmt.Sprintf(`{"ok":true,"version":%d,"returnsOutput":true}`, localProtocol),
-		fmt.Sprintf(`{"ok":true,"version":%d,"returnsOutput":false}`, localProtocol-1),
+		fmt.Sprintf(`{"ok":false,"version":%d}`, localProtocol),
+		fmt.Sprintf(`{"ok":true,"version":%d}`, localProtocol-1),
 	} {
 		b := &socketBroker{open: func(request, time.Duration) (net.Conn, error) {
 			return mockHostFrame(t, ack), nil
@@ -194,7 +190,7 @@ func TestBrokerRequiresExplicitOutputDecision(t *testing.T) {
 
 func TestBrokerAcceptsEmptyCapabilities(t *testing.T) {
 	b := &socketBroker{open: func(request, time.Duration) (net.Conn, error) {
-		return mockHostFrame(t, `{"sets":[],"services":[],"ssh_keys":[]}`), nil
+		return mockHostFrame(t, `{"sets":[],"ssh_keys":[]}`), nil
 	}}
 	if caps, err := b.describe(request{Source: "mcp"}); err != nil || caps == nil {
 		t.Fatal("empty capability list rejected")
@@ -203,11 +199,9 @@ func TestBrokerAcceptsEmptyCapabilities(t *testing.T) {
 
 func TestBrokerRejectsInvalidCapabilityNames(t *testing.T) {
 	for _, data := range []string{
-		`{"sets":[{"name":"mock\u202e","variables":["A"]}],"services":[],"ssh_keys":[]}`,
-		`{"sets":[{"name":"mock","variables":["A=mock-private"]}],"services":[],"ssh_keys":[]}`,
-		`{"sets":[{"name":"mock","variables":["ZV_HTTP_AUTH"]}],"services":[],"ssh_keys":[]}`,
-		`{"sets":[],"services":[{"name":"mock\nname"}],"ssh_keys":[]}`,
-		`{"sets":[],"services":[],"ssh_keys":[{"name":"  "}]}`,
+		`{"sets":[{"name":"mock\u202e","variables":["A"]}],"ssh_keys":[]}`,
+		`{"sets":[{"name":"mock","variables":["A=mock-private"]}],"ssh_keys":[]}`,
+		`{"sets":[],"ssh_keys":[{"name":"  "}]}`,
 	} {
 		b := &socketBroker{open: func(request, time.Duration) (net.Conn, error) {
 			return mockHostFrame(t, data), nil
@@ -229,9 +223,9 @@ func TestMCPProjectWireCarriesOnlySelectedNamesAndStartupMode(t *testing.T) {
 				t.Fatal("missing project scope")
 			}
 			if req.Op == "lease" {
-				return mockHostFrame(t, fmt.Sprintf(`{"ok":true,"version":%d,"returnsOutput":false}`, localProtocol)), nil
+				return mockHostFrame(t, fmt.Sprintf(`{"ok":true,"version":%d}`, localProtocol)), nil
 			}
-			return mockHostFrame(t, `{"sets":[{"name":"dev","variables":[]},{"name":"undeclared","variables":[]}],"ssh_keys":[],"services":[]}`), nil
+			return mockHostFrame(t, `{"sets":[{"name":"dev","variables":[]},{"name":"undeclared","variables":[]}],"ssh_keys":[]}`), nil
 		}}
 		s := mcpServer{b: b, clean: clean}
 		result := s.listCredentials(args)
@@ -271,14 +265,14 @@ func TestMCPProjectsKeepIndependentLeases(t *testing.T) {
 			}
 			switch req.Op {
 			case "lease":
-				return mockHostFrame(t, fmt.Sprintf(`{"ok":true,"version":%d,"returnsOutput":false}`, localProtocol)), nil
+				return mockHostFrame(t, fmt.Sprintf(`{"ok":true,"version":%d}`, localProtocol)), nil
 			case "ssh":
 				if req.SSHKey != "deploy" || req.Execution != nil || req.Lease == "" {
 					t.Error("incorrect SSH scope")
 				}
 				return mockHostFrame(t, `{"socket":"/mock/scoped.sock"}`), nil
 			case "describe":
-				return mockHostFrame(t, `{"sets":[{"name":"dev","variables":[]},{"name":"other","variables":[]}],"ssh_keys":[{"name":"deploy"},{"name":"other"}],"services":[]}`), nil
+				return mockHostFrame(t, `{"sets":[{"name":"dev","variables":[]},{"name":"other","variables":[]}],"ssh_keys":[{"name":"deploy"},{"name":"other"}]}`), nil
 			default:
 				t.Error("unexpected request")
 				return nil, net.ErrClosed

@@ -61,7 +61,7 @@ final class MultiVaultIntegrationTests: XCTestCase {
         let host = try XCTUnwrap(model.sockets?.cli)
         func request(_ box: Box) -> RunRequest {
             let label = box.id.uuidString.lowercased()
-            let project = MCPProject(directoryID: label, services: [], keys: [], credentials: ["dev": ["TOKEN"]])
+            let project = MCPProject(directoryID: label, keys: [], credentials: ["dev": ["TOKEN"]])
             return RunRequest(vault: box.name, cwd: "/private/tmp/" + label, op: "lease",
                               source: "mcp", lease: UUID().uuidString, project: project)
         }
@@ -87,8 +87,8 @@ final class MultiVaultIntegrationTests: XCTestCase {
         let b = try await pending(boxes[1])
         model.submitCLIUnlock(first, password: password, allowMacPassword: false)
         let a = try await pending(boxes[0])
-        model.answerCLI(a, .pairStatus)
-        model.answerCLI(b, .pairStatus)
+        model.answerCLI(a, .pair)
+        model.answerCLI(b, .pair)
         let pairs = try await [clients[0].value, clients[1].value]
         XCTAssertEqual(pairs.map { $0.session.box }, boxes)
         XCTAssertEqual(model.session, pairs[0].session)

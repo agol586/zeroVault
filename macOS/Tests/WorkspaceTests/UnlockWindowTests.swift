@@ -1016,8 +1016,8 @@ final class WorkspaceIntegrationTests: XCTestCase {
         for source in ["zv", "mcp_pair", "mcp_ssh", "mcp_run"] {
             var request = CLIApprovalRequest(id: UUID(), box: session.box, set: "Mock", item: UUID(),
                 variables: [], argv: ["/usr/bin/true"], cwd: "/tmp/mock", highRisk: false,
-                interpreter: false, source: source, sshKey: nil, http: nil, afterUnlock: false)
-            if source == "mcp_pair" { request.project = MCPProject(directoryID: "1", services: [], keys: ["mock"]) }
+                interpreter: false, source: source, sshKey: nil, afterUnlock: false)
+            if source == "mcp_pair" { request.project = MCPProject(directoryID: "1", keys: ["mock"]) }
             try check(CLIPromptView(model: model, prompt: .approve(request)))
         }
     }
@@ -1102,8 +1102,8 @@ final class WorkspaceIntegrationTests: XCTestCase {
         let longValue = String(repeating: "fixture-segment/", count: 80)
         var pairing = CLIApprovalRequest(id: UUID(), box: session.box, set: "", item: UUID(), variables: [],
                                          argv: [], cwd: longValue, highRisk: false, interpreter: false,
-                                         source: "mcp_pair", sshKey: nil, http: nil, afterUnlock: false)
-        pairing.project = MCPProject(directoryID: "1", services: ["fixture"], keys: ["deploy"])
+                                         source: "mcp_pair", sshKey: nil, afterUnlock: false)
+        pairing.project = MCPProject(directoryID: "1", keys: ["deploy"])
         pairing.bridgePID = 42
         mountApprovalSheet(CLIPromptView(model: model, prompt: .approve(pairing)))
         mountApprovalSheet(AgentSessionsView(access: AccessState(), connectionID: nil, history: { _ in }, refresh: {},
@@ -1113,7 +1113,7 @@ final class WorkspaceIntegrationTests: XCTestCase {
             defer { L10n.setOverride(.system) }
             var selection = CLIApprovalRequest(id: UUID(), box: session.box, set: "", item: UUID(),
                 variables: [], argv: ["/usr/bin/git", "fetch"], cwd: "/tmp/mock-project", highRisk: false,
-                interpreter: false, source: "mcp_ssh", sshKey: "mock-deploy", http: nil, afterUnlock: false)
+                interpreter: false, source: "mcp_ssh", sshKey: "mock-deploy", afterUnlock: false)
             selection.requestPreview = try AccessJSON.approval(selection.argv)
             selection.bridgePID = 42
             mountApprovalSheet(CLIPromptView(model: model, prompt: .approve(selection))
@@ -1121,7 +1121,7 @@ final class WorkspaceIntegrationTests: XCTestCase {
             let names = (1...32).map { "mock-environment-\($0)" }
             var command = CLIApprovalRequest(id: UUID(), box: session.box, set: names.joined(separator: " · "), item: UUID(),
                 variables: [], argv: ["/usr/bin/true", longValue], cwd: "/tmp/mock", highRisk: false,
-                interpreter: false, source: "mcp_run", sshKey: nil, http: nil, afterUnlock: false)
+                interpreter: false, source: "mcp_run", sshKey: nil, afterUnlock: false)
             command.requestPreview = try AccessJSON.approval(command.argv)
             command.selectedSets = Dictionary(uniqueKeysWithValues: names.enumerated().map { ($1, ["MOCK_\($0)"]) })
             command.repeatableCommand = true
@@ -1129,25 +1129,18 @@ final class WorkspaceIntegrationTests: XCTestCase {
             var existing = CLIApprovalRequest(id: UUID(), box: session.box, set: "Mock", item: UUID(),
                                               variables: ["MODE"], argv: ["/usr/bin/env"], cwd: "/tmp/mock",
                                               highRisk: false, interpreter: true, source: "zv",
-                                              sshKey: nil, http: nil, afterUnlock: true)
+                                              sshKey: nil, afterUnlock: true)
             existing.hasMatchingGrant = true
             mountApprovalSheet(CLIPromptView(model: model, prompt: .approve(existing))
                 .background(Color(nsColor: .windowBackgroundColor)), snapshot: language, variant: "ZV_EXISTING_GRANT_SNAPSHOT")
-            for http in [false, true] {
-                var request = CLIApprovalRequest(id: UUID(), box: session.box, set: "Fixture", item: UUID(),
-                                                 variables: http ? ["GET /fixture/*"] : ["MODE", "--file-var KEY_FILE=KEY", "--map TOKEN=AUTH", "--clean-env"],
-                                                 argv: http ? [] : ["/usr/bin/true", longValue], cwd: http ? "https://example.test" : "/tmp/fixture",
-                                                 highRisk: !http, interpreter: !http, source: http ? "mcp_http" : "zv",
-                                                 sshKey: nil, http: http ? "GET https://example.test/" + longValue : nil,
-                                                 afterUnlock: false)
-                if http { request.credentialHeader = "Authorization" }
-                mountApprovalSheet(CLIPromptView(model: model, prompt: .approve(request)))
-                if !http {
-                    request.redact = true
-                    mountApprovalSheet(CLIPromptView(model: model, prompt: .approve(request))
-                        .background(Color(nsColor: .windowBackgroundColor)), snapshot: language)
-                }
-            }
+            var request = CLIApprovalRequest(id: UUID(), box: session.box, set: "Fixture", item: UUID(),
+                variables: ["MODE", "--file-var KEY_FILE=KEY", "--map TOKEN=AUTH", "--clean-env"],
+                argv: ["/usr/bin/true", longValue], cwd: "/tmp/fixture", highRisk: true, interpreter: true,
+                source: "zv", sshKey: nil, afterUnlock: false)
+            mountApprovalSheet(CLIPromptView(model: model, prompt: .approve(request)))
+            request.redact = true
+            mountApprovalSheet(CLIPromptView(model: model, prompt: .approve(request))
+                .background(Color(nsColor: .windowBackgroundColor)), snapshot: language)
         }
         model.lock()
         mountApprovalSheet(SSHApprovalView(model: model, request: ssh), passwordField: true)
@@ -2276,8 +2269,8 @@ final class WorkspaceIntegrationTests: XCTestCase {
         try await store.save(Entry(kind: .environment, title: "mock", secret: "TOKEN=mock-value"),
                              item: UUID(), parents: [], session: session)
         let host = CLIHost(session: { session }, unlock: { _ in throw VaultError.locked },
-                           approve: { $0.source == "mcp_pair" ? .pairStatus : .session })
-        let project = MCPProject(directoryID: "123", services: [], keys: [], credentials: ["mock": ["TOKEN"]], clean: false)
+                           approve: { $0.source == "mcp_pair" ? .pair : .session })
+        let project = MCPProject(directoryID: "123", keys: [], credentials: ["mock": ["TOKEN"]], clean: false)
         var connections = [UUID]()
         for pid: Int32 in [42, 43] {
             let lease = UUID().uuidString
@@ -2771,7 +2764,7 @@ extension WorkspaceIntegrationTests {
         let host = try XCTUnwrap(model.sockets?.cli)
         model.lock()
         let request = RunRequest(vault: session.box.name, cwd: "/tmp/mock-project", op: "lease", source: "mcp",
-                                 lease: UUID().uuidString, project: MCPProject(directoryID: "123", services: ["demo"], keys: []))
+                                 lease: UUID().uuidString, project: MCPProject(directoryID: "123", keys: ["mock-key"]))
         let client = Task { try await store.pairMCP(request, pid: 42, host: host) }
         defer { client.cancel() }
         func nextPrompt(after previous: UUID? = nil) async throws -> CLIPrompt {
@@ -3182,7 +3175,7 @@ extension WorkspaceIntegrationTests {
             let directory = session.box.id.uuidString
             return RunRequest(vault: session.box.name, cwd: "/tmp/" + directory, op: "lease",
                               source: "mcp", lease: UUID().uuidString,
-                              project: MCPProject(directoryID: directory, services: [], keys: ["mock-key"]))
+                              project: MCPProject(directoryID: directory, keys: ["mock-key"]))
         }
 
         func pair(_ session: Session, revoking other: MCPPairing? = nil) async throws -> MCPPairing {
@@ -3202,7 +3195,7 @@ extension WorkspaceIntegrationTests {
                 XCTAssertTrue(revoked)
                 XCTAssertEqual(model.cliPrompt?.id, prompt.id)
             }
-            model.answerCLI(prompt, .pairStatus)
+            model.answerCLI(prompt, .pair)
             return try await client.value
         }
 

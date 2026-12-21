@@ -13,9 +13,9 @@ final class AccessRevocationTests: XCTestCase {
         let a = try await store.createAndUnlock(name: "Mock A", password: "mock access passphrase")
         let b = try await store.createAndUnlock(name: "Mock B", password: "mock access passphrase")
         func connect(_ active: Session) async throws -> MCPPairing {
-            let host = CLIHost(session: { active }, unlock: { _ in throw VaultError.locked }, approve: { _ in .pairStatus })
+            let host = CLIHost(session: { active }, unlock: { _ in throw VaultError.locked }, approve: { _ in .pair })
             let lease = RunRequest(vault: active.box.name, cwd: "/tmp/mock", op: "lease", source: "mcp",
-                                   lease: UUID().uuidString, project: MCPProject(directoryID: "123", services: [], keys: ["deploy"]))
+                                   lease: UUID().uuidString, project: MCPProject(directoryID: "123", keys: ["deploy"]))
             return try await store.pairMCP(lease, pid: 42, host: host)
         }
         let first = try await connect(a)

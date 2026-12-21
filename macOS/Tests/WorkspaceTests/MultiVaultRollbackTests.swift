@@ -52,7 +52,7 @@ final class MultiVaultRollbackTests: XCTestCase {
         model.startSockets(directory: root.appendingPathComponent("agent"))
         let host = try XCTUnwrap(model.sockets?.cli)
         let request = RunRequest(vault: b.box.name, cwd: "/private/tmp/mock", op: "lease", source: "mcp",
-                                 lease: UUID().uuidString, project: MCPProject(directoryID: "mock", services: [], keys: ["mock-key"]))
+                                 lease: UUID().uuidString, project: MCPProject(directoryID: "mock", keys: ["mock-key"]))
         let client = Task { try await store.pairMCP(request, pid: 42, host: host) }
         defer { client.cancel() }
         let deadline = ContinuousClock.now + .seconds(5)
@@ -69,7 +69,7 @@ final class MultiVaultRollbackTests: XCTestCase {
         await model.disableMultiVaultTesting()
         observation.cancel()
         model.resolveSwitch(stale, keep: true)
-        model.answerCLI(prompt, .pairStatus)
+        model.answerCLI(prompt, .pair)
         do { _ = try await client.value; XCTFail("Late pairing survived rollback") } catch is CancellationError {}
         XCTAssertNil(model.session)
         XCTAssertTrue(model.heads.isEmpty)

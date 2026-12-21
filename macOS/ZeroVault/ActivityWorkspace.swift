@@ -14,9 +14,6 @@ extension CLIAuditEvent.Result {
         case .denied: L("已拒绝")
         case .cancelled: L("授权已取消")
         case .timedOut: L("审批超时")
-        case .httpTimedOut: L("HTTP 请求超时")
-        case .httpOnly: L("仅限 HTTP 代理")
-        case .rateLimited: L("已达请求频率上限")
         case .locked: L("保险箱已锁定")
         case .changed: L("授权或条目已变更")
         case .systemCancelled: L("系统中断了身份验证")
@@ -60,19 +57,13 @@ extension CLIAuditEvent {
             }
             if result == .failed { return L("命令未启动。") }
         }
-        if result != .released, trace?.httpStatus != nil {
-            return L("已收到服务响应，但未回传给客户端。重试前请核对服务端的执行结果。")
-        }
         switch result {
         case .queueFull: return L("本次请求未进入审批。请先处理待审批请求，再重试。")
-        case .httpTimedOut: return L("服务可能已经处理了请求。重试前请核对执行结果。")
-        case .httpOnly: return L("仅限 HTTP 代理，zv run 无法读取变量值。")
-        case .rateLimited: return L("请求过于频繁，请稍后再试。")
         case .biometryUnavailable: return DeviceBiometricsStatus.unavailable.approvalProblem
         case .biometryLocked: return DeviceBiometricsStatus.lockedOut.approvalProblem
         case .biometryNotEnrolled: return DeviceBiometricsStatus.notEnrolled.approvalProblem
         case .enrollmentRequired: return L("请先为此箱启用设备生物识别。")
-        case .released where trace?.httpStatus == nil: break
+        case .released: break
         default: return nil
         }
         switch source {
@@ -97,8 +88,7 @@ extension CLIAuditEvent {
             switch variables.first {
             case "revoke": action = L("连接已撤销")
             case "pause": action = L("已暂停")
-            case "pair-status": action = L("配对") + " · " + L("仅回传状态")
-            case "pair-output": action = L("配对") + " · " + L("允许回传脱敏 HTTP 响应")
+            case "pair": action = L("配对")
             default: action = L("连接活动")
             }
             return action
@@ -120,7 +110,6 @@ enum ActivitySource: String, CaseIterable {
         case "mcp_describe": L("查看项目能力")
         case "mcp_run": L("运行命令")
         case "zv_describe": L("查看可用名称")
-        case "mcp_http": L("HTTP 请求")
         case "mcp_ssh", "zv_ssh": L("SSH 选钥")
         default: L("环境变量授权")
         }
@@ -429,7 +418,6 @@ enum ActivityRecord: Identifiable {
         case .access(let event):
             switch event.source {
             case "mcp_pair", "mcp_revoke", "mcp_describe", "zv_describe": return event.cwd
-            case "mcp_http": return event.cwd
             default: return (event.argv0 as NSString).lastPathComponent
             }
         }
@@ -444,8 +432,7 @@ enum ActivityRecord: Identifiable {
             } else if event.source == "mcp_run", event.result == .failed {
                 L("命令未启动")
             } else if failedRuleRemoval { event.trace?.grantID == nil ? L("未能清除全部长期规则") : L("未能撤销长期规则") }
-            else if event.blockedAfterAuthorization { event.trace?.httpStatus == nil ? L("复核未通过") : L("响应未回传") }
-            else if let status = event.trace?.httpStatus, event.result == .released { "HTTP " + String(status) }
+            else if event.blockedAfterAuthorization { L("复核未通过") }
             else { event.result.activityLabel }
         }
     }
@@ -473,12 +460,11 @@ enum ActivityRecord: Identifiable {
             case .expired: .expired
             case .released:
                 if event.source == "mcp_run", let code = event.trace?.exitCode, code != 0 { .failed }
-                else if let status = event.trace?.httpStatus, status >= 400 { .failed }
                 else { .allowed }
             case .denied where event.blockedAfterAuthorization: .failed
-            case .denied, .rateLimited, .httpOnly: .denied
+            case .denied: .denied
             case .cancelled, .systemCancelled, .appCancelled: .cancelled
-            case .timedOut, .httpTimedOut: .timeout
+            case .timedOut: .timeout
             default: .failed
             }
         }
@@ -989,26 +975,13 @@ struct ActivityDetail: View {
             summary("terminal", L("调用进程"), event.process)
             summary("key", L("公钥指纹"), event.fingerprint)
         case .access(let event):
-            if let status = row.trace?.httpStatus, row.result != "HTTP " + String(status) {
-                summary("network", L("HTTP 状态码"), "HTTP " + String(status))
-            }
             if let pid = event.trace?.bridgePID {
                 summary("point.3.connected.trianglepath.dotted", L("调用进程"), "zv mcp · PID " + String(pid))
             }
-            if event.source == "mcp_http" {
-                summary("globe", L("服务地址"), event.argv0 + " " + event.cwd)
-                if let output = event.trace?.returnsOutput {
-                    ResponseScope(returnsOutput: output).font(.callout)
-                }
-                if let directory = event.trace?.projectDirectory {
-                    summary("folder", L("工作目录"), directory)
-                }
-            } else {
-                if event.source != "mcp_pair", event.source != "mcp_revoke", !event.argv0.isEmpty {
-                    summary("terminal", L("命令"), event.argv0)
-                }
-                if !event.cwd.isEmpty { summary("folder", L("工作目录"), event.cwd) }
+            if event.source != "mcp_pair", event.source != "mcp_revoke", !event.argv0.isEmpty {
+                summary("terminal", L("命令"), event.argv0)
             }
+            if !event.cwd.isEmpty { summary("folder", L("工作目录"), event.cwd) }
             if let mode = event.commandOutputMode { summary("terminal", L("输出模式"), mode) }
             if ["zv", "mcp_run"].contains(event.source), !event.variables.isEmpty {
                 let scope = CLIDeliveryPresentation(event.variables).scopeLabels
@@ -1081,15 +1054,7 @@ struct ActivityDetail: View {
     private func accessFields(_ event: CLIAuditEvent) -> some View {
         if let pid = event.trace?.bridgePID { field(L("调用进程"), "zv mcp · PID \(pid)") }
         if let fingerprint = event.trace?.sshFingerprint { field(L("公钥指纹"), fingerprint) }
-        if event.source == "mcp_http" {
-            if let directory = event.trace?.projectDirectory { field(L("工作目录"), directory) }
-            field(L("请求方法"), event.argv0)
-            field(L("服务地址"), event.cwd)
-            if let output = event.trace?.returnsOutput {
-                field(L("回传范围"), ResponseScope.label(output))
-            }
-            field(L("匹配规则"), event.variables.joined(separator: ", "))
-        } else if event.source == "mcp_pair" || event.source == "mcp_revoke" {
+        if event.source == "mcp_pair" || event.source == "mcp_revoke" {
             field(L("工作目录"), event.cwd)
         } else if event.result != .revoked && event.result != .paused && !ActivityRecord.access(event).failedRuleRemoval {
             field(L("命令"), event.argv0)

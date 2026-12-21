@@ -106,7 +106,7 @@ struct AgentApprovalView: View {
                 Button(L("拒绝")) { answer(.deny) }.keyboardShortcut(.cancelAction)
                 Spacer()
                 Button(pairing ? L("配对") : reuse ? L("允许相同命令") : L("允许一次")) {
-                    answer(pairing ? .pairStatus : output ? .onceOutput : reuse ? .session : .once)
+                    answer(pairing ? .pair : output ? .onceOutput : reuse ? .session : .once)
                 }.buttonStyle(.borderedProminent)
             }
         }
@@ -116,10 +116,9 @@ struct AgentApprovalView: View {
 extension MCPConnectionInfo {
     var process: String { "zv mcp · PID \(pid)" }
     var displayName: String { process + " · " + ApprovalReference.short(id) }
-    var responseScope: String { ResponseScope.label(returnsOutput) }
 
     var revocationSummary: String {
-        [process, directory, AccessTarget.connection(id).label, responseScope].joined(separator: "\n")
+        [process, directory, AccessTarget.connection(id).label].joined(separator: "\n")
     }
 }
 
@@ -129,19 +128,6 @@ extension CLIPrompt {
         guard let connectionID else { return true }
         guard case .approve(let request) = self else { return false }
         return request.connection?.id == connectionID
-    }
-}
-
-struct ResponseScope: View {
-    let returnsOutput: Bool
-
-    static func label(_ returnsOutput: Bool) -> String {
-        returnsOutput ? L("允许回传脱敏 HTTP 响应") : L("仅回传状态")
-    }
-
-    var body: some View {
-        Label(Self.label(returnsOutput), systemImage: returnsOutput ? "arrow.uturn.backward" : "checkmark.circle")
-            .foregroundStyle(returnsOutput ? VaultPalette.warning : Color.secondary)
     }
 }
 
@@ -179,7 +165,6 @@ struct AgentSessionsView: View {
                            expires: pair.expires, connection: true,
                            history: { history(.connection(pair.id)) }) {
                     AgentScopeView(project: pair.project, compact: true)
-                    ResponseScope(returnsOutput: pair.returnsOutput)
                 } details: {
                     AgentScopeView(project: pair.project)
                     LabeledContent(L("连接标识"), value: pair.id.uuidString)

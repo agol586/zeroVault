@@ -40,7 +40,6 @@ public final class DeveloperSockets: @unchecked Sendable {
     private struct LeaseAcknowledgment: Encodable {
         let ok = true
         let version = RunRequest.protocolVersion
-        let returnsOutput: Bool
     }
 
     public enum StartupError: LocalizedError {
@@ -309,13 +308,12 @@ public final class DeveloperSockets: @unchecked Sendable {
                                 var caller = self.cli
                                 caller.peer = peer
                                 let request = try JSONDecoder().decode(RunRequest.self, from: packet)
-                                guard request.version == RunRequest.protocolVersion, request.http == nil,
-                                      request.project?.services.isEmpty != false, request.op != "http" else {
+                                guard request.version == RunRequest.protocolVersion else {
                                     throw CLIError.refused
                                 }
                                 if request.op == "lease" {
                                     let pair = try await self.store.pairMCP(request, pid: peer.pid, host: caller)
-                                    let ack = LeaseAcknowledgment(returnsOutput: pair.info.returnsOutput)
+                                    let ack = LeaseAcknowledgment()
                                     if (try? self.sendBytes(SSHWire.field(JSONEncoder().encode(ack)), fd: fd)) != nil {
                                         while !Task.isCancelled, !self.isStopped, !self.peerDisconnected(fd) {
                                             guard await self.store.isActiveMCP(pair) else { break }

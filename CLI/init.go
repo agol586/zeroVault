@@ -55,8 +55,8 @@ func runInit(args []string, input io.Reader, output io.Writer, tty bool, b nameB
 	ghSet := flags.scope("github-set", "GitHub 变量集")
 	var token string
 	flags.validated("github-token-var", "GitHub Token 变量名", func(value string) error {
-		if !validSourceName(value) {
-			return errors.New("--github-token-var 必须是有效变量名，不能以 ZV_HTTP_ 开头")
+		if !varName.MatchString(value) {
+			return errors.New("--github-token-var 必须是有效变量名")
 		}
 		token = value
 		return nil

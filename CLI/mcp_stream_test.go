@@ -139,7 +139,7 @@ func TestMCPStreamCancellationAndEOF(t *testing.T) {
 				case retry := <-seen:
 					defer retry.Close()
 					retry.SetDeadline(time.Now().Add(3 * time.Second))
-					body := `{"sets":[],"ssh_keys":[],"services":[]}`
+					body := `{"sets":[],"ssh_keys":[]}`
 					if _, err := retry.Write(append([]byte{0, 0, 0, byte(len(body))}, body...)); err != nil {
 						t.Fatal(err)
 					}

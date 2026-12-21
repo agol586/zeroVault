@@ -19,15 +19,8 @@ extension RevisionSummary {
 
 extension EnvironmentRestrictions {
     func warning(replacing current: [Self]) -> String? {
-        let removed = current.reduce(Self()) { $0.union($1) }.subtracting(self)
-        var warnings = [String]()
-        if removed.contains(.httpOnly) {
-            warnings.append(L("此版本不限于 HTTP 代理。获批的进程可以读取所选变量的明文。"))
-        }
-        if removed.contains(.highRisk) {
-            warnings.append(L("此版本没有高风险标签。符合条件的 zv run 请求可设为「始终允许」，MCP 只读请求也可能复用授权。"))
-        }
-        return warnings.isEmpty ? nil : warnings.joined(separator: "\n")
+        guard !contains(.highRisk), current.contains(where: { $0.contains(.highRisk) }) else { return nil }
+        return L("此版本没有高风险标签。符合条件的 zv run 请求可设为「始终允许」，MCP 可为相同命令申请会话授权。")
     }
 }
 

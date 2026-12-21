@@ -577,7 +577,7 @@ func containsMapSource(pairs [][2]string, src string) bool {
 	return false
 }
 
-// runVars 只输出可用的变量名、服务名与 SSH 密钥名，绝不输出任何值。
+// runVars 只输出可用的变量名与 SSH 密钥名，绝不输出任何值。
 func runVars(args []string, output io.Writer, b broker) error {
 	flags := newCommandFlags("vars")
 	flags.Bool("names-only", false, "仅输出名称（默认）")
@@ -609,7 +609,6 @@ func runVars(args []string, output io.Writer, b broker) error {
 type capabilityView struct {
 	Vault     string           `json:"vault"`
 	Variables []namedItems     `json:"sets"`
-	Services  []capabilityName `json:"services"`
 	SSHKeys   []capabilityName `json:"ssh_keys"`
 }
 
@@ -640,7 +639,6 @@ func (v capabilityView) print(output io.Writer) error {
 			fmt.Fprintf(w, "  %s\n", item.Name)
 		}
 	}
-	group("Services", v.Services)
 	group("SSH Keys", v.SSHKeys)
 	return w.Flush()
 }
@@ -666,7 +664,7 @@ func describeFor(b broker, cwd, vault, set string) (*capabilityView, error) {
 	if err = cfg.verify(cwd); err != nil {
 		return nil, err
 	}
-	view := &capabilityView{Vault: vault, Variables: []namedItems{}, Services: []capabilityName{}, SSHKeys: []capabilityName{}}
+	view := &capabilityView{Vault: vault, Variables: []namedItems{}, SSHKeys: []capabilityName{}}
 	for _, s := range caps.Sets {
 		if set != "" && s.Name != set {
 			continue
@@ -678,11 +676,6 @@ func describeFor(b broker, cwd, vault, set string) (*capabilityView, error) {
 			}
 		}
 		view.Variables = append(view.Variables, item)
-	}
-	for _, s := range caps.Services {
-		if cfg.Services == nil || slices.Contains(cfg.Services, s.Name) {
-			view.Services = append(view.Services, capabilityName{Name: s.Name})
-		}
 	}
 	for _, k := range caps.SSHKeys {
 		if cfg.SSHKeys == nil || slices.Contains(cfg.SSHKeys, k.Name) {

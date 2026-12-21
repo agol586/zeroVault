@@ -180,7 +180,7 @@ extension CLIUnlockRequest {
     var unlockExplanation: String? {
         switch source {
         case "mcp_pair": L("解锁后可查看配对请求。只有你批准后，客户端才能配对。")
-        case "zv_describe": L("解锁后，zv 可查看变量集、变量、服务和 SSH 密钥的名称，无法读取凭证内容。")
+        case "zv_describe": L("解锁后，zv 可查看变量集、变量和 SSH 密钥的名称，无法读取凭证内容。")
         case "zv_ssh": L("解锁后，命令可选择指定的 SSH 密钥。每次签名仍需单独批准。")
         case "zv": L("解锁后可查看请求详情。只有你批准后，程序才能读取变量值。")
         default: nil

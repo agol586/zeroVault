@@ -6,14 +6,14 @@ final class MCPPairIsolationTests: XCTestCase {
     private func host(_ sessions: [Session]) -> CLIHost {
         var host = CLIHost(session: { XCTFail("Unexpected UI selection lookup"); return nil },
                            unlock: { _ in XCTFail("Unexpected unlock"); throw VaultError.locked },
-                           approve: { _ in .pairStatus })
+                           approve: { _ in .pair })
         let generation = UUID()
         host.resolve = { box in (sessions.first { $0.box == box }, generation) }
         return host
     }
 
     private func lease(_ session: Session, name: String) -> RunRequest {
-        let project = MCPProject(directoryID: name, services: [], keys: [],
+        let project = MCPProject(directoryID: name, keys: [],
                                  credentials: ["shared": ["TOKEN"], name: ["TOKEN"]])
         return RunRequest(vault: session.box.name, cwd: "/private/tmp/" + name, op: "lease",
                           source: "mcp", lease: UUID().uuidString, project: project)
@@ -59,7 +59,7 @@ final class MCPPairIsolationTests: XCTestCase {
                                                             cwd: pair.info.directory, connection: pair, host: client)
             XCTAssertEqual(caps.sets.map(\.name), [name, "shared"])
             XCTAssertTrue(caps.sets.allSatisfy { $0.variables.isEmpty })
-            XCTAssertTrue(caps.services.isEmpty && caps.sshKeys.isEmpty)
+            XCTAssertTrue(caps.sshKeys.isEmpty)
             let status = try await store.mcpStatus(session)
             XCTAssertEqual(status.connections, [pair.info])
             let audit = try await store.cliAudit(session)

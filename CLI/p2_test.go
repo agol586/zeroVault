@@ -69,7 +69,6 @@ func newFake() *fakeBroker {
 		Variables []string `json:"variables"`
 	}{"dev", []string{"API_TOKEN", "DB_PASSWORD"}})
 	caps.SSHKeys = []capabilityName{{"deploy"}, {"other"}}
-	caps.Services = []serviceView{{"github", "https://api.github.com", []string{"GET /repos/*"}}, {"stripe", "https://api.stripe.com", []string{"GET /v1/*"}}}
 	return &fakeBroker{values_: map[string]string{"API_TOKEN": "synthetic-token-a", "DB_PASSWORD": "synthetic-token-b"},
 		caps: caps, leaseName: "11111111-2222-4333-8444-555555555555"}
 }
@@ -84,7 +83,7 @@ func prepare(b broker, p runPlan) (*prepared, error) {
 
 func TestVarsNamesOnlyFiltersByDeclarationAndNeverHoldsValues(t *testing.T) {
 	root := t.TempDir()
-	toml := "vault = \"合成箱\"\nvars = [\"API_TOKEN\"]\nservices = [\"github\"]\nssh_key = \"deploy\"\n"
+	toml := "vault = \"合成箱\"\nvars = [\"API_TOKEN\"]\nssh_key = \"deploy\"\n"
 	if err := os.WriteFile(filepath.Join(root, ".zv.toml"), []byte(toml), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +100,7 @@ func TestVarsNamesOnlyFiltersByDeclarationAndNeverHoldsValues(t *testing.T) {
 	var view capabilityView
 	want := capabilityView{
 		Vault: "合成箱", Variables: []namedItems{{"dev", []string{"API_TOKEN"}}},
-		Services: []capabilityName{{"github"}}, SSHKeys: []capabilityName{{"deploy"}},
+		SSHKeys: []capabilityName{{"deploy"}},
 	}
 	if err := decodeWire(out.Bytes(), &view); err != nil || !reflect.DeepEqual(view, want) {
 		t.Fatal("names-only output differs from the declared names")
@@ -116,13 +115,13 @@ func TestVarsNamesOnlyFiltersByDeclarationAndNeverHoldsValues(t *testing.T) {
 
 func TestEmptyProjectSelectionsDoNotRequestUndeclaredCapabilities(t *testing.T) {
 	root := t.TempDir()
-	config := "vault = \"fixture\"\nset = \"dev\"\nvars = []\nssh_key = []\nservices = []\n"
+	config := "vault = \"fixture\"\nset = \"dev\"\nvars = []\nssh_key = []\n"
 	if err := os.WriteFile(filepath.Join(root, ".zv.toml"), []byte(config), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	b := newFake()
 	view, err := describeFor(b, root, "", "")
-	if err != nil || len(view.Variables) != 1 || len(view.Variables[0].Variables) != 0 || len(view.Services) != 0 || len(view.SSHKeys) != 0 {
+	if err != nil || len(view.Variables) != 1 || len(view.Variables[0].Variables) != 0 || len(view.SSHKeys) != 0 {
 		t.Fatalf("empty project declarations: %+v, %v", view, err)
 	}
 	server := &mcpServer{b: b}
@@ -270,7 +269,6 @@ func pairedProject(t *testing.T) string {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(root, ".zv.toml"), []byte(`vault = "合成箱"
-services = ["github"]
 ssh_key = "deploy"
 [mcp.credentials]
 dev = ["API_TOKEN"]

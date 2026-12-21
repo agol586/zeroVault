@@ -692,7 +692,7 @@ final class CLIAuthorizationTests: XCTestCase {
     func testPartialRevocationAuditsFailureAndRetryClearsRemainingRule() async throws {
         let f = try await fixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let script = Script([.always, .session, .pairStatus], current: f.session)
+        let script = Script([.always, .session, .pair], current: f.session)
         _ = try await f.store.releaseEnvironment(request(), host: script.host)
         _ = try await f.store.releaseEnvironment(request(cwd: "/tmp/mock"), host: script.host)
         _ = try await f.store.pairMCP(describe(op: "lease"), pid: 42, host: script.host)
@@ -728,7 +728,7 @@ final class CLIAuthorizationTests: XCTestCase {
     func testAuditFailureCannotUndoRevocation() async throws {
         let f = try await fixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let script = Script([.always, .session, .pairStatus], current: f.session)
+        let script = Script([.always, .session, .pair], current: f.session)
         _ = try await f.store.releaseEnvironment(request(), host: script.host)
         _ = try await f.store.releaseEnvironment(request(cwd: "/tmp/mock"), host: script.host)
         let pair = try await f.store.pairMCP(describe(op: "lease"), pid: 42, host: script.host)
@@ -843,7 +843,7 @@ final class CLIAuthorizationTests: XCTestCase {
     }
 
     private let lease = UUID()
-    private let project = MCPProject(directoryID: "123", services: ["gh"], keys: ["deploy"])
+    private let project = MCPProject(directoryID: "123", keys: ["deploy"])
 
     private func describe(_ declaration: MCPProject? = nil, op: String = "describe") -> RunRequest {
         RunRequest(vault: "合成箱", cwd: "/private/tmp/project", op: op,
@@ -853,7 +853,7 @@ final class CLIAuthorizationTests: XCTestCase {
     func testFailedPairingLeavesNoLeaseAndAllowsImmediateRetry() async throws {
         let f = try await fixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let script = Script([.deny, .pairStatus], current: f.session)
+        let script = Script([.deny, .pair], current: f.session)
         let req = describe(op: "lease")
         let timeout = CLIHost(session: { f.session }, unlock: { _ in throw VaultError.locked },
                               approve: { _ in throw CLIError.timedOut })
@@ -880,12 +880,9 @@ final class CLIAuthorizationTests: XCTestCase {
     func testMCPCatalogLimitsNamesAndBindsEnvironment() async throws {
         let f = try await fixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        var restricted = Entry(kind: .environment, title: "restricted", secret: "API_TOKEN=mock")
-        restricted.tags = ["http-only"]
-        try await f.store.save(restricted, item: UUID(), parents: [], session: f.session)
-        let host = Script([.pairStatus], current: f.session).host
-        var declaration = MCPProject(directoryID: "123", services: [], keys: [],
-                                     credentials: ["dev": ["API_TOKEN"], "restricted": ["API_TOKEN"]], clean: true)
+        let host = Script([.pair], current: f.session).host
+        var declaration = MCPProject(directoryID: "123", keys: [],
+                                     credentials: ["dev": ["API_TOKEN"]], clean: true)
         let pair = try await f.store.pairMCP(describe(declaration, op: "lease"), pid: 42, host: host)
         func catalog() async throws -> CLICapabilities {
             try await f.store.describeCapabilities(vault: f.session.box.name, set: nil, source: "mcp",
@@ -893,7 +890,6 @@ final class CLIAuthorizationTests: XCTestCase {
         }
         let result = try await catalog()
         XCTAssertEqual(result.sets, [.init(name: "dev", variables: [])])
-        XCTAssertTrue(result.services.isEmpty)
         let duplicate = Entry(kind: .environment, title: "dev", secret: "API_TOKEN=mock")
         try await f.store.save(duplicate, item: UUID(), parents: [], session: f.session)
         let ambiguous = try await catalog()
@@ -903,7 +899,7 @@ final class CLIAuthorizationTests: XCTestCase {
             _ = try await f.store.pairedMCP(describe(declaration), pid: 42)
             XCTFail("Changed environment reused the pairing")
         } catch CLIError.refused {}
-        for invalid in [[], ["ZV_HTTP_HOST"], ["A", "A"], ["bad name"]] {
+        for invalid in [[], ["A", "A"], ["bad name"]] {
             declaration.credentials = ["dev": invalid]
             XCTAssertFalse(declaration.valid)
         }
@@ -922,7 +918,7 @@ final class CLIAuthorizationTests: XCTestCase {
             XCTAssertTrue(request.afterUnlock)
             XCTAssertEqual(request.bridgePID, 42)
             XCTAssertEqual(request.project, req.project)
-            return .pairStatus
+            return .pair
         })
         let pair = try await f.store.pairMCP(req, pid: 42, host: host)
         let caps = try await f.store.describeCapabilities(vault: req.vault, set: nil, source: "mcp",
@@ -951,7 +947,7 @@ final class CLIAuthorizationTests: XCTestCase {
     func testCapabilityDirectoryMustMatchPairingBytes() async throws {
         let f = try await fixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let script = Script([.pairStatus], current: f.session)
+        let script = Script([.pair], current: f.session)
         let req = RunRequest(vault: f.session.box.name, cwd: "/tmp/caf\u{e9}", op: "lease", source: "mcp",
                              lease: lease.uuidString, project: project)
         let pair = try await f.store.pairMCP(req, pid: 42, host: script.host)
@@ -971,7 +967,7 @@ final class CLIAuthorizationTests: XCTestCase {
     func testCapabilityQueryCannotAttributeAnotherVaultToPairedBridge() async throws {
         let f = try await fixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let script = Script([.pairStatus], current: f.session)
+        let script = Script([.pair], current: f.session)
         let pair = try await f.store.pairMCP(describe(op: "lease"), pid: 42, host: script.host)
         let other = try await f.store.createAndUnlock(name: "Other", password: "mock passphrase")
         do {
@@ -990,7 +986,7 @@ final class CLIAuthorizationTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: f.root) }
         try await f.store.save(Entry(kind: .ssh, title: "deploy", secret: try SSHIdentity.generate(.ed25519)),
                                item: UUID(), parents: [], session: f.session)
-        let script = Script([.pairStatus, .session, .once, .once], current: f.session)
+        let script = Script([.pair, .session, .once, .once], current: f.session)
         let pair = try await f.store.pairMCP(describe(op: "lease"), pid: 42, host: script.host)
         let req = RunRequest(vault: "合成箱", argv: ["/usr/bin/git", "--version"], cwd: describe().cwd,
                              op: "ssh", source: "mcp", lease: lease.uuidString, sshKey: "deploy", project: project)
@@ -1012,10 +1008,9 @@ final class CLIAuthorizationTests: XCTestCase {
     func testPairBindsBridgeAndDeclarationAndPauseEndsLease() async throws {
         let f = try await fixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let script = Script([.pairStatus], current: f.session)
+        let script = Script([.pair], current: f.session)
         let pair = try await f.store.pairMCP(describe(op: "lease"), pid: 42, host: script.host)
-        XCTAssertFalse(pair.info.returnsOutput)
-        let changed = MCPProject(directoryID: "123", services: ["gh", "mock-unapproved-service"], keys: [])
+        let changed = MCPProject(directoryID: "123", keys: ["mock-unapproved-key"])
         for (req, pid) in [(describe(), Int32(43)), (describe(changed), Int32(42))] {
             do { _ = try await f.store.pairedMCP(req, pid: pid); XCTFail() } catch CLIError.refused {}
         }
@@ -1097,7 +1092,7 @@ final class CLIAuthorizationTests: XCTestCase {
         let clock = OSAllocatedUnfairLock(initialState: start)
         let f = try await fixture(now: { clock.withLock { $0 } })
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let script = Script([.always, .session, .pairStatus, .deny], current: f.session)
+        let script = Script([.always, .session, .pair, .deny], current: f.session)
         _ = try await f.store.releaseEnvironment(request(cwd: "/tmp/mock"), host: script.host)
         _ = try await f.store.releaseEnvironment(request(), host: script.host)
         let pair = try await f.store.pairMCP(describe(op: "lease"), pid: 42, host: script.host)
@@ -1161,7 +1156,7 @@ final class CLIAuthorizationTests: XCTestCase {
         let clock = OSAllocatedUnfairLock(initialState: start)
         let f = try await fixture(now: { clock.withLock { $0 } })
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let script = Script([.session, .pairStatus], current: f.session)
+        let script = Script([.session, .pair], current: f.session)
         _ = try await f.store.releaseEnvironment(request(), host: script.host)
         let pair = try await f.store.pairMCP(describe(op: "lease"), pid: 42, host: script.host)
         let db = try Database(await f.store.url(f.session.box.name))
@@ -1185,7 +1180,7 @@ final class CLIAuthorizationTests: XCTestCase {
             let clock = OSAllocatedUnfairLock(initialState: Date())
             let f = try await fixture(now: { clock.withLock { $0 } })
             defer { try? FileManager.default.removeItem(at: f.root) }
-            let script = Script([.pairStatus], current: f.session)
+            let script = Script([.pair], current: f.session)
             let pair = try await f.store.pairMCP(describe(op: "lease"), pid: 42, host: script.host)
             clock.withLock { $0 = pair.info.expires }
             if pause { try await f.store.setAgentsPaused(true, session: f.session) }
@@ -1201,7 +1196,7 @@ final class CLIAuthorizationTests: XCTestCase {
         let clock = OSAllocatedUnfairLock(initialState: start)
         let f = try await fixture(now: { clock.withLock { $0 } })
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let script = Script([.pairStatus, .pairStatus], current: f.session)
+        let script = Script([.pair, .pair], current: f.session)
         let pair = try await f.store.pairMCP(describe(op: "lease"), pid: 42, host: script.host)
         clock.withLock { $0 = pair.info.expires }
         let status = try await f.store.mcpStatus(f.session)
@@ -1225,7 +1220,7 @@ final class CLIAuthorizationTests: XCTestCase {
         for session in [current, other] {
             let request = RunRequest(vault: session.box.name, cwd: "/private/tmp/project", op: "lease",
                                      source: "mcp", lease: UUID().uuidString, project: project)
-            let script = Script([.pairStatus], current: session)
+            let script = Script([.pair], current: session)
             _ = try await f.store.pairMCP(request, pid: 42, host: script.host)
         }
         let pairs = await Array(f.store.mcpPairs.values)
@@ -1255,7 +1250,7 @@ final class CLIAuthorizationTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: f.root) }
         let other = try await f.store.createAndUnlock(name: "Other", password: f.password)
         let session = try await f.store.unlock(f.session.box, password: f.password)
-        let script = Script(Array(repeating: .pairStatus, count: 4), current: session)
+        let script = Script(Array(repeating: .pair, count: 4), current: session)
         script.onApprove = { try await f.store.revokeAllCLIAuthorizations(other) }
         let pair = try await f.store.pairMCP(describe(op: "lease"), pid: 42, host: script.host)
         try await f.store.revokeMCP(pair.id, session: session)
@@ -1279,7 +1274,7 @@ final class CLIAuthorizationTests: XCTestCase {
     func testPauseAuditsActiveConnectionWithoutLease() async throws {
         let f = try await fixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let script = Script([.pairStatus], current: f.session)
+        let script = Script([.pair], current: f.session)
         let pair = try await f.store.pairMCP(describe(op: "lease"), pid: 42, host: script.host)
         try await f.store.setAgentsPaused(true, session: f.session)
         let history = try await f.store.cliAudit(f.session).filter { $0.trace?.connectionID == pair.id }
@@ -1292,10 +1287,11 @@ final class CLIAuthorizationTests: XCTestCase {
     func testReusedLeaseCannotRedirectPendingOperationsToNewPairing() async throws {
         let f = try await fixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let original = try await service(f, decision: .pairStatus)
+        try await f.store.save(Entry(kind: .ssh, title: "deploy", secret: try SSHIdentity.generate(.ed25519)),
+                               item: UUID(), parents: [], session: f.session)
+        let original = try await f.store.pairMCP(describe(op: "lease"), pid: 42, host: Script([.pair], current: f.session).host)
         let retry = describe(op: "lease")
-        let bridge = Script([.pairOutput, .once], current: f.session)
-        let wire = Wire()
+        let bridge = Script([.pair, .once], current: f.session)
         let interrupted = CLIHost(session: {
             await f.store.endCLILease(original)
             do { _ = try await f.store.pairMCP(retry, pid: 43, host: bridge.host) }
@@ -1303,59 +1299,32 @@ final class CLIAuthorizationTests: XCTestCase {
             return f.session
         }, unlock: { _ in XCTFail("A paired request cannot unlock"); throw VaultError.locked },
            approve: { _ in XCTFail("Stale approval"); return .once })
-        do {
-            _ = try await f.store.performHTTP(call(), connection: original, host: interrupted, transport: wire.transport)
-            XCTFail()
-        } catch CLIError.refused {}
-        let replacement = try await f.store.pairedMCP(call(), pid: 43)
-        XCTAssertNotEqual(original.id, replacement.id)
-        XCTAssertEqual(original.lease, replacement.lease)
-        XCTAssertTrue(wire.requests.isEmpty)
         let ssh = RunRequest(vault: retry.vault, argv: ["/usr/bin/git", "--version"], cwd: retry.cwd,
                              op: "ssh", source: "mcp", lease: retry.lease, sshKey: "deploy", project: project)
         do { _ = try await f.store.prepareSSHScope(ssh, connection: original, host: interrupted); XCTFail() }
         catch CLIError.refused {}
         let denied = try await f.store.cliAudit(f.session).filter { $0.result == .denied }
-        XCTAssertEqual(denied.map(\.source), ["mcp_ssh", "mcp_http"])
+        XCTAssertEqual(denied.map(\.source), ["mcp_ssh"])
         XCTAssertTrue(denied.allSatisfy { $0.trace?.connectionID == original.id && $0.trace?.bridgePID == 42 })
-        _ = try await f.store.performHTTP(call(), connection: replacement, host: bridge.host, transport: wire.transport)
-        XCTAssertEqual(wire.requests.count, 1)
+        let replacement = try await f.store.pairedMCP(ssh, pid: 43)
+        XCTAssertNotEqual(original.id, replacement.id)
+        XCTAssertEqual(original.lease, replacement.lease)
+        _ = try await f.store.prepareSSHScope(ssh, connection: replacement, host: bridge.host)
         XCTAssertEqual(bridge.approvals.last?.connection?.id, replacement.id)
     }
 
     func testPairedOperationsNeverTriggerUnlockWhenHostSessionDisappears() async throws {
         let f = try await fixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let pair = try await service(f)
+        let pair = try await f.store.pairMCP(describe(op: "lease"), pid: 42, host: Script([.pair], current: f.session).host)
         let locked = Script([], current: nil)
-        let wire = Wire()
         do {
             _ = try await f.store.describeCapabilities(vault: f.session.box.name, set: nil, source: "mcp",
                                                        cwd: pair.info.directory, connection: pair, host: locked.host)
             XCTFail()
         } catch CLIError.refused {}
-        do {
-            _ = try await f.store.performHTTP(call(), connection: pair, host: locked.host, transport: wire.transport)
-            XCTFail()
-        } catch CLIError.refused {}
         XCTAssertEqual(locked.unlocks, 0)
         XCTAssertTrue(locked.approvals.isEmpty)
-        XCTAssertTrue(wire.requests.isEmpty)
-    }
-
-    func testRevokeDuringApprovalStopsHTTP() async throws {
-        let f = try await fixture()
-        defer { try? FileManager.default.removeItem(at: f.root) }
-        let pair = try await service(f)
-        let script = Script([.once], current: f.session)
-        script.onApprove = { try await f.store.revokeMCP(pair.id, session: f.session) }
-        let wire = Wire()
-        do { _ = try await f.store.performHTTP(call(), connection: pair, host: script.host, transport: wire.transport); XCTFail() }
-        catch CLIError.refused {}
-        XCTAssertTrue(wire.requests.isEmpty)
-        let history = try await f.store.cliAudit(f.session).filter { $0.trace?.connectionID == pair.id }
-        XCTAssertEqual(history.map { $0.trace?.decision }, [.approved, .revoked, .approved])
-        XCTAssertEqual(history.first?.result, .denied)
     }
 
     func testEnvironmentMetadataSkipsMalformedSetsAndKeepsLiteralValues() async throws {
@@ -1374,39 +1343,6 @@ final class CLIAuthorizationTests: XCTestCase {
         let values = try EnvironmentSet.parse("# comment\r\nA=\(literal)\r\n_B=")
         XCTAssertTrue(try XCTUnwrap(values["A"]).utf8.elementsEqual(literal.utf8))
         XCTAssertEqual(values["_B"], "")
-    }
-
-    func testHTTPTemplateExpandsOnlyOriginalReferencesAndBoundsTheResult() throws {
-        let source = """
-            FIRST={SECOND}
-            SECOND={FIRST}
-            ZV_HTTP_BASE=https://api.example.com/v1
-            ZV_HTTP_AUTH=Authorization: Pair {FIRST}:{SECOND}:{FIRST}
-            ZV_HTTP_ALLOW=GET /items
-            """
-        let summary = try EnvironmentSet.summary(source)
-        XCTAssertEqual(summary.names, ["FIRST", "SECOND"])
-        XCTAssertEqual(summary.origin, "https://api.example.com")
-        var fields = try EnvironmentSet.parse(source)
-        let service = try XCTUnwrap(HTTPService.parse(fields))
-        XCTAssertEqual(try service.header(fields), "Pair {SECOND}:{FIRST}:{SECOND}")
-        XCTAssertEqual(service.references, ["FIRST", "SECOND"])
-        for invalid in ["ZV_HTTP_AUTH=Bearer {TOKEN}", source + "\nZV_HTTP_RTAE=3",
-                        source.replacingOccurrences(of: "{SECOND}", with: "{MISSING}"),
-                        source.replacingOccurrences(of: "Pair ", with: "Pair {broken "),
-                        source.replacingOccurrences(of: "Authorization:", with: "Proxy-Authorization:"),
-                        source.replacingOccurrences(of: "FIRST={SECOND}", with: "FIRST=")] {
-            XCTAssertThrowsError(try EnvironmentSet.summary(invalid)) { error in
-                guard case AssetError.httpService = error else { return XCTFail("Expected service configuration error") }
-            }
-        }
-        fields["ZV_HTTP_AUTH"] = "X-Key: {FIRST}{FIRST}"
-        fields["FIRST"] = String(repeating: "a", count: 2048)
-        let exact = try XCTUnwrap(HTTPService.parse(fields))
-        XCTAssertEqual(try exact.header(fields).utf8.count, 4096)
-        fields["FIRST"] = String(repeating: "é", count: 1025)
-        XCTAssertThrowsError(try HTTPService.parse(fields))
-        XCTAssertThrowsError(try exact.header(fields))
     }
 
     func testDescribeReturnsNamesOnly() async throws {
@@ -1451,372 +1387,10 @@ final class CLIAuthorizationTests: XCTestCase {
         XCTAssertTrue(events.allSatisfy { $0.trace?.bridgePID == nil })
     }
 
-    // MARK: HTTP proxy
-
-    private final class Wire: @unchecked Sendable {
-        private let lock = NSLock()
-        private(set) var requests: [URLRequest] = []
-        var status = 200, location: String?, body = "ok", addresses = ["140.82.112.3"]
-        var transport: HTTPTransport {
-            HTTPTransport(resolve: { [self] _ in lock.withLock { addresses } },
-                          send: { [self] request, _ in
-                lock.withLock { requests.append(request) }
-                var headers = ["Content-Type": "text/plain", "Set-Cookie": "s=1"]
-                if let location { headers["Location"] = location }
-                let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: headers)!
-                return (response, Data(lock.withLock { body }.utf8), false)
-            })
-        }
-    }
-
-    @discardableResult
-    private func service(_ f: Fixture, tags: [String] = [], decision: CLIApprovalDecision = .pairOutput,
-                         rate: Int = 2, token: String = "synthetic-http-token", basePath: String = "") async throws -> MCPPairing {
-        var entry = Entry(kind: .environment, title: "gh", secret: """
-            TOKEN=\(token)
-            ZV_HTTP_BASE=https://api.example.com\(basePath)
-            ZV_HTTP_AUTH=Authorization: Bearer {TOKEN}
-            ZV_HTTP_ALLOW=GET /repos/a, GET /repos/*, POST /issues
-            ZV_HTTP_RATE=\(rate)
-
-            """)
-        entry.tags = tags
-        try await f.store.save(entry, item: UUID(), parents: [], session: f.session)
-        return try await f.store.pairMCP(describe(op: "lease"), pid: 42, host: Script([decision], current: f.session).host)
-    }
-
-    private func call(_ method: String = "GET", _ path: String = "/repos/a", headers: [String:String]? = nil) -> RunRequest {
-        RunRequest(vault: "合成箱", cwd: "/private/tmp/project", op: "http", source: "mcp", lease: lease.uuidString,
-                   http: HTTPCall(service: "gh", method: method, path: path, query: path == "/repos/a" ? nil : ["q": "synthetic-query"], headers: headers), project: project)
-    }
-
-    func testHTTPBinaryReplyIsBoundedAfterUTF8Repair() async throws {
-        let f = try await fixture()
-        defer { try? FileManager.default.removeItem(at: f.root) }
-        let pair = try await service(f)
-        let script = Script([.once], current: f.session)
-        var transport = Wire().transport
-        transport.send = { request, _ in
-            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
-                                           headerFields: ["Content-Type": "application/octet-stream"])!
-            return (response, Data(repeating: 0xff, count: 512 * 1024), false)
-        }
-        let reply = try await f.store.performHTTP(call(), connection: pair, host: script.host, transport: transport)
-        let limit = VaultStore.httpResponseLimit
-        XCTAssertEqual(reply.body.utf8.count, limit - limit % 3)
-        XCTAssertTrue(reply.truncated)
-        XCTAssertEqual(reply.redacted, 0)
-    }
-
-    func testRedactionBoundsRepairedTextAtCompleteUTF8Scalars() throws {
-        let filter = try HTTPRedactor(secrets: [])
-        for value in ["é", "箱", "🔒"] {
-            let data = Data(("a" + value).utf8)
-            for limit in 0..<data.count {
-                let reply = filter.apply(data, limit: limit)
-                XCTAssertEqual(reply.text, limit == 0 ? "" : "a")
-                XCTAssertTrue(reply.truncated)
-            }
-            let exact = filter.apply(data, limit: data.count)
-            XCTAssertEqual(exact.text, "a" + value)
-            XCTAssertFalse(exact.truncated)
-        }
-        let invalid = Data([0x61, 0xff])
-        let short = filter.apply(invalid, limit: 3)
-        XCTAssertEqual(short.text, "a")
-        XCTAssertTrue(short.truncated)
-        let exact = filter.apply(invalid, limit: 4)
-        XCTAssertEqual(exact.text, "a�")
-        XCTAssertFalse(exact.truncated)
-        XCTAssertFalse(filter.apply(Data(), limit: 0).truncated)
-    }
-
-    func testRedactionKeepsReadAheadPrivateEvenWhenTransferEndsInIt() throws {
-        let token = "mock-token-longer-than-the-replacement"
-        let filter = try HTTPRedactor(secrets: [("K", token)])
-        let prefix = token + " "
-        for extra in [0, 1, filter.reach - 1, filter.reach] {
-            let input = Data((prefix + String(repeating: ".", count: extra)).utf8)
-            let reply = filter.apply(input, limit: prefix.utf8.count)
-            XCTAssertEqual(reply.text, "[REDACTED:K] ")
-            XCTAssertEqual(reply.hits, 1)
-            XCTAssertEqual(reply.truncated, extra > 0)
-        }
-        let crossing = filter.apply(Data((prefix + token + "!").utf8), limit: prefix.utf8.count + 2)
-        XCTAssertEqual(crossing.text, "[REDACTED:K] [REDACTED:K]")
-        XCTAssertEqual(crossing.hits, 2)
-        XCTAssertTrue(crossing.truncated)
-    }
-
-    func testRedactionKeepsMarkersWholeAndMatchesOriginalBytesAfterInvalidUTF8() throws {
-        let filter = try HTTPRedactor(secrets: [("K", "mock")])
-        let bytes = Data([0xe2, 0x82]) + Data("mock".utf8)
-        let expected = "�[REDACTED:K]"
-        let exact = filter.apply(bytes, limit: expected.utf8.count)
-        XCTAssertEqual(exact.text, expected)
-        XCTAssertEqual(exact.hits, 1)
-        XCTAssertFalse(exact.truncated)
-        let short = filter.apply(bytes, limit: expected.utf8.count - 1)
-        XCTAssertEqual(short.text, "�")
-        XCTAssertEqual(short.hits, 1)
-        XCTAssertTrue(short.truncated)
-    }
-
-    func testRedactionCoversJSONVariantsAndTruncatedResponses() throws {
-        let filter = try HTTPRedactor(secrets: [("TOKEN", #"mock/"<&>\tail"#)])
-        for form in [#"mock/\"<&>\\tail"#, #"mock\/\"<&>\\tail"#,
-                     #"mock/\"\u003c\u0026\u003e\\tail"#, #"mock\/\"\u003c\u0026\u003e\\tail"#] {
-            let input = Data((#"{"key":""# + form + #""}"#).utf8)
-            XCTAssertEqual(filter.apply(input).text, #"{"key":"[REDACTED:TOKEN]"}"#)
-            let padding = max(0, filter.reach - form.utf8.count + 1)
-            let bounded = filter.apply(Data((form + String(repeating: ".", count: padding)).utf8), more: true)
-            XCTAssertEqual(bounded.text, "[REDACTED:TOKEN]")
-            XCTAssertTrue(bounded.truncated)
-        }
-    }
-
-    func testRedactionCoversOverlappingSecretsAtResponseBoundary() throws {
-        let filter = try HTTPRedactor(secrets: [("A", "mock-abc"), ("B", "abc-middle"), ("C", "dle-tail")])
-        let input = "before mock-abc-middle-tail"
-        let expected = "before [REDACTED:A]"
-        let full = filter.apply(Data((input + "mock-abc after").utf8))
-        XCTAssertEqual(full.text, expected + "[REDACTED:A] after")
-        XCTAssertFalse(full.truncated)
-        let bounded = filter.apply(Data(input.utf8), limit: expected.utf8.count)
-        XCTAssertEqual(bounded.text, expected)
-        XCTAssertFalse(bounded.truncated)
-        let cut = filter.apply(Data((input + String(repeating: ".", count: filter.reach - 2)).utf8), more: true)
-        XCTAssertEqual(cut.text, expected)
-        XCTAssertTrue(cut.truncated)
-    }
-
-    func testRedactionDoesNotExposeReadAheadAfterShorteningOrRescanMarkers() throws {
-        let token = "synthetic-token-longer-than-the-replacement"
-        let filter = try HTTPRedactor(secrets: [("TOKEN", token), ("SHORT", "RED")])
-        let tail = String(repeating: ".", count: filter.reach - 12) + String(token.prefix(12))
-        let input = token + " " + tail
-        let reply = filter.apply(Data(input.utf8), more: true, limit: token.utf8.count + 1)
-        XCTAssertEqual(reply.text, "[REDACTED:TOKEN] ")
-        XCTAssertEqual(reply.hits, 1)
-        XCTAssertTrue(reply.truncated)
-        let cut = filter.apply(Data((token + String(repeating: ".", count: filter.reach)).utf8), more: true)
-        XCTAssertEqual(cut.text, "[REDACTED:TOKEN]")
-        let value = "synthetic / token+!"
-        let escaped = try JSONEncoder().encode(value)
-        let other = try HTTPRedactor(secrets: [("K", value)])
-        XCTAssertEqual(other.apply(escaped).text, "\"[REDACTED:K]\"")
-        XCTAssertEqual(other.apply(Data("synthetic+%2F+token%2B%21".utf8)).hits, 1)
-    }
-
-    func testApprovedReadWithInterruptedVerificationCreatesNoGrantAndMustReapprove() async throws {
-        let interrupt = OSAllocatedUnfairLock(initialState: true)
-        let f = try await fixture(verify: {
-            if interrupt.withLock({ $0 }) { throw LAError(.biometryLockout) }
-        })
-        defer { try? FileManager.default.removeItem(at: f.root) }
-        let pair = try await service(f)
-        let script = Script([.session, .session], current: f.session)
-        let wire = Wire()
-        do {
-            _ = try await f.store.performHTTP(call(), connection: pair, host: script.host, transport: wire.transport)
-            XCTFail("Biometry lockout must stop delivery")
-        } catch let error as LAError { XCTAssertEqual(error.code, .biometryLockout) }
-        XCTAssertTrue(wire.requests.isEmpty)
-        let grants = try await f.store.activeGrants(f.session)
-        XCTAssertTrue(grants.isEmpty)
-        let audit = try await f.store.cliAudit(f.session).filter { $0.source == "mcp_http" }
-        XCTAssertEqual(audit.map(\.result), [.biometryLocked])
-        XCTAssertEqual(audit.first?.trace?.decision, .approved)
-        XCTAssertNil(audit.first?.trace?.grantID)
-        interrupt.withLock { $0 = false }
-        _ = try await f.store.performHTTP(call(), connection: pair, host: script.host, transport: wire.transport)
-        XCTAssertEqual(script.approvals.count, 2)
-        XCTAssertEqual(wire.requests.count, 1)
-    }
-
-    func testApprovedHTTPTimeoutKeepsOnlyTheReasonAndDoesNotRetry() async throws {
-        let f = try await fixture()
-        defer { try? FileManager.default.removeItem(at: f.root) }
-        let connection = try await service(f)
-        let script = Script([.once], current: f.session)
-        let marker = "mock-private-network-error"
-        let sent = OSAllocatedUnfairLock(initialState: 0)
-        var transport = Wire().transport
-        transport.send = { _, _ in
-            sent.withLock { $0 += 1 }
-            throw NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut, userInfo: [
-                NSLocalizedDescriptionKey: marker, NSURLErrorFailingURLStringErrorKey: "https://example.com/" + marker
-            ])
-        }
-        do {
-            _ = try await f.store.performHTTP(call("POST", "/issues"), connection: connection,
-                                               host: script.host, transport: transport)
-            XCTFail("Timeout cannot return a successful reply")
-        } catch let error as URLError {
-            XCTAssertEqual(error.code, .timedOut)
-            XCTAssertFalse(String(describing: error.userInfo).contains(marker))
-            XCTAssertFalse(error.localizedDescription.contains(marker))
-        }
-        XCTAssertEqual(sent.withLock { $0 }, 1)
-        let log = try await f.store.cliAudit(f.session)
-        let attempts = log.filter { $0.source == "mcp_http" }
-        XCTAssertEqual(attempts.count, 1)
-        XCTAssertEqual(attempts.first?.trace?.decision, .approved)
-        XCTAssertNil(attempts.first?.trace?.httpStatus)
-        XCTAssertEqual(attempts.first?.result, .httpTimedOut)
-        XCTAssertFalse(String(decoding: try JSONEncoder().encode(log), as: UTF8.self).contains(marker))
-    }
-
-    func testHTTPErrorResponseAndTransportFailureDoNotDiscloseCredentials() async throws {
-        let f = try await fixture()
-        defer { try? FileManager.default.removeItem(at: f.root) }
-        let connection = try await service(f)
-        let script = Script([.once, .once], current: f.session)
-        var transport = Wire().transport
-        let marker = "synthetic-http-token"
-        transport.send = { request, _ in
-            let response = HTTPURLResponse(url: request.url!, statusCode: 403, httpVersion: nil,
-                headerFields: ["Retry-After": marker, "X-Secret": marker])!
-            return (response, Data(("Bearer " + marker).utf8), false)
-        }
-        let result = try await f.store.performHTTP(call(), connection: connection, host: script.host, transport: transport)
-        XCTAssertEqual(result.status, 403)
-        XCTAssertEqual(result.redacted, 2)
-        XCTAssertFalse(String(decoding: try JSONEncoder().encode(result), as: UTF8.self).contains(marker))
-        XCTAssertEqual(script.approvals.first?.credentialHeader, "Authorization")
-        XCTAssertFalse(script.approvals.first?.requestPreview?.contains(marker) ?? true)
-        transport.send = { _, _ in throw NSError(domain: marker, code: 1, userInfo: [NSLocalizedDescriptionKey: marker]) }
-        do { _ = try await f.store.performHTTP(call(), connection: connection, host: script.host, transport: transport); XCTFail() }
-        catch let error as URLError { XCTAssertFalse(String(describing: error).contains(marker)) }
-        let log = try await f.store.cliAudit(f.session)
-        XCTAssertEqual(log.first?.result, .failed)
-        XCTAssertFalse(String(decoding: try JSONEncoder().encode(log), as: UTF8.self).contains(marker))
-    }
-
-    func testHTTPInjectsCredentialRedactsAndAuditsWithoutSecrets() async throws {
-        let f = try await fixture()
-        defer { try? FileManager.default.removeItem(at: f.root) }
-        let token = "mock-http/<&>"
-        let prefix = "/team%20space/mock%2Fproject"
-        let connection = try await service(f, token: token, basePath: prefix)
-        let wire = Wire()
-        wire.body = #"echo mock-http/<&> {"key":"mock-http\/\u003c\u0026\u003e"}"#
-        let script = Script([.once], current: f.session)
-        let path = "/repos/" + String(repeating: "a", count: 520) + "/fixture"
-        let reply = try await f.store.performHTTP(call("GET", path), connection: connection, host: script.host, transport: wire.transport)
-        XCTAssertEqual(wire.requests[0].value(forHTTPHeaderField: "Authorization"), "Bearer \(token)")
-        XCTAssertEqual(wire.requests[0].url?.host, "api.example.com")
-        XCTAssertEqual(reply.body, #"echo [REDACTED:TOKEN] {"key":"[REDACTED:TOKEN]"}"#)
-        XCTAssertNil(reply.headers["Set-Cookie"])
-        XCTAssertEqual(script.approvals[0].source, "mcp_http")
-        XCTAssertEqual(script.approvals[0].http, "GET https://api.example.com" + prefix + path)
-        XCTAssertEqual(wire.requests[0].url?.path(percentEncoded: true), prefix + path)
-        let json = String(decoding: try JSONEncoder().encode(try await f.store.cliAudit(f.session)), as: UTF8.self)
-        XCTAssertFalse(json.contains("mock-http") || json.contains("synthetic-query") || json.contains("Bearer"))
-    }
-
-    private final class EchoProtocol: URLProtocol, @unchecked Sendable {
-        override class func canInit(with request: URLRequest) -> Bool { true }
-        override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-
-        override func startLoading() {
-            guard let url = request.url, url.host == "api.example.com", url.path == "/repos/echo",
-                  request.httpMethod == "GET",
-                  let nonce = request.value(forHTTPHeaderField: "X-Acceptance"),
-                  let auth = request.value(forHTTPHeaderField: "Authorization"), auth == "Bearer synthetic-http-token",
-                  let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1",
-                                                 headerFields: ["Content-Type": "text/plain"]) else {
-                client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
-                return
-            }
-            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-            client?.urlProtocol(self, didLoad: Data("\(nonce)\n\(auth)".utf8))
-            client?.urlProtocolDidFinishLoading(self)
-        }
-
-        override func stopLoading() {}
-    }
-
-    func testStatusOnlyLiveTransportWithholdsEchoAndHeaders() async throws {
-        let f = try await fixture()
-        defer { try? FileManager.default.removeItem(at: f.root) }
-        let connection = try await service(f, decision: .pairStatus)
-        var transport = HTTPTransport.live(protocolClasses: [EchoProtocol.self])
-        transport.resolve = { _ in ["203.0.113.10"] }
-        let script = Script([.once], current: f.session)
-        let request = call("GET", "/repos/echo", headers: ["X-Acceptance": "synthetic-payload"])
-        let reply = try await f.store.performHTTP(request, connection: connection, host: script.host, transport: transport)
-        XCTAssertEqual(reply.status, 200)
-        XCTAssertTrue(reply.body.isEmpty && reply.headers.isEmpty)
-        XCTAssertEqual(reply.redacted, 0)
-        let log = try await f.store.cliAudit(f.session)
-        XCTAssertEqual(log.first?.trace?.returnsOutput, false)
-        XCTAssertFalse(String(decoding: try JSONEncoder().encode(log), as: UTF8.self).contains("synthetic-payload"))
-    }
-
-    func testApprovedHTTPRoundTripRedactsEchoedCredential() async throws {
-        let f = try await fixture()
-        defer { try? FileManager.default.removeItem(at: f.root) }
-        let connection = try await service(f)
-        let nonce = UUID().uuidString
-        let script = Script([.once], current: f.session)
-        var transport = HTTPTransport.live(protocolClasses: [EchoProtocol.self])
-        // URLSession delivers this fixture in-process. DNS is also local to this test.
-        transport.resolve = { _ in ["203.0.113.10"] }
-        let reply = try await f.store.performHTTP(call("GET", "/repos/echo", headers: ["X-Acceptance": nonce]),
-                                                 connection: connection, host: script.host, transport: transport)
-        XCTAssertEqual(reply.status, 200)
-        XCTAssertEqual(reply.body, "\(nonce)\n[REDACTED:AUTH]")
-        XCTAssertEqual(reply.redacted, 1)
-        XCTAssertFalse(reply.truncated)
-        XCTAssertEqual(script.approvals.map(\.source), ["mcp_http"])
-        let audit = try await f.store.cliAudit(f.session)
-        XCTAssertEqual(audit.first?.result, .released)
-        XCTAssertEqual(audit.filter { $0.source == "mcp_http" }.count, 1)
-        XCTAssertEqual(audit.first?.id, script.approvals.first?.id)
-        XCTAssertEqual(audit.first?.trace?.httpStatus, 200)
-        XCTAssertEqual(audit.first?.trace?.returnsOutput, true)
-        XCTAssertEqual(audit.first?.trace?.connectionID, script.approvals.first?.connection?.id)
-        XCTAssertFalse(String(decoding: try JSONEncoder().encode(audit), as: UTF8.self).contains(nonce))
-    }
-
-    func testMalformedServiceCannotPromptOrSendAndCanBeCorrected() async throws {
-        let f = try await fixture()
-        defer { try? FileManager.default.removeItem(at: f.root) }
-        let item = UUID()
-        var entry = Entry(kind: .environment, title: "gh", secret: """
-            TOKEN=mock-{OTHER}
-            OTHER=mock-value
-            ZV_HTTP_BASE=https://api.example.com
-            ZV_HTTP_AUTH=Authorization: Bearer {TOKEN}:{MISSING}
-            ZV_HTTP_ALLOW=GET /repos/a
-            """)
-        entry.tags = [Entry.httpOnlyTag]
-        try await f.store.save(entry, item: item, parents: [], session: f.session)
-        let connection = try await f.store.pairMCP(describe(op: "lease"), pid: 42, host: Script([.pairOutput], current: f.session).host)
-        let script = Script([.once], current: f.session)
-        let wire = Wire()
-        do {
-            _ = try await f.store.performHTTP(call(), connection: connection, host: script.host, transport: wire.transport)
-            XCTFail("Malformed template accepted")
-        } catch AssetError.environment {}
-        XCTAssertTrue(script.approvals.isEmpty)
-        XCTAssertTrue(wire.requests.isEmpty)
-        let rows = try await f.store.heads(f.session)
-        let original = try XCTUnwrap(rows.first { $0.item == item })
-        entry.secret = entry.secret.replacingOccurrences(of: "{MISSING}", with: "{OTHER}")
-        try await f.store.save(entry, item: item, parents: [original.id], session: f.session)
-        _ = try await f.store.performHTTP(call(), connection: connection, host: script.host, transport: wire.transport)
-        XCTAssertEqual(script.approvals.count, 1)
-        XCTAssertEqual(wire.requests.count, 1)
-        XCTAssertEqual(wire.requests.first?.value(forHTTPHeaderField: "Authorization"), "Bearer mock-{OTHER}:mock-value")
-    }
-
     func testApprovalPreviewsEscapeFormattingWithoutChangingDeliveryOrAudit() async throws {
         let f = try await fixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let connection = try await service(f)
-        let wire = Wire()
+        let connection = try await f.store.pairMCP(describe(op: "lease"), pid: 42, host: Script([.pair], current: f.session).host)
         let script = Script([.once, .once, .once], current: f.session)
         let value = "mock-private-参数\u{202e}ABC\u{2028}\u{e0001}\\u202E\n"
         let cli = RunRequest(vault: f.session.box.name, set: "dev", argv: ["/usr/bin/env", value],
@@ -1827,511 +1401,16 @@ final class CLIAuthorizationTests: XCTestCase {
         let ssh = RunRequest(vault: f.session.box.name, argv: ["/usr/bin/git", value], cwd: connection.info.directory,
                              op: "ssh", source: "mcp", lease: lease.uuidString, sshKey: "deploy", project: project)
         _ = try await f.store.prepareSSHScope(ssh, connection: connection, host: script.host)
-        let call = HTTPCall(service: "gh", method: "POST", path: "/issues", body: value)
-        let http = RunRequest(vault: f.session.box.name, cwd: connection.info.directory, op: "http", source: "mcp",
-                              lease: lease.uuidString, http: call, project: project)
-        _ = try await f.store.performHTTP(http, connection: connection, host: script.host, transport: wire.transport)
-        XCTAssertEqual(wire.requests.first?.httpBody, Data(value.utf8))
-        XCTAssertEqual(script.approvals.map(\.source), ["zv", "mcp_ssh", "mcp_http"])
+        XCTAssertEqual(script.approvals.map(\.source), ["zv", "mcp_ssh"])
         for request in script.approvals {
             let preview = try XCTUnwrap(request.requestPreview)
             XCTAssertNil(preview.rangeOfCharacter(from: .init(charactersIn: "\u{202E}\u{2028}\u{E0001}")))
             XCTAssertTrue(preview.contains("参数"))
             let bytes = Data(preview.utf8)
-            if request.http != nil {
-                XCTAssertEqual(try JSONDecoder().decode(HTTPCall.self, from: bytes), call)
-            } else {
-                XCTAssertEqual(try JSONDecoder().decode([String].self, from: bytes), request.argv)
-            }
+            XCTAssertEqual(try JSONDecoder().decode([String].self, from: bytes), request.argv)
         }
         let audit = try await f.store.cliAudit(f.session)
         XCTAssertFalse(String(decoding: try JSONEncoder().encode(audit), as: UTF8.self).contains("mock-private"))
-    }
-
-    func testHTTPPathsUseOneEncodingBoundary() throws {
-        let origin = "https://api.example.com"
-        func service(base: String, rule: String) throws -> HTTPService? {
-            try HTTPService.parse(["TOKEN": "mock", "ZV_HTTP_BASE": origin + base,
-                                   "ZV_HTTP_AUTH": "Authorization: Bearer {TOKEN}", "ZV_HTTP_ALLOW": "GET " + rule])
-        }
-        let path = "/repos/mock%2Fproject/%E6%B5%8B%E8%AF%95"
-        let call = HTTPCall(service: "mock", method: "GET", path: path)
-        XCTAssertTrue(HTTPGuard.validate(call))
-        for prefix in ["/team%20space", "/team%2Fproject"] {
-            let upstream = try XCTUnwrap(service(base: prefix + "/", rule: path))
-            XCTAssertEqual(upstream.basePath, prefix)
-            XCTAssertEqual(try upstream.url(for: call).absoluteString, origin + prefix + path)
-        }
-        for invalid in ["//mock.example", "/a b", "/%FF", "/%xx", "/%2e%2e", "/%252F", "/%252525252F"] {
-            XCTAssertFalse(HTTPGuard.validPath(invalid), invalid)
-            XCTAssertThrowsError(try service(base: invalid, rule: "/repos/*"), invalid)
-            XCTAssertThrowsError(try service(base: "", rule: invalid), invalid)
-        }
-    }
-
-    func testAmbiguousHTTPPathsNeverReachApprovalOrTransport() async throws {
-        let f = try await fixture()
-        defer { try? FileManager.default.removeItem(at: f.root) }
-        let connection = try await service(f)
-        let script = Script([], current: f.session)
-        let wire = Wire()
-        for path in ["/repos/%252F", "/repos/%252525252F"] {
-            do {
-                _ = try await f.store.performHTTP(call("GET", path), connection: connection,
-                                                 host: script.host, transport: wire.transport)
-                XCTFail("Ambiguous path accepted")
-            } catch CLIError.refused {}
-        }
-        XCTAssertTrue(script.approvals.isEmpty)
-        XCTAssertTrue(wire.requests.isEmpty)
-    }
-
-    func testHTTPHeaderNamesMustBeEntireTokensBeforeApproval() async throws {
-        for method in ["GET", "HEAD"] {
-            XCTAssertFalse(HTTPGuard.validate(HTTPCall(service: "gh", method: method, path: "/", body: "")))
-        }
-        XCTAssertTrue(HTTPGuard.isToken("X-Mock_1"))
-        let f = try await fixture()
-        defer { try? FileManager.default.removeItem(at: f.root) }
-        let connection = try await service(f)
-        let script = Script([], current: f.session)
-        let wire = Wire()
-        for ending in ["\r", "\n", "\r\n", "\u{85}", "\u{2028}", "\u{2029}"] {
-            let name = "Authorization" + ending
-            XCTAssertFalse(HTTPGuard.isToken(name))
-            let request = call(headers: [name: "mock"])
-            do {
-                _ = try await f.store.performHTTP(request, connection: connection, host: script.host, transport: wire.transport)
-                XCTFail("Invalid header accepted")
-            } catch CLIError.refused {}
-        }
-        XCTAssertTrue(script.approvals.isEmpty)
-        XCTAssertTrue(wire.requests.isEmpty)
-    }
-
-    func testHTTPAddressCancellationReturnsBeforeBlockingResolverAndAllowsRetry() async throws {
-        let f = try await fixture()
-        defer { try? FileManager.default.removeItem(at: f.root) }
-        let pair = try await service(f, rate: 1)
-        let script = Script([.once], current: f.session)
-        let wire = Wire()
-        let started = expectation(description: "mock DNS started")
-        let canceled = expectation(description: "request canceled before DNS finishes")
-        let resume = DispatchSemaphore(value: 0)
-        let request = call()
-        let pending = Task {
-            var transport = wire.transport
-            transport.resolve = { host in
-                await HTTPGuard.resolve(host) { _ in
-                    started.fulfill()
-                    _ = resume.wait(timeout: .now() + 8)
-                    return ["140.82.112.3"]
-                }
-            }
-            do {
-                _ = try await f.store.performHTTP(request, connection: pair, host: script.host, transport: transport)
-                XCTFail("Canceled lookup delivered a request")
-            } catch is CancellationError {
-                canceled.fulfill()
-            }
-        }
-        await fulfillment(of: [started], timeout: 3)
-        pending.cancel()
-        await fulfillment(of: [canceled], timeout: 2)
-        defer { resume.signal() }
-        try await pending.value
-        XCTAssertTrue(script.approvals.isEmpty)
-        XCTAssertTrue(wire.requests.isEmpty)
-        var retry = wire.transport
-        retry.resolve = { host in await HTTPGuard.resolve(host) { _ in ["140.82.112.3"] } }
-        _ = try await f.store.performHTTP(request, connection: pair, host: script.host, transport: retry)
-        XCTAssertEqual(script.approvals.count, 1)
-        XCTAssertEqual(wire.requests.count, 1)
-    }
-
-    func testHTTPAddressLiveResolverReturnsNumericLoopbackWithoutConnecting() async throws {
-        let transport = HTTPTransport.live()
-        for host in ["127.0.0.1", "::1"] {
-            let answers = await transport.resolve(host)
-            XCTAssertFalse(answers.isEmpty)
-            XCTAssertTrue(answers.allSatisfy(HTTPGuard.isPrivate))
-            do {
-                try await transport.requirePublicDestination(host)
-                XCTFail("Loopback accepted")
-            } catch CLIError.refused {}
-        }
-    }
-
-    func testHTTPAddressPolicyChecksEmbeddedIPv4() {
-        for prefix in ["", "::ffff:", "64:ff9b::"] {
-            XCTAssertFalse(HTTPGuard.isPrivate(prefix + "140.82.112.3"), prefix)
-            for address in ["127.0.0.1", "10.0.0.1", "169.254.1.2", "198.18.0.1"] {
-                XCTAssertTrue(HTTPGuard.isPrivate(prefix + address), prefix + address)
-            }
-        }
-        for address in ["::", "::1", "::10.0.0.1", "fc00::1", "fe80::1", "ff02::1", "2001:db8::1", "invalid"] {
-            XCTAssertTrue(HTTPGuard.isPrivate(address), address)
-        }
-        XCTAssertFalse(HTTPGuard.isPrivate("2606:4700:4700::1111"))
-    }
-
-    func testHTTPAddressChangeDuringApprovalDoesNotGrantOrSend() async throws {
-        let f = try await fixture()
-        defer { try? FileManager.default.removeItem(at: f.root) }
-        let pair = try await service(f, rate: 1)
-        let script = Script([.session, .once], current: f.session)
-        let wire = Wire()
-        let answers = OSAllocatedUnfairLock(initialState: ["140.82.112.3"])
-        var transport = wire.transport
-        transport.resolve = { _ in answers.withLock { $0 } }
-        script.onApprove = { answers.withLock { $0.append("10.0.0.5") } }
-        do {
-            _ = try await f.store.performHTTP(call(), connection: pair, host: script.host, transport: transport)
-            XCTFail("Network changed during approval")
-        } catch CLIError.refused {}
-        XCTAssertTrue(wire.requests.isEmpty)
-        let grants = try await f.store.activeGrants(f.session)
-        XCTAssertTrue(grants.isEmpty)
-        let last = try await f.store.cliAudit(f.session).first
-        XCTAssertEqual(last?.trace?.decision, .approved)
-        XCTAssertEqual(last?.result, .denied)
-        XCTAssertNil(last?.trace?.grantID)
-
-        script.onApprove = nil
-        answers.withLock { $0 = ["140.82.112.3"] }
-        _ = try await f.store.performHTTP(call(), connection: pair, host: script.host, transport: transport)
-        XCTAssertEqual(script.approvals.count, 2)
-        XCTAssertEqual(wire.requests.count, 1)
-    }
-
-    func testHTTPAddressRecheckHonorsCancellation() async throws {
-        let f = try await fixture()
-        defer { try? FileManager.default.removeItem(at: f.root) }
-        let pair = try await service(f)
-        let script = Script([.session], current: f.session)
-        let wire = Wire()
-        let request = call()
-        let task = Task {
-            var transport = wire.transport
-            transport.resolve = { _ in
-                if !script.approvals.isEmpty { withUnsafeCurrentTask { $0?.cancel() } }
-                return ["140.82.112.3"]
-            }
-            return try await f.store.performHTTP(request, connection: pair, host: script.host, transport: transport)
-        }
-        do {
-            _ = try await task.value
-            XCTFail("Canceled request sent")
-        } catch is CancellationError {}
-        XCTAssertEqual(script.approvals.count, 1)
-        XCTAssertTrue(wire.requests.isEmpty)
-        let grants = try await f.store.activeGrants(f.session)
-        XCTAssertTrue(grants.isEmpty)
-    }
-
-    func testHTTPAddressRecheckHonorsRevocation() async throws {
-        let f = try await fixture()
-        defer { try? FileManager.default.removeItem(at: f.root) }
-        let pair = try await service(f)
-        let script = Script([.session], current: f.session)
-        let wire = Wire()
-        let approved = OSAllocatedUnfairLock(initialState: false)
-        script.onApprove = { approved.withLock { $0 = true } }
-        var transport = wire.transport
-        transport.resolve = { _ in
-            if approved.withLock({ $0 }) {
-                do { try await f.store.revokeMCP(pair.id, session: f.session) }
-                catch { XCTFail("Could not revoke mock pairing") }
-            }
-            return ["140.82.112.3"]
-        }
-        do {
-            _ = try await f.store.performHTTP(call(), connection: pair, host: script.host, transport: transport)
-            XCTFail("Revoked pairing used")
-        } catch CLIError.refused {}
-        XCTAssertTrue(wire.requests.isEmpty)
-    }
-
-    func testHTTPRejectsUnsafeRequests() async throws {
-        let f = try await fixture()
-        defer { try? FileManager.default.removeItem(at: f.root) }
-        let connection = try await service(f)
-        let wire = Wire()
-        let script = Script([.once, .once, .once, .once, .once, .once], current: f.session)
-        for bad in [call("DELETE", "/repos/a"), call("GET", "/admin"), call("GET", "/repos/../admin"),
-                    call("GET", "/repos/a", headers: ["Host": "evil.test"]),
-                    call("GET", "/repos/a", headers: ["authorization": "Bearer x"])] {
-            do { _ = try await f.store.performHTTP(bad, connection: connection, host: script.host, transport: wire.transport); XCTFail() } catch {}
-        }
-        wire.addresses = ["10.0.0.5"]
-        do { _ = try await f.store.performHTTP(call(), connection: connection, host: script.host, transport: wire.transport); XCTFail() } catch {}
-        XCTAssertTrue(wire.requests.isEmpty)
-        wire.addresses = ["140.82.112.3"]
-        wire.status = 302; wire.location = "https://evil.test/x"
-        do { _ = try await f.store.performHTTP(call(), connection: connection, host: script.host, transport: wire.transport); XCTFail() } catch {}
-        let events = try await f.store.cliAudit(f.session)
-        XCTAssertEqual(events.first?.result, .denied)
-    }
-
-    func testRevokeHTTPReadKeepsConnectionAndRequiresNewApproval() async throws {
-        let f = try await fixture()
-        defer { try? FileManager.default.removeItem(at: f.root) }
-        let connection = try await service(f, rate: 30)
-        let wire = Wire()
-        let script = Script([.session, .deny], current: f.session)
-        _ = try await f.store.performHTTP(call(), connection: connection, host: script.host, transport: wire.transport)
-        let grants = try await f.store.activeGrants(f.session)
-        let grant = try XCTUnwrap(grants.first)
-        XCTAssertEqual(grant.remainingReads, 9)
-        XCTAssertNil(grant.originalCommand)
-        XCTAssertEqual(grant.connection, connection.info)
-        XCTAssertEqual(grant.connection, script.approvals.first?.connection)
-        let released = try await f.store.cliAudit(f.session).first
-        XCTAssertEqual(released?.trace?.grantID, grant.id)
-        XCTAssertEqual(released?.trace?.bridgePID, 42)
-        XCTAssertEqual(released?.trace?.projectDirectory, describe().cwd)
-        XCTAssertEqual(released?.cwd, "https://api.example.com")
-        XCTAssertEqual(released?.result, .released)
-        let db = try Database(await f.store.url(f.session.box.name))
-        try db.setLocalBlob("cli_rules", Data([1]))
-        let partial = try await f.store.grantSnapshot(f.session)
-        XCTAssertTrue(partial.rulesUnavailable)
-        XCTAssertEqual(partial.grants, [grant])
-        try await f.store.revokeGrant(grant.id, session: f.session)
-        let latest = try await f.store.cliAudit(f.session).first
-        XCTAssertEqual(latest?.trace?.connectionID, grant.connectionID)
-        XCTAssertEqual(latest?.item, grant.item)
-        XCTAssertEqual(latest?.trace?.bridgePID, 42)
-        XCTAssertEqual(latest?.cwd, describe().cwd)
-        XCTAssertEqual(latest?.result, .revoked)
-        let connections = try await f.store.mcpStatus(f.session).connections
-        XCTAssertEqual(connections.first?.id, grant.connectionID)
-        do { _ = try await f.store.performHTTP(call(), connection: connection, host: script.host, transport: wire.transport); XCTFail() }
-        catch CLIError.refused {}
-        XCTAssertEqual(script.approvals.count, 2)
-        XCTAssertEqual(wire.requests.count, 1)
-    }
-
-    func testStatusOnlyAndRepeatReadBoundaries() async throws {
-        let f = try await fixture()
-        defer { try? FileManager.default.removeItem(at: f.root) }
-        let connection = try await service(f, decision: .pairStatus, rate: 30)
-        let wire = Wire()
-        wire.body = "synthetic-business-data"
-        let script = Script([.session], current: f.session)
-        let reply = try await f.store.performHTTP(call(), connection: connection, host: script.host, transport: wire.transport)
-        XCTAssertEqual(reply.status, 200)
-        XCTAssertTrue(reply.headers.isEmpty && reply.body.isEmpty)
-        for _ in 1..<10 { _ = try await f.store.performHTTP(call(), connection: connection, host: script.host, transport: wire.transport) }
-        XCTAssertEqual(script.approvals.count, 1)
-        do { _ = try await f.store.performHTTP(call(), connection: connection, host: script.host, transport: wire.transport); XCTFail() }
-        catch CLIError.refused {}
-        let expired = try await f.store.activeGrants(f.session)
-        XCTAssertTrue(expired.isEmpty)
-        XCTAssertEqual(wire.requests.count, 10)
-        XCTAssertEqual(script.approvals.count, 2)
-    }
-
-    func testRepeatReadDoesNotCoverParametersOrWrites() async throws {
-        let f = try await fixture()
-        defer { try? FileManager.default.removeItem(at: f.root) }
-        let connection = try await service(f, rate: 30)
-        let wire = Wire()
-        let script = Script([.session, .session, .session, .always], current: f.session)
-        _ = try await f.store.performHTTP(call(), connection: connection, host: script.host, transport: wire.transport)
-        let query = RunRequest(vault: "合成箱", cwd: describe().cwd, op: "http", source: "mcp",
-            lease: lease.uuidString, http: HTTPCall(service: "gh", method: "GET", path: "/repos/a", query: ["q": "test"]), project: project)
-        for req in [query, call("POST", "/issues"), call("GET", "/repos/b")] {
-            do { _ = try await f.store.performHTTP(req, connection: connection, host: script.host, transport: wire.transport); XCTFail() }
-            catch CLIError.refused {}
-        }
-        XCTAssertEqual(wire.requests.count, 1)
-        XCTAssertEqual(script.approvals.map(\.allowsSession), [true, false, false, false])
-    }
-
-    func testRevokingOnlyReadGrantDiscardsLateResponseWithoutClosingPair() async throws {
-        try await checkInFlightRevocation(priorReads: 1)
-        try await checkInFlightRevocation(priorReads: AgentPolicy.readLimit - 1)
-    }
-
-    private func checkInFlightRevocation(priorReads: Int) async throws {
-        let f = try await fixture()
-        defer { try? FileManager.default.removeItem(at: f.root) }
-        let connection = try await service(f, rate: 30)
-        let script = Script([.session, .deny, .deny], current: f.session)
-        let wire = Wire()
-        for _ in 0..<priorReads {
-            _ = try await f.store.performHTTP(call(), connection: connection, host: script.host, transport: wire.transport)
-        }
-        let grants = try await f.store.activeGrants(f.session)
-        let grant = try XCTUnwrap(grants.first)
-        let next = call()
-        var transport = wire.transport
-        transport.send = { request, limit in
-            let visible = try await f.store.grantSnapshot(f.session).grants
-            XCTAssertEqual(visible.map(\.id), [grant.id])
-            let pending = try XCTUnwrap(visible.first)
-            XCTAssertEqual(pending.remainingReads, AgentPolicy.readLimit - priorReads - 1)
-            if pending.remainingReads == 0 {
-                do {
-                    _ = try await f.store.performHTTP(next, connection: connection, host: script.host, transport: wire.transport)
-                    XCTFail("An exhausted grant must not authorize another read")
-                } catch CLIError.refused {}
-            }
-            try await f.store.revokeGrant(pending.id, session: f.session)
-            // Simulate an upstream that returns even after cancellation.
-            return try await wire.transport.send(request, limit)
-        }
-        do { _ = try await f.store.performHTTP(call(), connection: connection, host: script.host, transport: transport); XCTFail() }
-        catch is CancellationError {}
-        let records = try await f.store.cliAudit(f.session)
-        XCTAssertEqual(records.first?.trace?.grantID, grant.id)
-        XCTAssertEqual(records.first?.result, .cancelled)
-        let connections = try await f.store.mcpStatus(f.session).connections
-        XCTAssertEqual(connections.first?.id, grant.connectionID)
-        do { _ = try await f.store.performHTTP(call(), connection: connection, host: script.host, transport: wire.transport); XCTFail() }
-        catch CLIError.refused {}
-        XCTAssertEqual(script.approvals.count, priorReads == AgentPolicy.readLimit - 1 ? 3 : 2)
-    }
-
-    func testSessionReplacementCancelsTransfersAndDropsOnlyTemporaryAccess() async throws {
-        let f = try await fixture()
-        defer { try? FileManager.default.removeItem(at: f.root) }
-        let connection = try await service(f)
-        let script = Script([.always, .session, .session], current: f.session)
-        _ = try await f.store.releaseEnvironment(request(), host: script.host)
-        _ = try await f.store.releaseEnvironment(request(cwd: "/tmp/another"), host: script.host)
-        let wire = Wire()
-        var transport = wire.transport
-        transport.send = { request, limit in
-            let fresh = try await f.store.unlock(f.session.box, password: f.password)
-            let grants = try await f.store.activeGrants(fresh)
-            XCTAssertEqual(grants.count, 1)
-            XCTAssertNil(grants.first?.expires)
-            let oldGrants = await f.store.cliGrants[f.session]
-            let pairs = await f.store.mcpPairs
-            XCTAssertNil(oldGrants)
-            XCTAssertTrue(pairs.isEmpty)
-            XCTAssertTrue(Task.isCancelled)
-            return try await wire.transport.send(request, limit)
-        }
-        do { _ = try await f.store.performHTTP(call(), connection: connection, host: script.host, transport: transport); XCTFail() }
-        catch is CancellationError {}
-    }
-
-    func testLeaseMonitorCancelsLateHTTPResponseOnExpiration() async throws {
-        let start = Date()
-        let clock = OSAllocatedUnfairLock(initialState: start)
-        let f = try await fixture(now: { clock.withLock { $0 } })
-        defer { try? FileManager.default.removeItem(at: f.root) }
-        let pair = try await service(f)
-        let wire = Wire()
-        wire.body = "mock late response"
-        var transport = wire.transport
-        transport.send = { request, limit in
-            clock.withLock { $0 = pair.info.expires }
-            let active = await f.store.isActiveMCP(pair)
-            XCTAssertFalse(active)
-            XCTAssertTrue(Task.isCancelled)
-            clock.withLock { $0 = start }
-            return try await wire.transport.send(request, limit)
-        }
-        let script = Script([.session], current: f.session)
-        do {
-            _ = try await f.store.performHTTP(call(), connection: pair, host: script.host, transport: transport)
-            XCTFail("Late response returned after expiry")
-        } catch is CancellationError {}
-        let grants = try await f.store.activeGrants(f.session)
-        XCTAssertTrue(grants.isEmpty)
-        let history = try await f.store.cliAudit(f.session)
-        XCTAssertEqual(history.filter { $0.result == .expired }.count, 1)
-        XCTAssertEqual(history.first { $0.source == "mcp_http" }?.result, .cancelled)
-        XCTAssertTrue(history.allSatisfy { $0.trace?.connectionID == pair.id })
-    }
-
-    func testRevokeWhileHTTPInFlightDiscardsLateResponse() async throws {
-        let f = try await fixture()
-        defer { try? FileManager.default.removeItem(at: f.root) }
-        let pair = try await service(f)
-        let script = Script([.once], current: f.session)
-        let wire = Wire()
-        var transport = wire.transport
-        transport.send = { request, limit in
-            try await f.store.revokeMCP(pair.id, session: f.session)
-            try Task.checkCancellation()
-            XCTFail("Transfer was not cancelled")
-            return try await wire.transport.send(request, limit)
-        }
-        do { _ = try await f.store.performHTTP(call(), connection: pair, host: script.host, transport: transport); XCTFail() }
-        catch is CancellationError {}
-    }
-
-    func testHTTPRateLimit() async throws {
-        let f = try await fixture()
-        defer { try? FileManager.default.removeItem(at: f.root) }
-        let connection = try await service(f)
-        let wire = Wire()
-        let script = Script([.session], current: f.session)
-        for _ in 0..<2 { _ = try await f.store.performHTTP(call(), connection: connection, host: script.host, transport: wire.transport) }
-        do { _ = try await f.store.performHTTP(call(), connection: connection, host: script.host, transport: wire.transport); XCTFail() }
-        catch CLIError.rateLimited {}
-        let log = try await f.store.cliAudit(f.session)
-        XCTAssertEqual(log.first?.result, .rateLimited)
-        XCTAssertNil(log.first?.trace?.decision)
-        XCTAssertEqual(script.approvals.count, 1, "Session grant covers the repeat calls")
-    }
-
-    func testHTTPDoesNotSendRotatedCredentialUnderOldApproval() async throws {
-        let f = try await fixture()
-        defer { try? FileManager.default.removeItem(at: f.root) }
-        let connection = try await service(f)
-        let wire = Wire()
-        let script = Script([.session], current: f.session)
-        _ = try await f.store.performHTTP(call(), connection: connection, host: script.host, transport: wire.transport)
-        let heads = try await f.store.heads(f.session)
-        let old = try XCTUnwrap(heads.first { $0.value?.title == "gh" })
-        var entry = try XCTUnwrap(old.value)
-        entry.secret = entry.secret.replacingOccurrences(of: "synthetic-http-token", with: "synthetic-rotated")
-        try await f.store.save(entry, item: old.item, parents: [old.id], session: f.session)
-        do {
-            _ = try await f.store.performHTTP(call(), connection: connection, host: script.host, transport: wire.transport)
-            XCTFail("HTTP used a rotated credential without approval")
-        } catch CLIError.refused {}
-        XCTAssertEqual(wire.requests.count, 1)
-        XCTAssertEqual(script.approvals.count, 2)
-    }
-
-    func testHTTPOnlyEntryRefusesPlaintextDelivery() async throws {
-        let f = try await fixture()
-        defer { try? FileManager.default.removeItem(at: f.root) }
-        let pair = try await service(f, tags: [Entry.httpOnlyTag])
-        let script = Script([.once], current: f.session)
-        let plain = RunRequest(vault: "合成箱", set: "gh", argv: ["/usr/bin/env"], cwd: "/private/tmp/project", directoryID: String(repeating: "a", count: 32), vars: ["TOKEN"])
-        do { _ = try await f.store.releaseEnvironment(plain, host: script.host); XCTFail() } catch CLIError.httpOnly {}
-        XCTAssertTrue(script.approvals.isEmpty)
-        let log = try await f.store.cliAudit(f.session)
-        XCTAssertEqual(log.first?.result, .httpOnly)
-        XCTAssertNil(log.first?.trace?.decision)
-        let caps = try await f.store.describeCapabilities(vault: "合成箱", set: nil, host: script.host)
-        XCTAssertFalse(caps.sets.contains { $0.name == "gh" })
-        XCTAssertEqual(caps.services.map(\.name), ["gh"])
-        let names = String(decoding: try JSONEncoder().encode(caps), as: UTF8.self)
-        XCTAssertFalse(names.contains("api.example.com") || names.contains("/repos"))
-        let paired = try await f.store.describeCapabilities(vault: f.session.box.name, set: nil, source: "mcp",
-                                                            cwd: pair.info.directory, connection: pair, host: script.host)
-        XCTAssertEqual(paired.services.first?.base, "https://api.example.com")
-        XCTAssertEqual(paired.services.first?.allow, ["GET /repos/a", "GET /repos/*", "POST /issues"])
-        XCTAssertTrue(paired.sets.isEmpty)
-    }
-
-    func testPlaintextReleaseNeverIncludesHTTPConfig() async throws {
-        let f = try await fixture()
-        defer { try? FileManager.default.removeItem(at: f.root) }
-        try await service(f)
-        let script = Script([.once], current: f.session)
-        let plain = RunRequest(vault: "合成箱", set: "gh", argv: ["/usr/bin/env"], cwd: "/private/tmp/project", directoryID: String(repeating: "a", count: 32), vars: nil)
-        let values = try await f.store.releaseEnvironment(plain, host: script.host)
-        XCTAssertEqual(values.keys.sorted(), ["TOKEN"])
     }
 
     #if os(macOS)
@@ -2437,7 +1516,7 @@ extension CLIAuthorizationTests {
         XCTAssertTrue(grants.isEmpty)
         let connections = try await f.store.mcpStatus(f.session).connections
         XCTAssertTrue(connections.isEmpty)
-        let retry = Script([.once, .pairStatus], current: f.session)
+        let retry = Script([.once, .pair], current: f.session)
         _ = try await f.store.releaseEnvironment(request(), host: retry.host)
         _ = try await f.store.pairMCP(req, pid: 42, host: retry.host)
         XCTAssertEqual(retry.approvals.count, 2)
@@ -2609,39 +1688,12 @@ extension CLIAuthorizationTests {
 }
 
 extension CLIAuthorizationTests {
-    func testAmbiguousServiceDuringApprovalDoesNotSendOrChargeRetry() async throws {
-        let f = try await fixture()
-        defer { try? FileManager.default.removeItem(at: f.root) }
-        let pair = try await service(f, rate: 1)
-        let script = Script([.session, .once], current: f.session)
-        let wire = Wire()
-        let duplicate = UUID()
-        script.onApprove = {
-            let entry = Entry(kind: .environment, title: "gh", secret: "MOCK=value")
-            try await f.store.save(entry, item: duplicate, parents: [], session: f.session)
-        }
-        do { _ = try await f.store.performHTTP(call(), connection: pair, host: script.host, transport: wire.transport); XCTFail() }
-        catch VaultError.changed {}
-        XCTAssertTrue(wire.requests.isEmpty)
-        let grants = try await f.store.activeGrants(f.session)
-        XCTAssertTrue(grants.isEmpty)
-        let caps = try await f.store.describeCapabilities(vault: f.session.box.name, set: nil, source: "mcp",
-                                                          cwd: pair.info.directory, connection: pair, host: script.host)
-        XCTAssertTrue(caps.services.isEmpty)
-        script.onApprove = nil
-        let head = try await f.store.heads(f.session).first { $0.item == duplicate }
-        try await f.store.save(nil, item: duplicate, parents: [XCTUnwrap(head).id], session: f.session)
-        _ = try await f.store.performHTTP(call(), connection: pair, host: script.host, transport: wire.transport)
-        XCTAssertEqual(wire.requests.count, 1)
-        XCTAssertEqual(script.approvals.count, 2)
-    }
-
     func testDuplicateKeyDuringMCPApprovalCannotIssueScope() async throws {
         let f = try await fixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
         let key = Entry(kind: .ssh, title: "deploy", secret: try SSHIdentity.generate(.ed25519))
         try await f.store.save(key, item: UUID(), parents: [], session: f.session)
-        let script = Script([.pairStatus, .once], current: f.session)
+        let script = Script([.pair, .once], current: f.session)
         let pair = try await f.store.pairMCP(describe(op: "lease"), pid: 42, host: script.host)
         script.onApprove = {
             try await f.store.save(key, item: UUID(), parents: [], session: f.session)
@@ -2713,7 +1765,7 @@ extension CLIAuthorizationTests {
         defer { try? FileManager.default.removeItem(at: f.root) }
         let entry = Entry(kind: .ssh, title: "deploy", secret: try SSHIdentity.generate(.ed25519))
         try await f.store.save(entry, item: UUID(), parents: [], session: f.session)
-        let script = Script([.pairStatus, .once], current: f.session)
+        let script = Script([.pair, .once], current: f.session)
         let pair = try await f.store.pairMCP(describe(op: "lease"), pid: 42, host: script.host)
         let request = RunRequest(vault: f.session.box.name, argv: ["/usr/bin/git", "--version"], cwd: pair.info.directory,
                                  op: "ssh", source: "mcp", lease: lease.uuidString, sshKey: entry.title, project: project)
@@ -2740,7 +1792,7 @@ extension CLIAuthorizationTests {
 extension CLIAuthorizationTests {
     private func commandPair(_ f: Fixture, script: Script, sets: [String: [String]] = ["dev": ["API_TOKEN"]],
                              ssh: Bool = false) async throws -> (MCPPairing, RunRequest) {
-        let declaration = MCPProject(directoryID: "123", services: [], keys: ssh ? ["deploy"] : [],
+        let declaration = MCPProject(directoryID: "123", keys: ssh ? ["deploy"] : [],
                                      credentials: sets, clean: false)
         let pair = try await f.store.pairMCP(describe(declaration, op: "lease"), pid: 42, host: script.host)
         var command = RunRequest(vault: f.session.box.name, argv: ["/usr/bin/git", "--version"],
@@ -2758,7 +1810,7 @@ extension CLIAuthorizationTests {
     func testMCPCommandSingleUseRequiresFreshApprovalAndAuditsOnlyNames() async throws {
         let f = try await fixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let script = Script([.pairStatus, .once, .deny], current: f.session)
+        let script = Script([.pair, .once, .deny], current: f.session)
         let (pair, command) = try await commandPair(f, script: script)
         var permit = try await f.store.prepareMCPCommand(command, pair: pair, host: script.host)
         XCTAssertEqual(try XCTUnwrap(permit.input).values.keys.sorted(), ["API_TOKEN"])
@@ -2791,7 +1843,7 @@ extension CLIAuthorizationTests {
     func testMCPCommandAuditFailureBlocksPermitAndFinalReply() async throws {
         let f = try await fixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let script = Script([.pairStatus, .once, .once], current: f.session)
+        let script = Script([.pair, .once, .once], current: f.session)
         let (pair, command) = try await commandPair(f, script: script)
         let url = await f.store.url(f.session.box.name)
         let trigger = "CREATE TRIGGER fail_mcp BEFORE INSERT ON cli_audit BEGIN SELECT RAISE(ABORT, 'mock audit failure'); END;"
@@ -2817,7 +1869,7 @@ extension CLIAuthorizationTests {
     func testMCPCommandCancellationDuringApprovalKeepsPairButRequiresRetry() async throws {
         let f = try await fixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let script = Script([.pairStatus, .once, .once], current: f.session)
+        let script = Script([.pair, .once, .once], current: f.session)
         let (pair, command) = try await commandPair(f, script: script)
         script.onApprove = { withUnsafeCurrentTask { $0?.cancel() } }
         let task = Task { try await f.store.prepareMCPCommand(command, pair: pair, host: script.host) }
@@ -2834,7 +1886,7 @@ extension CLIAuthorizationTests {
         for change in Change.allCases {
             let f = try await fixture()
             defer { try? FileManager.default.removeItem(at: f.root) }
-            let script = Script([.pairStatus, .once], current: f.session)
+            let script = Script([.pair, .once], current: f.session)
             let (pair, command) = try await commandPair(f, script: script)
             let permit = try await f.store.prepareMCPCommand(command, pair: pair, host: script.host)
             switch change {
@@ -2867,7 +1919,7 @@ extension CLIAuthorizationTests {
                 try await f.store.save(key, item: keyID, parents: [], session: f.session)
                 let region = Entry(kind: .environment, title: "region", secret: "REGION=mock-west")
                 try await f.store.save(region, item: regionID, parents: [], session: f.session)
-                let script = Script([.pairStatus, .once], current: f.session)
+                let script = Script([.pair, .once], current: f.session)
                 let sets = ["dev": ["API_TOKEN"], "region": ["REGION"]]
                 let (pair, command) = try await commandPair(f, script: script, sets: sets, ssh: true)
                 let rotate: @Sendable () async throws -> Void = {
@@ -2912,19 +1964,16 @@ extension CLIAuthorizationTests {
         defer { try? FileManager.default.removeItem(at: f.root) }
         let other = Entry(kind: .environment, title: "other", secret: "API_TOKEN=mock-other")
         try await f.store.save(other, item: UUID(), parents: [], session: f.session)
-        var restricted = Entry(kind: .environment, title: "restricted", secret: "PRIVATE_TOKEN=mock-private")
-        restricted.tags = [Entry.httpOnlyTag]
-        try await f.store.save(restricted, item: UUID(), parents: [], session: f.session)
-        let script = Script([.pairStatus], current: f.session)
+        let script = Script([.pair], current: f.session)
         let (pair, command) = try await commandPair(f, script: script,
-            sets: ["dev": ["API_TOKEN"], "other": ["API_TOKEN"], "restricted": ["PRIVATE_TOKEN"]])
-        for selection in [["dev", "dev"], ["dev", "other"], ["dev", "restricted"], ["dev", "missing"]] {
+            sets: ["dev": ["API_TOKEN"], "other": ["API_TOKEN"]])
+        for selection in [["dev", "dev"], ["dev", "other"], ["dev", "missing"]] {
             var modified = command
             modified.execution = MCPExecution(sets: selection, environment: [], identity: String(repeating: "a", count: 64))
             do {
                 _ = try await f.store.prepareMCPCommand(modified, pair: pair, host: script.host)
                 XCTFail("Invalid command obtained partial access")
-            } catch CLIError.refused {} catch CLIError.httpOnly {} catch AssetError.environment {}
+            } catch CLIError.refused {} catch AssetError.environment {}
         }
         XCTAssertEqual(script.approvals.count, 1)
     }
@@ -2936,7 +1985,7 @@ extension CLIAuthorizationTests {
         let clock = OSAllocatedUnfairLock(initialState: start)
         let f = try await fixture(now: { clock.withLock { $0 } })
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let script = Script([.pairStatus, .session, .deny, .deny, .session], current: f.session)
+        let script = Script([.pair, .session, .deny, .deny, .session], current: f.session)
         let (pair, command) = try await commandPair(f, script: script)
         let first = try await f.store.prepareMCPCommand(command, pair: pair, host: script.host)
         try await f.store.finishMCPCommand(first, result: commandSuccess)
@@ -2947,7 +1996,6 @@ extension CLIAuthorizationTests {
         XCTAssertEqual(script.approvals.count, 2)
         let grants = try await f.store.activeGrants(f.session)
         XCTAssertEqual(grants.first?.expires, start.addingTimeInterval(600))
-        XCTAssertNil(grants.first?.remainingReads)
         for changeIdentity in [true, false] {
             var other = RunRequest(vault: command.vault, argv: changeIdentity ? command.argv : command.argv + ["extra"],
                                    cwd: command.cwd, op: "execute", source: "mcp", lease: lease.uuidString, project: command.project)
@@ -2978,7 +2026,7 @@ extension CLIAuthorizationTests {
     func testMCPCommandOutputRequiresOneTimeConsentAndNeverEntersAudit() async throws {
         let f = try await fixture(tags: ["production"])
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let script = Script([.pairStatus, .session, .once, .onceOutput], current: f.session)
+        let script = Script([.pair, .session, .once, .onceOutput], current: f.session)
         let (pair, command) = try await commandPair(f, script: script)
         do {
             _ = try await f.store.prepareMCPCommand(command, pair: pair, host: script.host)
@@ -3008,7 +2056,7 @@ extension CLIAuthorizationTests {
         func binding(argv: [String] = ["git", "é"], identity: String = "a", clean: Bool = false,
                      directory: String = "123", path: String = "/mock", variable: String = "API_TOKEN",
                      sets: [String] = ["dev"], lease: UUID? = nil, keyID: UUID? = nil, revisionID: UUID? = nil) throws -> MCPCommandBinding {
-            let project = MCPProject(directoryID: directory, services: [], keys: ["deploy"],
+            let project = MCPProject(directoryID: directory, keys: ["deploy"],
                                      credentials: ["dev": [variable]], clean: clean)
             var request = RunRequest(vault: "mock", argv: argv, cwd: path, op: "execute", source: "mcp",
                                      lease: (lease ?? connection).uuidString, sshKey: "deploy", project: project)
@@ -3038,7 +2086,7 @@ extension CLIAuthorizationTests {
         try await f.store.save(key, item: UUID(), parents: [], session: f.session)
         let region = Entry(kind: .environment, title: "region", secret: "REGION=mock")
         try await f.store.save(region, item: UUID(), parents: [], session: f.session)
-        let script = Script([.pairStatus, .session], current: f.session)
+        let script = Script([.pair, .session], current: f.session)
         let (pair, command) = try await commandPair(f, script: script, sets: ["dev": ["API_TOKEN"], "region": ["REGION"]], ssh: true)
         let permit = try await f.store.prepareMCPCommand(command, pair: pair, host: script.host)
         let scope = try XCTUnwrap(permit.ssh)
@@ -3069,7 +2117,7 @@ extension CLIAuthorizationTests {
         let heads = try await f.store.heads(f.session)
         let revision = try XCTUnwrap(heads.first { $0.value?.title == entry.title })
         XCTAssertThrowsError(try VaultStore.cliProjectDeclaration(for: revision, vault: "mock", heads: heads, mcp: true))
-        let script = Script([.pairStatus, .once], current: f.session)
+        let script = Script([.pair, .once], current: f.session)
         let (pair, initial) = try await commandPair(f, script: script)
         var command = initial
         command.execution = MCPExecution(sets: ["dev"], environment: ["API_TOKEN=\u{301}mock"], identity: String(repeating: "a", count: 64))
@@ -3082,7 +2130,7 @@ extension CLIAuthorizationTests {
     func testStoppingDeveloperAccessRetiresTransientGrantsAndPairs() async throws {
         let f = try await fixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let script = Script([.session, .pairStatus, .once], current: f.session)
+        let script = Script([.session, .pair, .once], current: f.session)
         _ = try await f.store.releaseEnvironment(request(), host: script.host)
         _ = try await f.store.pairMCP(describe(op: "lease"), pid: 42, host: script.host)
         await f.store.stopDeveloperAccess()
@@ -3100,7 +2148,7 @@ extension CLIAuthorizationTests {
         let clock = OSAllocatedUnfairLock(initialState: ContinuousClock.now)
         let f = try await fixture(sessionClock: { clock.withLock { $0 } })
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let script = Script([.session, .pairStatus], current: f.session)
+        let script = Script([.session, .pair], current: f.session)
         _ = try await f.store.releaseEnvironment(request(), host: script.host)
         let pair = try await f.store.pairMCP(describe(op: "lease"), pid: 42, host: script.host)
         clock.withLock { $0 += .seconds(299) }
@@ -3134,11 +2182,11 @@ extension CLIAuthorizationTests {
         try await f.store.save(Entry(kind: .environment, title: "dev", secret: "API_TOKEN=mock-a"),
                                item: f.item, parents: [], session: a)
 
-        let script = Script([.pairStatus, .once, .pairStatus], current: a)
+        let script = Script([.pair, .once, .pair], current: a)
         var host = script.host
         let generation = UUID()
         host.resolve = { ($0 == a.box ? a : b, generation) }
-        let projectA = MCPProject(directoryID: "456", services: [], keys: ["deploy"])
+        let projectA = MCPProject(directoryID: "456", keys: ["deploy"])
         let leaseA = UUID().uuidString
         let start = RunRequest(vault: a.box.name, cwd: "/private/tmp/mock-a", op: "lease",
                                source: "mcp", lease: leaseA, project: projectA)
@@ -3149,7 +2197,7 @@ extension CLIAuthorizationTests {
         let scopeA = try await f.store.prepareSSHScope(ssh, connection: pairA, host: host)
         XCTAssertEqual(script.approvals.last?.highRisk, true)
 
-        let projectB = MCPProject(directoryID: String(repeating: "b", count: 32), services: [], keys: ["deploy"],
+        let projectB = MCPProject(directoryID: String(repeating: "b", count: 32), keys: ["deploy"],
                                   credentials: ["dev": ["API_TOKEN"]], clean: true)
         let pairB = try await f.store.pairMCP(describe(projectB, op: "lease"), pid: 42, host: host)
         func command(key: String?) -> RunRequest {
@@ -3264,7 +2312,7 @@ extension CLIAuthorizationTests {
             try await f.store.save(key, item: item, parents: [], session: session)
         }
         let commit = try await remoteChange(f, item: item, value: nil)
-        let script = Script([.pairStatus, .session], current: f.session)
+        let script = Script([.pair, .session], current: f.session)
         let (pair, command) = try await commandPair(f, script: script, ssh: true)
         let permit = try await f.store.prepareMCPCommand(command, pair: pair, host: script.host)
         let scope = try XCTUnwrap(permit.ssh)

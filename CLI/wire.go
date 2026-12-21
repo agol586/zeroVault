@@ -35,7 +35,7 @@ func (v *scopeText) UnmarshalText(data []byte) error {
 }
 
 // Never replace malformed command bytes in an approval or return encoder
-// diagnostics containing arguments, project names or HTTP fields.
+// diagnostics containing arguments or project names.
 func (req request) encode() ([]byte, error) {
 	payload, err := json.Marshal(req)
 	if err != nil {

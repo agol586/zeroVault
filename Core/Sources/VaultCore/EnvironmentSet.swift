@@ -19,22 +19,14 @@ public enum EnvironmentSet {
         return values
     }
 
-    static func variables(_ fields: [String: String]) -> [String: String] {
-        fields.filter { !$0.key.hasPrefix(HTTPService.prefix) }
-    }
-
     /// Public metadata only. Neither the editor summary nor the detail view needs the values.
     public struct Summary: Equatable, Sendable {
         public let names: [String]
-        public let origin: String?
     }
 
     public static func summary(_ source: String) throws -> Summary {
         let fields = try parse(source)
-        do {
-            let service = try HTTPService.parse(fields)
-            return Summary(names: variables(fields).keys.sorted(), origin: service?.origin)
-        } catch { throw AssetError.httpService }
+        return Summary(names: fields.keys.sorted())
     }
 }
 
@@ -104,7 +96,7 @@ struct CLIEnvironmentDelivery: Codable, Sendable {
 #if os(macOS)
 extension VaultStore {
     public enum ProjectDeclarationError: Error {
-        case stale, name, key, variables, restricted
+        case stale, name, key, variables
     }
 
     /// TOML basic strings and arrays of validated single-line names share JSON's quoting rules.
@@ -133,7 +125,6 @@ extension VaultStore {
             }
             fields = "ssh_key = [\(name)]"
         case .environment:
-            guard !entry.isHTTPOnly else { throw ProjectDeclarationError.restricted }
             guard let names = try? EnvironmentSet.summary(entry.secret).names, !names.isEmpty,
                   names.allSatisfy({ $0.utf8.count <= 256 }) else {
                 throw ProjectDeclarationError.variables

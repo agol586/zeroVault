@@ -32,7 +32,6 @@ type projectConfig struct {
 	Set         string
 	Vars        []string
 	Map         [][2]string
-	Services    []string
 	SSHKeys     []string
 	GitHub      *githubConfig
 	Credentials map[string][]string
@@ -71,7 +70,7 @@ func parseMCPCredentials(value any) (map[string][]string, error) {
 		seen := map[string]bool{}
 		for _, entry := range names {
 			variable, ok := entry.(string)
-			if !ok || len(variable) > 256 || !validSourceName(variable) || reservedDestination(variable) || seen[variable] {
+			if !ok || len(variable) > 256 || !varName.MatchString(variable) || reservedDestination(variable) || seen[variable] {
 				return nil, errors.New(".zv.toml 的 [mcp.credentials] 含无效、保留或重复变量名")
 			}
 			seen[variable] = true
@@ -112,8 +111,8 @@ func parseGitHubConfig(value any) (*githubConfig, error) {
 			return nil, errors.New(".zv.toml 的 [github] 含未知字段，只能声明名称")
 		}
 	}
-	if !validSourceName(gh.TokenVar) {
-		return nil, errors.New(".zv.toml 的 [github].token_var 必须是有效变量名，不能以 ZV_HTTP_ 开头")
+	if !varName.MatchString(gh.TokenVar) {
+		return nil, errors.New(".zv.toml 的 [github].token_var 必须是有效变量名")
 	}
 	return gh, nil
 }
@@ -207,7 +206,7 @@ func parseProjectConfig(text string) (*projectConfig, error) {
 			} else {
 				cfg.Set = name
 			}
-		case "vars", "services", "ssh_key":
+		case "vars", "ssh_key":
 			items, ok := value.([]any)
 			if !ok {
 				items = []any{value}
@@ -224,8 +223,6 @@ func parseProjectConfig(text string) (*projectConfig, error) {
 			switch key {
 			case "vars":
 				cfg.Vars = names
-			case "services":
-				cfg.Services = names
 			case "ssh_key":
 				cfg.SSHKeys = names
 			}

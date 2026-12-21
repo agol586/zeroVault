@@ -128,8 +128,6 @@ extension VaultWorkspace {
             self.error = L("请检查 SSH 密钥在本机是否可用，以及公钥是否重复。")
         } catch VaultStore.ProjectDeclarationError.variables {
             self.error = L("请编辑环境变量集，检查变量名和配置大小后重试。")
-        } catch VaultStore.ProjectDeclarationError.restricted {
-            self.error = L("仅限 HTTP 代理，zv run 无法读取变量值。")
         } catch {
             self.error = L("请重新打开条目，解决版本冲突后重试。")
         }
@@ -482,11 +480,8 @@ struct AssetSummary: View {
                     }
                 }
             }
-            if let summary {
-                if let origin = summary.origin {
-                    LabeledContent(L("HTTP 服务"), value: origin).font(.callout)
-                }
-                Text(entry.isHTTPOnly ? L("仅限 HTTP 代理，zv run 无法读取变量值。") : L("获批后，zv run 启动的进程可以读取所选变量的明文。"))
+            if summary != nil {
+                Text(L("获批后，zv run 启动的进程可以读取所选变量的明文。"))
                     .font(.footnote).foregroundStyle(.secondary)
             } else {
                 Label(L("无法解析配置，请显示变量值后检查。"), systemImage: "exclamationmark.triangle")
@@ -516,7 +511,7 @@ struct AssetSummary: View {
         if (entry.kind == .ssh || entry.kind == .environment), let session = model.session {
             if !singleVersion {
                 Text(L("请重新打开条目，解决版本冲突后重试。")).foregroundStyle(.secondary)
-            } else if entry.kind == .environment && !entry.isHTTPOnly {
+            } else if entry.kind == .environment {
                 ProjectConfigurationRow(revision: revision, session: session, model: model)
                     .padding(12)
                     .vaultInsetPanel()
@@ -706,7 +701,7 @@ private struct SSHKeySetup: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if revision.value?.isHTTPOnly == false {
+            if revision.value != nil {
                 ProjectConfigurationRow(revision: revision, session: session, model: model)
                 Divider()
             }

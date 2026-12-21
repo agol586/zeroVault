@@ -74,10 +74,10 @@ enum AccessAcceptance {
             if request.source == "mcp_pair", request.project?.keys == ["fixture"] {
                 prompts += 1
                 switch nextPair {
-                case .normal: return revoked ? .deny : .pairStatus
+                case .normal: return revoked ? .deny : .pair
                 case .permitOnce:
                     nextPair = .normal
-                    return .pairStatus
+                    return .pair
                 case .awaitCancellation:
                     nextPair = .normal
                     return try await waitForCancellation()
@@ -419,6 +419,8 @@ enum AccessAcceptance {
         var previous: CLIPrompt?
         func nextPrompt() async throws -> (CLIPrompt, NSPanel) {
             try await waitUntil { model.cliPrompt != nil }
+            // Background clients first appear in the approval inbox.
+            if shown.isEmpty { model.showApprovalInbox() }
             guard let prompt = model.cliPrompt, model.pendingApprovalCount == 1,
                   let deadline = model.approvalDeadlines[prompt.id], shown.count == 1,
                   let panel = shown.first, panel.isVisible, panel.contentViewController != nil,
@@ -443,8 +445,8 @@ enum AccessAcceptance {
                 if cancel {
                     report("awaiting-cancel")
                     try await waitUntil { model.cliPrompt?.id != prompt.id }
-                } else if source == "mcp_pair", request.project?.keys == ["fixture"], request.project?.services == [] {
-                    model.answerCLI(prompt, .pairStatus)
+                } else if source == "mcp_pair", request.project?.keys == ["fixture"] {
+                    model.answerCLI(prompt, .pair)
                 } else if source == "mcp_ssh", request.sshKey == "fixture", request.argv.first == "/usr/bin/ssh",
                           request.argv.suffix(4) == ["-G", "-F", "/dev/null", "fixture.invalid"] {
                     model.answerCLI(prompt, .once)
@@ -474,14 +476,14 @@ enum AccessAcceptance {
         try await waitUntil { model.cliPrompt?.id != unlock.id }
         let (pair, pairPanel) = try await nextPrompt()
         guard case .approve(let approval) = pair, approval.source == "mcp_pair",
-              approval.project?.keys == ["fixture"], approval.project?.services == [],
+              approval.project?.keys == ["fixture"],
               pair.eventID == unlock.eventID, pair.id != unlock.id, unlockPanel !== pairPanel,
               !unlockPanel.isVisible, unlockPanel.contentViewController == nil,
               model.approvalDeadlines[unlock.id] == nil,
               let fresh = model.session, fresh != session, fresh.box == session.box,
               try await store.activeGrants(fresh).isEmpty, try await store.mcpStatus(fresh).connections.isEmpty
         else { throw Failure.unexpectedState }
-        model.answerCLI(pair, .pairStatus)
+        model.answerCLI(pair, .pair)
         let reconnect = try await commands.next()
         guard reconnect == "check-reconnect" || reconnect == "check-lifecycle", !pairPanel.isVisible,
               pairPanel.contentViewController == nil, model.pendingApprovalCount == 0 else { throw Failure.unexpectedState }
@@ -588,7 +590,7 @@ enum AccessAcceptance {
             guard case .approve(let next) = replacement, next.source == "mcp_pair",
                   next.box == session.box, next.project?.keys == ["fixture"], replacement.eventID != interruptedID
             else { throw Failure.unexpectedState }
-            model.answerCLI(replacement, .pairStatus)
+            model.answerCLI(replacement, .pair)
             guard try await commands.next() == "check-pair", !newPanel.isVisible,
                   let active = try await store.mcpStatus(current).connections.first, active.id != prior,
                   model.pendingApprovalCount == 0 else { throw Failure.unexpectedState }

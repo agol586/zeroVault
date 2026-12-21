@@ -105,11 +105,9 @@ public actor VaultStore {
     var cliGrants: [Session: [CLISessionGrant]] = [:]
     var mcpPairs: [UUID: MCPPairing] = [:]
     var pendingPairings: [UUID: String] = [:]
-    var agentTransfers: [UUID: [UUID: AgentTransfer]] = [:]
     var pendingGrants: [Session: Set<UUID>] = [:]
     var removingCloudCopies = Set<UUID>()
     var agentsPaused = false
-    var httpCalls: [UUID: [Date]] = [:]
     private var pending: PendingRestore?
     private var restoreAuthorization: Session?
     public static let archiveLimit = 64 * 1024 * 1024

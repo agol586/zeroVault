@@ -532,7 +532,7 @@ private struct VaultSwitchConfirmation: View {
                 let grants = try? await model.store?.activeGrants(value)
                 guard !Task.isCancelled else { return }
                 affected[value.box.id] = grants.map {
-                    Set($0.compactMap { $0.commandPreview ?? $0.originalCommand }).sorted()
+                    Set($0.map { $0.commandPreview ?? $0.originalCommand }).sorted()
                 } ?? [L("无法读取授权列表")]
             }
         }

@@ -292,10 +292,6 @@ struct VaultForm: View {
     @State private var accessChange: EnvironmentAccessChange?
     private var editedTags: [String] { tagDraft.tags }
 
-    private var httpOnly: Bool {
-        editedTags.contains { VaultName.key($0) == Entry.httpOnlyTag }
-    }
-
     private enum FormField: Hashable {
         case name, password, confirm, current, secret, pin, puk, recovery
 
@@ -966,13 +962,7 @@ struct VaultForm: View {
             }
         case .environment:
             SensitiveTextEditor(.environment, text: $text, isNew: isNewEntry)
-            Toggle(L("仅限 HTTP 代理"), isOn: Binding(
-                get: { httpOnly },
-                set: { if $0 != httpOnly { tagDraft.toggle(Entry.httpOnlyTag) } }
-            ))
-            .accessibilityIdentifier("environment.httpOnly")
-            Text(httpOnly ? L("启用 http-only 标签后，zv run 无法读取此变量集。") :
-                    L("获批后，zv run 启动的进程可以读取所选变量的明文。"))
+            Text(L("获批后，zv run 启动的进程可以读取所选变量的明文。"))
                 .font(.footnote).foregroundStyle(.secondary)
         case .seed: walletEditor
         case .sshPublic:

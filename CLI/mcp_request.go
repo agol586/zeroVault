@@ -14,7 +14,7 @@ import (
 )
 
 func (cfg projectSnapshot) mcpScope(clean bool) *mcpProject {
-	return &mcpProject{DirectoryID: cfg.directory, Services: []string{}, Keys: append([]string{}, cfg.SSHKeys...),
+	return &mcpProject{DirectoryID: cfg.directory, Keys: append([]string{}, cfg.SSHKeys...),
 		Credentials: cfg.Credentials, Clean: clean, configPath: cfg.Path, declaredVault: cfg.Vault}
 }
 

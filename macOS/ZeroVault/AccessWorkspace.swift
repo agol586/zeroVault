@@ -114,21 +114,16 @@ struct CLIDeliveryDetails: View {
 }
 
 extension ActiveGrant {
-    var isMCPCommand: Bool { connection != nil && originalCommand != nil }
-
-    var scopeSummary: String {
-        connectionID == nil || isMCPCommand ? CLIDeliveryPresentation(scope).summary : scope.joined(separator: ", ")
-    }
+    var scopeSummary: String { CLIDeliveryPresentation(scope).summary }
 
     var revocationSummary: String {
         var parts = [expires == nil ? L("长期规则") : L("本次会话"), location, scopeSummary]
         if let directoryID { parts.append(L("目录标识") + " " + directoryID) }
-        if let connection, let originalCommand {
+        if let connection {
             parts += [commandPreview ?? originalCommand, L("仅此命令及相同参数"), L("仅返回退出状态"),
                       connection.displayName, L("撤销本条授权后保留 MCP 连接。")]
         } else if let redact { parts.append(CLIOutputMode.label(redact)) }
         if let sshKey { parts.append(L("SSH 密钥") + " " + sshKey) }
-        if let connection, !isMCPCommand { parts.append(connection.revocationSummary) }
         parts.append(AccessTarget.grant(id).label)
         return parts.joined(separator: " · ")
     }
@@ -561,7 +556,7 @@ struct AccessWorkspace: View {
                 if !visible.isEmpty { Text(visible.count.formatted()).foregroundStyle(.secondary) }
                 Spacer()
             }
-            if visible.contains(where: { $0.connection == nil && $0.originalCommand != nil }) {
+            if visible.contains(where: { $0.connection == nil }) {
                 Text(L("相同范围内的其他命令也能复用 CLI 授权。"))
                     .font(.callout).foregroundStyle(.secondary)
             }
@@ -585,16 +580,10 @@ struct AccessWorkspace: View {
                    expires: grant.expires, connection: false,
                    history: { history(.grant(grant.id, connection: grant.connectionID)) }) {
             if let connection = grant.connection {
-                if let command = grant.originalCommand {
-                    let preview = grant.commandPreview ?? command
-                    Label(preview, systemImage: "terminal").lineLimit(1).truncationMode(.middle).help(preview)
-                    Text(L("仅此命令及相同参数") + " · " + L("仅返回退出状态"))
-                    Text(verbatim: grant.scopeSummary).font(.callout.monospaced())
-                } else {
-                    Label(grant.location, systemImage: "globe").fontWeight(.medium)
-                    Text(verbatim: grant.scopeSummary).font(.callout.monospaced()).lineLimit(2)
-                    ResponseScope(returnsOutput: connection.returnsOutput)
-                }
+                let preview = grant.commandPreview ?? grant.originalCommand
+                Label(preview, systemImage: "terminal").lineLimit(1).truncationMode(.middle).help(preview)
+                Text(L("仅此命令及相同参数") + " · " + L("仅返回退出状态"))
+                Text(verbatim: grant.scopeSummary).font(.callout.monospaced())
                 Button {
                     if filter == nil || filter == .connection(connection.id) {
                         navigation.returningTo = .connection(connection.id)
@@ -613,8 +602,8 @@ struct AccessWorkspace: View {
                 if let environment = delivery.rows.last {
                     Text(verbatim: environment.label + " · " + environment.value).foregroundStyle(.secondary)
                 }
-                if let command = grant.originalCommand, VaultStore.isInterpreter(command) {
-                    Label(L("解释器命令") + " · " + command, systemImage: "exclamationmark.triangle")
+                if VaultStore.isInterpreter(grant.originalCommand) {
+                    Label(L("解释器命令") + " · " + grant.originalCommand, systemImage: "exclamationmark.triangle")
                         .foregroundStyle(VaultPalette.warning).lineLimit(2).truncationMode(.middle)
                 }
                 if let redact = grant.redact {
@@ -624,24 +613,13 @@ struct AccessWorkspace: View {
                 }
             }
             if let key = grant.sshKey { Label(key, systemImage: "key").lineLimit(1).truncationMode(.middle) }
-            if let reads = grant.remainingReads {
-                if reads == 0 {
-                    Label(L("读取次数已用完，仍可撤销进行中的请求"), systemImage: "hourglass")
-                } else {
-                    Label(L("剩余读取次数") + " · " + String(reads), systemImage: "number")
-                }
-            }
         } details: {
             if let connection = grant.connection {
-                if let command = grant.originalCommand {
-                    LabeledContent(L("运行命令"), value: grant.commandPreview ?? command)
-                    CLIDeliveryDetails(scope: grant.scope)
-                } else {
-                    LabeledContent(L("匹配规则"), value: grant.scopeSummary)
-                }
+                LabeledContent(L("运行命令"), value: grant.commandPreview ?? grant.originalCommand)
+                CLIDeliveryDetails(scope: grant.scope)
                 LabeledContent(L("连接标识"), value: connection.id.uuidString)
             } else {
-                if let command = grant.originalCommand { LabeledContent(L("首次申请命令"), value: command) }
+                LabeledContent(L("首次申请命令"), value: grant.originalCommand)
                 CLIDeliveryDetails(scope: grant.scope)
                 if let redact = grant.redact { CLIOutputMode(redact: redact) }
                 if let key = grant.sshKey { LabeledContent(L("SSH 密钥"), value: key) }

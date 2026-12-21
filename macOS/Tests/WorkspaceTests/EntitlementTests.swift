@@ -1,7 +1,6 @@
 import XCTest
 
 final class EntitlementTests: XCTestCase {
-    /// `http_request` makes outbound HTTPS calls from the sandboxed host, which needs com.apple.security.network.client.
     func testHostTargetsAllowOutgoingNetwork() throws {
         let project = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("ZeroVault.xcodeproj/project.pbxproj")

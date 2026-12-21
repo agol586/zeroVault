@@ -93,7 +93,7 @@ func TestGHRefusesTokenOutputBeforeBroker(t *testing.T) {
 func TestGHValidationBeforeBroker(t *testing.T) {
 	b := mockGH(t, "ssh_key = ['deploy']\n"+ghProject, "exit 9")
 	for _, args := range []string{"", "--", "--host github.com", "--host https://mock.invalid api",
-		"--host mock.invalid api", "--vault Other api", "--set Other api", "--token-var OTHER api", "--host= api", "--token-var= api", "--token-var ZV_HTTP_TOKEN api", "--token-var 1bad api",
+		"--host mock.invalid api", "--vault Other api", "--set Other api", "--token-var OTHER api", "--host= api", "--token-var= api", "--token-var 1bad api",
 		"--vault= api", "--set= api", "--ssh-key other api", "--timeout -1s api", "--timeout 0 api", "--timeout bad api"} {
 		if err := runGH(strings.Fields(args), io.Discard, io.Discard, ghTerminal, b); err == nil || len(b.requests) != 0 {
 			t.Errorf("%q: %v (%d requests)", args, err, len(b.requests))

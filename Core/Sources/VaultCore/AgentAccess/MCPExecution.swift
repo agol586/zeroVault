@@ -131,11 +131,10 @@ extension VaultStore {
                 guard let revision = current[set], let entry = revision.value,
                       let names = pair.info.project.credentials?[set], !names.contains(where: MCPExecution.protected)
                 else { throw CLIError.refused }
-                guard !entry.isHTTPOnly else { throw CLIError.httpOnly }
                 if request.sshKey != nil, names.contains(where: {
                     $0 == "GIT_CONFIG_COUNT" || $0.hasPrefix("GIT_CONFIG_KEY_") || $0.hasPrefix("GIT_CONFIG_VALUE_")
                 }) { throw CLIError.refused }
-                let fields = try EnvironmentSet.variables(EnvironmentSet.parse(entry.secret))
+                let fields = try EnvironmentSet.parse(entry.secret)
                 let part = try CLIEnvironmentDelivery().resolve(names, fields: fields, reserved: Set(values.keys))
                 values.merge(part.values) { original, _ in original }
                 sets[set] = names
@@ -163,7 +162,7 @@ extension VaultStore {
                 source: attempt.source, sshKey: request.sshKey, pair: pair, redact: nil)
             var approval = CLIApprovalRequest(id: attempt.id, box: session.box, set: execution.sets.joined(separator: " · "), item: selected.item,
                 variables: scopeNames, argv: request.argv, cwd: request.cwd, highRisk: highRisk,
-                interpreter: Self.isInterpreter(executable), source: attempt.source, sshKey: request.sshKey, http: nil, afterUnlock: false)
+                interpreter: Self.isInterpreter(executable), source: attempt.source, sshKey: request.sshKey, afterUnlock: false)
             if !highRisk && !approval.interpreter && MCPCommandBinding.isSystemBinary(executable) {
                 scope.command = try MCPCommandBinding(request, revisions: revisions, keyRevision: ssh?.revision)
                 scope.commandPreview = preview

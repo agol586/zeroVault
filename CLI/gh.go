@@ -137,8 +137,8 @@ func runGH(args []string, stdout, stderr io.Writer, terminal func(io.Writer) boo
 	}
 	gh.Set = gh.setName(*set, cfg.Set)
 	gh.TokenVar = cmp.Or(*token, gh.TokenVar, os.Getenv("ZV_GITHUB_TOKEN_VAR"))
-	if !validSourceName(gh.TokenVar) {
-		return errors.New("请用 --token-var 或 [github].token_var 指定有效变量名，不能以 ZV_HTTP_ 开头")
+	if !varName.MatchString(gh.TokenVar) {
+		return errors.New("请用 --token-var 或 [github].token_var 指定有效变量名")
 	}
 	if gh.Set == "" {
 		return errors.New("请用 --set 或 .zv.toml 指定 GitHub 变量集")

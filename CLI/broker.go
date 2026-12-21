@@ -17,11 +17,10 @@ import (
 	"time"
 )
 
-const localProtocol = 7
+const localProtocol = 8
 
 type mcpProject struct {
 	DirectoryID string              `json:"directoryID"`
-	Services    []string            `json:"services"`
 	Keys        []string            `json:"keys"`
 	Credentials map[string][]string `json:"credentials,omitempty"`
 	Clean       bool                `json:"clean,omitzero"`
@@ -56,32 +55,21 @@ type request struct {
 	Vars []string `json:"vars,omitzero"`
 }
 
-type serviceView struct {
-	Name  string   `json:"name"`
-	Base  string   `json:"base"`
-	Allow []string `json:"allow"`
-}
-
 type capabilityName struct {
 	Name string `json:"name"`
 }
 
-// Only ordinary CLI queries can include variable names and HTTP service names.
+// Only ordinary CLI queries can include variable names.
 type capabilities struct {
 	Sets []struct {
 		Name      string   `json:"name"`
 		Variables []string `json:"variables"`
 	} `json:"sets"`
-	SSHKeys  []capabilityName `json:"ssh_keys"`
-	Services []serviceView    `json:"services"`
-}
-
-func validSourceName(name string) bool {
-	return varName.MatchString(name) && !strings.HasPrefix(name, "ZV_HTTP_")
+	SSHKeys []capabilityName `json:"ssh_keys"`
 }
 
 func (caps capabilities) valid(paired bool) bool {
-	if caps.Sets == nil || caps.SSHKeys == nil || caps.Services == nil || paired && len(caps.Services) != 0 {
+	if caps.Sets == nil || caps.SSHKeys == nil {
 		return false
 	}
 	for _, set := range caps.Sets {
@@ -89,18 +77,13 @@ func (caps capabilities) valid(paired bool) bool {
 			return false
 		}
 		for _, name := range set.Variables {
-			if !validSourceName(name) {
+			if !varName.MatchString(name) {
 				return false
 			}
 		}
 	}
 	for _, key := range caps.SSHKeys {
 		if !validScopeName(key.Name) {
-			return false
-		}
-	}
-	for _, service := range caps.Services {
-		if !validScopeName(service.Name) || service.Base != "" || service.Allow != nil {
 			return false
 		}
 	}
@@ -326,7 +309,7 @@ func (req request) decodeValues(data []byte) (*cliDelivery, error) {
 		return nil, refused
 	}
 	for name, value := range response.Values {
-		if !validSourceName(name) || (!whole && !expected[name]) || strings.IndexByte(value, 0) >= 0 {
+		if !varName.MatchString(name) || (!whole && !expected[name]) || strings.IndexByte(value, 0) >= 0 {
 			return nil, refused
 		}
 	}
@@ -429,11 +412,10 @@ func (b *socketBroker) lease(req request) string {
 	}
 	data, err := readFrame(conn)
 	var ack struct {
-		OK            bool  `json:"ok"`
-		Version       int   `json:"version"`
-		ReturnsOutput *bool `json:"returnsOutput"`
+		OK      bool `json:"ok"`
+		Version int  `json:"version"`
 	}
-	if !detach() || err != nil || decodeWire(data, &ack) != nil || !ack.OK || ack.Version != localProtocol || ack.ReturnsOutput == nil || *ack.ReturnsOutput {
+	if !detach() || err != nil || decodeWire(data, &ack) != nil || !ack.OK || ack.Version != localProtocol {
 		conn.Close()
 		return ""
 	}

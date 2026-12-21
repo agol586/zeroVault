@@ -611,13 +611,13 @@ final class VaultStoreTests: XCTestCase {
         let initial = try await store.versions(of: item, session: session)
         let original = try XCTUnwrap(initial.first)
         XCTAssertEqual(original.environmentRestrictions, [])
-        entry.tags = ["HTTP-ONLY", "production", "mock-private-tag"]
+        entry.tags = ["production", "mock-private-tag"]
         try await store.save(entry, item: item, parents: [original.id], session: session)
         let rows = try await store.versions(of: item, session: session)
-        XCTAssertEqual(rows.map(\.environmentRestrictions), [[.httpOnly, .highRisk], []])
+        XCTAssertEqual(rows.map(\.environmentRestrictions), [[.highRisk], []])
         try await store.restoreVersion(original.id, of: item, currentHeads: [rows[0].id], session: session)
         let restored = try await store.versions(of: item, session: session)
-        XCTAssertEqual(restored.map(\.environmentRestrictions), [[], [.httpOnly, .highRisk], []])
+        XCTAssertEqual(restored.map(\.environmentRestrictions), [[], [.highRisk], []])
     }
 
     func testVersionHistoryRecoversDeletionAndRejectsStaleSelection() async throws {

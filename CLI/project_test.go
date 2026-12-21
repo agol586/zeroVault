@@ -18,10 +18,6 @@ func TestParseProjectConfig(t *testing.T) {
 vault = "团队箱"
 set = 'dev'
 vars = ["API_TOKEN", "DB_PASSWORD"] # 变量名
-services = [
-  "github",
-  "stripe",
-]
 ssh_key = "deploy"
 
 [map]
@@ -31,7 +27,7 @@ API_TOKEN = "TOKEN"
 		t.Fatal(err)
 	}
 	want := &projectConfig{Vault: "团队箱", Set: "dev", Vars: []string{"API_TOKEN", "DB_PASSWORD"},
-		Services: []string{"github", "stripe"}, SSHKeys: []string{"deploy"}, Map: [][2]string{{"API_TOKEN", "TOKEN"}}}
+		SSHKeys: []string{"deploy"}, Map: [][2]string{{"API_TOKEN", "TOKEN"}}}
 	if !reflect.DeepEqual(cfg, want) {
 		t.Fatalf("%+v", cfg)
 	}
@@ -39,7 +35,7 @@ API_TOKEN = "TOKEN"
 		`API_TOKEN = "synthetic-secret"`, `password = "x"`, `vars = ["1bad"]`, `[other]`, "vault = 1",
 		"vars = [\"A\"\n", `vars = ["A"]` + "\n[map]\nB = \"C\"", "set = \"a\"\nset = \"b\"",
 		"[map]\nA = 'B'\nA = 'C'", "vault = 'a' 'b'", `set = "mock\nname"`,
-		`ssh_key = ["mock\rkey"]`, `services = ["mock\u0000service"]`, "vault = '\xff'",
+		`ssh_key = ["mock\rkey"]`, `ssh_key = ["mock\u0000service"]`, "vault = '\xff'",
 	} {
 		if _, err := parseProjectConfig(bad); err == nil {
 			t.Fatalf("accepted %q", bad)
@@ -50,15 +46,14 @@ API_TOKEN = "TOKEN"
 func TestProjectTOMLSchema(t *testing.T) {
 	cfg, err := parseProjectConfig(`"vault" = "mock\u0023vault" # comment
 set = 'mock\141'
-services = ["mock, #1", 'mock #2',]
 vars = []
-ssh_key = []`)
-	want := &projectConfig{Vault: "mock#vault", Set: `mock\141`, Services: []string{"mock, #1", "mock #2"}, Vars: []string{}, SSHKeys: []string{}}
+ssh_key = ["mock, #1", 'mock #2',]`)
+	want := &projectConfig{Vault: "mock#vault", Set: `mock\141`, Vars: []string{}, SSHKeys: []string{"mock, #1", "mock #2"}}
 	if err != nil || !reflect.DeepEqual(cfg, want) {
 		t.Fatalf("decoded %+v, error %v", cfg, err)
 	}
 	for _, bad := range []string{
-		`vault = "\141"`, `services = [true, "mock"]`, `vars = [[]]`, `map = []`,
+		`vault = "\141"`, `ssh_key = [true, "mock"]`, `vars = [[]]`, `map = []`,
 		`Vault = "mock"`, `ssh_key = {name = "mock"}`, `map.X.Y = "Z"`,
 		"vars = []\n\"vars\" = ['MOCK']", `map = {X = "Y", "X" = "Z"}`,
 	} {
@@ -395,7 +390,7 @@ func TestEmptyScopeNeverSelectsDefaults(t *testing.T) {
 		}
 	}
 	for _, arg := range []string{
-		`vault = "  "`, `set = "  "`, `services = ["  "]`, `ssh_key = "  "`,
+		`vault = "  "`, `set = "  "`, `ssh_key = ["  "]`, `ssh_key = "  "`,
 	} {
 		if _, err := parseProjectConfig(arg); err == nil {
 			t.Errorf("accepted blank project name in %s", arg)
@@ -476,10 +471,10 @@ func TestGitHubProjectRejectsInvalidFields(t *testing.T) {
 	const valid = "[github]\ntoken_var='TOKEN'\n"
 	for _, config := range []string{
 		"github=42", "github=[]", "[github]", "[github]\nhost='github.com'",
-		"[github]\ntoken_var='ZV_HTTP_KEY'", "[github]\ntoken_var='1bad'",
+		"[github]\ntoken_var='1bad'",
 		"[github]\ntoken_var=false", valid + "token_var='DUPLICATE'",
 		valid + "host=42", valid + "set=[]", valid + "set='  '", valid + "ssh_key=''", "[github]\ntoken_var='' ",
-		valid + "MOCK_PRIVATE_MARKER='mock'", valid + "Host='mock'", valid + "http-only=true",
+		valid + "MOCK_PRIVATE_MARKER='mock'", valid + "Host='mock'",
 		"ssh_key=['deploy']\n" + valid + "ssh_key='other'", "ssh_key=[]\n" + valid + "ssh_key='deploy'",
 	} {
 		if _, err := parseProjectConfig(config); err == nil || strings.Contains(err.Error(), "MOCK_PRIVATE_MARKER") {
@@ -544,7 +539,7 @@ func TestMCPCredentialsRequireExplicitVariableNames(t *testing.T) {
 	for _, declaration := range []string{
 		"mcp.clean = true", "mcp.credentials = []", "mcp.credentials.set = 'MOCK'",
 		"mcp.credentials.set = []", "mcp.credentials.set = ['MOCK','MOCK']",
-		"mcp.credentials.set = ['ZV_HTTP_AUTH']", "mcp.credentials.set = ['KEY=mock-private']",
+		"mcp.credentials.set = ['KEY=mock-private']",
 		"mcp.credentials.set = ['MOCK','PATH']", "mcp.credentials.set = ['SSH_AUTH_SOCK']",
 		"mcp.credentials.set = ['GIT_SSH_COMMAND']", "mcp.credentials.set = ['GIT_SSH_VARIANT']",
 		"mcp.credentials.set = ['DYLD_MOCK']", "mcp.credentials.set = ['LD_MOCK']",
@@ -559,7 +554,7 @@ func TestMCPCredentialsRequireExplicitVariableNames(t *testing.T) {
 func TestMCPCredentialScopeCannotExpandDuringPairing(t *testing.T) {
 	root := pairedProject(t)
 	b := changedProjectBroker{newFake(), func() {
-		if err := os.WriteFile(filepath.Join(root, projectConfigName), []byte("vault='合成箱'\nservices=['github']\nssh_key='deploy'\n[mcp.credentials]\ndev=['API_TOKEN','OTHER']\n"), 0600); err != nil {
+		if err := os.WriteFile(filepath.Join(root, projectConfigName), []byte("vault='合成箱'\nssh_key='deploy'\n[mcp.credentials]\ndev=['API_TOKEN','OTHER']\n"), 0600); err != nil {
 			t.Fatal(err)
 		}
 	}}

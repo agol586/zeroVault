@@ -87,7 +87,7 @@ func TestInitInvalidFlagsAndNonTTY(t *testing.T) {
 		nil, {"--force"}, {"extra"}, {"--vault="}, {"--set", " "}, {"--ssh-key", "a\nb"},
 		{"--vars", "A=MOCK_MARKER"}, {"--github-host", "github.com"},
 		{"--github-host", "https://mock.example", "--github-token-var", "TOKEN"},
-		{"--github-token-var", "ZV_HTTP_TOKEN"}, {"--github-token-var", "TOKEN=MOCK_MARKER"},
+		{"--github-token-var", "TOKEN=MOCK_MARKER"},
 		{"--github-token-var", "TOKEN", "--ssh-key", "work", "--github-ssh-key", "other", "--check"},
 		{"--vars", strings.Repeat("A", projectConfigLimit)},
 	} {

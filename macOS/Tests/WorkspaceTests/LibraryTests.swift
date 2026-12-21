@@ -25,8 +25,6 @@ final class LibraryTests: XCTestCase {
         defer { L10n.setOverride(.system) }
         var unrestricted = Entry(kind: .environment, title: "Mock", secret: "TOKEN=mock")
         unrestricted.tags = ["mock-private-tag"]
-        var proxy = unrestricted
-        proxy.tags = ["HTTP-Only"]
         var production = unrestricted
         production.tags = ["production"]
         func row(_ entry: Entry?, head: Bool = true) -> RevisionSummary {
@@ -34,25 +32,21 @@ final class LibraryTests: XCTestCase {
                             isDeleted: entry == nil, isHead: head, environmentRestrictions: entry?.environmentRestrictions)
         }
         let selected = row(unrestricted)
-        let restricted = row(proxy)
         let highRisk = row(production)
         let deleted = row(nil)
-        let rows = [selected, restricted, highRisk, deleted]
+        let rows = [selected, highRisk, deleted]
         for language in [AppLanguage.en, .zhHans] {
             L10n.setOverride(language)
-            let edit = try XCTUnwrap(EnvironmentAccessChange(from: [unrestricted, proxy, production], to: unrestricted))
+            let edit = try XCTUnwrap(EnvironmentAccessChange(from: [unrestricted, production], to: unrestricted))
             let message = VersionChoice(selected, in: rows).confirmationMessage
             XCTAssertTrue(message.contains(edit.message))
-            XCTAssertTrue(message.contains("HTTP"))
             XCTAssertTrue(message.contains("MCP"))
             XCTAssertFalse(message.contains(unrestricted.secret))
             XCTAssertFalse(message.contains("mock-private-tag"))
-            XCTAssertFalse(VersionChoice(deleted, in: rows).confirmationMessage.contains("HTTP"))
-            let partial = VersionChoice(restricted, in: rows).confirmationMessage
-            XCTAssertFalse(partial.contains("HTTP"))
-            XCTAssertTrue(partial.contains("MCP"))
-            let older = VersionChoice(row(unrestricted, head: false), in: [selected, row(proxy, head: false)])
-            XCTAssertFalse(older.confirmationMessage.contains("HTTP"))
+            XCTAssertFalse(VersionChoice(deleted, in: rows).confirmationMessage.contains(edit.message))
+            XCTAssertFalse(VersionChoice(highRisk, in: rows).confirmationMessage.contains(edit.message))
+            let older = VersionChoice(row(unrestricted, head: false), in: [selected, row(production, head: false)])
+            XCTAssertFalse(older.confirmationMessage.contains(edit.message))
         }
     }
 
@@ -324,7 +318,7 @@ final class LibraryTests: XCTestCase {
     }
 
     func testStoredTagsNeverBecomeInputOrSplitIntoPolicyTags() {
-        let stored = ["team,http-only", "mock，production", "Café"]
+        let stored = ["team,high-risk", "mock，production", "Café"]
         var draft = EntryTagDraft(selected: stored)
         XCTAssertEqual(draft.tags, stored)
         draft.input = " QA, café，Dev "
@@ -332,26 +326,24 @@ final class LibraryTests: XCTestCase {
         XCTAssertEqual(draft.tags, stored + ["QA", "Dev", "Review"])
         XCTAssertTrue(draft.input.isEmpty)
         draft.toggle("qa")
-        draft.toggle("TEAM,http-only")
+        draft.toggle("TEAM,high-risk")
         XCTAssertEqual(draft.tags, ["mock，production", "Café", "Dev", "Review"])
         var entry = Entry(kind: .environment, title: "Mock", secret: "TOKEN=mock")
         entry.tags = draft.tags
-        XCTAssertFalse(entry.isHTTPOnly)
         XCTAssertFalse(entry.isHighRisk)
     }
 
     func testEnvironmentAccessConfirmationTracksEffectiveRestrictions() throws {
         var previous = Entry(kind: .environment, title: "Mock", secret: "TOKEN=mock")
-        previous.tags = ["HTTP-ONLY", "Production", "high-risk"]
+        previous.tags = ["Production", "high-risk"]
         var edited = previous
-        edited.tags = ["http-only", "HIGH-RISK", "QA"]
+        edited.tags = ["HIGH-RISK", "QA"]
         XCTAssertNil(EnvironmentAccessChange(from: [previous], to: edited))
         XCTAssertNil(EnvironmentAccessChange(from: [], to: edited))
-        for tags in [["production"], ["http-only"], []] {
+        for tags in [["QA"], []] {
             edited.tags = tags
             let change = try XCTUnwrap(EnvironmentAccessChange(from: [previous], to: edited))
             XCTAssertEqual(change.entry, edited)
-            XCTAssertEqual(change.message.contains("HTTP"), !edited.isHTTPOnly)
             XCTAssertEqual(change.message.contains("MCP"), !edited.isHighRisk)
             XCTAssertFalse(change.message.contains(edited.secret))
             XCTAssertNil(EnvironmentAccessChange(from: [edited], to: previous))

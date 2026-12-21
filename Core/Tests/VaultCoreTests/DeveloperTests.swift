@@ -217,7 +217,7 @@ final class DeveloperTests: XCTestCase {
     }
 
     func testMCPSSHExecutablePolicy() {
-        let project = MCPProject(directoryID: "mock", services: [], keys: ["deploy"])
+        let project = MCPProject(directoryID: "mock", keys: ["deploy"])
         let allowed = ["/usr/bin/ssh", "/usr/bin/git", "/opt/homebrew/bin/git", "/usr/local/bin/git",
                        "/opt/homebrew/Cellar/git/2.47.0/bin/git", "/usr/local/Cellar/git/2.47.0/bin/git"]
         let denied = ["/tmp/git", "/opt/homebrew/bin/ssh", "/usr/bin/ssh-keygen", "/usr/local/Cellar/git/2/bin/ssh"]

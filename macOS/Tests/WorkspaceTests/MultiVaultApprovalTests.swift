@@ -36,7 +36,7 @@ final class MultiVaultApprovalTests: XCTestCase {
         let detail = model.detailID
         let activity = model.lastActivity
         func connect(_ box: Box) -> Task<MCPPairing, Error> {
-            let project = MCPProject(directoryID: box.id.uuidString, services: [], keys: ["mock-key"])
+            let project = MCPProject(directoryID: box.id.uuidString, keys: ["mock-key"])
             let lease = RunRequest(vault: box.name, cwd: "/private/tmp/" + box.name, op: "lease", source: "mcp",
                                    lease: UUID().uuidString, project: project)
             return Task { try await store.pairMCP(lease, pid: 42, host: host) }
@@ -69,7 +69,7 @@ final class MultiVaultApprovalTests: XCTestCase {
         model.focusCLI(first)
         XCTAssertTrue(panel === shown.last)
         XCTAssertEqual(model.approvalDeadlines[first.id], deadline)
-        model.answerCLI(first, .pairStatus)
+        model.answerCLI(first, .pair)
         model.answerCLI(first, .deny)
         let pair = try await other.value
         XCTAssertEqual(pair.session, b)
@@ -80,7 +80,7 @@ final class MultiVaultApprovalTests: XCTestCase {
         model.showApprovalInbox(matching: ids)
         XCTAssertEqual(shown.count, 2)
         model.focusCLI(second, at: try XCTUnwrap(model.approvalDeadlines[second.id]))
-        model.answerCLI(second, .pairStatus)
+        model.answerCLI(second, .pair)
         do { _ = try await local.value; XCTFail("Expired request was approved") }
         catch CLIError.timedOut {}
         XCTAssertTrue(model.approvalGroups.isEmpty)

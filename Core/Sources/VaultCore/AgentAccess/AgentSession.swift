@@ -5,11 +5,6 @@ public struct MCPStatus: Equatable, Sendable {
     public let paused: Bool
 }
 
-struct AgentTransfer {
-    let grantID: UUID?
-    let task: Task<(HTTPURLResponse, Data, Bool), Error>
-}
-
 private extension MCPPairing {
     func hasExpired(at time: Date) -> Bool {
         info.expires <= time || deadline <= .now
@@ -20,26 +15,8 @@ extension VaultStore {
     func endCLILease(_ pair: MCPPairing) {
         let id = pair.lease
         guard mcpPairs[id]?.id == pair.id else { return }
-        if let transfers = agentTransfers.removeValue(forKey: id) {
-            for transfer in transfers.values { transfer.task.cancel() }
-        }
         mcpPairs[id] = nil
         cliGrants[pair.session]?.removeAll { $0.lease == id }
-    }
-
-    /// The final allowed read can outlive its grant in the reusable-grants list.
-    func cancelAgentTransfers(grantID: UUID, session: Session) -> MCPPairing? {
-        for pair in mcpPairs.values where pair.session == session {
-            guard let transfers = agentTransfers[pair.lease] else { continue }
-            var cancelled = false
-            for (request, transfer) in transfers where transfer.grantID == grantID {
-                agentTransfers[pair.lease]?[request] = nil
-                transfer.task.cancel()
-                cancelled = true
-            }
-            if cancelled { return pair }
-        }
-        return nil
     }
 
     /// Stop ephemeral developer access without locking the vault or removing saved rules.
@@ -91,34 +68,6 @@ extension VaultStore {
         }
     }
 
-    func sendAgentRequest(_ request: URLRequest, via transport: HTTPTransport, limit: Int,
-                          pair: MCPPairing, grantID: UUID?) async throws -> (HTTPURLResponse, Data, Bool) {
-        guard isActiveMCP(pair) else { throw CLIError.refused }
-        let id = UUID()
-        let transfer = Task {
-            try Task.checkCancellation()
-            let response: (HTTPURLResponse, Data, Bool)
-            do { response = try await transport.send(request, limit) }
-            catch is CancellationError { throw CancellationError() }
-            catch {
-                try Task.checkCancellation()
-                // Keep only the timeout classification. Never propagate URLSession userInfo.
-                let timedOut = (error as? URLError)?.code == .timedOut
-                throw URLError(timedOut ? .timedOut : .cannotLoadFromNetwork)
-            }
-            // A transport can finish normally after cancellation. Never forward its response.
-            try Task.checkCancellation()
-            return response
-        }
-        agentTransfers[pair.lease, default: [:]][id] = AgentTransfer(grantID: grantID, task: transfer)
-        defer { agentTransfers[pair.lease]?[id] = nil }
-        return try await withTaskCancellationHandler {
-            let response = try await transfer.value
-            guard agentTransfers[pair.lease]?[id] != nil, !transfer.isCancelled else { throw CancellationError() }
-            return response
-        } onCancel: { transfer.cancel() }
-    }
-
     func pruneExpiredMCP(_ session: Session, at time: Date) {
         for pair in mcpPairs.values where pair.session == session && pair.hasExpired(at: time) {
             expireMCP(pair)
@@ -168,18 +117,18 @@ extension VaultStore {
             let identity = UUID()
             var prompt = CLIApprovalRequest(id: attempt.id, box: session.box, set: "", item: identity, variables: [],
                                             argv: [], cwd: request.cwd, highRisk: false, interpreter: false,
-                                            source: "mcp_pair", sshKey: nil, http: nil, afterUnlock: attempt.afterUnlock)
+                                            source: "mcp_pair", sshKey: nil, afterUnlock: attempt.afterUnlock)
             prompt.project = project
             prompt.bridgePID = pid
             let decision = try await ask(prompt, host: host, attempt: &attempt)
             try Task.checkCancellation()
             _ = try key(session)
             guard pendingPairings[attempt.id] != nil, mcpPairs[id] == nil,
-                  decision == .pairStatus || decision == .pairOutput else { throw CLIError.refused }
+                  decision == .pair else { throw CLIError.refused }
             let info = MCPConnectionInfo(id: identity, pid: pid, directory: request.cwd, project: project,
-                expires: now().addingTimeInterval(AgentPolicy.lifetime), returnsOutput: decision == .pairOutput)
+                expires: now().addingTimeInterval(AgentPolicy.lifetime))
             let pair = MCPPairing(info: info, session: session, lease: id, deadline: .now.advanced(by: .seconds(AgentPolicy.lifetime)))
-            try recordAgentEvent(info.returnsOutput ? .output : .status, pair: pair, request: attempt)
+            try recordAgentEvent(.pair, pair: pair, request: attempt)
             mcpPairs[id] = pair
             return pair
         } catch {

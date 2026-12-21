@@ -689,15 +689,12 @@ extension MenuTests {
         XCTAssertNil(board.string(forType: .string))
     }
 
-    func testCLIProjectRejectsMissingOrRestrictedVariablesAndOmitsPrivateKey() throws {
+    func testCLIProjectRejectsMissingVariablesAndOmitsPrivateKey() throws {
         func declaration(_ entry: Entry) throws -> String {
             let revision = Revision(id: UUID(), item: UUID(), parents: [], value: entry)
             return try VaultStore.cliProjectDeclaration(for: revision, vault: "Mock", heads: [revision])
         }
-        var env = Entry(kind: .environment, title: "mock", secret: "")
-        XCTAssertThrowsError(try declaration(env))
-        env.secret = "TOKEN=mock"
-        env.tags = ["http-only"]
+        let env = Entry(kind: .environment, title: "mock", secret: "")
         XCTAssertThrowsError(try declaration(env))
         let key = Entry(kind: .ssh, title: "mock-key", secret: try SSHIdentity.generate(.ed25519))
         XCTAssertEqual(try declaration(key), "vault = \"Mock\"\nssh_key = [\"mock-key\"]\n")

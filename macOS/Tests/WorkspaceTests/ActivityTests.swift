@@ -9,7 +9,7 @@ import XCTest
 @MainActor
 final class ActivityTests: XCTestCase {
     private func access(_ source: String, id: UUID = UUID(), box: UUID = UUID(), time: Date = .distantPast,
-                        result: CLIAuditEvent.Result = .released, action: String = "pair-status") -> CLIAuditEvent {
+                        result: CLIAuditEvent.Result = .released, action: String = "pair") -> CLIAuditEvent {
         CLIAuditEvent(id: id, time: time, source: source, result: result, tier: nil, box: box,
                       item: nil, variables: [action], argv0: "fixture", cwd: "/tmp/demo")
     }
@@ -122,10 +122,10 @@ final class ActivityTests: XCTestCase {
         let box = Box(id: UUID(), name: "Mock")
         for language in [AppLanguage.en, .zhHans] {
             L10n.setOverride(language)
-            for source in ["zv", "mcp_pair", "mcp_http", "mcp_ssh", "mcp_run"] {
+            for source in ["zv", "mcp_pair", "mcp_ssh", "mcp_run"] {
                 var request = CLIApprovalRequest(id: UUID(), box: box, set: "private-name", item: UUID(),
                     variables: ["PRIVATE_VAR"], argv: ["/private/command"], cwd: "/private/path",
-                    highRisk: false, interpreter: false, source: source, sshKey: nil, http: nil, afterUnlock: false)
+                    highRisk: false, interpreter: false, source: source, sshKey: nil, afterUnlock: false)
                 if source == "mcp_pair" { request.bridgePID = 42 }
                 let summary = CLIPrompt.approve(request).inboxSummary
                 let row = ActivityRecord.access(access(source, result: .unfinished))
@@ -239,7 +239,6 @@ final class ActivityTests: XCTestCase {
                 XCTAssertEqual(row.result, (language == .en ? "Exit code " : "退出码 ") + String(code))
                 XCTAssertEqual(row.outcome, code == 0 ? .allowed : .failed)
                 XCTAssertEqual(event.commandOutputMode, code == 0 ? L("返回脱敏输出") : L("仅返回退出状态"))
-                XCTAssertFalse(event.resultExplanation?.contains("HTTP") ?? true)
             }
             trace.returnsOutput = true
             var withheld = access("mcp_run", result: .failed)
@@ -277,7 +276,6 @@ final class ActivityTests: XCTestCase {
         XCTAssertTrue(snapshot.filtered(source: .mcp, outcome: .denied).isEmpty)
         XCTAssertEqual(snapshot.filtered(source: nil, outcome: .cancelled).first?.result, ssh.result.sshLabel)
         XCTAssertEqual(snapshot.filtered(source: .mcp, outcome: nil).first?.title, mcp.pairAction)
-        XCTAssertEqual(ActivityRecord.access(access("mcp_http")).title, L("HTTP 请求"))
         let query = ActivityRecord.access(access("mcp_describe", result: .denied))
         XCTAssertEqual(query.title, L("查看项目能力"))
         XCTAssertEqual(query.context, "/tmp/demo")
@@ -308,7 +306,7 @@ final class ActivityTests: XCTestCase {
             var trace = AccessTrace(started: .now)
             trace.connectionID = connection
             trace.grantID = granted
-            return CLIAuditEvent(id: UUID(), time: .now, source: connection == nil ? "zv" : "mcp_http",
+            return CLIAuditEvent(id: UUID(), time: .now, source: connection == nil ? "zv" : "mcp_run",
                                  trace: trace, result: result, tier: nil, box: UUID(), item: item, variables: [],
                                  argv0: "mock", cwd: "/tmp/mock")
         }
@@ -406,7 +404,7 @@ final class ActivityTests: XCTestCase {
                             requestID: "mock", fingerprint: "mock", keyAlgorithm: "Ed25519",
                             enclavePolicy: nil, usedCertificate: false, purpose: .git)
         }
-        let shared = (0..<VaultStore.cliAuditLimit).map { access($0.isMultiple(of: 2) ? "zv" : "mcp_http") }
+        let shared = (0..<VaultStore.cliAuditLimit).map { access($0.isMultiple(of: 2) ? "zv" : "mcp_run") }
         let full = ActivitySnapshot(ssh: ssh, access: shared)
         let partial = ActivitySnapshot(ssh: Array(ssh.dropFirst()), access: Array(shared.dropFirst()))
         XCTAssertNil(partial.retentionNotice(for: nil))
@@ -429,7 +427,7 @@ final class ActivityTests: XCTestCase {
         var trace = AccessTrace(started: .now)
         trace.decide(.approved, at: .now, grant: id)
         trace.connectionID = connection
-        var original = access("mcp_http", id: id, box: box)
+        var original = access("mcp_run", id: id, box: box)
         original.trace = trace
         let history = ActivitySnapshot(ssh: [], access: [original])
         func lookup(_ source: String, _ vault: UUID, _ pair: UUID) -> UUID? {
@@ -449,17 +447,16 @@ final class ActivityTests: XCTestCase {
     func testActivityKeepsDecisionSeparateFromExecution() {
         var trace = AccessTrace(started: .now)
         trace.decide(.sessionReuse, at: .now, grant: UUID())
-        trace.httpStatus = 403
-        var http = access("mcp_http")
-        http.trace = trace
-        let row = ActivityRecord.access(http)
+        trace.exitCode = 23
+        var command = access("mcp_run")
+        command.trace = trace
+        let row = ActivityRecord.access(command)
         XCTAssertEqual(row.decisionLabel, L("复用会话授权"))
-        XCTAssertEqual(row.result, "HTTP 403")
+        XCTAssertTrue(row.result.contains("23"))
         XCTAssertEqual(row.outcome, .failed)
         defer { L10n.setOverride(.system) }
         for language in [AppLanguage.en, .zhHans] {
             L10n.setOverride(language)
-            XCTAssertEqual(row.spokenSummary, "MCP · " + L("HTTP 请求") + " · " + L("复用会话授权") + " · HTTP 403")
             let denied = ActivityRecord.access(access("zv", result: .denied))
             XCTAssertEqual(denied.spokenSummary, "CLI · " + L("环境变量授权") + " · " + L("已拒绝"))
         }
@@ -476,20 +473,14 @@ final class ActivityTests: XCTestCase {
             for decision in [AccessTrace.Decision.approved, .sessionReuse] {
                 var trace = AccessTrace(started: .now)
                 trace.decide(decision, at: .now)
-                var event = access("mcp_http", result: .denied)
+                var event = access("mcp_run", result: .denied)
                 event.trace = trace
                 let blocked = ActivityRecord.access(event)
                 XCTAssertEqual(blocked.outcome, .failed)
                 XCTAssertEqual(blocked.result, language == .en ? "Authorization recheck failed" : "授权复核未通过")
                 XCTAssertNil(event.resultExplanation)
-                trace.httpStatus = 302
-                event.trace = trace
-                let withheld = ActivityRecord.access(event)
-                XCTAssertEqual(withheld.rowDecision, blocked.rowDecision)
-                XCTAssertEqual(withheld.result, language == .en ? "Response withheld from client" : "未向客户端返回响应")
-                XCTAssertTrue(try XCTUnwrap(event.resultExplanation).contains(language == .en ? "before retrying" : "重试前"))
-                let list = ActivitySnapshot(ssh: [], access: [event, access("mcp_http", result: .denied)])
-                XCTAssertEqual(list.filtered(source: .mcp, outcome: .failed).map(\.id), [withheld.id])
+                let list = ActivitySnapshot(ssh: [], access: [event, access("mcp_run", result: .denied)])
+                XCTAssertEqual(list.filtered(source: .mcp, outcome: .failed).map(\.id), [blocked.id])
                 XCTAssertEqual(list.filtered(source: .mcp, outcome: .denied).count, 1)
             }
         }
@@ -508,10 +499,6 @@ final class ActivityTests: XCTestCase {
             XCTAssertEqual(row.decisionStep.label, L("申请被拒，未放行"))
             XCTAssertEqual(row.showsExecutionResult, result == .cancelled)
         }
-        let policy = ActivityRecord.access(access("zv", result: .httpOnly))
-        XCTAssertEqual(policy.decisionStep.label, L("未记录"))
-        XCTAssertNil(policy.decisionStep.time)
-        XCTAssertTrue(policy.showsExecutionResult)
     }
 
     func testCLIAndMCPAuthenticationFailuresMatchSSHAndKeepTheDecision() {
@@ -526,7 +513,7 @@ final class ActivityTests: XCTestCase {
             for (code, expected) in cases {
                 let error = LAError(code)
                 let result = CLIAuditEvent.Result(error: error)
-                for source in ["zv", "mcp_http"] {
+                for source in ["zv", "mcp_run"] {
                     var event = access(source, result: result)
                     var trace = AccessTrace(started: .now)
                     trace.decide(.approved, at: .now)
@@ -544,32 +531,6 @@ final class ActivityTests: XCTestCase {
             let missing = access("zv", result: .init(error: VaultError.deviceRequired))
             XCTAssertEqual(ActivityRecord.access(missing).result, L("本箱未启用生物识别"))
             XCTAssertNotNil(missing.resultExplanation)
-        }
-    }
-
-    func testHTTPTimeoutAndPolicyDenialsShowDifferentRecoveryActions() throws {
-        defer { L10n.setOverride(.system) }
-        var timeout = access("mcp_http", result: .httpTimedOut)
-        var trace = AccessTrace(started: .now)
-        trace.decide(.approved, at: .now)
-        timeout.trace = trace
-        let rate = access("mcp_http", result: .rateLimited)
-        let restricted = access("zv", result: .httpOnly)
-        let snapshot = ActivitySnapshot(ssh: [], access: [timeout, rate, restricted])
-        XCTAssertEqual(snapshot.filtered(source: .mcp, outcome: .timeout).map(\.eventID), [timeout.id])
-        XCTAssertEqual(snapshot.filtered(source: .mcp, outcome: .denied).map(\.eventID), [rate.id])
-        XCTAssertEqual(snapshot.filtered(source: .cli, outcome: .denied).map(\.eventID), [restricted.id])
-        for language in [AppLanguage.en, .zhHans] {
-            L10n.setOverride(language)
-            let row = ActivityRecord.access(timeout)
-            XCTAssertEqual(row.rowDecision, L("已批准"))
-            XCTAssertEqual(row.result, language == .en ? "HTTP request timed out" : "HTTP 请求超时")
-            XCTAssertTrue(try XCTUnwrap(timeout.resultExplanation).contains(language == .en ? "before retrying" : "重试前"))
-            XCTAssertEqual(ActivityRecord.access(rate).result, language == .en ? "Rate limit reached" : "已达请求频率上限")
-            XCTAssertEqual(ActivityRecord.access(restricted).result, L("仅限 HTTP 代理"))
-            let approvalTimeout = access("mcp_http", result: .timedOut)
-            XCTAssertEqual(ActivityRecord.access(approvalTimeout).result, language == .en ? "Approval timed out" : "审批超时")
-            XCTAssertNil(approvalTimeout.resultExplanation)
         }
     }
 
@@ -713,7 +674,7 @@ final class ActivityTests: XCTestCase {
         let failed = access("zv_revoke", result: .failed)
         let row = ActivityRecord.access(failed)
         let recovery = ActivitySnapshot(ssh: [], access: [failed]).links(for: row)
-        let mcp = ActivityRecord.access(access("mcp_http"))
+        let mcp = ActivityRecord.access(access("mcp_run"))
         let cases: [(ActivityRecord, ActivityLinks, AccessTarget)] = [
             (row, recovery, .overview),
             (mcp, ActivityLinks(grant: grant, connection: connection), .grant(grant)),
@@ -953,9 +914,9 @@ final class ActivityTests: XCTestCase {
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
         let store = try VaultStore(directory: root, directoryKey: .init(size: .bits256))
         let session = try await store.createAndUnlock(name: "Demo", password: "mock passphrase")
-        let host = CLIHost(session: { session }, unlock: { _ in throw VaultError.locked }, approve: { _ in .pairStatus })
+        let host = CLIHost(session: { session }, unlock: { _ in throw VaultError.locked }, approve: { _ in .pair })
         let request = RunRequest(vault: "Demo", cwd: "/tmp/mock-project", op: "lease", source: "mcp",
-                                 lease: UUID().uuidString, project: MCPProject(directoryID: "123", services: ["demo"], keys: []))
+                                 lease: UUID().uuidString, project: MCPProject(directoryID: "123", keys: ["mock-key"]))
         let pair = try await store.pairMCP(request, pid: 42, host: host)
         return (store, session, request, pair)
     }
@@ -964,7 +925,7 @@ final class ActivityTests: XCTestCase {
         let (store, session, request, pair) = try await pairedProject()
         var approval = CLIApprovalRequest(id: UUID(), box: session.box, set: "demo", item: UUID(), variables: [],
                                           argv: [], cwd: request.cwd, highRisk: false, interpreter: false,
-                                          source: "mcp_http", sshKey: nil, http: nil, afterUnlock: false)
+                                          source: "mcp_run", sshKey: nil, afterUnlock: false)
         approval.connection = pair.info
         let prompt = CLIPrompt.approve(approval)
         XCTAssertTrue(prompt.affectedByMCPRevocation(connectionID: pair.id))
@@ -990,7 +951,7 @@ final class ActivityTests: XCTestCase {
     func testExpiredCLIGrantIsHiddenEvenWhenTheStoreHasNotRefreshed() {
         let grant = ActiveGrant(id: UUID(), item: UUID(), title: "Mock", scope: ["KEY"], location: "/tmp/mock",
                                 directoryID: nil, sshKey: nil, expires: .distantPast, connection: nil,
-                                remainingReads: nil, originalCommand: nil, redact: nil)
+                                originalCommand: "/usr/bin/true", redact: nil)
         let state = AccessState(grants: [grant])
         XCTAssertTrue(state.currentGrants.isEmpty)
         XCTAssertFalse(state.canRevokeAll)
@@ -1028,27 +989,27 @@ final class ActivityTests: XCTestCase {
         func grant(_ connection: MCPConnectionInfo?, expires: Date?) -> ActiveGrant {
             ActiveGrant(id: UUID(), item: UUID(), title: "Mock", scope: ["KEY"], location: request.cwd,
                         directoryID: nil, sshKey: nil, expires: expires, connection: connection,
-                        remainingReads: nil, originalCommand: nil, redact: nil)
+                        originalCommand: "/usr/bin/true", redact: nil)
         }
         let expiry = pair.info.expires.addingTimeInterval(-60)
-        let http = grant(pair.info, expires: expiry)
+        let command = grant(pair.info, expires: expiry)
         let cli = grant(nil, expires: nil)
-        var event = access("mcp_http", box: session.box.id)
+        var event = access("mcp_run", box: session.box.id)
         var trace = AccessTrace(started: .now)
-        trace.decide(.sessionReuse, at: .now, grant: http.id)
+        trace.decide(.sessionReuse, at: .now, grant: command.id)
         trace.connectionID = pair.id
         event.trace = trace
         let row = ActivityRecord.access(event)
         var history = ActivitySnapshot(ssh: [], access: [event])
-        var state = AccessState(grants: [http, cli])
+        var state = AccessState(grants: [command, cli])
         XCTAssertEqual(state.currentGrants, [cli])
         state.mcp = try await store.mcpStatus(session)
         history.updateLinks(state)
-        XCTAssertEqual(state.currentGrants, [http, cli])
-        XCTAssertEqual(history.links(for: row).grant, http.id)
+        XCTAssertEqual(state.currentGrants, [command, cli])
+        XCTAssertEqual(history.links(for: row).grant, command.id)
         XCTAssertEqual(history.links(for: row).connection, pair.id)
         XCTAssertEqual(history.nextExpiry, expiry)
-        XCTAssertEqual(history.links(for: row, at: expiry.addingTimeInterval(-1)).grant, http.id)
+        XCTAssertEqual(history.links(for: row, at: expiry.addingTimeInterval(-1)).grant, command.id)
         XCTAssertNil(history.links(for: row, at: expiry).grant)
         XCTAssertEqual(history.links(for: row, at: expiry).connection, pair.id)
         XCTAssertNil(history.links(for: row, at: pair.info.expires).grant)
@@ -1073,10 +1034,10 @@ final class ActivityTests: XCTestCase {
         XCTAssertNil(history.links(for: row).grant)
         XCTAssertNil(history.links(for: row).connection)
         XCTAssertTrue(state.canRevokeAll)
-        state.grants = [http]
+        state.grants = [command]
         XCTAssertFalse(state.canRevokeAll)
 
-        let host = CLIHost(session: { session }, unlock: { _ in throw VaultError.locked }, approve: { _ in .pairStatus })
+        let host = CLIHost(session: { session }, unlock: { _ in throw VaultError.locked }, approve: { _ in .pair })
         let replacement = try await store.pairMCP(request, pid: pair.info.pid, host: host)
         XCTAssertNotEqual(replacement.id, pair.id)
         state.mcp = try await store.mcpStatus(session)
@@ -1088,13 +1049,12 @@ final class ActivityTests: XCTestCase {
         XCTAssertEqual(history.records.map(\.id), [row.id])
     }
 
-    func testMCPCommandRevocationShowsScopeWithoutDisconnectOrHTTPOutput() async throws {
+    func testMCPCommandRevocationShowsScopeWithoutDisconnect() async throws {
         let (_, _, _, pair) = try await pairedProject()
         for clean in [false, true] {
             let grant = ActiveGrant(id: UUID(), item: UUID(), title: "Mock", scope: clean ? ["TOKEN", "--clean-env"] : ["TOKEN"],
                                     location: pair.info.directory, directoryID: nil, sshKey: nil,
-                                    expires: pair.info.expires, connection: pair.info, remainingReads: nil,
-                                    originalCommand: "/usr/bin/true", commandPreview: #"["/usr/bin/true","mock arg"]"#, redact: false)
+                                    expires: pair.info.expires, connection: pair.info, originalCommand: "/usr/bin/true", commandPreview: #"["/usr/bin/true","mock arg"]"#, redact: false)
             let summary = grant.revocationSummary
             XCTAssertTrue(summary.contains(#""mock arg""#))
             XCTAssertTrue(summary.contains("/usr/bin/true"))
@@ -1106,7 +1066,6 @@ final class ActivityTests: XCTestCase {
             XCTAssertFalse(summary.contains(pair.lease.uuidString))
             XCTAssertFalse(summary.contains("--clean-env"))
             XCTAssertFalse(summary.contains(L("原样输出")))
-            XCTAssertFalse(summary.contains("HTTP"))
         }
     }
 
@@ -1116,7 +1075,7 @@ final class ActivityTests: XCTestCase {
         access.updateGrants(try await store.grantSnapshot(session))
         access.mcp = try await store.mcpStatus(session)
         let original = access.scope()
-        let client = CLIHost(session: { session }, unlock: { _ in throw VaultError.locked }, approve: { _ in .pairStatus })
+        let client = CLIHost(session: { session }, unlock: { _ in throw VaultError.locked }, approve: { _ in .pair })
         let other = RunRequest(vault: session.box.name, cwd: request.cwd, op: "lease", source: "mcp",
                                lease: UUID().uuidString, project: request.project)
         let second = try await store.pairMCP(other, pid: 43, host: client)
@@ -1141,7 +1100,7 @@ final class ActivityTests: XCTestCase {
     func testConnectionRevokeButtonPresentsConfirmation() async throws {
         _ = NSApplication.shared
         let (store, session, request, pair) = try await pairedProject()
-        let client = CLIHost(session: { session }, unlock: { _ in throw VaultError.locked }, approve: { _ in .pairStatus })
+        let client = CLIHost(session: { session }, unlock: { _ in throw VaultError.locked }, approve: { _ in .pair })
         let other = RunRequest(vault: session.box.name, cwd: request.cwd, op: "lease", source: "mcp",
                                lease: UUID().uuidString, project: request.project)
         let retainedPair = try await store.pairMCP(other, pid: 43, host: client)
@@ -1248,136 +1207,6 @@ final class ActivityTests: XCTestCase {
         model.session = session
         model.ready = true
         return model
-    }
-
-    func testHTTPGrantsIdentifySeparateClientsInTheSameProject() async throws {
-        defer { L10n.setOverride(.system) }
-        for language in [AppLanguage.zhHans, .en] {
-            try await checkHTTPGrants(language)
-        }
-    }
-
-    private func checkHTTPGrants(_ language: AppLanguage) async throws {
-        L10n.setOverride(language)
-        let (store, session) = try await makeAccessSession()
-        let entry = Entry(kind: .environment, title: "demo", secret: """
-            TOKEN=mock-private-value
-            ZV_HTTP_BASE=https://api.example.com
-            ZV_HTTP_AUTH=Authorization: Bearer {TOKEN}
-            ZV_HTTP_ALLOW=GET /items
-            """)
-        try await store.save(entry, item: UUID(), parents: [], session: session)
-        let transport = HTTPTransport(resolve: { _ in ["93.184.216.34"] }, send: { request, _ in
-            let url = try XCTUnwrap(request.url)
-            let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
-            return (response, Data(), false)
-        })
-        let project = MCPProject(directoryID: "123", services: ["demo"], keys: [])
-        func connect(pid: Int32, output: Bool) async throws -> MCPPairing {
-            let host = CLIHost(session: { session }, unlock: { _ in throw VaultError.locked }, approve: { prompt in
-                if prompt.source == "mcp_pair" { return output ? .pairOutput : .pairStatus }
-                return .session
-            })
-            let lease = UUID().uuidString
-            let request = RunRequest(vault: "Demo", cwd: "/tmp/mock-project", op: "lease",
-                                     source: "mcp", lease: lease, project: project)
-            let pair = try await store.pairMCP(request, pid: pid, host: host)
-            let call = RunRequest(vault: request.vault, cwd: request.cwd, op: "http", source: "mcp", lease: lease,
-                                  http: HTTPCall(service: "demo", method: "GET", path: "/items"), project: project)
-            _ = try await store.performHTTP(call, connection: pair, host: host, transport: transport)
-            return pair
-        }
-        let limited = try await connect(pid: 42, output: false)
-        let full = try await connect(pid: 43, output: true)
-        let grants = try await store.activeGrants(session)
-        XCTAssertEqual(grants.count, 2)
-        let first = try XCTUnwrap(grants.first { $0.connection == limited.info })
-        let second = try XCTUnwrap(grants.first { $0.connection == full.info })
-        XCTAssertEqual(first.item, second.item)
-        _ = NSApplication.shared
-        let model = accessModel(store, session)
-        defer { model.lock() }
-        for (grant, pair, other) in [(first, limited, full), (second, full, limited)] {
-            XCTAssertTrue(pair.info.displayName.contains(pair.info.process))
-            XCTAssertTrue(pair.info.displayName.contains(ApprovalReference.short(pair.id)))
-            XCTAssertFalse(pair.info.displayName.contains(pair.lease.uuidString))
-            let message = grant.revocationSummary
-            XCTAssertTrue(message.contains("PID " + String(pair.info.pid)))
-            XCTAssertTrue(message.contains(pair.info.directory))
-            XCTAssertTrue(message.contains(pair.info.returnsOutput ? L("允许回传脱敏 HTTP 响应") : L("仅回传状态")))
-            XCTAssertTrue(message.contains(pair.id.uuidString.prefix(8)))
-            XCTAssertFalse(message.contains(other.info.process))
-            XCTAssertFalse(message.contains(other.info.responseScope))
-            XCTAssertFalse(message.contains(pair.lease.uuidString))
-            XCTAssertFalse(message.contains("mock-private-value"))
-        }
-        let appearance = NSAppearance(named: .darkAqua)
-        // Dismissing any VaultWindow locks the shared session.
-        var accessWindows = [NSWindow]()
-        defer { for window in accessWindows { window.contentView = nil } }
-        for (target, snapshot) in [(AccessTarget.grant(second.id), "ZV_HTTP_ACCESS_SNAPSHOT"),
-                                   (.connection(full.id), "ZV_CONNECTION_SNAPSHOT")] {
-            let view = VaultWindow(model: model, initialDestination: .access(target), languageStore: preferences(language))
-            let host = NSHostingView(rootView: view.environment(\.scenePhase, .active))
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 920, height: 650),
-                                  styleMask: .borderless, backing: .buffered, defer: false)
-            window.appearance = appearance
-            window.contentView = host
-            accessWindows.append(window)
-            window.displayIfNeeded()
-            try await Task.sleep(for: .milliseconds(300))
-            host.layoutSubtreeIfNeeded()
-            XCTAssertFalse(window.isVisible)
-            XCTAssertEqual(model.session, session)
-            try render(host, language: language, variable: snapshot)
-            guard target == .grant(second.id) else { continue }
-            let history = await ActivitySnapshot.read(store, session: session)
-            func invoke(_ key: String, _ code: UInt16, _ modifiers: NSEvent.ModifierFlags = .command) async throws {
-                let deadline = ContinuousClock.now + .seconds(4)
-                repeat {
-                    try await Task.sleep(for: .milliseconds(40))
-                    host.layoutSubtreeIfNeeded()
-                    if try performShortcut(window, key: key, code: code, modifiers: modifiers) {
-                        try await Task.sleep(for: .milliseconds(250))
-                        return
-                    }
-                } while ContinuousClock.now < deadline
-                XCTFail("Missing keyboard action \(code)")
-            }
-            try await invoke("i", 34)
-            try await invoke("k", 40, [.command, .option])
-            try await invoke("\r", 36)
-            let connectionRows = try await loadedActivityList(host)
-            XCTAssertEqual(connectionRows.numberOfRows, history.filtered(source: nil, outcome: nil, scope: .connection(full.id)).count)
-            try await invoke("[", 33)
-            try await invoke("[", 33)
-            try await invoke("\r", 36)
-            let grantRows = try await loadedActivityList(host)
-            XCTAssertEqual(grantRows.numberOfRows, history.filtered(source: nil, outcome: nil, scope: .grant(second.id, connection: full.id)).count)
-            try await invoke("[", 33)
-            try await invoke("i", 34)
-            XCTAssertNil(activityList(host))
-        }
-        let historyView = VaultWindow(model: model, initialDestination: .activity, languageStore: preferences(language))
-        let historyHost = NSHostingView(rootView: historyView.environment(\.scenePhase, .active))
-        let historyWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1024, height: 630),
-                                     styleMask: .borderless, backing: .buffered, defer: false)
-        historyWindow.appearance = appearance
-        historyWindow.contentView = historyHost
-        defer { historyWindow.contentView = nil }
-        historyWindow.displayIfNeeded()
-        let list = try await loadedActivityList(historyHost)
-        XCTAssertEqual(list.numberOfRows, 4)
-        try render(historyHost, language: language, variable: "ZV_HTTP_ACTIVITY_SNAPSHOT")
-        XCTAssertEqual(model.session, session)
-        try await store.revokeGrant(first.id, session: session)
-        let remaining = try await store.activeGrants(session)
-        XCTAssertEqual(remaining, [second])
-        let history = await ActivitySnapshot.read(store, session: session)
-        let removed = try XCTUnwrap(history.filtered(source: .mcp, outcome: .revoked).first)
-        XCTAssertEqual(removed.trace?.grantID, first.id)
-        XCTAssertNil(history.links(for: removed).grant)
-        XCTAssertEqual(history.links(for: removed).connection, limited.id)
     }
 
     private func checkAccessWorkspaceRendersAndFiltersByStableIdentity(_ language: AppLanguage) async throws {
@@ -1553,8 +1382,8 @@ final class ActivityTests: XCTestCase {
         let entry = Entry(kind: .ssh, title: "deploy", secret: try SSHIdentity.generate(.ed25519))
         try await store.save(entry, item: item, parents: [], session: session)
         let host = CLIHost(session: { session }, unlock: { _ in throw VaultError.locked },
-                           approve: { $0.source == "mcp_pair" ? .pairStatus : .once })
-        let project = MCPProject(directoryID: "mock", services: [], keys: [entry.title])
+                           approve: { $0.source == "mcp_pair" ? .pair : .once })
+        let project = MCPProject(directoryID: "mock", keys: [entry.title])
         let lease = UUID().uuidString
         let request = RunRequest(vault: session.box.name, cwd: "/tmp/mock", op: "lease", source: "mcp",
                                  lease: lease, project: project)
@@ -1703,7 +1532,7 @@ extension ActivityTests {
             let cli = CLIAuditEvent.Result(error: ApprovalError.queueFull)
             let ssh = SSHSigningEvent.Result(error: ApprovalError.queueFull)
             XCTAssertEqual(ssh.sshLabel, language == .en ? "Approval queue full" : "审批队列已满")
-            for source in ["zv", "mcp_pair", "mcp_http"] {
+            for source in ["zv", "mcp_pair", "mcp_run"] {
                 let event = access(source, result: cli)
                 let row = ActivityRecord.access(event)
                 XCTAssertEqual(row.outcome, .failed)

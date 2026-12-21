@@ -536,10 +536,7 @@
 "SSH 密钥：%@" = "SSH key: %@";
 "变量集：%@" = "Variable set: %@";
 "变量：%@" = "Variables: %@";
-"允许 MCP 调用「%@」？\n请求：%@\n规则：%@\n保险箱：%@" = "Allow MCP to call “%@”?\nRequest: %@\nRule: %@\nVault: %@";
 "无法读取本箱的同步设置：%@" = "Couldn’t read sync settings for this vault. %@";
-"允许 MCP 发送 HTTP 请求？" = "Allow MCP to send an HTTP request?";
-"匹配规则" = "Matching Rule";
 "签名验证未完成。请检查本机代理、密钥的签名授权方式和本次系统认证。" = "Couldn’t verify the signature. Check that the local agent is running, review the key’s signing method, and try authenticating again.";
 "公钥注释请填写一行文字，避免使用控制字符。" = "Enter a single-line public key comment without control characters.";
 "请输入有效的 Base32 密钥或 otpauth://totp 地址。" = "Enter a valid Base32 secret or otpauth://totp URL.";
@@ -575,10 +572,8 @@
 "SSH 签名请求已超时。" = "The SSH signing request timed out.";
 "已拒绝 zv 的环境变量请求。" = "The request from zv to read environment variables was denied.";
 "zv 的环境变量请求已超时。" = "The request from zv to read environment variables timed out.";
-"该条目仅限 API 代理，不能交付明文变量。" = "This item is restricted to API proxy requests. Commands can’t read its values directly.";
 "审批队列已满" = "Approval queue full";
 "本次请求未进入审批。请先处理待审批请求，再重试。" = "The approval queue is full. Review pending requests, then try again.";
-"请求过于频繁，请稍后再试。" = "Too many requests. Try again later.";
 "共享箱目录不是由已核对的 Owner 签发，已拒绝。" = "The member list’s signature doesn’t match the verified owner. ZeroVault rejected the update.";
 "签名校验失败，内容已被拒绝。" = "Signature verification failed. The content was rejected.";
 "成员目录版本倒退，疑似回滚攻击，已拒绝。" = "ZeroVault rejected an older member list to prevent restoring outdated permissions.";
@@ -630,16 +625,11 @@
 "隐藏变量值" = "Hide values";
 "显示并编辑变量值" = "Show and edit values";
 "无法解析配置，请显示变量值后检查。" = "Can’t read the variable settings. Show the values and check their format.";
-"仅限 HTTP 代理，zv run 无法读取变量值。" = "Only the HTTP proxy can use this set. The zv run command can’t read its values.";
 "获批后，zv run 启动的进程可以读取所选变量的明文。" = "Once approved, the program started by zv run can read the selected values in plain text.";
-"请检查 HTTP 服务地址、授权头、变量引用、允许的路径和频率限制。" = "Check the HTTP service URL, authentication header, variable references, allowed paths, and rate limit.";
 "请检查变量集配置" = "Check environment configuration";
-"此版本没有高风险标签。符合条件的 zv run 请求可设为「始终允许」，MCP 只读请求也可能复用授权。" = "This version has no high-risk tag. Eligible zv run requests can use Always Allow. Read-only MCP requests may also reuse an existing authorization.";
-"此版本不限于 HTTP 代理。获批的进程可以读取所选变量的明文。" = "This version allows access outside the HTTP proxy. Approved programs can read the selected values in plain text.";
+"此版本没有高风险标签。符合条件的 zv run 请求可设为「始终允许」，MCP 可为相同命令申请会话授权。" = "This version has no high-risk tag. Eligible zv run requests can use Always Allow. MCP can request session access for identical commands.";
 "放宽限制并保存" = "Save with Fewer Restrictions";
 "放宽此变量集的访问限制？" = "Relax access restrictions for this variable set?";
-"仅限 HTTP 代理" = "HTTP proxy only";
-"启用 http-only 标签后，zv run 无法读取此变量集。" = "The http-only tag prevents zv run from reading this set.";
 "每行一个 NAME=value" = "One NAME=value per line";
 "没有匹配的条目" = "No Matching Items";
 "没有已删除条目" = "No Deleted Items";
@@ -759,9 +749,6 @@
 "请在本机使用可用算法重新登记本箱系统填充。" = "Set up AutoFill again for this vault using an algorithm supported on this device.";
 "请求" = "Request";
 "审批超时" = "Approval timed out";
-"HTTP 请求超时" = "HTTP request timed out";
-"已达请求频率上限" = "Rate limit reached";
-"服务可能已经处理了请求。重试前请核对执行结果。" = "The service may have processed this request. Check the result before retrying to avoid repeating the action.";
 "请求超时" = "Request timed out";
 "调用进程" = "Requesting Process";
 "账号" = "Account";
@@ -872,7 +859,7 @@
 "zv 环境变量请求" = "Environment Variable Request from zv";
 "解锁保险箱以处理 CLI 请求" = "Unlock Vault for CLI Request";
 "解锁后可查看配对请求。只有你批准后，客户端才能配对。" = "Unlock to review the request. The client can pair only after you approve.";
-"解锁后，zv 可查看变量集、变量、服务和 SSH 密钥的名称，无法读取凭证内容。" = "Unlocking lets zv list the names of variable sets, variables, services, and SSH keys. Credential values stay hidden.";
+"解锁后，zv 可查看变量集、变量和 SSH 密钥的名称，无法读取凭证内容。" = "After unlocking, zv can list environment sets, variables and SSH keys. Credential values stay hidden.";
 "解锁后，命令可选择指定的 SSH 密钥。每次签名仍需单独批准。" = "Unlocking lets the command select the requested SSH key. Each signature still needs separate approval.";
 "解锁后可查看请求详情。只有你批准后，程序才能读取变量值。" = "Unlock to review the request. The program can read variable values only after you approve.";
 "变量集" = "Variable Set";
@@ -903,7 +890,6 @@
 "来源" = "Source";
 "完整参数" = "All Command Arguments";
 "SSH 密钥" = "SSH Key";
-"HTTP 请求" = "HTTP Request";
 "需要登录 Google 账号" = "Google sign-in required";
 "云同步…" = "Cloud Sync…";
 "云同步" = "Cloud Sync";
@@ -1133,20 +1119,12 @@
 "此密钥类型不支持生成 Git 签名配置。" = "Git signing config is unavailable for this key type.";
 "OpenSSH 配置（替换 example.invalid）" = "OpenSSH Configuration (replace example.invalid)";
 
-"HTTP 服务" = "HTTP Services";
 "配对本机 MCP 连接？" = "Pair with this MCP client?";
 "仅允许本次选钥。签名需单独审批，MCP 仅回传执行状态。" = "This allows key selection once. Each signature needs separate approval. MCP returns only the command’s exit status.";
 "允许 MCP 选用 SSH 密钥？" = "Allow MCP to select this SSH key?";
 "仅验证本机 zv 进程，无法验证上游模型。" = "ZeroVault verifies only the local zv process. It can’t verify the AI model making the request.";
-"请求详情（注入凭证前）" = "Request Before Adding Credentials";
 "配对后可查看以上名称，操作需另行审批。配对最长 30 分钟，锁箱或断开即失效。" = "The client can see the names above. Actions need separate approval. Pairing lasts up to 30 minutes and ends when you lock the vault or disconnect.";
-"配对后，客户端可查看这些服务的地址和允许的请求规则。" = "The client can also see service addresses and which requests are allowed.";
-"允许回传脱敏 HTTP 响应" = "Redacted HTTP responses allowed";
-"默认只返回状态。响应可能包含业务数据并被发送到模型服务商。" = "By default, the client gets only the status code. If you enable this, it may send data from the redacted response to the model provider.";
-"仅回传状态" = "Status Code Only";
 "高风险操作，仅限一次" = "High-risk action. You can allow it only once.";
-"重复授权仅限此读取请求，配对到期前最多 10 次。" = "Only identical reads qualify. You can allow up to 10 reads, including this one, before pairing expires.";
-"允许重复读取" = "Allow Repeated Reads";
 "配对" = "Pair";
 "MCP 连接" = "MCP Connections";
 "恢复接入" = "Resume MCP";
@@ -1216,7 +1194,6 @@
 "无法读取 CLI 与 MCP 活动" = "Can’t load CLI and MCP activity";
 "无法读取活动记录" = "Can’t load activity";
 "暂无活动" = "No Activity Yet";
-"服务地址" = "Service Address";
 "未使用" = "Not Used";
 "未记录" = "Not Recorded";
 "本机的 SSH 签名、CLI 和 MCP 活动会显示在这里。" = "SSH signatures and requests from CLI and MCP clients on this Mac will appear here.";
@@ -1228,7 +1205,6 @@
 "环境变量授权" = "Environment Variable Access";
 "记录编号" = "Event ID";
 "记录读取不完整" = "Some Records Are Unavailable";
-"请求方法" = "HTTP Method";
 "连接标识" = "Connection ID";
 "选择一条活动查看详情" = "Select an event to see its details";
 "结果未确认" = "Outcome unknown";
@@ -1243,14 +1219,10 @@
 "撤销长期规则" = "Revoke ongoing access";
 "收到申请" = "Request received";
 "放行仅表示通过本机检查，命令执行结果未知。" = "This command passed local checks. ZeroVault can’t confirm whether it ran successfully.";
-"回传范围" = "Returned to Client";
 "当前活动记录中没有原申请。" = "The original request isn’t in the activity log.";
 "原授权申请" = "Original Request";
 "复核未通过" = "Authorization recheck failed";
-"响应未回传" = "Response withheld from client";
-"已收到服务响应，但未回传给客户端。重试前请核对服务端的执行结果。" = "ZeroVault received a response but didn’t send it to the client. Check the result with the service before retrying.";
 "申请被拒，未放行" = "Request denied";
-"HTTP 状态码" = "HTTP status";
 "关联授权" = "Related Permission";
 "返回活动记录" = "Back to Activity";
 "返回条目" = "Back to Item";
@@ -1273,8 +1245,6 @@
 "暂无有效权限" = "No Active Permissions";
 "没有匹配的有效权限" = "No Matching Permissions";
 "长期规则" = "Ongoing Access";
-"读取次数已用完，仍可撤销进行中的请求" = "Read limit reached. You can still revoke access for requests in progress.";
-"剩余读取次数" = "Reads remaining";
 "撤销会话授权" = "Revoke session access";
 "查看关联授权" = "View Related Permission";
 "查看关联连接" = "View Connection";
@@ -1294,9 +1264,6 @@
 "允许子进程读取明文变量？" = "Allow this program to read plain-text values?";
 "脱敏仅过滤已知形式，无法阻止子进程读写文件或联网发送明文。" = "ZeroVault can hide only known values in the output. The program can still read and write files or send plain text over the network.";
 "子进程可输出或发送明文。Agent 可能将输出转发给模型服务商。" = "The program can print or send values in plain text. An AI agent may forward the output to its model provider.";
-"ZeroVault 将凭证写入 %@ 请求头并发送给此服务。" = "ZeroVault sends the credential to this service in the %@ header.";
-"脱敏后的响应可能包含业务数据，并被发送给模型服务商。" = "Even after redaction, the response may contain business data. The client may send it to the model provider.";
-"仅回传 HTTP 状态码，不回传响应头或正文。" = "The client receives only the HTTP status code. Headers and the response body are withheld.";
 "撤销「%@」的授权" = "Revoke access to “%@”";
 "撤销 MCP 连接，进程号 %@" = "Revoke MCP connection for process %@";
 "首次申请命令" = "Original Command";
@@ -1316,7 +1283,6 @@
 "将上方目录加入 PATH 后，在终端运行 zv doctor 检查连接。只有自定义连接路径时才需设置 ZV_SOCKET。" = "Add the directory above to PATH, then run zv doctor in Terminal to check the connection. Set ZV_SOCKET only if you use a custom socket path.";
 "连接 MCP 客户端" = "Connect an MCP Client";
 "启动参数" = "Arguments";
-"在客户端中添加本地 stdio 服务，分别填写命令和参数。请在项目的 .zv.toml 中指定保险箱和允许使用的服务或 SSH 密钥。" = "Add a local stdio server in your client. Enter the command and arguments separately. In the project’s .zv.toml file, specify the vault and the allowed services or SSH keys.";
 "首次连接时，请在 ZeroVault 中核对项目目录和访问范围后再批准配对。" = "On first connection, review the project directory and requested access in ZeroVault before approving pairing.";
 "显示 %@ 完整路径" = "Show Full Path for %@";
 "收起 %@ 路径" = "Collapse Path for %@";
@@ -1334,7 +1300,6 @@
 "已展开" = "Expanded";
 "已收起" = "Collapsed";
 "本次会话 · %@ 到期" = "Session expires %@";
-"向客户端返回脱敏后的 HTTP 响应" = "Share Redacted HTTP Responses";
 "无法验证本机条目清单。此保险箱已设为只读，无法新增或删除条目。可从加密备份恢复到独立副本，或新建保险箱。原文件会保留。" = "ZeroVault can’t verify the local item list. This vault is read-only, so you can’t add or delete items. Restore an encrypted backup as a separate copy or create a new vault. The original file will be kept.";
 "此保险箱已授权。自动填充需要生物识别，请在 Touch ID 或 Face ID 可用时重新检测。" = "This vault is authorized. AutoFill requires biometric verification. Check again when Touch ID or Face ID is available.";
 "系统未能更新自动填充建议。请在“系统支持情况”中选择“重新检测”以重试。" = "AutoFill suggestions could not be updated. Choose Check Again in System Support to retry.";

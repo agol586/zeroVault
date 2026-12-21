@@ -23,9 +23,9 @@ ZV = APP / "Contents/Helpers/zv"
 MCP_TOOLS = ["list_credentials", "run"]
 REFUSED = object()
 UNPAIRED = object()
-PAIRING_ERROR = ("配对未完成。请核对项目请求的保险箱名称与 ZeroVault 当前保险箱是否一致，"
+PAIRING_ERROR = ("配对未完成。请核对项目指定的保险箱，"
                  "并确认本机代理已启动、MCP 未暂停。需要继续时请重新申请配对。")
-MARKERS = (b"mock-delivery-marker", b"mock-pipe-marker", b"mock-unused-marker", b"mock-http-marker")
+MARKERS = (b"mock-delivery-marker", b"mock-pipe-marker", b"mock-unused-marker")
 
 
 def contains_marker(output):
@@ -519,7 +519,7 @@ def exercise(project, host, sockets, bootstrap, env):
     names = invoke(ZV, "vars", "--json", "--set", "demo")
     check(not contains_marker(names) and json.loads(names) == {
         "vault": "AccessFixture", "sets": [{"name": "demo", "variables": ["SAMPLE"]}],
-        "ssh_keys": [{"name": "fixture"}], "services": []},
+        "ssh_keys": [{"name": "fixture"}]},
           "Unexpected CLI metadata")
     nested = project / "nested"
     nested.mkdir()
@@ -547,7 +547,7 @@ def exercise(project, host, sockets, bootstrap, env):
         check(invoke(*run).strip() == b"[REDACTED:SAMPLE]", "Unexpected CLI delivery")
     print("PASS signed CLI delivery, reuse and redaction")
 
-    declaration.write_text(original + 'vars = ["PIPE_KEY", "UNSELECTED"]\n[map]\nUNSELECTED = "OTHER"\n')
+    declaration.write_text(original + 'vars = ["DIRECT", "PIPE_KEY", "UNSELECTED"]\n[map]\nUNSELECTED = "OTHER"\n')
     direction = "mock-\u202e-arg"
     pipe = invoke(ZV, "run", "--set", "mixed", "--file-var", "KEY_FILE=PIPE_KEY",
                   "--clean-env", "--redact", "--", "/bin/sh", "-c",
