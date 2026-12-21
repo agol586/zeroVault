@@ -1128,8 +1128,14 @@ final class WorkspaceIntegrationTests: XCTestCase {
         let paused = try await store.syncSummary(other.box)
         XCTAssertEqual(paused?.enabled, false)
         XCTAssertNil(paused?.lastSyncedAt)
-        let list = CloudVaultSummaryList(model: model, summaries: [session.box.id: current, other.box.id: try XCTUnwrap(paused)])
-        mountApprovalSheet(Form { list }.formStyle(.grouped).frame(width: 590, height: 220)
+        let local = try await store.createAndUnlock(name: "Mock Local", password: password)
+        model.boxes.append(local.box)
+        let status = await CloudVaultSummaryList.Status.load(local.box, from: store)
+        guard case .unconfigured = status else { return XCTFail("Expected a local-only vault") }
+        let list = CloudVaultSummaryList(model: model, statuses: [
+            session.box.id: .configured(current), other.box.id: .configured(try XCTUnwrap(paused)), local.box.id: status
+        ])
+        mountApprovalSheet(Form { list }.formStyle(.grouped).frame(width: 590, height: 260)
             .background(Color(nsColor: .windowBackgroundColor)), snapshot: .zhHans, variant: "ZV_CLOUD_LIST")
         let sheet = CloudSyncSheet(model: model, page: .vault, exportBackup: {}, restoreCopy: {})
         mountApprovalSheet(sheet.background(Color(nsColor: .windowBackgroundColor)),

@@ -24,6 +24,14 @@ struct CloudSyncSheet: View {
                 .pickerStyle(.segmented).labelsHidden().frame(width: 290)
                 .disabled(model.googleDriveAccountBusy || model.cloudBusy)
             }
+            if page == .vault, let box = model.session?.box ?? model.selected {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(verbatim: box.name).font(.headline).lineLimit(1).truncationMode(.middle)
+                        .help(box.name).textSelection(.enabled)
+                    VaultIDRow(id: box.id)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
             switch page {
             case .accounts:
                 CloudAccounts(model: model)
@@ -63,30 +71,49 @@ struct CloudVaultSummaryList: View {
     }
 
     @ObservedObject var model: VaultWorkspace
-    @State var summaries: [UUID: VaultSyncSummary] = [:]
-    @State private var failed = false
+    enum Status {
+        case configured(VaultSyncSummary)
+        case unconfigured
+        case unreadable
+
+        static func load(_ box: Box, from store: VaultStore) async -> Status {
+            do { return try await store.syncSummary(box).map(Status.configured) ?? .unconfigured }
+            catch { return .unreadable }
+        }
+    }
+
+    @State var statuses: [UUID: Status] = [:]
 
     var body: some View {
         let query = Query(boxes: model.boxes, syncing: model.syncingBoxIDs, current: model.vaultSyncSummary)
-        Section(L("本机保险箱的同步记录")) {
-            if failed { Text(L("部分本机保险箱的同步摘要无法读取。")).foregroundStyle(.secondary) }
-            let boxes = model.boxes.filter { summaries[$0.id] != nil }
-            if boxes.isEmpty && !failed {
-                Text(L("本机暂无已配置同步的保险箱。")).foregroundStyle(.secondary)
+        Section(L("本机保险箱的同步状态")) {
+            if query.boxes.isEmpty {
+                Text(L("本机暂无保险箱。")).foregroundStyle(.secondary)
             } else {
-                Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 10) {
+                Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
                     GridRow {
                         Text(L("保险箱名称"))
                         Text(L("同步方式"))
                         Text(L("本机条目数")).gridColumnAlignment(.trailing)
                         Text(L("上次成功同步"))
                     }.font(.callout).foregroundStyle(.secondary)
-                    ForEach(boxes) { box in
-                        if let summary = summaries[box.id] {
-                            Divider().gridCellUnsizedAxes(.horizontal)
-                            GridRow {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(verbatim: box.name).lineLimit(1).truncationMode(.middle).help(box.name)
+                    ForEach(query.boxes) { box in
+                        let status = statuses[box.id]
+                        let current = box.id == model.selected?.id
+                        Divider().gridCellUnsizedAxes(.horizontal)
+                        GridRow {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(verbatim: box.name).lineLimit(1).truncationMode(.middle).help(box.name)
+                                    .fontWeight(current ? .semibold : .regular)
+                                    .background {
+                                        if current {
+                                            RoundedRectangle(cornerRadius: 4)
+                                                .fill(Color.accentColor.opacity(0.13))
+                                                .padding(.horizontal, -4).padding(.vertical, -1)
+                                        }
+                                    }
+                                    .accessibilityAddTraits(current ? .isSelected : [])
+                                if case let .configured(summary) = status {
                                     if query.syncing.contains(box.id) {
                                         Text(L("正在同步")).foregroundStyle(.secondary).font(.caption)
                                     } else if summary.remoteMissing || summary.removalPending {
@@ -97,11 +124,26 @@ struct CloudVaultSummaryList: View {
                                               model.unlockedSessions[box.id] == nil {
                                         Text(L("有更新，解锁后同步")).foregroundStyle(.secondary).font(.caption)
                                     }
-                                }.frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                            }.frame(maxWidth: .infinity, alignment: .leading)
+                            if case let .configured(summary) = status {
                                 Text(summary.backend.displayName)
                                 Text(summary.itemCount.map(String.init) ?? "—").monospacedDigit()
                                 Text(summary.lastSyncedAt.map { L10n.timestamp($0) } ?? L("尚未成功同步"))
+                            } else {
+                                Group {
+                                    switch status {
+                                    case .unconfigured: Text(L("未配置")).foregroundStyle(.secondary)
+                                    case .unreadable: Text(L("需检查")).foregroundStyle(VaultPalette.warning)
+                                    default: Text("—")
+                                    }
+                                }
+                                Text("—")
+                                Text("—")
                             }
+                        }
+                        GridRow {
+                            VaultIDRow(id: box.id).gridCellColumns(4).gridCellUnsizedAxes(.horizontal)
                         }
                     }
                 }.padding(.vertical, 4)
@@ -109,16 +151,13 @@ struct CloudVaultSummaryList: View {
         }
         .task(id: query) {
             guard let store = model.store else { return }
-            var next: [UUID: VaultSyncSummary] = [:]
-            var incomplete = false
+            var next: [UUID: Status] = [:]
             for box in query.boxes {
                 guard !Task.isCancelled else { return }
-                do { next[box.id] = try await store.syncSummary(box) }
-                catch { incomplete = true }
+                next[box.id] = await Status.load(box, from: store)
             }
             guard !Task.isCancelled else { return }
-            summaries = next
-            failed = incomplete
+            statuses = next
         }
     }
 }
@@ -246,27 +285,17 @@ struct VaultSyncSettings: View {
                 #if !os(macOS)
                 VaultHeading(title: L("当前箱同步"), subtitle: session.box.name,
                              symbol: model.cloudSyncEnabled == nil ? "arrow.triangle.2.circlepath" : backend.symbol)
-                #else
-                HStack {
-                    Label(session.box.name, systemImage: "lock.open").font(.headline).lineLimit(1).truncationMode(.middle)
-                        .help(session.box.name)
-                    Spacer()
-                    if model.cloudSyncEnabled != nil, !model.hasDamagedRevisions {
-                        Picker(L("同步方式"), selection: $backend) {
-                            Text("iCloud").tag(SyncBackendKind.cloudKit)
-                            Text("Google Drive").tag(SyncBackendKind.googleDrive)
-                        }.fixedSize().disabled(model.cloudBusy)
-                    }
-                }
                 #endif
-                #if !os(macOS)
                 if model.cloudSyncEnabled != nil, !model.hasDamagedRevisions {
                     Picker(L("同步方式"), selection: $backend) {
                         Text("iCloud").tag(SyncBackendKind.cloudKit)
                         Text("Google Drive").tag(SyncBackendKind.googleDrive)
-                    }.pickerStyle(.segmented).labelsHidden().disabled(model.cloudBusy)
+                    }
+                    #if !os(macOS)
+                    .pickerStyle(.segmented).labelsHidden()
+                    #endif
+                    .disabled(model.cloudBusy)
                 }
-                #endif
                 Form {
                     #if os(macOS)
                     Section {
@@ -311,14 +340,14 @@ struct VaultSyncSettings: View {
                     } else {
                         syncControls(for: session)
                     }
+                    #if !os(macOS)
                     Section {
-                        #if !os(macOS)
                         if let notice = model.lastSyncNotice {
                             Text(notice).font(.callout).foregroundStyle(.secondary)
                         }
-                        #endif
                         VaultIdentifier(L("保险箱 ID"), session.box.id)
                     }
+                    #endif
                 }.formStyle(.grouped).disabled(model.cloudBusy)
                 if removed, model.vaultSyncSummary == nil, model.syncState == .idle, problem == nil {
                     Label(L("iCloud 副本已移除。本机保险箱已保留，同步未开启。"), systemImage: "checkmark.circle")

@@ -327,6 +327,7 @@
 "导出当前箱备份…" = "Export Vault Backup…";
 "将所选版本保存为当前版本？" = "Save the selected version as the current version?";
 "少于 12 个字符" = "Fewer than 12 characters";
+"未配置" = "Not Configured";
 "尚未配置" = "Not Configured";
 "已保存 %@ · %@" = "Saved %@ · %@";
 "已关联域名 %@。自动填充需要在系统设置中启用 ZeroVault。" = "Linked to %@. Enable AutoFill for ZeroVault in your device settings.";
@@ -899,8 +900,8 @@
 "此保险箱当前已绑定 Google Drive，请在 Google Drive 页签中管理同步。" = "This vault syncs with Google Drive. Select Google Drive to manage sync.";
 "请先在主窗口选择并解锁保险箱，再管理同步。" = "Select and unlock a vault in the main window to manage sync.";
 "返回主窗口" = "Back to Main Window";
-"本机保险箱的同步记录" = "Sync History for Local Vaults";
-"本机暂无已配置同步的保险箱。" = "No local vaults are configured for sync.";
+"本机保险箱的同步状态" = "Sync Status for Local Vaults";
+"本机暂无保险箱。" = "No vaults on this Mac.";
 "本机条目数" = "Local Items";
 "上次成功同步" = "Last Successful Sync";
 "需检查" = "Needs Attention";
