@@ -788,6 +788,10 @@ extension VaultStore {
         return choice
     }
 
+    private static func shortPromptTarget(_ name: String) -> String {
+        name.count > 32 ? String(name.prefix(16)) + "…" + String(name.suffix(12)) : name
+    }
+
     /// Standing rule, live Session grant, or an approval from the host followed by the system prompt.
     func authorize(_ session: Session, selected: Revision, scope: CLIScope, approval: CLIApprovalRequest, prompt: String,
                            attempt: inout Attempt, host: CLIHost) async throws {
@@ -844,7 +848,13 @@ extension VaultStore {
         _ = try key(session)
         guard pendingGrants[session]?.contains(id) == true else { throw CLIError.refused }
         if let pair = scope.pair, !isActiveMCP(pair) { throw CLIError.refused }
-        try await approveSensitiveUse(session, reason: prompt)
+        // Keep the full request for approval and size validation, but identify only the target in Touch ID.
+        guard let executable = approval.argv.first else { throw CLIError.refused }
+        let command = Self.shortPromptTarget((executable as NSString).lastPathComponent)
+        let reason = source == "zv"
+            ? promptText("确认向已批准的 CLI 命令「%@」提供环境变量", command)
+            : promptText("确认 MCP 执行已批准的命令「%@」", command)
+        try await approveSensitiveUse(session, reason: reason)
         try Task.checkCancellation()
         _ = try key(session)
         guard pendingGrants[session]?.contains(id) == true else { throw CLIError.refused }

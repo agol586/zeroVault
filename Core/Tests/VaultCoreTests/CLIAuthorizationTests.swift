@@ -44,6 +44,7 @@ final class CLIAuthorizationTests: XCTestCase {
     }
     private final class Prompts: @unchecked Sendable {
         private let lock = NSLock()
+        let reason = OSAllocatedUnfairLock(initialState: "")
         private var count = 0
         var value: Int { lock.withLock { count } }
         func bump() { lock.withLock { count += 1 } }
@@ -59,7 +60,11 @@ final class CLIAuthorizationTests: XCTestCase {
         let operations = DeviceUnlockOperations(evaluate: { _, _, _ in prompts.bump(); return true },
                                                 wrap: { box, _, _, _, _ in
             DeviceEnvelope(version: 1, boxID: box.id, protectedKey: Data(), peer: Data(), wrapped: Data())
-        }, unwrap: { _, _, _, _ in try verify(); return vek.value })
+        }, unwrap: { _, _, context, _ in
+            prompts.reason.withLock { $0 = context.localizedReason }
+            try verify()
+            return vek.value
+        })
         let store = try VaultStore(directory: root, directoryKey: directoryKey, deviceUnlock: operations, now: now, sessionClock: sessionClock)
         let password = "Synthetic fixture CLI passphrase"
         let session = try await store.createAndUnlock(name: "合成箱", password: password)
@@ -120,6 +125,18 @@ final class CLIAuthorizationTests: XCTestCase {
         }
     }
 
+    func testCLIDevicePromptShortensLongExecutableWithoutArguments() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let script = Script([.once], current: f.session)
+        let name = "mock-executable-" + String(repeating: "x", count: 48) + "-release-cli"
+        let req = RunRequest(vault: f.session.box.name, set: "dev", argv: ["/mock/" + name, "--mock-arg"],
+                             directoryID: String(repeating: "a", count: 32))
+        _ = try await f.store.releaseEnvironment(req, host: script.host)
+        XCTAssertEqual(f.prompts.reason.withLock { $0 }, "确认向已批准的 CLI 命令「mock-executable-…-release-cli」提供环境变量")
+        XCTAssertEqual(script.approvals.first?.argv, req.argv)
+    }
+
     func testSubsetReleaseOnceAuditsWithoutSecrets() async throws {
         let f = try await fixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
@@ -128,6 +145,8 @@ final class CLIAuthorizationTests: XCTestCase {
         XCTAssertEqual(first, ["API_TOKEN": "synthetic-token-a"])
         _ = try await f.store.releaseEnvironment(request(vars: nil), host: script.host)
         XCTAssertEqual(script.approvals.count, 2, "Once must prompt every time")
+        XCTAssertEqual(f.prompts.reason.withLock { $0 }, "确认向已批准的 CLI 命令「env」提供环境变量")
+        XCTAssertTrue(script.approvals[0].requestPreview?.contains("env") == true)
         XCTAssertEqual(script.approvals[0].variables, ["API_TOKEN"])
         XCTAssertEqual(script.approvals[1].variables, ["API_TOKEN", "DB_PASSWORD"])
 
@@ -1813,6 +1832,8 @@ extension CLIAuthorizationTests {
         let script = Script([.pair, .once, .deny], current: f.session)
         let (pair, command) = try await commandPair(f, script: script)
         var permit = try await f.store.prepareMCPCommand(command, pair: pair, host: script.host)
+        XCTAssertEqual(f.prompts.reason.withLock { $0 }, "确认 MCP 执行已批准的命令「git」")
+        XCTAssertEqual(script.approvals.last?.argv, ["/usr/bin/git", "--version"])
         XCTAssertEqual(try XCTUnwrap(permit.input).values.keys.sorted(), ["API_TOKEN"])
         XCTAssertEqual(script.approvals.last?.overriddenVariables, ["API_TOKEN"])
         XCTAssertEqual(permit.input?.output, false)

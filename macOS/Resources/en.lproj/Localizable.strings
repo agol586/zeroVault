@@ -530,6 +530,8 @@
 "允许 %@ 用「%@ / %@」签名一次？\n指纹 %@ · 请求 %@" = "Allow %@ to sign once with “%@ / %@”?\nFingerprint %@ · Request %@";
 "访问「%@ / %@」的 SSH 私钥？" = "Access the SSH private key for “%@ / %@”?";
 "允许 zv 运行 %@？" = "Allow zv to run %@?";
+"确认向已批准的 CLI 命令「%@」提供环境变量" = "Confirm sharing environment variables with the approved CLI command “%@”";
+"确认 MCP 执行已批准的命令「%@」" = "Confirm MCP execution of the approved command “%@”";
 "目录：%@" = "Directory: %@";
 "保险箱：%@" = "Vault: %@";
 "来源：%@" = "Source: %@";
