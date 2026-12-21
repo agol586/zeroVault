@@ -57,7 +57,7 @@ func TestGHFlagsAndPassthrough(t *testing.T) {
 		{nil, []string{"issue", "view", "auth", "token"}},
 	} {
 		t.Setenv("MOCK_UNRELATED", "inherited")
-		b := mockGH(t, ghProject, `test -z "$MOCK_UNRELATED" && printf '%s\n' "$@"`)
+		b := mockGH(t, "", `test -z "$MOCK_UNRELATED" && printf '%s\n' "$@"`)
 		args := []string{"--host=GHE.Example.COM", "--vault", "other", "--set", "auth", "--token-var", "CUSTOM", "--timeout", "5s", "--clean-env"}
 		args = append(args, tc.prefix...)
 		b.values_["CUSTOM"] = "mock-value"
@@ -93,7 +93,7 @@ func TestGHRefusesTokenOutputBeforeBroker(t *testing.T) {
 func TestGHValidationBeforeBroker(t *testing.T) {
 	b := mockGH(t, "ssh_key = ['deploy']\n"+ghProject, "exit 9")
 	for _, args := range []string{"", "--", "--host github.com", "--host https://mock.invalid api",
-		"--host= api", "--token-var= api", "--token-var ZV_HTTP_TOKEN api", "--token-var 1bad api",
+		"--host mock.invalid api", "--vault Other api", "--set Other api", "--token-var OTHER api", "--host= api", "--token-var= api", "--token-var ZV_HTTP_TOKEN api", "--token-var 1bad api",
 		"--vault= api", "--set= api", "--ssh-key other api", "--timeout -1s api", "--timeout 0 api", "--timeout bad api"} {
 		if err := runGH(strings.Fields(args), io.Discard, io.Discard, ghTerminal, b); err == nil || len(b.requests) != 0 {
 			t.Errorf("%q: %v (%d requests)", args, err, len(b.requests))
@@ -194,7 +194,7 @@ func TestGHSSHLinkage(t *testing.T) {
 			want[1] = systemSSH + " " + strings.Join(agentOptions(), " ")
 			want[2], want[3] = "ssh", "2"
 			want[6], want[7] = "gpg.ssh.program", "/usr/bin/ssh-keygen"
-			if len(b.requests) != 2 || b.requests[1].SSHKey != tc.key || b.released != 1 {
+			if len(b.requests) != 1 || b.requests[0].SSHKey != tc.key || b.released != 1 {
 				t.Fatalf("wrong SSH scope: %+v releases=%d", b.requests, b.released)
 			}
 		} else if len(b.requests) != 1 || b.released != 0 {
@@ -247,7 +247,7 @@ func TestGHRechecksProjectAndExecutable(t *testing.T) {
 	for _, path := range []string{projectConfigName, "gh"} {
 		b := mockGH(t, "ssh_key = 'deploy'\n"+ghProject, "echo started")
 		edit := editingBroker{b, func(stage string) {
-			if stage != "scope" {
+			if stage != "values" {
 				return
 			}
 			body := ghProject + "host = 'other.example.com'\n"

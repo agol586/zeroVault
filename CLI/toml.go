@@ -286,6 +286,52 @@ func validScope(vault, set, key string) bool {
 	return validScopeName(vault) && (set == "" || validScopeName(set)) && (key == "" || validScopeName(key))
 }
 
+func (cfg projectConfig) permitsVault(vault string) bool {
+	return validScopeName(vault) && (cfg.Vault == "" || vault == cfg.Vault)
+}
+
+// Command flags may narrow a declaration. GitHub has its own named credential.
+func (cfg projectConfig) checkPlan(p runPlan) error {
+	refused := errors.New("请指定目标保险箱，且不要超出 .zv.toml 声明的凭证范围")
+	if !cfg.permitsVault(p.Vault) || p.SSHKey != "" && cfg.SSHKeys != nil && !slices.Contains(cfg.SSHKeys, p.SSHKey) {
+		return refused
+	}
+	if p.Set == "" {
+		return nil
+	}
+	if p.github && cfg.GitHub != nil {
+		if set := cmp.Or(cfg.GitHub.Set, cfg.Set); set != "" && set != p.Set {
+			return refused
+		}
+		if len(p.Vars) != 1 || p.Vars[0] != cfg.GitHub.TokenVar || len(p.FileVars) != 0 {
+			return refused
+		}
+		if p.SSHKey != "" && cfg.SSHKeys == nil && cfg.GitHub.SSHKey != "" && p.SSHKey != cfg.GitHub.SSHKey {
+			return refused
+		}
+		return nil
+	}
+	if cfg.Set != "" && p.Set != cfg.Set {
+		return refused
+	}
+	if cfg.Vars != nil {
+		if p.Vars == nil && len(p.FileVars) == 0 {
+			return refused
+		}
+		for _, name := range p.Vars {
+			if !slices.Contains(cfg.Vars, name) {
+				return refused
+			}
+		}
+		for _, pair := range p.FileVars {
+			if !slices.Contains(cfg.Vars, pair[1]) {
+				return refused
+			}
+		}
+	}
+	return nil
+}
+
 func (cfg projectConfig) vaultName(explicit string) string {
 	return cmp.Or(explicit, cfg.Vault, os.Getenv("ZV_VAULT"))
 }

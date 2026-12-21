@@ -114,13 +114,14 @@ type localBroker interface {
 
 type broker interface {
 	localBroker
-	values(request) (map[string]string, error)
+	values(request) (*cliDelivery, error)
 }
 
 // MCP cannot retrieve environment values.
 type mcpBroker interface {
 	localBroker
 	lease(request) string
+	acceptsProject(request, projectSnapshot) bool
 	currentLease() string
 	execute(request) ([]byte, error)
 }
@@ -132,6 +133,7 @@ type socketBroker struct {
 	mu      sync.Mutex
 	leaseID string
 	leaseC  net.Conn
+	bound   request // Only the approved directory, vault and project declaration.
 }
 
 func hostEndpoint() (string, error) {
@@ -269,19 +271,43 @@ func (b *socketBroker) describe(req request) (*capabilities, error) {
 	return &caps, nil
 }
 
-func (b *socketBroker) values(req request) (map[string]string, error) {
+type cliDelivery struct {
+	Values  map[string]string `json:"values"`
+	Socket  string            `json:"socket"`
+	release func()
+}
+
+func (b *socketBroker) values(req request) (*cliDelivery, error) {
 	req.Op = "run"
-	data, err := b.roundTrip(req)
+	conn, detach, err := b.openCall(req, 150*time.Second)
 	if err != nil {
 		return nil, err
 	}
+	closeCall := func() { detach(); conn.Close() }
+	data, err := readFrame(conn)
+	if err != nil {
+		closeCall()
+		return nil, err
+	}
 	defer clear(data)
-	return req.decodeValues(data)
+	reply, err := req.decodeValues(data)
+	if err != nil {
+		closeCall()
+		return nil, err
+	}
+	if req.SSHKey == "" {
+		closeCall()
+		reply.release = func() {}
+	} else {
+		_ = conn.SetDeadline(time.Time{})
+		reply.release = closeCall
+	}
+	return reply, nil
 }
 
 // The host returns source names. File inputs can overlap ordinary ones or be
 // the only requested values. Only an omitted selection without pipes means all.
-func (req request) decodeValues(data []byte) (map[string]string, error) {
+func (req request) decodeValues(data []byte) (*cliDelivery, error) {
 	refused := errors.New("请求未获授权或返回的变量与申请不符")
 	if req.Delivery == nil {
 		return nil, refused
@@ -295,9 +321,7 @@ func (req request) decodeValues(data []byte) (map[string]string, error) {
 	}
 	whole := req.Vars == nil && len(req.Delivery.Files) == 0
 
-	var response struct {
-		Values map[string]string `json:"values"`
-	}
+	var response cliDelivery
 	if decodeWire(data, &response) != nil || len(response.Values) == 0 || (!whole && len(response.Values) != len(expected)) {
 		return nil, refused
 	}
@@ -306,7 +330,10 @@ func (req request) decodeValues(data []byte) (map[string]string, error) {
 			return nil, refused
 		}
 	}
-	return response.Values, nil
+	if req.SSHKey != "" && !filepath.IsAbs(response.Socket) || req.SSHKey == "" && response.Socket != "" {
+		return nil, refused
+	}
+	return &response, nil
 }
 
 type sshScope struct {
@@ -356,6 +383,29 @@ func (b *socketBroker) currentLease() string {
 	return b.leaseID
 }
 
+// Check queued calls too. A different caller-supplied cwd or vault cannot
+// borrow an existing lease. A changed declaration invalidates the original
+// lease even if the file is subsequently restored.
+func (b *socketBroker) acceptsProject(req request, cfg projectSnapshot) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if req.Lease != "" && req.Lease != b.leaseID {
+		return false
+	}
+	if b.leaseC == nil {
+		return true
+	}
+	if req.Cwd != b.bound.Cwd {
+		return false
+	}
+	if !cfg.matchesMCP(b.bound.Project) {
+		b.leaseC.Close()
+		b.leaseC, b.leaseID, b.bound = nil, "", request{}
+		return false
+	}
+	return req.Vault == b.bound.Vault && req.Project.Clean == b.bound.Project.Clean
+}
+
 func (b *socketBroker) lease(req request) string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -370,7 +420,7 @@ func (b *socketBroker) lease(req request) string {
 	raw[8] = raw[8]&0x3f | 0x80
 	h := hex.EncodeToString(raw[:])
 	id := h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:]
-	// Unlock and pairing each have a 45s prompt. Only cache an approved lease.
+	// Unlock and pairing share a two-minute deadline. Only cache an approved lease.
 	// The operation then starts on its own socket with a fresh deadline.
 	req.Lease = id
 	conn, detach, err := b.openCall(req, 2*time.Minute)
@@ -389,12 +439,13 @@ func (b *socketBroker) lease(req request) string {
 	}
 	_ = conn.SetDeadline(time.Time{})
 	b.leaseID, b.leaseC = id, conn
+	b.bound = request{Cwd: req.Cwd, Vault: req.Vault, Project: req.Project}
 	go func() {
 		var one [1]byte
 		_, _ = conn.Read(one[:]) // 服务端断开后下一次请求会重建租约
 		b.mu.Lock()
 		if b.leaseC == conn {
-			b.leaseC, b.leaseID = nil, ""
+			b.leaseC, b.leaseID, b.bound = nil, "", request{}
 		}
 		b.mu.Unlock()
 		conn.Close()

@@ -3,12 +3,16 @@
 package main
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"net"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -234,5 +238,111 @@ func TestMCPProjectWireCarriesOnlySelectedNamesAndStartupMode(t *testing.T) {
 		if result.IsError || result.Content[0]["text"] != `{"credentials":["dev"],"ssh_keys":[]}` {
 			t.Fatal("catalog did not restrict credentials to declared names")
 		}
+	}
+}
+
+type mockMCPExecution struct {
+	*socketBroker
+	runs []request
+}
+
+func (b *mockMCPExecution) execute(req request) ([]byte, error) {
+	b.runs = append(b.runs, req)
+	return []byte(`{"exit_code":0,"output_withheld":true}`), nil
+}
+
+func TestMCPProjectsKeepIndependentLeases(t *testing.T) {
+	t.Setenv("ZV_MOCK_PARENT", "inherited")
+	roots := []string{pairedProject(t), pairedProject(t)}
+	servers := make([]mcpServer, 2)
+	args := make([]json.RawMessage, 2)
+	results := make([]toolResult, 2)
+	var wg sync.WaitGroup
+	for i, root := range roots {
+		vault := fmt.Sprintf("Mock-%d", i)
+		cfg := fmt.Sprintf("vault = %q\nssh_key = \"deploy\"\n[mcp.credentials]\ndev = [\"API_TOKEN\"]\n", vault)
+		if err := os.WriteFile(filepath.Join(root, projectConfigName), []byte(cfg), 0600); err != nil {
+			t.Fatal(err)
+		}
+		args[i], _ = json.Marshal(map[string]string{"cwd": root})
+		b := &socketBroker{open: func(req request, _ time.Duration) (net.Conn, error) {
+			if req.Cwd != root || req.Vault != vault || req.Source != "mcp" || req.Project.Clean != (i == 1) {
+				t.Error("misdirected MCP request")
+			}
+			switch req.Op {
+			case "lease":
+				return mockHostFrame(t, fmt.Sprintf(`{"ok":true,"version":%d,"returnsOutput":false}`, localProtocol)), nil
+			case "ssh":
+				if req.SSHKey != "deploy" || req.Execution != nil || req.Lease == "" {
+					t.Error("incorrect SSH scope")
+				}
+				return mockHostFrame(t, `{"socket":"/mock/scoped.sock"}`), nil
+			case "describe":
+				return mockHostFrame(t, `{"sets":[{"name":"dev","variables":[]},{"name":"other","variables":[]}],"ssh_keys":[{"name":"deploy"},{"name":"other"}],"services":[]}`), nil
+			default:
+				t.Error("unexpected request")
+				return nil, net.ErrClosed
+			}
+		}}
+		servers[i] = mcpServer{b: &mockMCPExecution{socketBroker: b}, clean: i == 1}
+		wg.Go(func() { results[i] = servers[i].listCredentials(args[i]) })
+	}
+	wg.Wait()
+	for _, result := range results {
+		if result.IsError || result.Content[0]["text"] != `{"credentials":["dev"],"ssh_keys":["deploy"]}` {
+			t.Fatal("catalog exposed undeclared entries or lost scope")
+		}
+	}
+	for i, server := range servers {
+		wg.Go(func() {
+			for _, fields := range []string{`"ssh_key":"deploy"`, `"credentials":["dev"]`, `"credentials":["dev"],"ssh_key":"deploy"`} {
+				cmd := fmt.Sprintf(`{"cwd":%q,"argv":["/usr/bin/ssh","-V"],%s}`, roots[i], fields)
+				result := server.runCommand([]byte(cmd))
+				if result.IsError || result.Content[0]["text"] != `{"exit_code":0,"output_withheld":true}` {
+					t.Error("unexpected output policy")
+				}
+			}
+			runs := server.b.(*mockMCPExecution).runs
+			if len(runs) != 2 || runs[0].SSHKey != "" || runs[1].SSHKey != "deploy" {
+				t.Error("incorrect runner scope")
+			}
+			for _, req := range runs {
+				if req.Vault != fmt.Sprintf("Mock-%d", i) || req.Lease != server.b.currentLease() || req.Cwd != roots[i] ||
+					slices.Contains(req.Execution.Environment, "ZV_MOCK_PARENT=inherited") == server.clean {
+					t.Error("runner crossed project or environment boundary")
+				}
+			}
+		})
+	}
+	wg.Wait()
+	a, b := servers[0], servers[1]
+	old := a.b.currentLease()
+	if old == "" || old == b.b.currentLease() {
+		t.Fatal("shared or missing lease")
+	}
+	a.queued = true
+	if !a.listCredentials(args[1]).IsError || !results[0].current() {
+		t.Fatal("queued cross-project request borrowed or replaced lease")
+	}
+	path := filepath.Join(roots[0], projectConfigName)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(path, bytes.Replace(data, []byte("Mock-0"), []byte("Mock-1"), 1), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if !a.listCredentials(args[0]).IsError || a.b.currentLease() != "" || !results[1].current() {
+		t.Fatal("target change did not close exactly A")
+	}
+	if err = os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if !a.listCredentials(args[0]).IsError || results[0].current() {
+		t.Fatal("reverting declaration revived approval")
+	}
+	a.queued = false
+	if a.listCredentials(args[0]).IsError || a.b.currentLease() == old || results[0].current() || b.listCredentials(args[1]).IsError {
+		t.Fatal("fresh pairing retained stale response or blocked B")
 	}
 }

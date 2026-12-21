@@ -60,7 +60,11 @@ func TestMCPStreamCancellationAndEOF(t *testing.T) {
 			defer lease.Close()
 			defer other.Close()
 			seen := make(chan net.Conn, 2)
-			b := &socketBroker{leaseC: lease, leaseID: "fixture", open: func(r request, _ time.Duration) (net.Conn, error) {
+			cfg, err := readProject(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b := &socketBroker{bound: request{Cwd: root, Vault: cfg.Vault, Project: cfg.mcpScope(false)}, leaseC: lease, leaseID: "fixture", open: func(r request, _ time.Duration) (net.Conn, error) {
 				client, server := net.Pipe()
 				seen <- server
 				return client, nil

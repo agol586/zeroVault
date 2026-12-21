@@ -167,6 +167,7 @@ func (f *fileVars) Set(value string) error {
 
 // runPlan 描述一次受控运行；仅用于普通 CLI。
 type runPlan struct {
+	github     bool
 	Vault, Set string
 	Vars       []string // nil：整组（无 file-var 时）或不注入普通变量（有 file-var 时）
 	Map        mappings
@@ -266,6 +267,9 @@ func (cfg projectSnapshot) prepare(b broker, p runPlan) (*prepared, error) {
 	if !validScope(p.Vault, p.Set, p.SSHKey) {
 		return nil, errScope
 	}
+	if err := cfg.checkPlan(p); err != nil {
+		return nil, err
+	}
 	if len(p.Argv) == 0 || p.Set == "" && (p.SSHKey == "" || p.Vars != nil || len(p.FileVars) > 0) {
 		return nil, errors.New("请指定保险箱、变量集与命令")
 	}
@@ -302,13 +306,23 @@ func (cfg projectSnapshot) prepare(b broker, p runPlan) (*prepared, error) {
 		argv = append(append([]string{path}, agentOptions()...), argv[1:]...)
 	}
 	out := &prepared{path: path, argv: argv, secrets: map[string]string{}, release: func() {}}
+	var socket string
+	ready := false
+	defer func() {
+		if !ready {
+			out.release()
+		}
+	}()
 	plain := map[string]string{}
 	if p.Set != "" {
-		released, err := b.values(request{Version: localProtocol, Source: "zv", DirectoryID: cfg.directory, Redact: p.Redact, SSHKey: p.SSHKey,
+		reply, err := b.values(request{Version: localProtocol, Source: "zv", DirectoryID: cfg.directory, Redact: p.Redact, SSHKey: p.SSHKey,
 			Vault: p.Vault, Set: p.Set, Argv: argv, Cwd: p.Cwd, Vars: p.Vars, Delivery: delivery})
 		if err != nil {
 			return nil, err
 		}
+		released := reply.Values
+		socket = reply.Socket
+		out.release = reply.release
 		if err = cfg.verify(p.Cwd); err != nil {
 			return nil, err
 		}
@@ -335,22 +349,26 @@ func (cfg projectSnapshot) prepare(b broker, p runPlan) (*prepared, error) {
 	}
 	out.env = buildEnv(os.Environ(), plain, p.CleanEnv)
 	if p.SSHKey != "" {
-		scope, err := b.scope(request{Version: localProtocol, Source: "zv", SSHKey: p.SSHKey,
-			Vault: p.Vault, Argv: argv, Cwd: p.Cwd})
-		if err != nil {
-			return nil, err
+		if p.Set == "" {
+			scope, err := b.scope(request{Version: localProtocol, Source: "zv", SSHKey: p.SSHKey,
+				Vault: p.Vault, Argv: argv, Cwd: p.Cwd, DirectoryID: cfg.directory})
+			if err != nil {
+				return nil, err
+			}
+			out.release, socket = scope.release, scope.socket
+		}
+		if !filepath.IsAbs(socket) {
+			return nil, errors.New("限钥代理不可用")
 		}
 		if err = cfg.verify(p.Cwd); err != nil {
-			scope.release()
 			return nil, err
 		}
-		out.release = scope.release
-		out.env = scopedEnv(out.env, path, scope.socket)
+		out.env = scopedEnv(out.env, path, socket)
 	}
 	if err = verifyExecutable(path, target); err != nil {
-		out.release()
 		return nil, err
 	}
+	ready = true
 	return out, nil
 }
 
@@ -638,6 +656,9 @@ func describeFor(b broker, cwd, vault, set string) (*capabilityView, error) {
 	if !validScope(vault, set, "") {
 		return nil, errScope
 	}
+	if !cfg.permitsVault(vault) || cfg.Set != "" && set != cfg.Set {
+		return nil, errors.New("请确认项目保险箱和变量集")
+	}
 	caps, err := b.describe(request{Version: localProtocol, Vault: vault, Set: set, Argv: []string{}, Cwd: cwd, Source: "zv"})
 	if err != nil {
 		return nil, err
@@ -647,6 +668,9 @@ func describeFor(b broker, cwd, vault, set string) (*capabilityView, error) {
 	}
 	view := &capabilityView{Vault: vault, Variables: []namedItems{}, Services: []capabilityName{}, SSHKeys: []capabilityName{}}
 	for _, s := range caps.Sets {
+		if set != "" && s.Name != set {
+			continue
+		}
 		item := namedItems{Name: s.Name, Variables: []string{}}
 		for _, v := range s.Variables {
 			if cfg.Vars == nil || slices.Contains(cfg.Vars, v) {

@@ -28,7 +28,7 @@ func (f *fakeBroker) describe(r request) (*capabilities, error) {
 	return f.caps, nil
 }
 
-func (f *fakeBroker) values(r request) (map[string]string, error) {
+func (f *fakeBroker) values(r request) (*cliDelivery, error) {
 	f.requests = append(f.requests, r)
 	out := map[string]string{}
 	for k, v := range f.values_ {
@@ -40,7 +40,12 @@ func (f *fakeBroker) values(r request) (map[string]string, error) {
 			out[k] = v
 		}
 	}
-	return out, nil
+	reply := &cliDelivery{Values: out, release: func() {}}
+	if r.SSHKey != "" {
+		reply.Socket = "/private/tmp/zv-test-scoped.sock"
+		reply.release = func() { f.released++ }
+	}
+	return reply, nil
 }
 
 func (f *fakeBroker) execute(r request) ([]byte, error) {
@@ -53,8 +58,9 @@ func (f *fakeBroker) scope(r request) (sshScope, error) {
 	return sshScope{socket: "/private/tmp/zv-test-scoped.sock", release: func() { f.released++ }}, nil
 }
 
-func (f *fakeBroker) currentLease() string { return f.leaseName }
-func (f *fakeBroker) lease(request) string { return f.leaseName }
+func (f *fakeBroker) acceptsProject(request, projectSnapshot) bool { return true }
+func (f *fakeBroker) currentLease() string                         { return f.leaseName }
+func (f *fakeBroker) lease(request) string                         { return f.leaseName }
 
 func newFake() *fakeBroker {
 	caps := &capabilities{}
@@ -176,8 +182,8 @@ func TestPrepareSplitsFileVarsAndSSHScope(t *testing.T) {
 		b.requests[0].Delivery.Files["DB_FILE"] != "DB_PASSWORD" || b.requests[0].Delivery.Renames["API_TOKEN"] != "TOKEN" {
 		t.Fatalf("%+v", b.requests[0])
 	}
-	if b.requests[1].SSHKey != "deploy" || b.requests[1].Set != "" {
-		t.Fatalf("%+v", b.requests[1])
+	if len(b.requests) != 1 {
+		t.Fatal("expected one combined request")
 	}
 	p.release()
 	if b.released != 1 {
@@ -424,7 +430,7 @@ func TestScopedGitAliasReservesGitVariablesBeforeApproval(t *testing.T) {
 	}
 }
 
-func TestWholeSetConflictStopsBeforeSSHScope(t *testing.T) {
+func TestWholeSetConflictClosesCombinedScope(t *testing.T) {
 	b := newFake()
 	plan := runPlan{Vault: "fixture", Set: "dev", SSHKey: "deploy",
 		Argv: []string{"/usr/bin/true"}, Cwd: t.TempDir()}
@@ -435,8 +441,8 @@ func TestWholeSetConflictStopsBeforeSSHScope(t *testing.T) {
 		p.release()
 		t.Fatal("mapped variable was silently replaced by the SSH socket")
 	}
-	if len(b.requests) != 1 || b.released != 0 {
-		t.Fatal("requested an SSH scope after detecting the conflict")
+	if len(b.requests) != 1 || b.released != 1 {
+		t.Fatal("combined scope survived a mapping conflict")
 	}
 }
 

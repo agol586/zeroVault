@@ -40,6 +40,12 @@ func (s *mcpServer) projectRequest(path, vault, op, key string, sets ...string) 
 		return request{}, errors.New("请选择项目目录")
 	}
 	cfg, err := readProject(cwd)
+	vault = cfg.vaultName(vault)
+	req := request{ctx: s.ctx, Version: localProtocol, Op: "lease", Source: "mcp", Vault: vault, Cwd: cwd, Argv: []string{},
+		Project: cfg.mcpScope(s.clean)}
+	if !s.b.acceptsProject(req, cfg) {
+		return request{}, errors.New("连接仅允许原项目和保险箱。更换目标或修改项目声明后，请重新连接并配对")
+	}
 	if err != nil {
 		return request{}, errors.New("无法读取项目 .zv.toml，请检查配置和目录权限")
 	}
@@ -54,12 +60,9 @@ func (s *mcpServer) projectRequest(path, vault, op, key string, sets ...string) 
 			return request{}, errors.New("请检查项目声明和环境变量集中的保留字段")
 		}
 	}
-	vault = cfg.vaultName(vault)
-	if !validScopeName(vault) || cfg.Vault != "" && vault != cfg.Vault {
+	if !cfg.permitsVault(vault) {
 		return request{}, errors.New("请确认项目保险箱")
 	}
-	req := request{ctx: s.ctx, Version: localProtocol, Op: "lease", Source: "mcp", Vault: vault, Cwd: cwd, Argv: []string{},
-		Project: cfg.mcpScope(s.clean)}
 	// A backlog must not reopen pairing after denial, disconnection or revocation.
 	if s.queued {
 		req.Lease = s.b.currentLease()
@@ -67,7 +70,7 @@ func (s *mcpServer) projectRequest(path, vault, op, key string, sets ...string) 
 		req.Lease = s.b.lease(req)
 	}
 	if req.Lease == "" {
-		return request{}, errors.New("配对未完成。请核对项目请求的保险箱名称与 ZeroVault 当前保险箱是否一致，并确认本机代理已启动、MCP 未暂停。需要继续时请重新申请配对。")
+		return request{}, errors.New("配对未完成。请核对项目指定的保险箱，并确认本机代理已启动、MCP 未暂停。需要继续时请重新申请配对。")
 	}
 	if !s.projectCurrent(req) {
 		return request{}, errors.New("项目声明或连接已变化，请检查配置后重新配对")
@@ -85,8 +88,12 @@ func (s *mcpServer) projectCurrent(req request) bool {
 		return false
 	}
 	cfg, err := readProject(req.Cwd)
-	return err == nil && cfg.directory == p.DirectoryID && cfg.Path == p.configPath && cfg.Vault == p.declaredVault &&
-		maps.EqualFunc(cfg.Credentials, p.Credentials, slices.Equal[[]string]) && slices.Equal(cfg.SSHKeys, p.Keys) && req.Lease != "" && s.b.currentLease() == req.Lease
+	return req.Lease != "" && s.b.currentLease() == req.Lease && s.b.acceptsProject(req, cfg) && err == nil && cfg.matchesMCP(p)
+}
+
+func (cfg projectSnapshot) matchesMCP(p *mcpProject) bool {
+	return p != nil && cfg.directory == p.DirectoryID && cfg.Path == p.configPath && cfg.Vault == p.declaredVault &&
+		maps.EqualFunc(cfg.Credentials, p.Credentials, slices.Equal[[]string]) && slices.Equal(cfg.SSHKeys, p.Keys)
 }
 
 func (s *mcpServer) deliver(req request, data []byte, failed bool) toolResult {
@@ -96,7 +103,7 @@ func (s *mcpServer) deliver(req request, data []byte, failed bool) toolResult {
 	result := textResult(string(data), failed)
 	// Keep only the scope, not command arguments, while
 	// another response is being written to the client.
-	scope := request{Cwd: req.Cwd, Project: req.Project, Lease: req.Lease}
+	scope := request{Cwd: req.Cwd, Vault: req.Vault, Project: req.Project, Lease: req.Lease}
 	result.current = func() bool { return s.projectCurrent(scope) }
 	return result
 }

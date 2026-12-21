@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -224,7 +225,7 @@ type editingBroker struct {
 	edit func(string)
 }
 
-func (b editingBroker) values(req request) (map[string]string, error) {
+func (b editingBroker) values(req request) (*cliDelivery, error) {
 	b.edit("values")
 	return b.fakeBroker.values(req)
 }
@@ -566,5 +567,99 @@ func TestMCPCredentialScopeCannotExpandDuringPairing(t *testing.T) {
 	args, _ := json.Marshal(map[string]string{"cwd": root})
 	if !s.listCredentials(args).IsError || len(b.requests) != 0 {
 		t.Fatal("expanded project scope used the previous pairing")
+	}
+}
+
+func TestProjectCannotPivotToAnotherVaultOrCredential(t *testing.T) {
+	root := t.TempDir()
+	t.Chdir(root)
+	if err := os.WriteFile(projectConfigName, []byte("vault='Work'\nset='dev'\nvars=['API_TOKEN']\nssh_key=['deploy']\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	b := newFake()
+	for _, plan := range []runPlan{
+		{Vault: "Other", Set: "dev", Vars: []string{"API_TOKEN"}},
+		{Vault: "Work", Set: "other", Vars: []string{"API_TOKEN"}},
+		{Vault: "Work", Set: "dev", Vars: []string{"DB_PASSWORD"}},
+		{Vault: "Work", Set: "dev", FileVars: [][2]string{{"DB_FILE", "DB_PASSWORD"}}},
+		{Vault: "Work", SSHKey: "other"},
+		{Vault: "Work", Set: "dev"},
+	} {
+		plan.Cwd = root
+		plan.Argv = []string{"/usr/bin/true"}
+		if _, err := prepare(b, plan); err == nil {
+			t.Fatalf("accepted %v", plan)
+		}
+	}
+	if _, err := describeFor(b, root, "Other", ""); err == nil {
+		t.Fatal("described another vault")
+	}
+	if _, err := describeFor(b, root, "", "other"); err == nil {
+		t.Fatal("described another set")
+	}
+	if len(b.requests) != 0 {
+		t.Fatal("unauthorized request reached host")
+	}
+}
+
+func TestCombinedDeliveryRequiresScopedSocket(t *testing.T) {
+	req := request{SSHKey: "deploy", Vars: []string{"API_TOKEN"}, Delivery: &environmentDelivery{}}
+	for _, wire := range []string{`{"values":{"API_TOKEN":"mock"}}`, `{"values":{"API_TOKEN":"mock"},"socket":"relative"}`} {
+		if _, err := req.decodeValues([]byte(wire)); err == nil {
+			t.Fatal("missing or relative scoped socket accepted")
+		}
+	}
+	wire := []byte(`{"values":{"API_TOKEN":"mock"},"socket":"/private/tmp/mock.sock"}`)
+	if _, err := req.decodeValues(wire); err != nil {
+		t.Fatal(err)
+	}
+	req.SSHKey = ""
+	if _, err := req.decodeValues(wire); err == nil {
+		t.Fatal("unsolicited scoped socket accepted")
+	}
+}
+
+func TestTwoProjectsParallelSameNameIsolatedDelivery(t *testing.T) {
+	t.Setenv("API_TOKEN", "mock-inherited")
+	t.Setenv("MOCK_PARENT", "mock-visible")
+	t.Setenv("SSH_AUTH_SOCK", "/private/tmp/mock-parent.sock")
+	var children []*exec.Cmd
+	for i, name := range []string{"Work", "Personal"} {
+		root := t.TempDir()
+		if err := os.WriteFile(filepath.Join(root, projectConfigName), []byte("vault='"+name+"'\nset='dev'\nvars=['API_TOKEN']\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := readProject(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := newFake()
+		b.values_["API_TOKEN"] = "mock-" + name
+		script := "test \"$API_TOKEN\" = \"mock-" + name + "\" && "
+		if i == 0 {
+			script += "test \"$MOCK_PARENT\" = mock-visible && test \"$SSH_AUTH_SOCK\" = /private/tmp/mock-parent.sock"
+		} else {
+			script += "test -z \"$MOCK_PARENT$SSH_AUTH_SOCK\""
+		}
+		cmd, err := cfg.prepare(b, runPlan{Vault: cfg.vaultName(""), Set: cfg.setName(""), Vars: cfg.Vars, CleanEnv: i != 0, Cwd: root, Argv: []string{"/bin/sh", "-c", script}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cmd.release()
+		if len(b.requests) != 1 || b.requests[0].Vault != name || b.requests[0].SSHKey != "" || b.requests[0].DirectoryID != directoryID(root) {
+			t.Fatal("unexpected project binding")
+		}
+		child := exec.Command(cmd.path, cmd.argv[1:]...)
+		child.Dir = root
+		child.Env = cmd.env
+		if err := child.Start(); err != nil {
+			t.Fatal(err)
+		}
+		children = append(children, child)
+	}
+	for _, child := range children {
+		if err := child.Wait(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

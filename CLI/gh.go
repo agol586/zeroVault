@@ -132,6 +132,9 @@ func runGH(args []string, stdout, stderr io.Writer, terminal func(io.Writer) boo
 	if err != nil {
 		return errors.New("--host 应为 ASCII 主机名")
 	}
+	if cfg.GitHub != nil && cfg.GitHub.Host != gh.Host {
+		return errors.New("主机与 .zv.toml 的 [github] 声明不一致")
+	}
 	gh.Set = gh.setName(*set, cfg.Set)
 	gh.TokenVar = cmp.Or(*token, gh.TokenVar, os.Getenv("ZV_GITHUB_TOKEN_VAR"))
 	if !validSourceName(gh.TokenVar) {
@@ -157,7 +160,8 @@ func runGH(args []string, stdout, stderr io.Writer, terminal func(io.Writer) boo
 		target = "GH_ENTERPRISE_TOKEN"
 	}
 	plan := runPlan{
-		Vault: cfg.vaultName(*vault), Set: gh.Set, SSHKey: gh.SSHKey,
+		github: true,
+		Vault:  cfg.vaultName(*vault), Set: gh.Set, SSHKey: gh.SSHKey,
 		Vars: []string{gh.TokenVar}, Map: mappings{pairs: [][2]string{{gh.TokenVar, target}}},
 		Cwd: cwd, Argv: append([]string{"gh"}, argv...), CleanEnv: *clean,
 		Redact: *redact || !terminal(stdout) || !terminal(stderr),
