@@ -94,6 +94,7 @@ public actor VaultStore {
     public nonisolated let signingDeviceName: String
     let directoryKey: SymmetricKey
     let deviceUnlock: DeviceUnlockOperations
+    let localizeAuthentication: @Sendable (String) -> String
     let localizePrompt: @Sendable (String) -> String
     let now: @Sendable () -> Date
     private let pendingGlobalLocks = OSAllocatedUnfairLock(initialState: 0)
@@ -112,19 +113,23 @@ public actor VaultStore {
     private var restoreAuthorization: Session?
     public static let archiveLimit = 64 * 1024 * 1024
 
-    public init(directory: URL, localizePrompt: @escaping @Sendable (String) -> String = { NSLocalizedString($0, comment: "") }) throws {
+    public init(directory: URL, localizePrompt: @escaping @Sendable (String) -> String = { NSLocalizedString($0, comment: "") },
+                localizeAuthentication: (@Sendable (String) -> String)? = nil) throws {
         let identifier = Bundle.main.bundleIdentifier ?? "ZeroVault"
         let key = try DirectoryKey.load(service: identifier + ".catalog.v1")
-        try self.init(directory: directory, directoryKey: key, provider: ProviderStore.configured(), localizePrompt: localizePrompt)
+        try self.init(directory: directory, directoryKey: key, provider: ProviderStore.configured(),
+                      localizePrompt: localizePrompt, localizeAuthentication: localizeAuthentication)
     }
     init(directory: URL, directoryKey: SymmetricKey, provider: ProviderStore? = nil,
          deviceUnlock: DeviceUnlockOperations = .init(), sharedIdentityStore: SharedIdentityStore = .keychain, now: @escaping @Sendable () -> Date = { Date() },
          sessionClock: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
-         localizePrompt: @escaping @Sendable (String) -> String = { $0 }) throws {
+         localizePrompt: @escaping @Sendable (String) -> String = { $0 },
+         localizeAuthentication: (@Sendable (String) -> String)? = nil) throws {
         self.sessionClock = sessionClock
         self.sharedIdentityStore = sharedIdentityStore
         self.deviceUnlock = deviceUnlock
         self.localizePrompt = localizePrompt
+        self.localizeAuthentication = localizeAuthentication ?? localizePrompt
         self.now = now
         self.provider = provider
         self.directory = directory
@@ -132,6 +137,9 @@ public actor VaultStore {
         signingDeviceName = SigningDeviceStatus.localName(catalogKey: provider?.catalogKey ?? directoryKey)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
+    }
+    func authenticationReason(_ key: String, _ values: String...) -> String {
+        String(format: localizeAuthentication(key), arguments: values)
     }
     func promptText(_ key: String, _ values: String...) -> String {
         String(format: localizePrompt(key), arguments: values)
@@ -410,7 +418,7 @@ public actor VaultStore {
         policy = .deviceOwnerAuthenticationWithBiometrics
         #endif
         guard let device = try currentUnlockEnvelope(box, allowMacPassword: allowMacPassword) else { throw VaultError.deviceRequired }
-        let reason = promptText("验证身份以解锁「%@」", box.name)
+        let reason = authenticationReason("验证身份以解锁「%@」", box.name)
         let context = context(for: box, reason: reason)
         defer { finishContext(context, for: box) }
         let vek = try await withTaskCancellationHandler {

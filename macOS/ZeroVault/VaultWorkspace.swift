@@ -1490,7 +1490,8 @@ enum ICloudServiceState: Equatable {
             #endif
             let root = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                                    appropriateFor: nil, create: true)
-            let db = try VaultStore(directory: Self.vaultDirectory(in: root), localizePrompt: { L($0) })
+            let db = try VaultStore(directory: Self.vaultDirectory(in: root), localizePrompt: { L($0) },
+                                    localizeAuthentication: { L10n.authenticationReason($0) })
             #if os(macOS) && DEBUG && ZV_MULTI_VAULT_ACCEPTANCE
             guard let group = Bundle.main.object(forInfoDictionaryKey: "ZeroVaultAppGroup") as? String,
                   !group.isEmpty, let preferences = UserDefaults(suiteName: group) else { throw VaultError.invalid }

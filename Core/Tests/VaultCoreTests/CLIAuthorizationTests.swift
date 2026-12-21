@@ -51,6 +51,7 @@ final class CLIAuthorizationTests: XCTestCase {
     }
 
     private func fixture(tags: [String] = [], directoryKey: SymmetricKey = .init(size: .bits256),
+                         localizeAuthentication: (@Sendable (String) -> String)? = nil,
                          sessionClock: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
                          verify: @escaping @Sendable () throws -> Void = {},
                          now: @escaping @Sendable () -> Date = { Date() }) async throws -> Fixture {
@@ -65,7 +66,8 @@ final class CLIAuthorizationTests: XCTestCase {
             try verify()
             return vek.value
         })
-        let store = try VaultStore(directory: root, directoryKey: directoryKey, deviceUnlock: operations, now: now, sessionClock: sessionClock)
+        let store = try VaultStore(directory: root, directoryKey: directoryKey, deviceUnlock: operations, now: now,
+                                   sessionClock: sessionClock, localizeAuthentication: localizeAuthentication)
         let password = "Synthetic fixture CLI passphrase"
         let session = try await store.createAndUnlock(name: "合成箱", password: password)
         vek.value = try await store.key(session)
@@ -126,14 +128,14 @@ final class CLIAuthorizationTests: XCTestCase {
     }
 
     func testCLIDevicePromptShortensLongExecutableWithoutArguments() async throws {
-        let f = try await fixture()
+        let f = try await fixture(localizeAuthentication: { "mock-system " + $0 })
         defer { try? FileManager.default.removeItem(at: f.root) }
         let script = Script([.once], current: f.session)
         let name = "mock-executable-" + String(repeating: "x", count: 48) + "-release-cli"
         let req = RunRequest(vault: f.session.box.name, set: "dev", argv: ["/mock/" + name, "--mock-arg"],
                              directoryID: String(repeating: "a", count: 32))
         _ = try await f.store.releaseEnvironment(req, host: script.host)
-        XCTAssertEqual(f.prompts.reason.withLock { $0 }, "确认向已批准的 CLI 命令「mock-executable-…-release-cli」提供环境变量")
+        XCTAssertEqual(f.prompts.reason.withLock { $0 }, "mock-system 确认向已批准的 CLI 命令「mock-executable-…-release-cli」提供环境变量")
         XCTAssertEqual(script.approvals.first?.argv, req.argv)
     }
 
@@ -1910,12 +1912,12 @@ extension CLIAuthorizationTests {
     }
 
     func testMCPCommandSingleUseRequiresFreshApprovalAndAuditsOnlyNames() async throws {
-        let f = try await fixture()
+        let f = try await fixture(localizeAuthentication: { "mock-system " + $0 })
         defer { try? FileManager.default.removeItem(at: f.root) }
         let script = Script([.pair, .once, .deny], current: f.session)
         let (pair, command) = try await commandPair(f, script: script)
         var permit = try await f.store.prepareMCPCommand(command, pair: pair, host: script.host)
-        XCTAssertEqual(f.prompts.reason.withLock { $0 }, "确认 MCP 执行已批准的命令「git」")
+        XCTAssertEqual(f.prompts.reason.withLock { $0 }, "mock-system 确认 MCP 执行已批准的命令「git」")
         XCTAssertEqual(script.approvals.last?.argv, ["/usr/bin/git", "--version"])
         XCTAssertEqual(try XCTUnwrap(permit.input).values.keys.sorted(), ["API_TOKEN"])
         XCTAssertEqual(script.approvals.last?.overriddenVariables, ["API_TOKEN"])

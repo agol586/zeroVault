@@ -184,7 +184,7 @@ extension VaultStore {
     public func generateHardwareSSHKey(_ session: Session, title: String,
                                        algorithm: HardwareSSHAlgorithm = .p256,
                                        policy: SSHSigningPolicy = .biometrics) async throws -> String {
-        try await withSensitiveContext(session, reason: promptText("生成 SEP 密钥「%@」", title)) { context in
+        try await withSensitiveContext(session, reason: authenticationReason("生成 SEP 密钥「%@」", title)) { context in
             try algorithm.format.generate(deviceName: self.signingDeviceName, policy: policy, context: context)
         }
     }
@@ -216,11 +216,8 @@ extension VaultStore {
         peer.hasPrefix("com.apple.") ? String(peer.dropFirst("com.apple.".count)) : peer
     }
 
-    static func sshSigningReason(peer: String, box: String, title: String, fingerprint: String, requestID: String,
-                                 localize: (String) -> String = { $0 }) -> String {
-        let process = sshProcessName(peer)
-        let keyID = fingerprint.dropFirst("SHA256:".count).prefix(12)
-        return String(format: localize("允许 %@ 用「%@ / %@」签名一次？\n指纹 %@ · 请求 %@"), process, box, title, String(keyID), requestID)
+    static func sshSigningReason(peer: String, box: String, title: String, localize: (String) -> String) -> String {
+        String(format: localize("为「%@」执行一次 SSH 签名。\n保险箱：%@\n密钥：%@"), sshProcessName(peer), box, title)
     }
 
     static func unconflicted(_ heads: [Revision]) -> [Revision] {
@@ -362,7 +359,7 @@ extension VaultStore {
               let entry = selected.value else { throw VaultError.changed }
         let identity = try SSHIdentity(entry.secret)
         let reason = Self.sshSigningReason(peer: request.process, box: session.box.name, title: entry.title,
-                                           fingerprint: identity.fingerprint, requestID: request.requestReference, localize: localizePrompt)
+                                           localize: localizeAuthentication)
         let signature: Data
         if let policy = identity.enclaveSigningPolicy {
             signature = try await withSensitiveContext(session, reason: reason) { [deviceUnlock] context in
@@ -396,7 +393,7 @@ extension VaultStore {
         guard try usable(.ssh, session).contains(revision) else { throw VaultError.changed }
         let identity = try SSHIdentity(entry.secret)
         guard !identity.isDeviceBound else { throw VaultError.invalid }
-        let reason = promptText("访问「%@ / %@」的 SSH 私钥？", session.box.name, entry.title)
+        let reason = authenticationReason("访问「%@ / %@」的 SSH 私钥？", session.box.name, entry.title)
         try await approveSSHPrivateKeyAccess(session, reason: reason)
         guard try usable(.ssh, session).contains(revision) else { throw VaultError.changed }
         return try identity.exportPrivateKey(source: entry.secret, comment: entry.sshComment)

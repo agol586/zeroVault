@@ -871,8 +871,8 @@ extension VaultStore {
         guard let executable = approval.argv.first else { throw CLIError.refused }
         let command = Self.shortPromptTarget((executable as NSString).lastPathComponent)
         let reason = source == "zv"
-            ? promptText("确认向已批准的 CLI 命令「%@」提供环境变量", command)
-            : promptText("确认 MCP 执行已批准的命令「%@」", command)
+            ? authenticationReason("确认向已批准的 CLI 命令「%@」提供环境变量", command)
+            : authenticationReason("确认 MCP 执行已批准的命令「%@」", command)
         try await approveSensitiveUse(session, reason: reason)
         try Task.checkCancellation()
         _ = try key(session)

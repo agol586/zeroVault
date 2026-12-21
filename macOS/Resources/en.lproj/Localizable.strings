@@ -527,7 +527,7 @@
 "验证此设备可以查看「%@」的助记词并保存钱包" = "Confirm that this device can reveal the recovery phrase for “%@” and save the wallet";
 "允许系统凭据扩展使用「%@」中匹配服务的凭据？" = "Allow AutoFill to use matching credentials from “%@” for this service?";
 "生成 SEP 密钥「%@」" = "Generate the Secure Enclave key “%@”";
-"允许 %@ 用「%@ / %@」签名一次？\n指纹 %@ · 请求 %@" = "Allow %@ to sign once with “%@ / %@”?\nFingerprint %@ · Request %@";
+"为「%@」执行一次 SSH 签名。\n保险箱：%@\n密钥：%@" = "sign once for “%@” using SSH.\nVault: %@\nKey: %@";
 "访问「%@ / %@」的 SSH 私钥？" = "Access the SSH private key for “%@ / %@”?";
 "允许 zv 运行 %@？" = "Allow zv to run %@?";
 "确认向已批准的 CLI 命令「%@」提供环境变量" = "Confirm sharing environment variables with the approved CLI command “%@”";

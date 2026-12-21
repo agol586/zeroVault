@@ -61,6 +61,10 @@ enum L10n {
         lock.withLock { overrideLanguage } ?? AppLanguage.current()
     }
 
+    static func authenticationReason(_ key: String) -> String {
+        tr(key, language: .system)
+    }
+
     static func timestamp(_ date: Date, time: Date.FormatStyle.TimeStyle = .shortened) -> String {
         date.formatted(Date.FormatStyle(date: .abbreviated, time: time, locale: activeLanguage.locale))
     }

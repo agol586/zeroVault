@@ -9,11 +9,13 @@ final class DeviceBoundStorageTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         for allowsPassword in [false, true] {
-            let operations = DeviceUnlockOperations(evaluate: { _, policy, _ in
+            let operations = DeviceUnlockOperations(evaluate: { _, policy, reason in
+                XCTAssertEqual(reason, "mock-system 为「ssh-add」执行一次 SSH 签名。\n保险箱：Fixture\n密钥：Test SEP")
                 XCTAssertEqual(policy, allowsPassword ? .deviceOwnerAuthentication : .deviceOwnerAuthenticationWithBiometrics)
                 throw LAError(.userCancel)
             })
-            let store = try VaultStore(directory: directory, directoryKey: .init(size: .bits256), deviceUnlock: operations)
+            let store = try VaultStore(directory: directory, directoryKey: .init(size: .bits256), deviceUnlock: operations,
+                                       localizeAuthentication: { "mock-system " + $0 })
             let session = try await store.createAndUnlock(name: "Fixture", password: "A synthetic SEP signing phrase")
             let point = P256.Signing.PrivateKey().publicKey.x963Representation
             var fields: [String: Any] = ["sealed": Data([1]).base64EncodedString(), "publicPoint": point.base64EncodedString()]

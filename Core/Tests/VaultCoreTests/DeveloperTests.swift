@@ -435,17 +435,9 @@ final class DeveloperTests: XCTestCase {
         }
     }
 
-    func testSSHSigningPromptDistinguishesKeyAndRequest() throws {
-        let first = try SSHIdentity(SSHIdentity.generate(.ed25519))
-        let second = try SSHIdentity(SSHIdentity.generate(.ed25519))
-        func prompt(_ identity: SSHIdentity, requestID: String) -> String {
-            VaultStore.sshSigningReason(peer: "com.apple.ssh", box: "Fixture", title: "SSH",
-                                          fingerprint: identity.fingerprint, requestID: requestID)
-        }
-        let reason = prompt(first, requestID: "request1")
-        XCTAssertTrue(reason.hasPrefix("允许 ssh 用「Fixture / SSH」签名一次？"))
-        XCTAssertNotEqual(reason, prompt(second, requestID: "request1"))
-        XCTAssertNotEqual(reason, prompt(first, requestID: "request2"))
+    func testSSHSigningPromptNamesCallerVaultAndKey() {
+        let reason = VaultStore.sshSigningReason(peer: "com.apple.ssh-add", box: "Mock", title: "Key %@", localize: { $0 })
+        XCTAssertEqual(reason, "为「ssh-add」执行一次 SSH 签名。\n保险箱：Mock\n密钥：Key %@")
     }
 
     func testSoftwareSSHPrivateKeyExportPreservesKeyIdentity() throws {

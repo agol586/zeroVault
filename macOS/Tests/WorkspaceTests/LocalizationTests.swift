@@ -17,6 +17,15 @@ final class LocalizationTests: XCTestCase {
         XCTAssertEqual(AppLanguage.preferredSupportedIdentifier(from: ["fr"]), "zh-Hans")
     }
 
+    func testAuthenticationReasonsFollowSystemWhenAppLanguageDiffers() {
+        L10n.setOverride(AppLanguage.system.localeIdentifier == "en" ? .zhHans : .en)
+        for key in ["验证身份以解锁「%@」", "确认向已批准的 CLI 命令「%@」提供环境变量",
+                    "确认 MCP 执行已批准的命令「%@」", "为「%@」执行一次 SSH 签名。\n保险箱：%@\n密钥：%@"] {
+            XCTAssertEqual(L10n.authenticationReason(key), L10n.tr(key, language: .system))
+            XCTAssertNotEqual(L10n.authenticationReason(key), L(key))
+        }
+    }
+
     func testSpokenApprovalCountdownIncludesUnitsAndTimeout() {
         L10n.setOverride(.en)
         XCTAssertEqual([45, 1, 0].map(ApprovalCountdown.spokenTime),
