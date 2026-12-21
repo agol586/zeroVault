@@ -60,7 +60,7 @@ final class DeviceBoundStorageTests: XCTestCase {
         let secret = "sep-p256:" + (try JSONSerialization.data(withJSONObject: fields)).base64EncodedString()
         let operations = DeviceUnlockOperations(evaluate: { _, policy, reason in
             XCTAssertEqual(policy, .deviceOwnerAuthentication)
-            XCTAssertTrue(reason.contains("请求"))
+            XCTAssertEqual(reason, "为「ssh-add」执行一次 SSH 签名。\n保险箱：Fixture\n密钥：Test SEP")
             return true
         }, signSSH: { reference, message, flags, _ in
             XCTAssertEqual(reference, secret)
