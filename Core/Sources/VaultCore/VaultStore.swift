@@ -51,6 +51,15 @@ public struct Session: Hashable, Sendable {
         pendingGlobalLocks.withLock { $0 > 0 } || deadline.withLock { end in end.map { clock() >= $0 } ?? true }
     }
 
+    public var remainingLockFraction: Double {
+        guard !isExpired else { return 0 }
+        let interval = Duration.seconds(Self.autoLockMinutes(for: box) * 60)
+        return deadline.withLock { end in
+            guard let end else { return 0 }
+            return min(1, max(0, clock().duration(to: end) / interval))
+        }
+    }
+
     public var remainingMinutes: Int {
         guard !isExpired else { return 0 }
         return deadline.withLock { end in

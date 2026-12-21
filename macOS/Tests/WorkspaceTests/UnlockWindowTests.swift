@@ -2092,6 +2092,8 @@ final class WorkspaceIntegrationTests: XCTestCase {
         let session = try XCTUnwrap(model.session)
         XCTAssertEqual(session.box, initial.box)
 
+        XCTAssertGreaterThan(session.remainingLockFraction, 0)
+        XCTAssertLessThanOrEqual(session.remainingLockFraction, 1)
         // The SSH approval panel also installs its session through show(_:session:).
         model.lastActivity = ContinuousClock.now - .seconds(model.autoLockMinutes * 60)
         // Only the test watchdog pauses during system sleep. Expiration still uses wall time.
@@ -2108,6 +2110,7 @@ final class WorkspaceIntegrationTests: XCTestCase {
             _ = try await store.heads(session)
             XCTFail("Automatic locking must revoke the core session")
         } catch VaultError.locked {}
+        XCTAssertEqual(session.remainingLockFraction, 0)
     }
 
     func testRestoringIntoAnotherVaultKeepsGlobalAgentWithoutPreviousSession() async throws {

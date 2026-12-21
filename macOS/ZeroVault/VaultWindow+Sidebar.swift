@@ -262,14 +262,47 @@ extension VaultWindow {
         #endif
     }
 
+    #if os(macOS)
+    private func unlockedIcon(fraction: Double, size: CGFloat) -> some View {
+        let width = size / 14
+        return ZStack {
+            Circle().stroke(lineWidth: width).opacity(0.18)
+            Circle().trim(from: 0, to: fraction)
+                .stroke(style: StrokeStyle(lineWidth: width, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+            Image(systemName: "lock.open").font(.system(size: size * 0.46, weight: .medium))
+        }
+        .padding(width / 2)
+        .frame(width: size, height: size)
+    }
+
+    // Native menu items need a single image for the lock and its countdown.
+    private func menuLockIcon(_ session: Session?) -> Image {
+        guard let session else { return Image(systemName: "lock") }
+        let renderer = ImageRenderer(content: unlockedIcon(fraction: session.remainingLockFraction, size: 18))
+        renderer.scale = 2
+        guard let image = renderer.nsImage else { return Image(systemName: "lock.open") }
+        image.isTemplate = true
+        return Image(nsImage: image)
+    }
+    #endif
+
     private func sidebarBoxLabel(_ box: Box) -> some View {
-        let active = model.unlockedSessions[box.id]?.box == box
+        let session = model.unlockedSessions[box.id]
         return HStack(spacing: 8) {
-            VaultGlyph(symbol: active ? "lock.open" : "lock", color: active ? VaultPalette.teal : VaultPalette.steel, size: 30)
+            if let session, session.box == box {
+                #if os(macOS)
+                unlockedIcon(fraction: session.remainingLockFraction, size: 30).foregroundStyle(VaultPalette.teal)
+                #else
+                VaultGlyph(symbol: "lock.open", color: VaultPalette.teal, size: 30)
+                #endif
+            } else {
+                VaultGlyph(symbol: "lock", color: VaultPalette.steel, size: 30)
+            }
             Text(box.name).font(.callout.weight(.medium)).lineLimit(1)
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(active ? L("%@，已解锁", box.name) : L("%@，已锁定", box.name))
+        .accessibilityLabel(session?.box == box ? L("%@，已解锁", box.name) : L("%@，已锁定", box.name))
         .padding(.vertical, 3)
     }
 
@@ -302,24 +335,30 @@ extension VaultWindow {
     }
 
     var sidebarBoxMenu: some View {
-        Menu {
-            ForEach(model.boxes) { box in
-                Button { model.select(box) } label: {
-                    let active = model.unlockedSessions[box.id]
-                    let status = active.map { L("已解锁 · 剩余 %d 分钟", $0.remainingMinutes) } ?? L("已锁定")
-                    let current = model.selected == box
-                    if model.multiVaultTesting {
-                        Label(current ? "✓  " + box.name : box.name,
-                              systemImage: active == nil ? "lock" : "lock.open")
-                            .accessibilityLabel([box.name, current ? L("正在查看") : nil, status]
-                                .compactMap { $0 }.joined(separator: " · "))
+        TimelineView(.periodic(from: .now, by: 5)) { _ in
+            boxMenu
+        }
+    }
+
+    private var boxMenu: some View {
+        let sessions = model.unlockedSessions
+        return Menu {
+            if !model.boxes.isEmpty {
+                Picker(L("切换保险箱"), selection: Binding(
+                    get: { model.selected },
+                    set: { if let box = $0 { model.select(box) } }
+                )) {
+                    ForEach(model.boxes) { box in
+                        let minutes = sessions[box.id]?.remainingMinutes ?? 0
+                        let status = minutes > 0 ? L("已解锁 · 剩余 %d 分钟", minutes) : L("已锁定")
+                        Label { Text(verbatim: box.name) } icon: { menuLockIcon(sessions[box.id]) }
+                            .tag(Optional(box))
                             .help(status)
-                    } else if current {
-                        Label(box.name, systemImage: "checkmark")
-                    } else {
-                        Text(box.name)
+                            .accessibilityLabel([box.name, status].joined(separator: " · "))
                     }
                 }
+                .pickerStyle(.inline)
+                .labelsHidden()
             }
             if model.boxes.isEmpty { sidebarSetupActions } else {
                 Divider()
