@@ -2,15 +2,142 @@ import SwiftUI
 import AuthenticationServices
 import VaultCore
 
+#if os(macOS)
+struct CloudSyncSheet: View {
+    enum Page { case accounts, vault }
+    @ObservedObject var model: VaultWorkspace
+    @State var page: Page
+    let exportBackup: () -> Void
+    let restoreCopy: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(spacing: 14) {
+            HStack {
+                VaultGlyph(symbol: "icloud", size: 36)
+                Text(L("云同步")).font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                Spacer()
+                Picker(L("云同步"), selection: $page) {
+                    Text(L("云账号")).tag(Page.accounts)
+                    Text(L("当前箱同步")).tag(Page.vault)
+                }
+                .pickerStyle(.segmented).labelsHidden().frame(width: 290)
+                .disabled(model.googleDriveAccountBusy || model.cloudBusy)
+            }
+            switch page {
+            case .accounts:
+                CloudAccounts(model: model)
+            case .vault:
+                if let session = model.session, !session.isExpired {
+                    VaultSyncSettings(model: model, exportBackup: exportBackup, restoreCopy: restoreCopy)
+                        .id(session)
+                } else {
+                    ContentUnavailableView {
+                        Label(L("保险箱已锁定"), systemImage: "lock")
+                    } description: {
+                        Text(L("请先在主窗口选择并解锁保险箱，再管理同步。"))
+                    } actions: {
+                        Button(L("返回主窗口")) { dismiss() }
+                    }
+                }
+            }
+            Divider()
+            HStack {
+                if model.cloudBusy { ProgressView().controlSize(.small) }
+                Spacer()
+                Button(L("完成")) { dismiss() }.keyboardShortcut(.cancelAction).disabled(model.googleDriveAccountBusy)
+            }
+        }
+        .padding(22)
+        .serviceSheetSize(width: 700, height: 620)
+        .scrollBounceBehavior(.basedOnSize)
+        .interactiveDismissDisabled(model.googleDriveAccountBusy)
+    }
+}
+
+struct CloudVaultSummaryList: View {
+    private struct Query: Equatable {
+        let boxes: [Box]
+        let syncing: Set<UUID>
+        let current: VaultSyncSummary?
+    }
+
+    @ObservedObject var model: VaultWorkspace
+    @State var summaries: [UUID: VaultSyncSummary] = [:]
+    @State private var failed = false
+
+    var body: some View {
+        let query = Query(boxes: model.boxes, syncing: model.syncingBoxIDs, current: model.vaultSyncSummary)
+        Section(L("本机保险箱的同步记录")) {
+            if failed { Text(L("部分本机保险箱的同步摘要无法读取。")).foregroundStyle(.secondary) }
+            let boxes = model.boxes.filter { summaries[$0.id] != nil }
+            if boxes.isEmpty && !failed {
+                Text(L("本机暂无已配置同步的保险箱。")).foregroundStyle(.secondary)
+            } else {
+                Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 10) {
+                    GridRow {
+                        Text(L("保险箱名称"))
+                        Text(L("同步方式"))
+                        Text(L("本机条目数")).gridColumnAlignment(.trailing)
+                        Text(L("上次成功同步"))
+                    }.font(.callout).foregroundStyle(.secondary)
+                    ForEach(boxes) { box in
+                        if let summary = summaries[box.id] {
+                            Divider().gridCellUnsizedAxes(.horizontal)
+                            GridRow {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(verbatim: box.name).lineLimit(1).truncationMode(.middle).help(box.name)
+                                    if query.syncing.contains(box.id) {
+                                        Text(L("正在同步")).foregroundStyle(.secondary).font(.caption)
+                                    } else if summary.remoteMissing || summary.removalPending {
+                                        Text(L("需检查")).foregroundStyle(VaultPalette.warning).font(.caption)
+                                    } else if !summary.enabled {
+                                        Text(L("已暂停")).foregroundStyle(.secondary).font(.caption)
+                                    } else if summary.backend == .cloudKit, model.pendingICloudUpdates.contains(box.id),
+                                              model.unlockedSessions[box.id] == nil {
+                                        Text(L("有更新，解锁后同步")).foregroundStyle(.secondary).font(.caption)
+                                    }
+                                }.frame(maxWidth: .infinity, alignment: .leading)
+                                Text(summary.backend.displayName)
+                                Text(summary.itemCount.map(String.init) ?? "—").monospacedDigit()
+                                Text(summary.lastSyncedAt.map { L10n.timestamp($0) } ?? L("尚未成功同步"))
+                            }
+                        }
+                    }
+                }.padding(.vertical, 4)
+            }
+        }
+        .task(id: query) {
+            guard let store = model.store else { return }
+            var next: [UUID: VaultSyncSummary] = [:]
+            var incomplete = false
+            for box in query.boxes {
+                guard !Task.isCancelled else { return }
+                do { next[box.id] = try await store.syncSummary(box) }
+                catch { incomplete = true }
+            }
+            guard !Task.isCancelled else { return }
+            summaries = next
+            failed = incomplete
+        }
+    }
+}
+#endif
+
 struct CloudAccounts: View {
     @ObservedObject var model: VaultWorkspace
     @Environment(\.dismiss) private var dismiss
     @State private var problem: String?
-    @State private var showingICloudImport = false
+    private struct ImportTarget: Identifiable {
+        let id: SyncBackendKind
+    }
+    @State private var importTarget: ImportTarget?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
+            #if !os(macOS)
             VaultHeading(title: L("云账号"), subtitle: "", symbol: "icloud")
+            #endif
             Form {
                 Section("iCloud") {
                     switch model.iCloudServiceState {
@@ -20,10 +147,12 @@ struct CloudAccounts: View {
                         ProgressView(L("正在检查 iCloud 账号…"))
                     case .connected(let summary):
                         LabeledContent(model.iCloudServiceStatus, value: summary)
+                        #if !os(macOS)
                         ForEach(model.boxes.filter { model.pendingICloudUpdates.contains($0.id) && model.unlockedSessions[$0.id] == nil }, id: \.id) { box in
                             LabeledContent(box.name, value: L("有更新，解锁后同步"))
                         }
-                        Button(L("从云端添加保险箱…")) { showingICloudImport = true }
+                        #endif
+                        Button(L("从云端添加保险箱…")) { importTarget = ImportTarget(id: .cloudKit) }
                     case .signedOut:
                         Text(L(VaultSyncError.signedOut))
                     case .offline:
@@ -41,8 +170,13 @@ struct CloudAccounts: View {
                 Section("Google Drive") {
                     if model.googleDrive == nil {
                         Text(L("此构建无法使用 Google Drive。"))
+                        #if DEBUG
+                        Text(GoogleDriveBuildConfiguration.diagnostic(info: Bundle.main.infoDictionary ?? [:]))
+                            .font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+                        #endif
                     } else if model.googleDriveSignedIn {
                         Text(model.googleDriveAccountSummary ?? L("已登录 Google 账号"))
+                        Button(L("从云端添加保险箱…")) { importTarget = ImportTarget(id: .googleDrive) }
                         Button(L("切换 Google 账号")) { changeGoogleAccount { try await model.signInGoogleDrive() } }
                         Button(L("退出 Google 账号"), role: .destructive) {
                             changeGoogleAccount { try await model.signOutGoogleDrive() }
@@ -54,19 +188,23 @@ struct CloudAccounts: View {
                     if let problem { Text(problem).font(.callout).foregroundStyle(VaultPalette.danger) }
                 }
                 .disabled(model.googleDriveAccountBusy)
+                #if os(macOS)
+                CloudVaultSummaryList(model: model)
+                #endif
             }.formStyle(.grouped)
+            #if !os(macOS)
             HStack {
                 Spacer()
                 Button(L("完成")) { dismiss() }.keyboardShortcut(.cancelAction).disabled(model.googleDriveAccountBusy)
             }
-        }.padding(24)
-        #if os(macOS)
-        .serviceSheetSize(width: 620, height: 560)
-        .scrollBounceBehavior(.basedOnSize)
+            #endif
+        }
+        #if !os(macOS)
+        .padding(24)
         #endif
         .interactiveDismissDisabled(model.googleDriveAccountBusy)
-        .sheet(isPresented: $showingICloudImport) {
-            CloudVaultImport(model: model, backend: .cloudKit).modifier(SheetPrivacy())
+        .sheet(item: $importTarget) { target in
+            CloudVaultImport(model: model, backend: target.id).modifier(SheetPrivacy())
         }
         .task {
             if model.iCloudServiceState != .checking { await model.refreshICloudAccount() }
@@ -105,15 +243,46 @@ struct VaultSyncSettings: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             if let session = model.session {
+                #if !os(macOS)
                 VaultHeading(title: L("当前箱同步"), subtitle: session.box.name,
                              symbol: model.cloudSyncEnabled == nil ? "arrow.triangle.2.circlepath" : backend.symbol)
+                #else
+                HStack {
+                    Label(session.box.name, systemImage: "lock.open").font(.headline).lineLimit(1).truncationMode(.middle)
+                        .help(session.box.name)
+                    Spacer()
+                    if model.cloudSyncEnabled != nil, !model.hasDamagedRevisions {
+                        Picker(L("同步方式"), selection: $backend) {
+                            Text("iCloud").tag(SyncBackendKind.cloudKit)
+                            Text("Google Drive").tag(SyncBackendKind.googleDrive)
+                        }.fixedSize().disabled(model.cloudBusy)
+                    }
+                }
+                #endif
+                #if !os(macOS)
                 if model.cloudSyncEnabled != nil, !model.hasDamagedRevisions {
                     Picker(L("同步方式"), selection: $backend) {
                         Text("iCloud").tag(SyncBackendKind.cloudKit)
                         Text("Google Drive").tag(SyncBackendKind.googleDrive)
                     }.pickerStyle(.segmented).labelsHidden().disabled(model.cloudBusy)
                 }
+                #endif
                 Form {
+                    #if os(macOS)
+                    Section {
+                        if let summary = model.vaultSyncSummary {
+                            LabeledContent(L("已绑定服务"), value: summary.backend.displayName)
+                        }
+                        LabeledContent(L("本机条目数"), value: model.hasDamagedRevisions ? "—" : String(model.groups.count))
+                        LabeledContent(L("上次成功同步"), value: model.vaultSyncSummary?.lastSyncedAt.map { L10n.timestamp($0) } ?? "—")
+                        if let date = model.vaultSyncSummary?.lastModifiedAt {
+                            LabeledContent(L("最后修改"), value: L10n.timestamp(date))
+                        }
+                        if model.syncState.needsAttention || (model.vaultSyncBackend == .cloudKit && model.iCloudServiceState == .offline) {
+                            Text(L("其他设备上的撤销可能尚未生效。")).font(.callout).foregroundStyle(VaultPalette.warning)
+                        }
+                    }
+                    #endif
                     if model.unavailableRevisions > 0 {
                         Label(VaultWorkspace.unavailableNotice, systemImage: "info.circle")
                     }
@@ -143,9 +312,11 @@ struct VaultSyncSettings: View {
                         syncControls(for: session)
                     }
                     Section {
+                        #if !os(macOS)
                         if let notice = model.lastSyncNotice {
                             Text(notice).font(.callout).foregroundStyle(.secondary)
                         }
+                        #endif
                         VaultIdentifier(L("保险箱 ID"), session.box.id)
                     }
                 }.formStyle(.grouped).disabled(model.cloudBusy)
@@ -161,14 +332,16 @@ struct VaultSyncSettings: View {
                     }
                 }
             }
+            #if !os(macOS)
             HStack {
                 if model.cloudBusy { ProgressView().controlSize(.small) }
                 Spacer()
                 Button(L("完成")) { dismiss() }.keyboardShortcut(.cancelAction)
             }
-        }.padding(24)
-        #if os(macOS)
-        .frame(width: 520, height: 480)
+            #endif
+        }
+        #if !os(macOS)
+        .padding(24)
         #endif
         .task {
             if let session = model.session { await loadSettings(session) }
@@ -261,13 +434,19 @@ struct VaultSyncSettings: View {
             }
         } else if backend == .cloudKit, model.cloud != nil, let target = model.cloudCopyTarget {
             Section {
+                #if os(macOS)
+                DisclosureGroup(L("高级操作")) {
+                    Button(L("删除 iCloud 副本…"), role: .destructive) { removal = target }
+                }
+                #else
                 Button(L("删除 iCloud 副本…"), role: .destructive) { removal = target }
+                #endif
             }
         }
     }
 
     private func migration(from source: SyncBackendKind, session: Session) -> some View {
-        Section(L("通过加密备份迁移")) {
+        DisclosureGroup(L("通过加密备份迁移")) {
             Text(L("先暂停其他设备编辑，等改动到齐，再完成最后一次 %@ 同步。", source.displayName))
             Button(L("同步源箱")) {
                 sync(session, backend: source, enable: model.cloudSyncEnabled == false)

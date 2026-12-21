@@ -466,7 +466,8 @@ extension VaultWindow {
         }
         .accessibilityIdentifier("sidebar.agent")
         Button { model.openService(.cloud) } label: {
-            connectionLabel("iCloud", status: model.iCloudServiceStatus, symbol: "icloud", color: iCloudServiceColor)
+            connectionLabel(L("云同步"), status: model.cloudServiceStatus, symbol: "icloud",
+                            color: model.googleDriveSignedIn ? VaultPalette.success : iCloudServiceColor)
                 .padding(8)
                 .contentShape(Rectangle())
         }

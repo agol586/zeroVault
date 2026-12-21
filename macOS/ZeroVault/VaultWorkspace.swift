@@ -164,6 +164,15 @@ extension SyncBackendKind {
 }
 
 struct GoogleDriveBuildConfiguration {
+    static func diagnostic(info: [String: Any]) -> String {
+        let bundle = info["CFBundleIdentifier"] as? String ?? "—"
+        guard let client = info["ZeroVaultGoogleDriveClientID"] as? String,
+              GoogleDriveVaultSync.defaultRedirectURI(for: client) != nil else {
+            return L("请为开发版 %@ 配置 Google OAuth 客户端 ID。", bundle)
+        }
+        return L("请检查 %@ 的 Google OAuth 回调是否与客户端 ID 匹配。", bundle)
+    }
+
     let clientID: String
     let redirectURI: String
 
@@ -480,6 +489,7 @@ enum ICloudServiceState: Equatable {
     }
     @Published private var removingCopy: CloudCopyTarget?
     @Published private var syncWriters: [UUID: SyncBackendKind] = [:]
+    var syncingBoxIDs: Set<UUID> { Set(syncWriters.keys) }
     private var syncQueue: [(session: Session, backend: SyncBackendKind, resume: CheckedContinuation<Void, Never>)] = []
     private var retryAfter: [SyncBackendKind: ContinuousClock.Instant] = [:]
     private var backgroundSyncStates: [Session: (backend: SyncBackendKind, status: VaultSyncState)] = [:]
@@ -511,6 +521,15 @@ enum ICloudServiceState: Equatable {
     @Published private(set) var iCloudServiceState = ICloudServiceState.unavailable
     @Published private(set) var pendingICloudUpdates = Set<UUID>()
     var iCloudServiceStatus: String { iCloudServiceState.title }
+    var cloudServiceStatus: String {
+        if googleDriveSignedIn {
+            if case .connected = iCloudServiceState { return L("已连接 2 个服务") }
+            return "Google Drive"
+        }
+        if case .connected = iCloudServiceState { return "iCloud" }
+        if case .unavailable = iCloudServiceState, googleDrive != nil { return L("未登录") }
+        return iCloudServiceStatus
+    }
     private var iCloudCheckID: UUID?
     @Published private(set) var iCloudAccountGeneration = CloudVaultSync.accountGeneration()
     @Published private(set) var googleDriveAccountGeneration = UUID()

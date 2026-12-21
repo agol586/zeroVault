@@ -33,9 +33,13 @@ ZV_GOOGLE_DRIVE_IOS_CLIENT_ID = 1234-example-ios.apps.googleusercontent.com
 ZV_GOOGLE_DRIVE_IOS_CALLBACK_SCHEME = com.googleusercontent.apps.1234-example-ios
 ```
 
-回调 scheme 必须与同平台客户端的反转 ID 匹配。App 在「保险箱操作 → 云账号」连接 Google Drive，使用 PKCE 和 `drive.appdata`，令牌仅存本机 Keychain。令牌交换和 Drive 数据请求不跟随重定向，分段上传只接受同一主机的 HTTPS 标准端口。构建缺少匹配配置时页面显示 Google Drive 不可用。[Google 的 Apple 平台客户端与回调配置](https://developers.google.com/identity/sign-in/ios/api-access)
+macOS Debug 使用 `agol586.zerovault.dev`，Release 使用 `agol586.zerovault`。旧的 `com.agol586.zerovault` 客户端不能用来确认新标识的注册状态。开发版在 `macOS/Signing/Cloud.local.xcconfig` 中只需设置 `ZV_GOOGLE_DRIVE_DEV_MAC_CLIENT_ID`，Xcode 默认从该 ID 生成回调。若手动设置 `ZV_GOOGLE_DRIVE_DEV_MAC_CALLBACK_SCHEME`，它必须与开发客户端的反转 ID 匹配。Debug 不继承 Release 的回调。
+
+Mac 在「云同步 → 云账号」连接 Google Drive，使用 PKCE 和 `drive.appdata`，令牌仅存本机 Keychain。令牌交换和 Drive 数据请求不跟随重定向，分段上传只接受同一主机的 HTTPS 标准端口。构建缺少匹配配置时页面显示 Google Drive 不可用。[Google 的 Apple 平台客户端与回调配置](https://developers.google.com/identity/sign-in/ios/api-access)
 
 ## 个人箱同步
+
+Mac 侧栏「云同步」打开「云账号」，列出本机已配置同步的保险箱、所用服务、当前本机条目数和上次成功同步时间。离线编辑会改变条目数，成功提交同步后才会更新同步时间。未导入的云端保险箱需通过「从云端添加保险箱」查找。点箱名下方的状态或右上角「保险箱同步」直接进入同一窗口的「保险箱同步」页，查看当前箱的最后修改时间和同步状态。
 
 在已解锁的箱上启用同步。iCloud 使用 CloudKit 私有区，Drive 使用隐藏的 `appDataFolder`。两个后端都只保存已认证加密的箱内容和同步元数据。标题、账号、域名和凭据留在密文里。云端仍可观察对象数量、大小和活动时间。
 

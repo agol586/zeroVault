@@ -958,6 +958,9 @@ struct VaultWindow: View {
         }
         #endif
         .sheet(isPresented: $showingCloud, onDismiss: runNextToolAction) {
+            #if os(macOS)
+            cloudSheet(.vault).modifier(SheetPrivacy())
+            #else
             VaultSyncSettings(model: model, exportBackup: {
                 nextToolAction = { model.panel = .backup }
                 showingCloud = false
@@ -965,6 +968,7 @@ struct VaultWindow: View {
                 nextToolAction = { openBackup(independent: true) }
                 showingCloud = false
             }).modifier(SheetPrivacy())
+            #endif
         }
         #if !os(macOS)
         .sheet(isPresented: $showingCloudAccounts) { CloudAccounts(model: model).modifier(SheetPrivacy()) }
@@ -1140,6 +1144,22 @@ struct VaultWindow: View {
         .buttonStyle(.plain)
     }
 
+    private func cloudSheet(_ page: CloudSyncSheet.Page) -> some View {
+        func proceed(_ action: @escaping () -> Void) {
+            guard let session = model.session, !session.isExpired else { return }
+            nextToolAction = {
+                guard model.session == session, !session.isExpired else { return }
+                action()
+            }
+            if page == .accounts { model.servicePage = nil } else { showingCloud = false }
+        }
+        return CloudSyncSheet(model: model, page: page, exportBackup: {
+            proceed { model.panel = .backup }
+        }, restoreCopy: {
+            proceed { openBackup(independent: true) }
+        })
+    }
+
     @ViewBuilder private func serviceSheet(_ page: VaultWorkspace.ServicePage) -> some View {
         switch page {
         case .agent:
@@ -1148,7 +1168,7 @@ struct VaultWindow: View {
                 model.servicePage = nil
             }
         case .cloud:
-            CloudAccounts(model: model)
+            cloudSheet(.accounts)
         case .support:
             SystemEnvironmentSheet(model: model, environmentConfigured: autoFillEnvironmentConfigured,
                 enrolledAlgorithmID: credentialEnvelopeID, availableAlgorithms: autoFillAlgorithms,
@@ -1165,7 +1185,7 @@ struct VaultWindow: View {
                     VStack(spacing: 0) {
                         settingsLink(.agent, L("本机代理"), model.agentStatusLabel, "terminal")
                         Divider()
-                        settingsLink(.cloud, "iCloud", model.iCloudServiceStatus, "icloud")
+                        settingsLink(.cloud, L("云同步"), model.cloudServiceStatus, "icloud")
                     }
                 }
                 VStack(alignment: .leading, spacing: 10) { settingsActions }

@@ -640,7 +640,8 @@ final class WorkspaceIntegrationTests: XCTestCase {
             XCTAssertTrue(try XCTUnwrap(model.syncStatusText).contains(chinese))
             L10n.setOverride(.en)
             XCTAssertTrue(try XCTUnwrap(model.syncStatusText).contains(english))
-            mountApprovalSheet(VaultSyncSettings(model: model, exportBackup: {}, restoreCopy: {}))
+            mountApprovalSheet(CloudSyncSheet(model: model, page: .vault, exportBackup: {}, restoreCopy: {}),
+                               serviceSize: CGSize(width: 700, height: 620))
         }
         XCTAssertNil(VaultSyncState.failure(VaultSyncError.interrupted).formatIssue)
         model.lock()
@@ -1104,12 +1105,46 @@ final class WorkspaceIntegrationTests: XCTestCase {
         XCTAssertEqual(model.session, session)
     }
 
+    func testCloudSyncSheetShowsLocalCountsAndLastSuccessAcrossServices() async throws {
+        _ = NSApplication.shared
+        let (model, store, session) = try await fixture()
+        defer { L10n.setOverride(.system); model.lock() }
+        L10n.setOverride(.zhHans)
+        let other = try await store.createAndUnlock(name: "Mock Drive", password: password)
+        model.boxes.append(other.box)
+        try await store.enableSync(other, account: "mock", backend: .googleDrive)
+        try await store.pauseSync(other.box)
+        try await store.enableSync(session, account: "mock")
+        let initial = try await store.offer(session, account: "mock")
+        try await store.commit(SyncDelta(checkpoint: Data([1])), manifest: initial.manifest, offer: initial, session: session)
+        let synced = try await store.syncSummary(session.box)
+        XCTAssertNotNil(synced?.lastSyncedAt)
+        try await store.save(Entry(kind: .secret, title: "mock", secret: "mock"), item: UUID(), parents: [], session: session)
+        model.heads = try await store.heads(session)
+        await model.refreshCloudDomain(session)
+        let current = try XCTUnwrap(model.vaultSyncSummary)
+        XCTAssertEqual(current.itemCount, 1)
+        XCTAssertEqual(current.lastSyncedAt, synced?.lastSyncedAt)
+        let paused = try await store.syncSummary(other.box)
+        XCTAssertEqual(paused?.enabled, false)
+        XCTAssertNil(paused?.lastSyncedAt)
+        let list = CloudVaultSummaryList(model: model, summaries: [session.box.id: current, other.box.id: try XCTUnwrap(paused)])
+        mountApprovalSheet(Form { list }.formStyle(.grouped).frame(width: 590, height: 220)
+            .background(Color(nsColor: .windowBackgroundColor)), snapshot: .zhHans, variant: "ZV_CLOUD_LIST")
+        let sheet = CloudSyncSheet(model: model, page: .vault, exportBackup: {}, restoreCopy: {})
+        mountApprovalSheet(sheet.background(Color(nsColor: .windowBackgroundColor)),
+                           serviceSize: CGSize(width: 700, height: 620), snapshot: .zhHans, variant: "ZV_CLOUD_VAULT")
+        model.lock()
+        mountApprovalSheet(CloudSyncSheet(model: model, page: .vault, exportBackup: {}, restoreCopy: {}),
+                           serviceSize: CGSize(width: 700, height: 620))
+    }
+
     func testDeveloperSheetsFitOffscreenAndOnlyUnlockPromptsMountPasswordFields() async throws {
         _ = NSApplication.shared
         let (model, _, session) = try await fixture()
         mountApprovalSheet(DeveloperSettings(model: model, showSSHActivity: {}), serviceSize: CGSize(width: 720, height: 650))
-        mountApprovalSheet(CloudAccounts(model: model).background(Color(nsColor: .windowBackgroundColor)),
-                           serviceSize: CGSize(width: 620, height: 560), snapshot: .zhHans, variant: "ZV_CLOUD_ACCOUNTS")
+        mountApprovalSheet(CloudSyncSheet(model: model, page: .accounts, exportBackup: {}, restoreCopy: {}).background(Color(nsColor: .windowBackgroundColor)),
+                           serviceSize: CGSize(width: 700, height: 620), snapshot: .zhHans, variant: "ZV_CLOUD_ACCOUNTS")
         mountApprovalSheet(SystemEnvironmentSheet(model: model, environmentConfigured: false, enrolledAlgorithmID: nil,
                                      availableAlgorithms: [], onEnrollAutoFill: { _ in }, onDisableAutoFill: {}))
         let ssh = SSHAgentRequest(id: UUID(), box: session.box, process: "ssh", applicationName: "Fixture",
@@ -2889,7 +2924,8 @@ extension WorkspaceIntegrationTests {
         model.syncState = .failure(VaultError.immutablePrivateKey)
         for language in [AppLanguage.zhHans, .en] {
             L10n.setOverride(language)
-            mountApprovalSheet(VaultSyncSettings(model: model, exportBackup: {}, restoreCopy: {}))
+            mountApprovalSheet(CloudSyncSheet(model: model, page: .vault, exportBackup: {}, restoreCopy: {}),
+                               serviceSize: CGSize(width: 700, height: 620))
         }
         let offer = try await store.offer(session, account: "mock")
         try await store.recordRemoteLoss(session.box, state: offer.state, validateAccount: .unrestricted)
