@@ -1,10 +1,80 @@
 import CryptoKit
+import Darwin
 import Foundation
 import LocalAuthentication
+import os
+
+// A byte-for-byte replacement can have the same catalog UUID and master envelope.
+struct VaultFileIdentity: Equatable, Sendable {
+    let device: dev_t
+    let inode: ino_t
+    let generation: UInt32
+
+    init(_ url: URL) throws {
+        var info = stat()
+        guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { throw VaultError.io }
+        device = info.st_dev
+        inode = info.st_ino
+        generation = info.st_gen
+    }
+}
 
 public struct Session: Hashable, Sendable {
+    fileprivate let file: VaultFileIdentity
     fileprivate let token: UUID
     public let box: Box
+    private let clock: @Sendable () -> ContinuousClock.Instant
+    private let deadline: OSAllocatedUnfairLock<ContinuousClock.Instant?>
+    private let pendingGlobalLocks: OSAllocatedUnfairLock<Int>
+
+    public static let lockIntervals = [1, 5, 15, 30]
+    public static func autoLockMinutes(for box: Box) -> Int {
+        let minutes = UserDefaults.standard.integer(forKey: "LockMinutes." + box.id.uuidString)
+        return lockIntervals.contains(minutes) ? minutes : 5
+    }
+
+    fileprivate init(box: Box, file: VaultFileIdentity, clock: @escaping @Sendable () -> ContinuousClock.Instant,
+                     pendingGlobalLocks: OSAllocatedUnfairLock<Int>) {
+        self.pendingGlobalLocks = pendingGlobalLocks
+        self.file = file
+        self.token = UUID()
+        self.box = box
+        self.clock = clock
+        deadline = .init(initialState: clock() + .seconds(Self.autoLockMinutes(for: box) * 60))
+    }
+
+    // Session identity never depends on a changing deadline.
+    public static func == (lhs: Session, rhs: Session) -> Bool { lhs.token == rhs.token }
+    public func hash(into hasher: inout Hasher) { hasher.combine(token) }
+
+    public var isExpired: Bool {
+        pendingGlobalLocks.withLock { $0 > 0 } || deadline.withLock { end in end.map { clock() >= $0 } ?? true }
+    }
+
+    public var remainingMinutes: Int {
+        guard !isExpired else { return 0 }
+        return deadline.withLock { end in
+            guard let end else { return 0 }
+            let remaining = clock().duration(to: end)
+            guard remaining > .zero else { return 0 }
+            return Int((remaining.components.seconds + (remaining.components.attoseconds > 0 ? 60 : 59)) / 60)
+        }
+    }
+
+    /// Only an explicit interaction in the owning UI can extend the lease.
+    @discardableResult
+    public func recordUserActivity() -> Bool {
+        guard pendingGlobalLocks.withLock({ $0 == 0 }) else { return false }
+        let seconds = Self.autoLockMinutes(for: box) * 60
+        return deadline.withLock { end in
+            let now = clock()
+            guard let current = end, now < current else { return false }
+            end = now + .seconds(seconds)
+            return true
+        }
+    }
+
+    public func invalidate() { deadline.withLock { $0 = nil } }
 }
 struct Header: Codable {
     let version: Int
@@ -26,8 +96,12 @@ public actor VaultStore {
     let deviceUnlock: DeviceUnlockOperations
     let localizePrompt: @Sendable (String) -> String
     let now: @Sendable () -> Date
+    private let pendingGlobalLocks = OSAllocatedUnfairLock(initialState: 0)
+    private let sessionClock: @Sendable () -> ContinuousClock.Instant
     private var sessions: [UUID: (Session, SessionKey)] = [:]
     private var authentication: [UUID: LAContext] = [:]
+    // A hint for idle socket monitors only. Packet and delivery checks always verify the vault.
+    var revisionEpoch = UUID()
     var cliGrants: [Session: [CLISessionGrant]] = [:]
     var mcpPairs: [UUID: MCPPairing] = [:]
     var pendingPairings: [UUID: String] = [:]
@@ -47,7 +121,9 @@ public actor VaultStore {
     }
     init(directory: URL, directoryKey: SymmetricKey, provider: ProviderStore? = nil,
          deviceUnlock: DeviceUnlockOperations = .init(), sharedIdentityStore: SharedIdentityStore = .keychain, now: @escaping @Sendable () -> Date = { Date() },
+         sessionClock: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
          localizePrompt: @escaping @Sendable (String) -> String = { $0 }) throws {
+        self.sessionClock = sessionClock
         self.sharedIdentityStore = sharedIdentityStore
         self.deviceUnlock = deviceUnlock
         self.localizePrompt = localizePrompt
@@ -75,14 +151,31 @@ public actor VaultStore {
     public func catalog(strict: Bool = false) throws -> (boxes: [Box], unreadableFiles: [String]) {
         let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil,
                                                                options: [.skipsHiddenFiles])
+        for (session, _) in sessions.values where !matchesCurrentFile(session) {
+            discardSession(for: session.box)
+        }
         var boxes: [Box] = [], unreadable: [String] = []
         for file in files where file.pathExtension == "sqlite" {
             do {
                 boxes.append(try catalogBox(at: file))
             } catch {
+                for (session, _) in sessions.values where url(session.box.name).lastPathComponent == file.lastPathComponent {
+                    discardSession(for: session.box)
+                }
                 if strict { throw error }
                 unreadable.append(file.lastPathComponent)
             }
+        }
+        // Distinct filenames can still refer to the same vault UUID. Never let
+        // directory enumeration order decide which file owns a live session.
+        let collisions = Dictionary(grouping: boxes, by: \.id).filter { $0.value.count > 1 }
+        if !collisions.isEmpty {
+            for group in collisions.values {
+                discardSession(for: group[0])
+                unreadable.append(contentsOf: group.map { url($0.name).lastPathComponent })
+            }
+            if strict { throw VaultError.invalid }
+            boxes.removeAll { collisions[$0.id] != nil }
         }
         return (boxes.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }, unreadable.sorted())
     }
@@ -110,8 +203,9 @@ public actor VaultStore {
         return SymmetricKey(data: clear)
     }
 
+    @discardableResult
     func publish(_ box: Box, password: String, key: SymmetricKey, revisions: [Revision], importedMaster: Envelope? = nil,
-                 sync: SyncState? = nil, reusingIdentity: Bool = false, validateAccount: SyncAccountValidation = .unrestricted) throws {
+                 sync: SyncState? = nil, reusingIdentity: Bool = false, validateAccount: SyncAccountValidation = .unrestricted) throws -> VaultFileIdentity {
         let final = url(box.name)
         guard !FileManager.default.fileExists(atPath: final.path) else { throw VaultError.duplicate }
         if importedMaster == nil { try VaultPasswordPolicy.validate(password) }
@@ -129,6 +223,7 @@ public actor VaultStore {
                 try db.setCloudState(JSONEncoder().encode(sync))
             }
         }
+        let file = try VaultFileIdentity(temp)
         // Link publishes only the committed file and fails atomically if the name was taken.
         try Task.checkCancellation()
         try validateAccount {
@@ -149,24 +244,27 @@ public actor VaultStore {
         for (session, _) in sessions.values where session.box.conflictsInCatalog(with: box) {
             discardSession(for: session.box)
         }
+        return file
     }
     public func create(name: String, password: String) throws -> Box {
         let box = try Box(id: UUID(), name: VaultName.display(name))
         try publish(box, password: password, key: SymmetricKey(size: .bits256), revisions: [])
         return box
     }
-    public func createAndUnlock(name: String, password: String) throws -> Session {
+    public func createAndUnlock(name: String, password: String, replacing previous: Session? = nil) throws -> Session {
         let box = try Box(id: UUID(), name: VaultName.display(name))
         let vek = SymmetricKey(size: .bits256)
         let protectedKey = try SessionKey(vek)
-        try publish(box, password: password, key: vek, revisions: [])
-        lockAll()
-        let session = Session(token: UUID(), box: box)
+        guard pendingGlobalLocks.withLock({ $0 == 0 }) else { throw VaultError.locked }
+        let file = try publish(box, password: password, key: vek, revisions: [])
+        if let previous { endSession(previous) }
+        let session = Session(box: box, file: file, clock: sessionClock, pendingGlobalLocks: pendingGlobalLocks)
         sessions[box.id] = (session, protectedKey)
         return session
     }
     public func unlock(_ box: Box, password: String) throws -> Session {
         try Task.checkCancellation()
+        let file = try VaultFileIdentity(url(box.name))
         let db = try Database(url(box.name))
         let header = try readHeader(db, box: box)
         let vek = try masterKey(header.master, for: box, password: password)
@@ -175,12 +273,16 @@ public actor VaultStore {
         // Local shortcut metadata must never prevent recovery with the verified master password.
         try? recordMasterConfirmation(box, master: header.master, in: db)
         #endif
-        return try startSession(box, key: vek)
+        return try startSession(box, key: vek, file: file)
     }
-    private func startSession(_ box: Box, key: SymmetricKey) throws -> Session {
+    private func startSession(_ box: Box, key: SymmetricKey, file: VaultFileIdentity) throws -> Session {
+        // Recheck after authentication, including when the caller held a stale Box.
+        guard try catalog().boxes.contains(box), try VaultFileIdentity(url(box.name)) == file else { throw VaultError.invalid }
+        try Task.checkCancellation()
+        guard pendingGlobalLocks.withLock({ $0 == 0 }) else { throw VaultError.locked }
         let protectedKey = try SessionKey(key)
         discardSession(for: box)
-        let session = Session(token: UUID(), box: box)
+        let session = Session(box: box, file: file, clock: sessionClock, pendingGlobalLocks: pendingGlobalLocks)
         sessions[box.id] = (session, protectedKey)
         return session
     }
@@ -189,12 +291,31 @@ public actor VaultStore {
         lock(session.box)
     }
 
-    func isCurrentSession(_ session: Session) -> Bool {
-        sessions[session.box.id]?.0 == session
+    private func matchesCurrentFile(_ session: Session) -> Bool {
+        (try? VaultFileIdentity(url(session.box.name))) == session.file
+    }
+
+    private func activeSession(for box: Box) -> (Session, SessionKey)? {
+        guard let pair = sessions[box.id], pair.0.box == box else { return nil }
+        guard !pair.0.isExpired, matchesCurrentFile(pair.0) else {
+            discardSession(for: box)
+            return nil
+        }
+        return pair
+    }
+
+    public func expireIdleSessions() {
+        for (session, _) in sessions.values where session.isExpired {
+            discardSession(for: session.box)
+        }
+    }
+
+    public func isCurrentSession(_ session: Session) -> Bool {
+        activeSession(for: session.box)?.0 == session
     }
 
     func key(_ s: Session) throws -> SymmetricKey {
-        guard let (current, key) = sessions[s.box.id], current == s else { throw VaultError.locked }
+        guard let (current, key) = activeSession(for: s.box), current == s else { throw VaultError.locked }
         return key.temporaryKey()
     }
     func context(for box: Box, reason: String) -> LAContext {
@@ -283,6 +404,7 @@ public actor VaultStore {
 
     public func unlockDevice(_ box: Box, allowMacPassword: Bool) async throws -> Session {
         try Task.checkCancellation()
+        let file = try VaultFileIdentity(url(box.name))
         let policy: LAPolicy
         #if os(macOS)
         policy = allowMacPassword ? .deviceOwnerAuthentication : .deviceOwnerAuthenticationWithBiometrics
@@ -302,13 +424,14 @@ public actor VaultStore {
         try Task.checkCancellation()
         guard isCurrentContext(context, for: box) else { throw VaultError.locked }
         guard try currentUnlockEnvelope(box, allowMacPassword: allowMacPassword) == device else { throw VaultError.changed }
-        return try startSession(box, key: vek)
+        return try startSession(box, key: vek, file: file)
     }
     /// Replacing a session must cancel the same work as locking, without cancelling a restore preview.
     private func discardSession(for box: Box) {
         invalidateAuthorization(for: box)
         sharedSessionGates.removeValue(forKey: box.id)?.invalidate()
         guard let (old, _) = sessions.removeValue(forKey: box.id) else { return }
+        old.invalidate()
         cliGrants[old] = nil
         pendingGrants[old] = nil
         endAgentSessions(for: old.box)
@@ -316,13 +439,23 @@ public actor VaultStore {
 
     public func lock(_ box: Box) {
         discardSession(for: box)
-        cancelRestore()
+        if pending?.box.id == box.id { cancelRestore() }
     }
+    // Block every session on the notifying thread, before actor cleanup can run.
+    public nonisolated func beginLockAll() -> Task<Void, Never> {
+        pendingGlobalLocks.withLock { $0 += 1 }
+        return Task {
+            await lockAll()
+            pendingGlobalLocks.withLock { $0 -= 1 }
+        }
+    }
+
     public func lockAll() {
         for context in authentication.values { context.invalidate() }
         authentication.removeAll()
         for gate in sharedSessionGates.values { gate.invalidate() }
         sharedSessionGates.removeAll()
+        for (session, _) in sessions.values { session.invalidate() }
         sessions.removeAll()
         cliGrants.removeAll()
         pendingGrants.removeAll()
@@ -429,7 +562,7 @@ public actor VaultStore {
         guard let target = boxes.first(where: { VaultName.key($0.name) == VaultName.key(archive.box.name) })
         else { return boxes.contains(where: { $0.id == archive.box.id }) ? .independent : .new }
         guard target.id == archive.box.id else { return .independent }
-        guard let (_, protectedKey) = sessions[target.id] else { return .unlock(target) }
+        guard let (_, protectedKey) = activeSession(for: target) else { return .unlock(target) }
         let vek = protectedKey.temporaryKey()
         guard vek == sourceKey.temporaryKey() else { return .independent }
         return .merge(target)
@@ -439,7 +572,7 @@ public actor VaultStore {
         guard let archive = pending else { throw VaultError.changed }
         let route = try restoreRoute(for: archive)
         if case .merge(let target) = route {
-            guard let (session, protectedKey) = sessions[target.id] else { throw VaultError.locked }
+            guard let (session, protectedKey) = activeSession(for: target) else { throw VaultError.locked }
             let local = try history(Database(url(target.name)), target, protectedKey.temporaryKey())
             return try archive.plan(route, local: local, session: session.token).preview
         }
@@ -465,7 +598,7 @@ public actor VaultStore {
             else { throw VaultError.changed }
             try publish(box, password: newPassword, key: vek, revisions: plan.revisions, reusingIdentity: !independent)
         case let .merge(target):
-            guard let (session, protectedKey) = sessions[target.id] else { throw VaultError.locked }
+            guard let (session, protectedKey) = activeSession(for: target) else { throw VaultError.locked }
             let vek = protectedKey.temporaryKey()
             let db = try Database(url(target.name))
             try db.transaction {

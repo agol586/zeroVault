@@ -58,6 +58,8 @@ extension VaultStore {
             var clear = try JSONEncoder().encode(owners)
             defer { clear.resetBytes(in: clear.indices) }
             try db.setLocalBlob("revision_inventory", Cipher.seal(clear, key: key, domain: inventoryDomain(box)))
+            // A rollback costs at most one redundant recheck after this actor turn.
+            revisionEpoch = UUID()
         }
         return result
     }
@@ -137,15 +139,19 @@ extension VaultStore {
         }
     }
 
-    public func contents(_ s: Session) throws -> VaultContents {
-        let vek = try key(s)
-        let refresh: VaultContents.CredentialRefresh
+    // A background vault refreshes its projections without handing plaintext entries to the window.
+    public func refreshCredentialIndex(_ s: Session) -> VaultContents.CredentialRefresh {
         do {
             try refreshPublishedCredentials(s)
-            refresh = .current
+            return .current
         } catch {
-            refresh = (try? provider?.isSuspended(s.box)) == true ? .suspended : .failed
+            return (try? provider?.isSuspended(s.box)) == true ? .suspended : .failed
         }
+    }
+
+    public func contents(_ s: Session) throws -> VaultContents {
+        let vek = try key(s)
+        let refresh = refreshCredentialIndex(s)
         let db = try Database(url(s.box.name))
         var items: [UUID: [Revision]] = [:]
         var unavailable = 0

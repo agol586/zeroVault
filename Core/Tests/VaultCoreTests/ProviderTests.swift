@@ -251,6 +251,13 @@ final class ProviderTests: XCTestCase {
         let other = try await enroll("Other")
         let session = try await enroll("Mock")
         let box = session.box
+        // The host lease and the independent system provider have separate lifetimes.
+        let beforeLock = try reader.identities().map(\.revision)
+        XCTAssertEqual(Set(try reader.identities().map(\.box)), [box, other.box])
+        await store.endSession(other)
+        XCTAssertTrue(other.isExpired)
+        _ = try await store.contents(session)
+        XCTAssertEqual(Set(try reader.identities().map(\.revision)), Set(beforeLock))
         let login = try XCTUnwrap(reader.identities().first { $0.box == box })
         _ = try reader.register(box: box, rp: "mock.example", user: "mock", handle: Data([1]), excluding: []) { _ in projection }
         let pending = try XCTUnwrap(reader.identities().first { $0.kind == .passkey })
@@ -977,5 +984,53 @@ final class ProviderTests: XCTestCase {
         XCTAssertEqual(damaged.credentialRefresh, .failed)
         XCTAssertEqual(damaged.heads, readable.heads)
         XCTAssertEqual(try Database(file).optional(a.box.id.uuidString), Data([0xff]))
+    }
+}
+
+extension ProviderTests {
+    func testSyncRetiresChangedSuggestionBeforeFailedRebuildAndRetry() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let file = root.appendingPathComponent("index")
+        let catalog = SymmetricKey(size: .bits256)
+        let provider = try ProviderStore(file: file, catalogKey: catalog, supportsEnvelope: { _ in true })
+        let store = try VaultStore(directory: root.appendingPathComponent("vault"), directoryKey: catalog, provider: provider)
+        let item = UUID()
+        func enroll(_ name: String) async throws -> Session {
+            let s = try await store.createAndUnlock(name: name, password: "mock sync passphrase")
+            var login = Entry(kind: .login, title: "Mock", username: "mock", secret: "mock-old")
+            login.service = "mock.example"
+            try await store.save(login, item: item, parents: [], session: s)
+            let device = DeviceEnvelope(version: 1, boxID: s.box.id, protectedKey: Data(), peer: Data(), wrapped: Data())
+            try await store.refreshPublishedCredentials(s, fresh: ProviderEnrollment(key: .init(size: .bits256), device: device))
+            return s
+        }
+        let a = try await enroll("Mock A")
+        let b = try await enroll("Mock B")
+        let old = try XCTUnwrap(provider.identities().first { $0.box == a.box })
+        let other = try XCTUnwrap(provider.identities().first { $0.box == b.box })
+        try await store.enableSync(a, account: "mock")
+        let offer = try await store.offer(a, account: "mock")
+        var login = Entry(kind: .login, title: "Mock", username: "mock", secret: "mock-new")
+        login.service = "mock.example"
+        let next = Revision(id: UUID(), item: item, parents: [old.revision], value: login)
+        let encrypted = try Cipher.seal(JSONEncoder().encode(next), key: await store.key(a),
+            domain: "revision/1/" + a.box.id.uuidString + "/" + next.id.uuidString)
+        try await store.commit(SyncDelta(records: [next.id: encrypted], checkpoint: Data([1])),
+                               manifest: offer.manifest, offer: offer, session: a)
+        XCTAssertEqual(try provider.identities(), [other])
+        let index = try Database(file)
+        try index.execute("CREATE TRIGGER block_refresh BEFORE INSERT ON objects BEGIN SELECT RAISE(ABORT, 'mock'); END;")
+        let failed = await store.refreshCredentialIndex(a)
+        XCTAssertEqual(failed, .failed)
+        XCTAssertEqual(try provider.identities(), [other])
+        try index.execute("DROP TRIGGER block_refresh")
+        let refreshed = await store.refreshCredentialIndex(a)
+        XCTAssertEqual(refreshed, .current)
+        XCTAssertEqual(Set(try provider.identities().map(\.revision)), [next.id, other.revision])
+        XCTAssertThrowsError(try provider.value(old, context: LAContext())) {
+            XCTAssertEqual($0 as? VaultError, .changed)
+        }
     }
 }

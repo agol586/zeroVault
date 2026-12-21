@@ -667,6 +667,86 @@ final class LocalUnlockIntegrationTests: XCTestCase {
         XCTAssertFalse(backup.isEmpty)
     }
 
+    func testDuplicateSSHBlobDoesNotChangeOwnerOnLockOrBroadenScope() async throws {
+        let vault = try store(at: directory(), access: .biometryCurrentSet)
+        let a = try await fixture(vault, name: "Mock A")
+        let b = try await fixture(vault, name: "Mock B")
+        let item = UUID()
+        let entry = try Entry(kind: .ssh, title: "deploy", secret: SSHIdentity.generate(.ed25519))
+        for session in [a, b] { try await vault.save(entry, item: item, parents: [], session: session) }
+        let heads = try await vault.heads(a)
+        let revision = try XCTUnwrap(heads.first)
+        let packet = try Data([13]) + SSHWire.field(SSHIdentity(entry.secret).publicBlob) + SSHWire.text("mock") + SSHWire.word(0)
+        let active = [a.box.id: a, b.box.id: b]
+        let both = try await vault.sshDirectory(active, known: [:], disabled: [], selection: nil)
+        XCTAssertEqual(both.enumeration(), Data([12, 0, 0, 0, 0]))
+        XCTAssertThrowsError(try both.resolve(packet))
+        let scope = SSHSelectionReference(id: UUID(), connectionID: nil, bridgePID: nil,
+                                          box: a.box.id, item: item, revision: revision.id)
+        let limited = try await vault.sshDirectory(active, known: [:], disabled: [a.box.id], selection: scope)
+        XCTAssertEqual(try limited.resolve(packet).0, a.box)
+        await vault.lock(b.box)
+        let known = both.entries.mapValues { $0.map(\.publicOnly) }
+        let locked = try await vault.sshDirectory([a.box.id: a], known: known, disabled: [], selection: nil)
+        XCTAssertThrowsError(try locked.resolve(packet))
+        let unique = try await vault.sshDirectory([a.box.id: a], known: known, disabled: [b.box.id], selection: nil)
+        XCTAssertEqual(try unique.resolve(packet).0, a.box)
+        try await vault.save(entry, item: UUID(), parents: [], session: a)
+        let repeated = try await vault.sshDirectory([a.box.id: a], known: known, disabled: [], selection: nil)
+        XCTAssertThrowsError(try repeated.resolve(packet))
+    }
+
+    func testTwoVaultGitLoginAndSigning() async throws {
+        guard let bin = ProcessInfo.processInfo.environment["ZV_OPENSSH_DIR"] else {
+            throw XCTSkip("Set ZV_OPENSSH_DIR to the OpenSSH 10.6p1 build")
+        }
+        let vault = try store(at: directory(), access: .biometryCurrentSet)
+        let a = try await fixture(vault, name: "Mock A")
+        let b = try await fixture(vault, name: "Mock B")
+        let sessions = [a.box.id: a, b.box.id: b]
+        let root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let sockets = try DeveloperSockets(directory: root.appendingPathComponent("s"), store: vault, sshReply: { packet, peer in
+            let routes = try await vault.sshDirectory(sessions, known: [:], disabled: [], selection: nil)
+            if packet == Data([11]) { return routes.enumeration() }
+            let (box, key) = try routes.resolve(packet)
+            return try await vault.agentReply(packet, box: box, identities: [key], peer: peer.identifier, revealComments: true) {
+                try XCTUnwrap(sessions[$0.box.id])
+            }
+        }, cliSession: { nil })
+        defer { sockets.stop() }
+        let item = UUID()
+        var paths = [UUID: URL]()
+        for session in [a, b] {
+            try await vault.enableBiometrics(session, password: password)
+            let entry = try Entry(kind: .ssh, title: "deploy", secret: SSHIdentity.generate(.ed25519))
+            try await vault.save(entry, item: item, parents: [], session: session)
+            let identities = try await VaultStore.sshAgentIdentities(vault.heads(session))
+            XCTAssertEqual(identities.first?.comment, "")
+            paths[session.box.id] = try XCTUnwrap(sockets.publishSSHIdentityFiles(identities, for: session.box)[item]?.publicKey)
+        }
+        let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("scripts/test-ssh-git.sh")
+        for session in [a, b] {
+            let project = root.appendingPathComponent(session.box.id.uuidString)
+            try FileManager.default.createDirectory(at: project, withIntermediateDirectories: false)
+            try FileManager.default.copyItem(at: XCTUnwrap(paths[session.box.id]), to: project.appendingPathComponent("mock.pub"))
+            let run = Process()
+            run.executableURL = URL(fileURLWithPath: "/bin/sh")
+            run.currentDirectoryURL = project
+            run.environment = ["ZV_OPENSSH_DIR": bin, "SSH_AUTH_SOCK": sockets.agentURL.path, "PATH": "/usr/bin:/bin", "HOME": project.path]
+            run.arguments = [script.path]
+            try run.run()
+            run.waitUntilExit()
+            XCTAssertEqual(run.terminationStatus, 0)
+            let events = try await vault.sshAudit(session)
+            XCTAssertEqual(events.map(\.purpose), [.login, .login, .git])
+            XCTAssertTrue(events.allSatisfy { $0.item == item && $0.result == .signed })
+            try sockets.clearSSHIdentityFiles(for: session.box)
+        }
+    }
+
     func testGitAndLoginWithScopedAgent() async throws {
         // Apple's sshd requires a privileged audit session even in stdio mode.
         guard let bin = ProcessInfo.processInfo.environment["ZV_OPENSSH_DIR"] else {
@@ -1149,6 +1229,81 @@ extension LocalUnlockIntegrationTests {
         try await vault.save(nil, item: duplicate, parents: [XCTUnwrap(head).id], session: session)
         let retry = try await vault.agentReply(packet, session: session, peer: "mock.ssh")
         XCTAssertEqual(retry.first, 14)
+    }
+}
+extension LocalUnlockIntegrationTests {
+    func testParallelBoxesLateDeviceUnlockCannotReplaceNewSession() async throws {
+        let vault = try store(at: directory())
+        let a = try await fixture(vault, name: "Mock A")
+        try await vault.configureLocalUnlock(a, password: password, allowMacPassword: true, interval: .never)
+        let box = try await vault.create(name: "Mock B", password: password)
+        let b = try await vault.unlock(box, password: password)
+        let replacement = OSAllocatedUnfairLock<Session?>(initialState: nil)
+        await prompt.next { [password] in
+            let fresh = try await vault.unlock(a.box, password: password)
+            replacement.withLock { $0 = fresh }
+        }
+        await expect(.locked) { _ = try await vault.unlockDevice(a.box, allowMacPassword: true) }
+        await vault.endSession(a)
+        let fresh = try XCTUnwrap(replacement.withLock { $0 })
+        _ = try await vault.heads(fresh)
+        _ = try await vault.heads(b)
+    }
+}
+extension LocalUnlockIntegrationTests {
+    func testSessionTimeoutPerBoxDoesNotRenewOnBackgroundAccess() async throws {
+        let clock = OSAllocatedUnfairLock(initialState: ContinuousClock.now)
+        let vault = try VaultStore(directory: directory(), directoryKey: .init(size: .bits256),
+                                   sessionClock: { clock.withLock { $0 } })
+        let boxA = try await vault.create(name: "Mock A", password: password)
+        let boxB = try await vault.create(name: "Mock B", password: password)
+        let preference = "LockMinutes." + boxB.id.uuidString
+        defer { UserDefaults.standard.removeObject(forKey: preference) }
+        for (setting, minutes) in [(nil, 5), (1, 1), (5, 5), (15, 15), (30, 30), (2, 5)] as [(Int?, Int)] {
+            UserDefaults.standard.set(setting, forKey: preference)
+            let a = try await vault.unlock(boxA, password: password)
+            let b = try await vault.unlock(boxB, password: password)
+            for _ in 0..<minutes {
+                clock.withLock { $0 += .seconds(59) }
+                XCTAssertTrue(a.recordUserActivity())
+                _ = try await vault.heads(b)
+                _ = try await vault.mcpStatus(b)
+                let active = await vault.isCurrentSession(b)
+                XCTAssertTrue(active)
+                clock.withLock { $0 += .seconds(1) }
+            }
+            XCTAssertFalse(b.recordUserActivity())
+            await expect(.locked) { _ = try await vault.mcpStatus(b) }
+            _ = try await vault.heads(a)
+            clock.withLock { $0 += .seconds(299) }
+            await vault.expireIdleSessions()
+            await expect(.locked) { _ = try await vault.heads(a) }
+        }
+    }
+
+    func testSessionTimeoutRejectsSensitiveResultBeforeTimerFires() async throws {
+        let clock = OSAllocatedUnfairLock(initialState: ContinuousClock.now)
+        let vault = try VaultStore(directory: directory(), directoryKey: .init(size: .bits256),
+                                   sessionClock: { clock.withLock { $0 } })
+        let a = try await fixture(vault, name: "Mock A")
+        await expect(.locked) {
+            _ = try await vault.withSensitiveContext(a, reason: "mock") { _ in
+                clock.withLock { $0 += .seconds(300) }
+                return "mock"
+            }
+        }
+        XCTAssertTrue(a.isExpired)
+    }
+
+    func testFullLockCancelsAuthenticationBeforeSessionExists() async throws {
+        let vault = try store(at: directory())
+        let a = try await fixture(vault, name: "Mock A")
+        try await vault.configureLocalUnlock(a, password: password, allowMacPassword: true, interval: .never)
+        await vault.lockAll()
+        await prompt.next { await vault.lockAll() }
+        await expect(.locked) { _ = try await vault.unlockDevice(a.box, allowMacPassword: true) }
+        let fresh = try await vault.unlockDevice(a.box, allowMacPassword: true)
+        _ = try await vault.heads(fresh)
     }
 }
 #endif

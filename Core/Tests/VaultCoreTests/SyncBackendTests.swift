@@ -223,8 +223,13 @@ final class SyncBackendTests: XCTestCase {
             XCTFail("Cleared progress after losing local data during the request")
         } catch VaultError.invalid {}
         XCTAssertTrue(requested.withLock { $0 })
-        XCTAssertEqual(try db.cloudState(), progress)
+        let pending = try await store.syncSummary(session.box)
+        XCTAssertEqual(pending?.removalPending, true)
         try db.put(tip.uuidString, bytes)
+        try await store.removePersonalCloudCopy(session, paused: XCTUnwrap(pending), password: pw, account: "mock",
+                                                validateAccount: .unrestricted, exists: { _ in true }) { _ in
+            XCTFail("Readback must never repeat deletion")
+        }
         try await store.enableSync(session, account: "mock")
         let after = try await store.offer(session, account: "mock")
         XCTAssertTrue(after.pending.isEmpty)
@@ -425,19 +430,38 @@ final class SyncBackendTests: XCTestCase {
                                                     validateAccount: .unrestricted) { _ in throw CKError(.networkFailure) }
             XCTFail("Unconfirmed deletion cleared the local binding")
         } catch let error as CKError { XCTAssertEqual(error.code, .networkFailure) }
-        XCTAssertEqual(try db.cloudState(), original)
+        let pending = try await summary()
+        XCTAssertTrue(pending.removalPending)
+        XCTAssertFalse(pending.enabled)
+        var expected = try JSONDecoder().decode(SyncState.self, from: XCTUnwrap(original))
+        expected.removalPending = true
+        XCTAssertEqual(try JSONDecoder().decode(SyncState.self, from: XCTUnwrap(db.cloudState())), expected)
+        await reject(paused)
+        await reject(pending, account: "other")
+        do { try await store.enableSync(session, account: "mock"); XCTFail("Recreated an uncertain zone") }
+        catch VaultSyncError.interrupted {}
         let account = FakeBackend()
         do {
-            try await store.removePersonalCloudCopy(session, paused: paused, password: pw, account: "mock",
-                                                    validateAccount: account.accountValidator()) { _ in
+            try await store.removePersonalCloudCopy(session, paused: pending, password: pw, account: "mock",
+                                                    validateAccount: account.accountValidator(), exists: { _ in
                 account.accountGeneration = UUID()
-            }
+                return false
+            }) { _ in XCTFail("Readback repeated deletion") }
             XCTFail("The account changed before local commit")
         } catch VaultSyncError.account {}
-        XCTAssertEqual(try db.cloudState(), original)
+        let retry = try await summary()
+        XCTAssertEqual(retry, pending)
+        try await store.removePersonalCloudCopy(session, paused: pending, password: pw, account: "mock",
+                                                validateAccount: .unrestricted, exists: { _ in true }) { _ in
+            XCTFail("Readback repeated deletion")
+        }
+        let confirmed = try await summary()
+        XCTAssertFalse(confirmed.removalPending)
+        XCTAssertFalse(confirmed.enabled)
+        await reject(paused)
 
         let zones = OSAllocatedUnfairLock(initialState: Set([session.box.id, other.id]))
-        try await store.removePersonalCloudCopy(session, paused: paused, password: pw, account: "mock",
+        try await store.removePersonalCloudCopy(session, paused: confirmed, password: pw, account: "mock",
                                                 validateAccount: .unrestricted) { zone in
             XCTAssertEqual(zone, CKRecordZone.ID(zoneName: "ZeroVault1-" + session.box.id.uuidString))
             do { try await store.enableSync(session, account: "mock"); XCTFail("Re-enabled during removal") }
@@ -457,7 +481,10 @@ final class SyncBackendTests: XCTestCase {
     }
 
     func testCloudCopyRemovalKeepsPausedStateWhenLockedBeforeReply() async throws {
-        let store = try device()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let key = SymmetricKey(size: .bits256)
+        let store = try VaultStore(directory: root, directoryKey: key)
         let session = try await store.createAndUnlock(name: "Mock", password: pw)
         try await store.enableSync(session, account: "mock")
         try await store.pauseSync(session.box)
@@ -472,10 +499,17 @@ final class SyncBackendTests: XCTestCase {
             }
             XCTFail("A late reply cleared the binding after lock")
         } catch VaultError.locked {}
-        XCTAssertEqual(try db.cloudState(), before)
-        let reopened = try await store.unlock(session.box, password: pw)
-        try await store.removePersonalCloudCopy(reopened, paused: paused, password: pw, account: "mock",
-                                                validateAccount: .unrestricted) { _ in }
+        XCTAssertNotEqual(try db.cloudState(), before)
+        let restarted = try VaultStore(directory: root, directoryKey: key)
+        let reopened = try await restarted.unlock(session.box, password: pw)
+        let pending = try await restarted.syncSummary(session.box)
+        do { try await restarted.enableSync(reopened, account: "mock"); XCTFail("Recreated after restart") }
+        catch VaultSyncError.interrupted {}
+        XCTAssertEqual(pending?.removalPending, true)
+        try await restarted.removePersonalCloudCopy(reopened, paused: XCTUnwrap(pending), password: pw, account: "mock",
+                                                validateAccount: .unrestricted, exists: { _ in false }) { _ in
+            XCTFail("Readback repeated deletion")
+        }
         XCTAssertNil(try db.cloudState())
     }
 
@@ -853,5 +887,206 @@ final class SyncBackendTests: XCTestCase {
         XCTAssertEqual(updated?.itemCount, 0)
         XCTAssertEqual(updated?.lastSyncedAt, shown?.lastSyncedAt)
         XCTAssertNotNil(updated?.lastModifiedAt)
+    }
+}
+
+private actor MockICloudImport: SyncBackend {
+    let kind = SyncBackendKind.cloudKit
+    let capabilities = SyncBackendCapabilities(pushNotifications: true, incrementalCursor: true,
+                                               immutableManifests: false, externalObjects: false, limit: .standard)
+    let offers: [SyncOffer]
+    var account = "mock"
+    enum Fault { case offline, switchAccount, cancel, corrupt }
+    let fault: Fault?
+
+    init(_ offers: [SyncOffer], fault: Fault? = nil) {
+        self.offers = offers
+        self.fault = fault
+    }
+
+    func probeNamespace() async throws -> SyncNamespace { SyncNamespace(kind: kind, id: account) }
+    func remoteManifests() async throws -> RemoteManifests {
+        var remote = RemoteManifests()
+        for offer in offers { try await remote.load(offer.box.id) { [offer.manifest] } }
+        return remote
+    }
+    func fetchVault(id: UUID) async throws -> SyncDelta {
+        let offer = try XCTUnwrap(offers.first { $0.box.id == id })
+        var records = offer.pending
+        switch fault {
+        case .offline: throw URLError(.notConnectedToInternet)
+        case .switchAccount: account = "other"
+        case .cancel: withUnsafeCurrentTask { $0?.cancel() }
+        case .corrupt: records[try XCTUnwrap(offer.order.first)] = Data()
+        case nil: break
+        }
+        return SyncDelta(records: records)
+    }
+    func stageBackground(box: Box, state: SyncState, validate: @escaping @Sendable () async throws -> Void) async throws -> SyncDelta {
+        try await validate()
+        var delta = try await fetchVault(id: box.id)
+        delta.checkpoint = Data([2])
+        return delta
+    }
+    var exchanges = 0
+    func exchange(offer: SyncOffer, batchLimit: SyncBatchLimit, validate: @escaping @Sendable () async throws -> Void,
+                  resolve: @Sendable ([CloudManifest]) async throws -> ManifestResolution) async throws -> SyncExchangeResult {
+        exchanges += 1
+        try await validate()
+        let remote = try XCTUnwrap(offers.first { $0.box.id == offer.box.id })
+        let manifest = try await resolve([remote.manifest])
+        let delta = try await CloudKitBackend.recoveringExpiredCursor(offer.inbox?.checkpoint ?? offer.state.checkpoint) { cursor in
+            if cursor != nil { throw CKError(.changeTokenExpired) }
+            return SyncDelta(records: remote.pending, checkpoint: Data([3]))
+        }
+        return SyncExchangeResult(delta: delta, manifest: manifest.selected)
+    }
+}
+
+extension SyncBackendTests {
+    func testICloudImportBeforeUnlockSelectsOnlyVerifiedUUIDAndPreservesOtherSessions() async throws {
+        var offers: [SyncOffer] = []
+        for title in ["Mock first", "Mock second"] {
+            let source = try device()
+            let session = try await source.createAndUnlock(name: "Mock shared name", password: pw)
+            try await source.save(Entry(kind: .secret, title: title, secret: "mock"), item: UUID(), parents: [], session: session)
+            try await source.enableSync(session, account: "mock")
+            offers.append(try await source.offer(session, account: "mock"))
+        }
+        let destination = try device()
+        let sync = SyncCoordinator(backend: MockICloudImport(offers), store: destination)
+        let catalog = try await sync.remoteVaultCatalog()
+        XCTAssertEqual(Set(catalog.readableIDs), Set(offers.map { $0.box.id }))
+        let matches = try await sync.discoverVaults(password: pw)
+        XCTAssertEqual(Set(matches.matches.map(\.id)), Set(catalog.readableIDs))
+        let empty = try await destination.list()
+        XCTAssertTrue(empty.isEmpty)
+        let target = offers[1].box
+        let existing = try await destination.createAndUnlock(name: "Mock existing", password: pw)
+        do {
+            _ = try await sync.download(vaultID: target.id, password: "wrong mock")
+            XCTFail("Wrong password was accepted")
+        } catch VaultError.authentication {}
+        for fault in [MockICloudImport.Fault.offline, .switchAccount, .cancel, .corrupt] {
+            let client = SyncCoordinator(backend: MockICloudImport(offers, fault: fault), store: destination)
+            let task = Task { try await client.download(vaultID: target.id, password: pw) }
+            do {
+                _ = try await task.value
+                XCTFail("Unexpected import: \(fault)")
+            } catch {}
+            let local = try await destination.list()
+            XCTAssertEqual(local, [existing.box])
+            _ = try await destination.heads(existing)
+        }
+        let box = try await sync.download(vaultID: target.id, password: pw)
+        XCTAssertEqual(box, target)
+        _ = try await destination.heads(existing)
+        let selected = try await destination.unlock(box, password: pw)
+        let titles = try await destination.heads(selected).compactMap(\.value?.title)
+        XCTAssertEqual(titles, ["Mock second"])
+    }
+}
+
+extension SyncBackendTests {
+    func testLockedCloudPushIsolationRestartAndExpiredCursor() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let key = SymmetricKey(size: .bits256)
+        let store = try VaultStore(directory: directory, directoryKey: key)
+        let source = try device()
+        let active = try await source.createAndUnlock(name: "Mock A", password: pw)
+        try await source.enableSync(active, account: "mock")
+        let empty = try await source.offer(active, account: "mock")
+        let box = try await store.importCloudBox(id: active.box.id, name: active.box.name, password: pw,
+                                                manifest: empty.manifest, delta: SyncDelta(checkpoint: Data([1])), account: "mock")
+        let other = try await store.createAndUnlock(name: "Mock B", password: pw)
+        try await store.enableSync(other, account: "mock")
+        await store.lockAll()
+        try await source.save(Entry(kind: .secret, title: "Mock update", secret: "mock"), item: UUID(), parents: [], session: active)
+        let update = try await source.offer(active, account: "mock")
+        let before = try await store.syncState(box)
+        let changed = SyncCoordinator(backend: MockICloudImport([update], fault: .switchAccount), store: store)
+        do { _ = try await changed.receivePush(boxID: box.id); XCTFail() } catch VaultSyncError.account {}
+        let noUpdates = try await store.pendingCloudUpdates(account: "mock")
+        XCTAssertTrue(noUpdates.isEmpty)
+
+        let backend = MockICloudImport([update])
+        let coordinator = SyncCoordinator(backend: backend, store: store)
+        let unknown = try await coordinator.receivePush(boxID: UUID())
+        XCTAssertFalse(unknown)
+        for _ in 0..<2 {
+            let received = try await coordinator.receivePush(boxID: box.id)
+            XCTAssertTrue(received)
+        }
+        let exchanges = await backend.exchanges
+        XCTAssertEqual(exchanges, 0)
+        let restarted = try VaultStore(directory: directory, directoryKey: key)
+        let updates = try await restarted.pendingCloudUpdates(account: "mock")
+        let otherUpdates = try await restarted.pendingCloudUpdates(account: "other")
+        XCTAssertEqual(updates, [box.id])
+        XCTAssertTrue(otherUpdates.isEmpty)
+        let untrusted = try await restarted.syncState(box)
+        XCTAssertEqual(untrusted, before)
+        let unlocked = try await restarted.unlock(box, password: pw)
+        let staged = try await restarted.offer(unlocked, account: "mock")
+        XCTAssertEqual(staged.inbox?.records, update.pending)
+        XCTAssertEqual(staged.state.checkpoint, Data([1]))
+        let resumed = SyncCoordinator(backend: backend, store: restarted)
+        try await resumed.synchronize(unlocked, enable: false, passwordChoice: .automatic)
+        let verified = try await restarted.offer(unlocked, account: "mock")
+        XCTAssertEqual(verified.state.confirmed, Set(update.pending.keys))
+        XCTAssertEqual(verified.state.checkpoint, Data([3]))
+        XCTAssertNil(verified.inbox)
+        let cleared = try await restarted.pendingCloudUpdates(account: "mock")
+        XCTAssertTrue(cleared.isEmpty)
+    }
+
+    func testLockedCloudInboxWriteFailureRecoversFromTrustedCursorWithoutPush() async throws {
+        let store = try device()
+        let active = try await store.createAndUnlock(name: "Mock disk failure", password: pw)
+        try await store.enableSync(active, account: "mock")
+        let initial = try await store.offer(active, account: "mock")
+        try await store.commit(SyncDelta(checkpoint: Data([1])), manifest: initial.manifest, offer: initial, session: active)
+        try await store.save(Entry(kind: .secret, title: "Mock update", secret: "mock"), item: UUID(), parents: [], session: active)
+        let offer = try await store.offer(active, account: "mock")
+        await store.lockAll()
+        let file = await store.url(active.box.name)
+        let db = try Database(file)
+        try db.execute("CREATE TRIGGER mock_failure BEFORE INSERT ON objects WHEN NEW.id='cloud-inbox' BEGIN SELECT RAISE(ABORT, 'mock'); END")
+        let coordinator = SyncCoordinator(backend: MockICloudImport([offer]), store: store)
+        do { _ = try await coordinator.receivePush(boxID: active.box.id); XCTFail() } catch VaultError.io {}
+        try db.execute("DROP TRIGGER mock_failure")
+        let checks = OSAllocatedUnfairLock(initialState: 0)
+        let outOfSpace = SyncAccountValidation { publish in
+            let atCommit = checks.withLock { $0 += 1; return $0 == 2 }
+            if atCommit { throw CocoaError(.fileWriteOutOfSpace) }
+            try publish()
+        }
+        do {
+            let delta = SyncDelta(records: offer.pending, checkpoint: Data([2]))
+            try await store.stageIncoming(delta, box: active.box, state: offer.state, validateAccount: outOfSpace)
+            XCTFail()
+        } catch CocoaError.fileWriteOutOfSpace {}
+        let pending = try await store.pendingCloudUpdates(account: "mock")
+        XCTAssertTrue(pending.isEmpty)
+        let unlocked = try await store.unlock(active.box, password: pw)
+        let restored = try await store.offer(unlocked, account: "mock")
+        XCTAssertEqual(restored.state, offer.state)
+        XCTAssertNil(restored.inbox)
+        try await coordinator.synchronize(unlocked, enable: false, passwordChoice: .automatic)
+        let final = try await store.offer(unlocked, account: "mock")
+        XCTAssertEqual(final.state.confirmed, Set(offer.pending.keys))
+        XCTAssertEqual(final.state.checkpoint, Data([3]))
+    }
+
+    func testCloudPushRequiresKnownEnvironmentAndCanonicalZone() throws {
+        let id = UUID()
+        XCTAssertEqual(CloudKitBackend.boxID(zoneName: "ZeroVault1-" + id.uuidString), id)
+        XCTAssertNil(CloudKitBackend.boxID(zoneName: "ZeroVault2-" + id.uuidString))
+        XCTAssertNil(CloudKitBackend.boxID(zoneName: "ZeroVault1-" + id.uuidString + "/other"))
+        let production = try CloudKitBackend.namespaceContainer("iCloud.mock", environment: "Production")
+        let development = try CloudKitBackend.namespaceContainer("iCloud.mock", environment: "Development")
+        XCTAssertNotEqual(production, development)
+        XCTAssertThrowsError(try CloudKitBackend.namespaceContainer("iCloud.mock", environment: ""))
     }
 }

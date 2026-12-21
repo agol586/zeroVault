@@ -73,6 +73,8 @@ public struct VaultSyncSummary: Equatable, Sendable {
     public let lastModifiedAt: Date?
     public let lastSyncedAt: Date?
     public let remoteMissing: Bool
+    public let removalPending: Bool
+    public let accountLabel: String
 }
 
 /// Remote account space the vault was bound to before a backend migration; its remote data is never deleted.
@@ -97,6 +99,9 @@ struct SyncState: Codable, Equatable {
     var lastModifiedAt: Date?
     var lastSyncedAt: Date?
     var remoteMissing: Bool?
+    var removalPending: Bool?
+
+    var acceptsCloudPush: Bool { enabled && remoteMissing != true && (backend ?? .cloudKit) == .cloudKit }
 
     func matchesProgress(_ expected: Self) -> Bool {
         var state = self
@@ -235,6 +240,7 @@ struct SyncOffer {
 struct SyncDelta: Codable {
     var records: [UUID: Data] = [:]
     var acknowledged = Set<UUID>()
+    var manifestChanged: Bool?
     var checkpoint: Data?
 }
 
@@ -244,11 +250,25 @@ extension VaultStore {
     private func inboxDomain(_ box: Box, _ state: SyncState) -> String {
         "cloud-inbox/1/" + box.id.uuidString + "/" + state.generation.uuidString + "/" + state.account
     }
+    func pendingCloudUpdates(account: String) throws -> Set<UUID> {
+        let catalog = try catalog()
+        return Set(catalog.boxes.compactMap { box -> UUID? in
+            do {
+                let db = try Database(url(box.name))
+                return try db.readSnapshot {
+                    guard try db.hasCloudInbox(), let state = try syncBinding(box, in: db).state,
+                          state.acceptsCloudPush, state.account == account else { return nil }
+                    return box.id
+                }
+            } catch { return nil } // One unreadable vault must not hide other pending updates.
+        })
+    }
+
     func stageIncoming(_ delta: SyncDelta, box: Box, state: SyncState, validateAccount: SyncAccountValidation = .unrestricted) throws {
         try validateAccount()
         let db = try Database(url(box.name))
         try db.transaction(account: validateAccount) {
-            guard try syncBinding(box, in: db).state?.matchesProgress(state) == true, state.enabled else { throw VaultSyncError.disabled }
+            guard try syncBinding(box, in: db).state?.matchesProgress(state) == true, state.acceptsCloudPush else { throw VaultSyncError.disabled }
             guard delta.acknowledged.isEmpty, delta.checkpoint != nil else { throw VaultSyncError.record }
             _ = try CloudRevisionBuffer(records: delta.records)
             let payload = try JSONEncoder().encode(delta)
@@ -272,7 +292,8 @@ extension VaultStore {
         try syncState(box).map { state in
             VaultSyncSummary(generation: state.generation, backend: state.backend ?? .cloudKit, enabled: state.enabled,
                              itemCount: state.itemCount, lastModifiedAt: state.lastModifiedAt,
-                             lastSyncedAt: state.lastSyncedAt, remoteMissing: state.remoteMissing == true)
+                             lastSyncedAt: state.lastSyncedAt, remoteMissing: state.remoteMissing == true,
+                             removalPending: state.removalPending == true, accountLabel: String(state.account.prefix(8)))
         }
     }
 
@@ -317,6 +338,7 @@ extension VaultStore {
             let old = try syncBinding(session.box, in: db).state
             guard old == nil || (old?.account == account && (old?.backend ?? .cloudKit) == backend) else { throw VaultSyncError.account }
             var state = old ?? SyncState(account: account, backend: backend == .cloudKit ? nil : backend)
+            guard state.removalPending != true else { throw VaultSyncError.interrupted }
             guard state.remoteMissing != true else { throw VaultSyncError.remoteDataLost }
             if !state.enabled { state.generation = UUID() }
             state.enabled = true
@@ -348,7 +370,8 @@ extension VaultStore {
         let vek = try key(session)
         let db = try Database(url(session.box.name))
         try db.transaction {
-            guard let previous = try syncBinding(session.box, in: db).state?.previous else { throw VaultSyncError.migration }
+            guard let binding = try syncBinding(session.box, in: db).state, binding.removalPending != true,
+                  let previous = binding.previous else { throw VaultSyncError.migration }
             _ = try history(db, session.box, vek)
             try db.remove("cloud-inbox")
             try db.setCloudState(JSONEncoder().encode(SyncState(account: previous.account, backend: previous.backend == .cloudKit ? nil : previous.backend)))
@@ -438,7 +461,16 @@ extension VaultStore {
         let box = session.box
         guard try manifest.verify(id: box.id, key: key) == box else { throw VaultError.authentication }
         let db = try Database(url(box.name))
-        try db.transaction(account: validateAccount) {
+        // Session expiry and cancellation may happen on another thread during a large merge.
+        let commitGate = SyncAccountValidation { publish in
+            try validateAccount {
+                try Task.checkCancellation()
+                guard !session.isExpired else { throw VaultError.locked }
+                try publish()
+            }
+        }
+        var updatedHeads: [Revision]?
+        try db.transaction(account: commitGate) {
             let (h, binding) = try syncBinding(box, in: db)
             guard var state = binding, state.matchesProgress(offer.state) else { throw VaultError.changed }
             guard try CloudManifest.digest(h.master) == CloudManifest.digest(offer.manifest.master) else { throw VaultError.changed }
@@ -448,6 +480,8 @@ extension VaultStore {
             var changedItems = Set<UUID>()
             try withRevisionBatch(in: db, box: box, key: key) { write in
                 for (id, encrypted) in delta.records {
+                    try Task.checkCancellation()
+                    guard !session.isExpired else { throw VaultError.locked }
                     let revision: Revision
                     do { revision = try decodeRevision(id.uuidString, encrypted, box: box, key: key) }
                     catch VaultError.version { throw SyncFormatIssue.remoteRevision }
@@ -460,6 +494,8 @@ extension VaultStore {
             try graph.validate()
             do { try local.validateMergeVisibility(delta.records.keys.compactMap { graph.byID[$0] }) }
             catch VaultError.version { throw SyncFormatIssue.remoteRevision }
+            try Task.checkCancellation()
+            guard isCurrentSession(session) else { throw VaultError.locked }
             try provider?.invalidate(box, items: changedItems, committed: committed)
             try db.put("header", JSONEncoder().encode(Header(version: 1, id: box.id, master: manifest.master)))
             if state.backend == .googleDrive { state.confirmedManifests = [try manifest.hash()] }
@@ -472,6 +508,20 @@ extension VaultStore {
             state.lastSyncedAt = Date()
             state.updateSummary(graph)
             try db.setCloudState(JSONEncoder().encode(state))
+            if !changedItems.isEmpty, cliGrants[session]?.isEmpty == false { updatedHeads = graph.visibleHeads() }
+        }
+        // Publish revocation only after the authenticated graph and cursor commit.
+        // In-flight runners check their grant on every channel poll.
+        if let updatedHeads {
+            let entries = Self.unconflicted(updatedHeads)
+            let sets = entries.filter { $0.value?.kind == .environment }.named.mapValues(\.id)
+            let keys = entries.filter { $0.value?.kind == .ssh }.named.mapValues(\.id)
+            let revisions = Set(sets.values)
+            cliGrants[session]?.removeAll { grant in
+                if !revisions.contains(grant.revision) { return true }
+                if let name = grant.sshKey, keys[name] != (grant.command?.keyRevision ?? grant.location.sshRevision) { return true }
+                return grant.command?.revisions.contains { sets[$0.key] != $0.value } == true
+            }
         }
     }
 

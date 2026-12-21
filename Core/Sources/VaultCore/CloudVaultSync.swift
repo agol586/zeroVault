@@ -1,4 +1,5 @@
 import CloudKit
+import Security
 import CryptoKit
 import Darwin
 import Foundation
@@ -27,9 +28,23 @@ actor CloudKitBackend: SyncBackend {
     private var prefix: String { Self.prefix }
     init(containerID: String) throws {
         guard containerID.hasPrefix("iCloud."), !containerID.contains("$") else { throw VaultSyncError.configuration }
+        #if os(macOS)
+        guard let task = SecTaskCreateFromSelf(nil),
+              let environment = SecTaskCopyValueForEntitlement(task, "com.apple.developer.icloud-container-environment" as CFString, nil) as? String
+        else { throw VaultSyncError.configuration }
+        self.identifier = try Self.namespaceContainer(containerID, environment: environment)
+        #else
         self.identifier = containerID
+        #endif
         self.container = CKContainer(identifier: containerID)
         _ = CloudKitAccountGeneration.observe
+    }
+    static func namespaceContainer(_ container: String, environment: String) throws -> String {
+        switch environment {
+        case "Production": return container
+        case "Development": return "Development/" + container
+        default: throw VaultSyncError.configuration
+        }
     }
     nonisolated func accountValidator() -> SyncAccountValidation {
         CloudVaultSync.accountValidator()
@@ -56,8 +71,9 @@ actor CloudKitBackend: SyncBackend {
     private func check(_ expected: String) async throws {
         guard try await probeNamespace().id == expected else { throw VaultSyncError.account }
     }
-    nonisolated func boxID(zoneName: String) -> UUID? {
-        zoneName.hasPrefix(Self.prefix) ? UUID(uuidString: String(zoneName.dropFirst(Self.prefix.count))) : nil
+    static func boxID(zoneName: String) -> UUID? {
+        guard let id = UUID(uuidString: String(zoneName.dropFirst(prefix.count))), zoneName == prefix + id.uuidString else { return nil }
+        return id
     }
     private func manifest(in zone: CKRecordZone.ID) async throws -> (CKRecord, CloudManifest)? {
         let id = CKRecord.ID(recordName: "manifest", zoneID: zone)
@@ -67,6 +83,18 @@ actor CloudKitBackend: SyncBackend {
             return (record, try CloudManifest.decode(bytes))
         } catch let error as CKError where error.code == .unknownItem || error.code == .zoneNotFound { return nil }
     }
+    func personalZoneExists(_ zone: CKRecordZone.ID, account: String) async throws -> Bool {
+        try await check(account)
+        do {
+            let result = try await database.recordZone(for: zone)
+            guard result.zoneID == zone else { throw VaultSyncError.interrupted }
+            return true
+        } catch let error as CKError where error.code == .zoneNotFound {
+            subscriptions.remove(account + "/" + zone.zoneName)
+            return false
+        }
+    }
+
     func removePersonalZone(_ zone: CKRecordZone.ID, account: String, validate: SyncAccountValidation) async throws {
         try validate()
         do {
@@ -95,15 +123,25 @@ actor CloudKitBackend: SyncBackend {
     func didCommit(box: Box, state: SyncState) async throws {
         try await subscribe(zone: CKRecordZone.ID(zoneName: prefix + box.id.uuidString), account: state.account)
     }
+    // A fresh engine and buffer are required after expiry. Never carry a partial page into a full snapshot.
+    static func recoveringExpiredCursor(_ checkpoint: Data?, fetch: (Data?) async throws -> SyncDelta) async throws -> SyncDelta {
+        do { return try await fetch(checkpoint) }
+        catch let error as CKError where error.code == .changeTokenExpired && checkpoint != nil {
+            try Task.checkCancellation()
+            return try await fetch(nil)
+        }
+    }
     /// While locked, stage only ciphertext. The committed cursor advances after authentication on unlock.
     func stageBackground(box: Box, state: SyncState, validate: @escaping @Sendable () async throws -> Void) async throws -> SyncDelta {
         try await check(state.account)
         let zone = CKRecordZone.ID(zoneName: prefix + box.id.uuidString)
-        let round = try RevisionExchange(zone: zone, state: state, limit: capabilities.limit) { [self] in
-            try await check(state.account)
-            try await validate()
+        return try await Self.recoveringExpiredCursor(state.checkpoint) { checkpoint in
+            let round = try RevisionExchange(zone: zone, state: state, limit: capabilities.limit) { [self] in
+                try await check(state.account)
+                try await validate()
+            }
+            return try await round.exchange(database: database, checkpoint: checkpoint)
         }
-        return try await round.exchange(database: database, checkpoint: state.checkpoint)
     }
     func exchange(offer: SyncOffer, batchLimit: SyncBatchLimit,
                   validate: @escaping @Sendable () async throws -> Void,
@@ -126,19 +164,21 @@ actor CloudKitBackend: SyncBackend {
             _ = try saved.get()
         }
         if remote == nil { try await publishManifest() }
-        let round = try RevisionExchange(zone: zone.zoneID, offer: offer, limit: batchLimit) { [self] in
-            try await check(identity)
-            try await validate()
-        }
-        let delta = try await round.exchange(database: database, checkpoint: offer.inbox?.checkpoint ?? offer.state.checkpoint) {
-            if remote != nil { try await publishManifest() }
+        let delta = try await Self.recoveringExpiredCursor(offer.inbox?.checkpoint ?? offer.state.checkpoint) { checkpoint in
+            let round = try RevisionExchange(zone: zone.zoneID, offer: offer, useInbox: checkpoint != nil, limit: batchLimit) { [self] in
+                try await check(identity)
+                try await validate()
+            }
+            return try await round.exchange(database: database, checkpoint: checkpoint) {
+                if remote != nil { try await publishManifest() }
+            }
         }
         return SyncExchangeResult(delta: delta, manifest: resolution.selected)
     }
     func remoteManifests() async throws -> RemoteManifests {
         var result = RemoteManifests()
         for zone in try await database.allRecordZones() {
-            guard let id = boxID(zoneName: zone.zoneID.zoneName) else { continue }
+            guard let id = Self.boxID(zoneName: zone.zoneID.zoneName) else { continue }
             try await result.load(id) {
                 guard let (_, remote) = try await manifest(in: zone.zoneID) else { return [] }
                 return [remote]
@@ -180,19 +220,27 @@ public actor CloudVaultSync {
         self.store = store
     }
     static func requireAvailableAccount(_ status: CKAccountStatus) throws { try CloudKitBackend.requireAvailableAccount(status) }
-    public func accountSummary() async throws -> String { String(try await backend.probeNamespace().id.prefix(8)) }
+    public func accountSnapshot() async throws -> (summary: String, pending: Set<UUID>) {
+        let validate = backend.accountValidator()
+        let account = try await backend.probeNamespace().id
+        let pending = try await store.pendingCloudUpdates(account: account)
+        try validate()
+        return (String(account.prefix(8)), pending)
+    }
     public func removePersonalCopy(_ session: Session, paused: VaultSyncSummary, password: String) async throws {
         let validate = backend.accountValidator()
         let account = try await backend.probeNamespace().id
         try await store.removePersonalCloudCopy(session, paused: paused, password: password, account: account,
-                                                validateAccount: validate) { [backend] zone in
+                                                validateAccount: validate, exists: { [backend] zone in
+            try await backend.personalZoneExists(zone, account: account)
+        }) { [backend] zone in
             try await backend.removePersonalZone(zone, account: account, validate: validate)
         }
     }
 
     public func receivePush(zoneName: String) async throws -> Bool {
-        guard let id = backend.boxID(zoneName: zoneName), let box = try await store.list().first(where: { $0.id == id }) else { return false }
-        return try await coordinator.receivePush(box: box)
+        guard let id = CloudKitBackend.boxID(zoneName: zoneName) else { return false }
+        return try await coordinator.receivePush(boxID: id)
     }
     public func synchronize(_ session: Session, enable: Bool = false, passwordChoice: PasswordChoice = .automatic) async throws {
         try await coordinator.synchronize(session, enable: enable, passwordChoice: passwordChoice)
@@ -269,14 +317,14 @@ actor RevisionExchange: CKSyncEngineDelegate {
     private var failure: Error?
     private var assets: [URL] = []
 
-    init(zone: CKRecordZone.ID, offer: SyncOffer? = nil, initialRecords: [UUID: Data] = [:], state: SyncState? = nil, limit: SyncBatchLimit,
+    init(zone: CKRecordZone.ID, offer: SyncOffer? = nil, useInbox: Bool = true, initialRecords: [UUID: Data] = [:], state: SyncState? = nil, limit: SyncBatchLimit,
          validate: @escaping @Sendable () async throws -> Void) throws {
         self.zone = zone
         outgoing = offer?.pending ?? [:]
         order = offer?.order ?? []
         syncState = offer?.state ?? state
         self.validate = validate
-        received = try CloudRevisionBuffer(records: offer?.inbox?.records ?? initialRecords, limit: limit)
+        received = try CloudRevisionBuffer(records: useInbox ? offer?.inbox?.records ?? initialRecords : initialRecords, limit: limit)
     }
     func exchange(database: CKDatabase, checkpoint: Data?,
                   beforeSending: @Sendable () async throws -> Void = {}) async throws -> SyncDelta {
@@ -350,7 +398,7 @@ actor RevisionExchange: CKSyncEngineDelegate {
 
     private func receive(_ record: CKRecord) throws {
         guard record.recordID.zoneID == zone else { throw VaultSyncError.record }
-        if record.recordID.recordName == "manifest", record.recordType == "ZVManifest" { return }
+        if record.recordID.recordName == "manifest", record.recordType == "ZVManifest" { delta.manifestChanged = true; return }
         guard record.recordType == "ZVRevision", let id = UUID(uuidString: record.recordID.recordName) else { throw VaultSyncError.record }
         try received.insert(id) { capacity in
             if let data = record["payload"] as? Data { return data }
@@ -408,11 +456,12 @@ extension VaultStore {
     // The paused binding identifies the zone even if the remote manifest cannot be decoded.
     func removePersonalCloudCopy(_ session: Session, paused: VaultSyncSummary, password: String, account: String,
                                  validateAccount: SyncAccountValidation,
+                                 exists: @Sendable (CKRecordZone.ID) async throws -> Bool = { _ in throw VaultSyncError.interrupted },
                                  delete: @Sendable (CKRecordZone.ID) async throws -> Void) async throws {
         let box = session.box
         let db = try Database(url(box.name))
         let (header, binding) = try syncBinding(box, in: db)
-        guard paused.canRemoveCloudCopy, let state = binding,
+        guard paused.canRemoveCloudCopy, var state = binding, paused.removalPending == (state.removalPending == true),
               !state.enabled, state.remoteMissing != true, (state.backend ?? .cloudKit) == .cloudKit,
               state.generation == paused.generation else { throw VaultError.changed }
         guard state.account == account else { throw VaultSyncError.account }
@@ -424,14 +473,44 @@ extension VaultStore {
         defer { removingCloudCopies.remove(box.id) }
         try Task.checkCancellation()
         try validateAccount()
-        try await delete(CKRecordZone.ID(zoneName: CloudKitBackend.prefix + box.id.uuidString))
+        let guardedCommit = SyncAccountValidation { publish in
+            try validateAccount {
+                guard !session.isExpired else { throw VaultError.locked }
+                try publish()
+            }
+        }
+        let zone = CKRecordZone.ID(zoneName: CloudKitBackend.prefix + box.id.uuidString)
+        let stillExists: Bool
+        if paused.removalPending {
+            // A retry is a read only. A surviving zone requires a new explicit confirmation.
+            stillExists = try await exists(zone)
+        } else {
+            // Persist intent before the network call, including the first upload with no checkpoint.
+            try db.transaction(account: guardedCommit) {
+                guard try syncBinding(box, in: db).state?.matchesProgress(state) == true else { throw VaultError.changed }
+                state.removalPending = true
+                try db.setCloudState(JSONEncoder().encode(state))
+            }
+            _ = try key(session)
+            try validateAccount()
+            try await delete(zone)
+            stillExists = false
+        }
 
         // Never discard progress for another account or a newly enabled binding.
         _ = try key(session)
-        try db.transaction(account: validateAccount) {
+        try db.transaction(account: guardedCommit) {
             guard try syncBinding(box, in: db).state?.matchesProgress(state) == true else { throw VaultError.changed }
             _ = try history(db, box, currentKey)
-            try db.clearCloudState()
+            if stillExists {
+                guard var current = try syncBinding(box, in: db).state else { throw VaultError.changed }
+                current.removalPending = nil
+                current.generation = UUID()
+                try db.setCloudState(JSONEncoder().encode(current))
+            } else {
+                try db.clearCloudState()
+            }
+            _ = try key(session)
         }
     }
 

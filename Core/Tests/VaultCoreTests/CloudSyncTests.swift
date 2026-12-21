@@ -1,3 +1,4 @@
+import os
 import XCTest
 import CryptoKit
 import CloudKit
@@ -210,5 +211,41 @@ final class CloudSyncTests: XCTestCase {
         do { try await a.commit(SyncDelta(), manifest: offer.manifest, offer: offer, session: s); XCTFail() } catch VaultError.changed {}
         await a.lockAll()
         do { _ = try await a.offer(s, account: "one"); XCTFail() } catch VaultError.locked {}
+    }
+}
+
+extension CloudSyncTests {
+    func testLockAtCommitRollsBackCursorAndPreservesOtherSession() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let key = SymmetricKey(size: .bits256)
+        let store = try VaultStore(directory: directory, directoryKey: key)
+        let password = "mock sync lock passphrase"
+        let a = try await store.createAndUnlock(name: "Mock A", password: password)
+        let b = try await store.createAndUnlock(name: "Mock B", password: password)
+        try await store.enableSync(b, account: "mock")
+        try await store.save(Entry(kind: .secret, title: "Mock", secret: "mock"), item: UUID(), parents: [], session: b)
+        let offer = try await store.offer(b, account: "mock")
+        let delta = SyncDelta(acknowledged: Set(offer.pending.keys), checkpoint: Data([7]))
+        let calls = OSAllocatedUnfairLock(initialState: 0)
+        let gate = SyncAccountValidation { publish in
+            if calls.withLock({ $0 += 1; return $0 }) == 2 { b.invalidate() }
+            try publish()
+        }
+        do {
+            try await store.commit(delta, manifest: offer.manifest, offer: offer, session: b, validateAccount: gate)
+            XCTFail("A locked session committed its cursor")
+        } catch VaultError.locked {}
+        _ = try await store.heads(a)
+        let restarted = try VaultStore(directory: directory, directoryKey: key)
+        let fresh = try await restarted.unlock(b.box, password: password)
+        let retry = try await restarted.offer(fresh, account: "mock")
+        XCTAssertEqual(retry.pending, offer.pending)
+        XCTAssertEqual(retry.state, offer.state)
+        try await restarted.commit(delta, manifest: retry.manifest, offer: retry, session: fresh)
+        await restarted.lock(b.box)
+        let persisted = try await store.syncState(b.box)
+        XCTAssertEqual(persisted?.checkpoint, delta.checkpoint)
+        XCTAssertEqual(persisted?.confirmed, delta.acknowledged)
     }
 }

@@ -946,3 +946,112 @@ extension VaultStoreTests {
         XCTAssertEqual(try reopened.localBlob("cli_audit"), large)
     }
 }
+
+extension VaultStoreTests {
+    func testParallelBoxesIsolateRevisionsAndStaleSessions() async throws {
+        let store = try VaultStore(directory: directory(), directoryKey: .init(size: .bits256))
+        let password = "mock parallel session passphrase"
+        let a = try await store.createAndUnlock(name: "Mock A", password: password)
+        let bBox = try await store.create(name: "Mock B", password: password)
+        let b = try await store.unlock(bBox, password: password)
+        let item = UUID()
+        try await store.save(Entry(kind: .secret, title: "same", secret: "mock A"), item: item, parents: [], session: a)
+        try await store.save(Entry(kind: .secret, title: "same", secret: "mock B"), item: item, parents: [], session: b)
+        let first = try await store.heads(a)
+        let second = try await store.heads(b)
+        XCTAssertEqual(first.first?.value?.secret, "mock A")
+        XCTAssertEqual(second.first?.value?.secret, "mock B")
+        let parent = try XCTUnwrap(first.first?.id)
+        await expect(.changed) { try await store.save(nil, item: item, parents: [parent], session: b) }
+
+        let fresh = try await store.unlock(a.box, password: password)
+        await store.endSession(a)
+        await expect(.locked) { _ = try await store.heads(a) }
+        await expect(.locked) { try await store.save(nil, item: item, parents: [parent], session: a) }
+        let current = try await store.heads(fresh)
+        XCTAssertEqual(current, first)
+        await store.endSession(fresh)
+        await expect(.locked) { _ = try await store.heads(fresh) }
+        let remaining = try await store.heads(b)
+        XCTAssertEqual(remaining, second)
+    }
+
+    func testParallelBoxesQuarantineDuplicateCatalogIdentities() async throws {
+        let directoryKey = SymmetricKey(size: .bits256)
+        let store = try VaultStore(directory: directory(), directoryKey: directoryKey)
+        let password = "mock ambiguous catalog passphrase"
+        let a = try await store.createAndUnlock(name: "Mock A", password: password)
+        let bBox = try await store.create(name: "Mock B", password: password)
+        let b = try await store.unlock(bBox, password: password)
+        let duplicate = Box(id: a.box.id, name: "Mock duplicate")
+        let external = try VaultStore(directory: directory(), directoryKey: directoryKey)
+        try await external.publish(duplicate, password: password, key: .init(size: .bits256), revisions: [])
+        let target = await store.url(duplicate.name)
+        try FileManager.default.copyItem(at: await external.url(duplicate.name), to: target)
+
+        let scan = try await store.catalog()
+        XCTAssertEqual(scan.boxes, [bBox])
+        XCTAssertEqual(scan.unreadableFiles.count, 2)
+        await expect(.locked) { _ = try await store.heads(a) }
+        await expect(.invalid) { _ = try await store.list() }
+        for box in [a.box, duplicate] {
+            await expect(.invalid) { _ = try await store.unlock(box, password: password) }
+        }
+        try FileManager.default.removeItem(at: target)
+        let fresh = try await store.unlock(a.box, password: password)
+        _ = try await store.heads(fresh)
+        _ = try await store.heads(b)
+    }
+}
+
+extension VaultStoreTests {
+    func testCreatingAndRecoveringOnlyRetiresTheChosenSession() async throws {
+        let store = try VaultStore(directory: directory(), directoryKey: .init(size: .bits256))
+        let password = "mock multi vault passphrase"
+        let backup = "mock multi archive passphrase"
+        let a = try await store.createAndUnlock(name: "Mock A", password: password)
+        let b = try await store.createAndUnlock(name: "Mock B", password: password)
+        try await store.save(note, item: UUID(), parents: [], session: b)
+        let original = try await store.heads(b)
+        let c = try await store.createAndUnlock(name: "Mock C", password: password)
+        let archive = try await store.export(a, password: backup, authorization: .masterPassword(password))
+        let preview = try await store.inspect(archive, password: backup)
+        XCTAssertEqual(preview.route, .merge(a.box))
+        await store.lock(c.box)
+        let updated = try await store.recheckRestore(preview)
+        XCTAssertEqual(updated, preview)
+        _ = try await store.restore(updated)
+        try await store.changePassword(a, current: password, new: "mock replacement passphrase")
+        await store.endSession(a)
+        await expect(.locked) { _ = try await store.heads(a) }
+        let temporary = try await store.inspect(archive, password: backup)
+        let merge = try await store.unlockForRestore(temporary, password: "mock replacement passphrase")
+        let copy = try await store.previewIndependentCopy(insteadOf: merge)
+        let restored = try await store.restore(copy, alias: "Mock copy", newPassword: password)
+        XCTAssertNotEqual(restored.id, a.box.id)
+        _ = try await store.list()
+        let after = try await store.heads(b)
+        XCTAssertEqual(after, original)
+        let next = try await store.inspect(archive, password: backup)
+        await store.lockAll()
+        await expect(.changed) { _ = try await store.recheckRestore(next) }
+    }
+
+    func testReplacingIdenticalFileRevokesOnlyItsOwnSession() async throws {
+        let store = try VaultStore(directory: directory(), directoryKey: .init(size: .bits256))
+        let password = "mock file identity passphrase"
+        let a = try await store.createAndUnlock(name: "Mock A", password: password)
+        let b = try await store.createAndUnlock(name: "Mock B", password: password)
+        let url = await store.url(a.box.name)
+        try Data(contentsOf: url).write(to: url, options: .atomic)
+        await expect(.locked) { _ = try await store.heads(a) }
+        let fresh = try await store.unlock(a.box, password: password)
+        try Data(contentsOf: url).write(to: url, options: .atomic)
+        _ = try await store.catalog()
+        XCTAssertTrue(fresh.isExpired)
+        await expect(.locked) { try await store.save(self.note, item: UUID(), parents: [], session: fresh) }
+        try await store.save(note, item: UUID(), parents: [], session: b)
+        _ = try await store.createAndUnlock(name: "Mock C", password: password, replacing: b)
+        await expect(.locked) { _ = try await store.heads(b) }
+    }
+}

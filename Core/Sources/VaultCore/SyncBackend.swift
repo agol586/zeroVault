@@ -224,27 +224,24 @@ actor SyncCoordinator {
         return namespace.id
     }
 
-    func receivePush(box: Box) async throws -> Bool {
+    func receivePush(boxID: UUID) async throws -> Bool {
         let validateAccount = backend.accountValidator()
-        guard let state = try await store.syncState(box), state.enabled else { return false }
+        guard backend.kind == .cloudKit, backend.capabilities.pushNotifications,
+              let box = try await store.catalog().boxes.first(where: { $0.id == boxID }),
+              let state = try await store.syncState(box), state.acceptsCloudPush else { return false }
         _ = try await namespace(expecting: state.account)
         try validateAccount()
         let store = store
-        let delta: SyncDelta
-        do {
-            delta = try await backend.stageBackground(box: box, state: state) {
-                guard try await store.syncState(box)?.matchesProgress(state) == true else { throw VaultSyncError.disabled }
-                try validateAccount()
-            }
-        } catch VaultSyncError.remoteDataLost {
-            _ = try await namespace(expecting: state.account)
-            try await store.recordRemoteLoss(box, state: state, validateAccount: validateAccount)
-            throw VaultSyncError.remoteDataLost
+        // A locked round can write only the inbox. Recheck remote loss on authenticated sync.
+        let delta = try await backend.stageBackground(box: box, state: state) {
+            guard try await store.syncState(box)?.matchesProgress(state) == true else { throw VaultSyncError.disabled }
+            try validateAccount()
         }
         try validateAccount()
         _ = try await namespace(expecting: state.account)
+        guard !delta.records.isEmpty || delta.manifestChanged == true else { return false }
         try await store.stageIncoming(delta, box: box, state: state, validateAccount: validateAccount)
-        return !delta.records.isEmpty
+        return true
     }
 
     func synchronize(_ session: Session, enable: Bool, passwordChoice: PasswordChoice) async throws {
@@ -278,6 +275,7 @@ actor SyncCoordinator {
                 throw SyncFormatIssue.remoteManifest
             } catch VaultSyncError.remoteDataLost {
                 _ = try await namespace(expecting: identity)
+                try await store.validateSync(session, state: offer.state)
                 try await store.recordRemoteLoss(session.box, state: offer.state, validateAccount: validateAccount)
                 throw VaultSyncError.remoteDataLost
             }

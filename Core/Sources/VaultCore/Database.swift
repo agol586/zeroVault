@@ -79,6 +79,12 @@ final class Database {
         try bind(id, stmt)
         try check(sqlite3_step(stmt), expecting: SQLITE_DONE)
     }
+    func hasCloudInbox() throws -> Bool {
+        let stmt = try statement("SELECT EXISTS(SELECT 1 FROM objects WHERE id='cloud-inbox')")
+        defer { sqlite3_finalize(stmt) }
+        try check(sqlite3_step(stmt), expecting: SQLITE_ROW)
+        return sqlite3_column_int(stmt, 0) != 0
+    }
     func optional(_ id: String) throws -> Data? {
         let stmt = try statement("SELECT data FROM objects WHERE id=?")
         defer { sqlite3_finalize(stmt) }
