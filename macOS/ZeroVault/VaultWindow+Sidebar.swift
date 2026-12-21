@@ -335,12 +335,6 @@ extension VaultWindow {
     }
 
     var sidebarBoxMenu: some View {
-        TimelineView(.periodic(from: .now, by: 5)) { _ in
-            boxMenu
-        }
-    }
-
-    private var boxMenu: some View {
         let sessions = model.unlockedSessions
         return Menu {
             if !model.boxes.isEmpty {
@@ -411,7 +405,10 @@ extension VaultWindow {
     var desktopSidebar: some View {
         VStack(spacing: 0) {
             workspaceSidebarHeader
-            sidebarBoxMenu.padding(.horizontal, 12).padding(.bottom, 6)
+            TimelineView(.periodic(from: .now, by: 5)) { _ in
+                sidebarBoxMenu
+            }
+            .padding(.horizontal, 12).padding(.bottom, 6)
             if let session = model.session {
                 vaultSyncRow(session)
                 workspaceNavigation

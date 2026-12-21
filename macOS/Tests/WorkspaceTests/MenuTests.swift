@@ -376,10 +376,13 @@ final class MenuTests: XCTestCase {
         model.selected = a
         let root = menu(VaultWindow(model: model).sidebarBoxMenu)
         let choices = try XCTUnwrap(root.items.first?.submenu)
-        XCTAssertEqual(choices.items.prefix(2).map(\.title), [a.name, b.name])
+        let items = choices.items.filter { !$0.isSeparatorItem }
+        XCTAssertEqual(items.prefix(2).map(\.title), [a.name, b.name])
+        XCTAssertEqual(items.filter { $0.state == .on }.map(\.title), [a.name])
         XCTAssertNotNil(choices.item(withTitle: L("添加保险箱…"))?.submenu)
         XCTAssertNotNil(choices.item(withTitle: L("重新载入保险箱目录")))
-        choices.performActionForItem(at: 1)
+        let target = try XCTUnwrap(choices.item(withTitle: b.name))
+        choices.performActionForItem(at: choices.index(of: target))
         XCTAssertEqual(model.selected, b)
     }
 
