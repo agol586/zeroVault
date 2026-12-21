@@ -6,7 +6,9 @@
 
 ## 当前重点
 
-[开发任务与实施顺序](../.scratch/agent-credentials/map.md)列出每项交付的优先级、直接依赖和验收条件。
+**候选验收中 · [macOS 多保险箱同时解锁](../specs/multi-vault/spec.md)**。普通入口仍使用单箱策略。重点验证[全局服务与锁定页](design.md#全局服务与锁定页)、跨箱审批和同步、[右上角菜单](design.md#macos-右上角菜单改版)与[全锁回退](adr/multi-vault-sessions.md#故障回退)。完成 [19 · 整体验收](../.scratch/multi-vault/issues/19-integration.md) 后，在同一构建上执行 [20 · 签名 Mac](../.scratch/multi-vault/issues/20-signed-mac.md) 和 [21 · 双 Mac](../.scratch/multi-vault/issues/21-two-macs.md)。两项真机验收均通过前不开放多箱发布。[实施与验收顺序](../specs/multi-vault/spec.md#实施与验收顺序)
+
+[多保险箱开发任务与实施顺序](../.scratch/multi-vault/map.md)列出优先级、直接依赖、并行顺序和验收条件。上一轮 [SSH、CLI 与 MCP 开发任务](../.scratch/agent-credentials/map.md)保留原编号和完成记录。
 
 本轮规划只覆盖 macOS。iOS、iPadOS 等移动端和 VoiceOver 均不纳入本轮设计、开发或验收。本轮不规划 HTTP 请求审批、HTTP 响应回传和限次读取授权。现有版本行为见[开发者指南](developer-assets.md#mcp-服务)。已有仅限 HTTP 的凭证仍须阻止明文交付。
 

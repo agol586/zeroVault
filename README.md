@@ -12,7 +12,9 @@ ZeroVault 是本地加密保险箱，当前处于 Alpha 阶段。Mac 解锁后�
 
 ## 在 Mac 上接入开发工具
 
-从 SSH 密钥或环境变量集详情复制项目声明，在「访问管理 → 接入设置」启动本机代理。用 [`zv run`](docs/developer-assets.md#环境变量与项目配置) 运行终端命令，或让本地 MCP 客户端启动 [`zv mcp`](docs/developer-assets.md#mcp-服务)。两者默认继承各自的启动环境，获批的保险箱变量覆盖同名值。需要精简环境时添加 `--clean-env`。
+本分支的普通入口一次解锁一个保险箱。侧栏底部的「本机代理」和「iCloud」在全部锁定时也能打开。多个保险箱同时解锁仅供[隔离验收](docs/developer-assets.md#多保险箱与全局服务)，尚未发布。
+
+从 SSH 密钥或环境变量集详情复制项目声明，在侧栏「本机代理」启动监听。用 [`zv run`](docs/developer-assets.md#环境变量与项目配置) 运行终端命令，或让本地 MCP 客户端启动 [`zv mcp`](docs/developer-assets.md#mcp-服务)。两者默认继承各自的启动环境，获批的保险箱变量覆盖同名值。需要精简环境时添加 `--clean-env`。
 
 MCP 提供 `list_credentials` 和 `run`。配对后可按项目申请环境变量集、SSH 密钥或两者。仅向可信程序授权，获批命令及其子进程可以读取明文变量。SSH 私钥留在保险箱中，签名另行审批。
 
@@ -22,11 +24,11 @@ MCP 提供 `list_credentials` 和 `run`。配对后可按项目申请环境变�
 
 1. 在 Xcode 打开工程，选 `ZeroVault` scheme 和目标设备，按 `⌘R`。[ZeroVault.xcodeproj](macOS/ZeroVault.xcodeproj)
 2. 创建保险箱并设置主密码。解锁后点「新建条目」，用「登录凭据」保存账号和密码，用「私密文本」保存 API Key、Token、恢复码或多行文本。
-3. 要导出或恢复 `.zvbackup`，打开右上角的「保险箱操作」，在「备份与恢复」分组中选择操作。[合并和独立恢复](docs/vault-format.md#备份与恢复)
+3. 在 Mac 上，打开右上角「… → 导出加密备份…」保存 `.zvbackup`。恢复时选择菜单栏「保险箱 → 从备份恢复…」。[合并和独立恢复](docs/vault-format.md#备份与恢复)
 
 在 Mac 上试界面时，可给 Debug 版加 `--tag-sample` 或 `--pro-sample`。这两个示例箱的密码分别是 `tag-demo-passphrase` 和 `pro-demo-passphrase`，示例钱包使用占位地址。
 
-在 Debug 版打开「保险箱操作 → 在 DefaultVault 生成各类型示例条目」。首次点击会创建独立的 `DefaultVault`，示例箱初始口令为 `default-vault-demo-passphrase`。每次点击都会追加一批带批次编号的 mock 条目，每种类型 2–5 条。
+在 Mac 的 Debug 版打开菜单栏「开发 → 在 DefaultVault 生成各类型示例条目」。首次点击会创建独立的 `DefaultVault`，示例箱初始口令为 `default-vault-demo-passphrase`。每次点击都会追加一批带批次编号的 mock 条目，每种类型 2–5 条。
 
 ## 文档
 

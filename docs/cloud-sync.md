@@ -1,5 +1,7 @@
 # 云同步运行说明
 
+**多保险箱设计稿**　[全局 iCloud 服务](../specs/multi-vault/spec.md#全局服务与逐箱权限)在零会话时也能检查账号、发现云端保险箱和暂存已绑定箱的密文。侧栏底部显示连接状态，箱名下显示[各箱同步进度](../specs/multi-vault/spec.md#icloud-与其他同步后端)。检查更新不等于完成同步。当前版本操作见下文。
+
 本页区分仓库现有能力与[首版交付约定](proposals/05-google-drive-sync-and-shared-ui.md)。个人箱现有 iCloud、Google Drive 同步实现。macOS 的「共享保险箱」从已解锁的个人箱进入，使用 iCloud 的私有只读邀请。双 Mac 系统邀请及云端权限仍待签名真机验收。
 
 [Mac 共享邀请与撤权验收](shared-vault/README.md#mac-真机验收)
