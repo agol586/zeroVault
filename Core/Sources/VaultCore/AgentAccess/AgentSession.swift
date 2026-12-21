@@ -24,7 +24,7 @@ extension VaultStore {
             for transfer in transfers.values { transfer.task.cancel() }
         }
         mcpPairs[id] = nil
-        for key in Array(cliGrants.keys) { cliGrants[key]?.removeAll { $0.lease == id } }
+        cliGrants[pair.session]?.removeAll { $0.lease == id }
     }
 
     /// The final allowed read can outlive its grant in the reusable-grants list.
@@ -40,6 +40,13 @@ extension VaultStore {
             if cancelled { return pair }
         }
         return nil
+    }
+
+    /// Stop ephemeral developer access without locking the vault or removing saved rules.
+    public func stopDeveloperAccess() {
+        cliGrants.removeAll()
+        pendingGrants.removeAll()
+        endAgentSessions()
     }
 
     func endAgentSessions(for box: Box? = nil) {
@@ -125,7 +132,7 @@ extension VaultStore {
     }
 
     func isActiveMCP(_ pair: MCPPairing) -> Bool {
-        guard !agentsPaused, mcpPairs[pair.lease]?.id == pair.id else { return false }
+        guard !agentsPaused, mcpPairs[pair.lease] == pair else { return false }
         if pair.hasExpired(at: now()) {
             expireMCP(pair)
             return false
@@ -134,13 +141,15 @@ extension VaultStore {
     }
 
     func pairedMCP(_ request: RunRequest, pid: Int32) throws -> MCPPairing {
-        guard AgentPolicy.accepts(request), let id = request.lease.flatMap(UUID.init(uuidString:)),
+        guard request.source == "mcp", let id = request.lease.flatMap(UUID.init(uuidString:)),
               let pair = mcpPairs[id], pair.info.pid == pid, isActiveMCP(pair) else { throw CLIError.refused }
+        // A changed project must retire the lease even when it no longer validates.
         guard pair.matchesScope(of: request) else {
             endCLILease(pair)
             try? recordAgentEvent(.changed, pair: pair)
             throw CLIError.refused
         }
+        guard AgentPolicy.accepts(request) else { throw CLIError.refused }
         return pair
     }
 

@@ -6,7 +6,7 @@ import Darwin
 public struct SSHAgentPeer: Sendable {
     public let identifier: String
     public let initiatedByVault: Bool
-    let pid: pid_t
+    public let pid: pid_t
     public let selection: SSHSelectionReference?
 
     public func isForeground(applicationPID: pid_t) -> Bool {
@@ -129,10 +129,10 @@ public final class DeveloperSockets: @unchecked Sendable {
         return try publicKeyFiles.publish(identities, for: box)
     }
 
-    public func clearSSHIdentityFiles() throws {
+    public func clearSSHIdentityFiles(for box: Box? = nil) throws {
         guardLock.lock()
         defer { guardLock.unlock() }
-        if !stopped { try publicKeyFiles.clear() }
+        if !stopped { try publicKeyFiles.clear(for: box) }
     }
 
     public func disconnectClients() {
@@ -306,13 +306,15 @@ public final class DeveloperSockets: @unchecked Sendable {
                                 }
                                 guard self.scopeIsActive(scope, at: url) else { return }
                             } else {
+                                var caller = self.cli
+                                caller.peer = peer
                                 let request = try JSONDecoder().decode(RunRequest.self, from: packet)
                                 guard request.version == RunRequest.protocolVersion, request.http == nil,
                                       request.project?.services.isEmpty != false, request.op != "http" else {
                                     throw CLIError.refused
                                 }
                                 if request.op == "lease" {
-                                    let pair = try await self.store.pairMCP(request, pid: peer.pid, host: self.cli)
+                                    let pair = try await self.store.pairMCP(request, pid: peer.pid, host: caller)
                                     let ack = LeaseAcknowledgment(returnsOutput: pair.info.returnsOutput)
                                     if (try? self.sendBytes(SSHWire.field(JSONEncoder().encode(ack)), fd: fd)) != nil {
                                         while !Task.isCancelled, !self.isStopped, !self.peerDisconnected(fd) {
@@ -336,21 +338,18 @@ public final class DeveloperSockets: @unchecked Sendable {
                                 switch request.op {
                                 case "describe":
                                     response = try JSONEncoder().encode(try await self.store.describeCapabilities(
-                                        vault: request.vault, set: request.set, source: request.source, cwd: request.cwd, connection: pair, host: self.cli))
+                                        vault: request.vault, set: request.set, source: request.source, cwd: request.cwd, connection: pair, host: caller))
                                 case "ssh":
-                                    let grant = try await self.store.prepareSSHScope(request, connection: pair, host: self.cli)
-                                    guard await self.store.isActiveSSHScope(grant) else { throw CLIError.refused }
+                                    let grant = try await self.store.prepareSSHScope(request, connection: pair, host: caller)
+                                    guard await self.store.checkedSSHScope(grant) != nil else { throw CLIError.refused }
                                     let (url, source) = try self.scopedSocket(grant: grant, owner: fd)
                                     try? self.sendBytes(SSHWire.field(JSONEncoder().encode(["socket": url.path])), fd: fd)
-                                    while !Task.isCancelled, !self.isStopped, !self.peerDisconnected(fd) {
-                                        if !(await self.store.isActiveSSHScope(grant)) { break }
-                                        try? await Task.sleep(nanoseconds: 200_000_000)
-                                    }
+                                    await self.monitorSelection(grant, owner: fd)
                                     self.removeScopedSocket(url, source)
                                     return
                                 case "execute":
                                     guard let pair else { throw CLIError.refused }
-                                    var prepared = try await self.store.prepareMCPCommand(request, pair: pair, host: self.cli)
+                                    var prepared = try await self.store.prepareMCPCommand(request, pair: pair, host: caller)
                                     guard try self.verifyPeer(fd, agent: false).parentPID == pair.info.pid else {
                                         throw CLIError.refused
                                     }
@@ -370,9 +369,24 @@ public final class DeveloperSockets: @unchecked Sendable {
                                     response = try JSONEncoder().encode(result)
                                     guard await active() else { throw CLIError.refused }
                                 case "run":
-                                    let values = try await self.store.releaseEnvironment(request, host: self.cli)
-                                    _ = try self.verifyPeer(fd, agent: false)
-                                    response = try JSONEncoder().encode(["values": values])
+                                    struct Delivery: Encodable {
+                                        let values: [String: String]
+                                        let socket: String?
+                                    }
+                                    let release = try await self.store.prepareCLIRelease(request, host: caller)
+                                    let scoped = try release.ssh.map { try self.scopedSocket(grant: $0, owner: fd) }
+                                    defer { if let scoped { self.removeScopedSocket(scoped.0, scoped.1) } }
+                                    let payload = try JSONEncoder().encode(Delivery(values: release.values, socket: scoped?.0.path))
+                                    guard payload.count <= 1_048_576, try self.verifyPeer(fd, agent: false).pid == peer.pid else {
+                                        throw CLIError.refused
+                                    }
+                                    try await self.store.validateCLIRelease(release, set: request.set)
+                                    guard !Task.isCancelled, !self.isStopped, !self.peerDisconnected(fd) else { return }
+                                    await finish(payload)
+                                    if let grant = release.ssh {
+                                        await self.monitorSelection(grant, owner: fd)
+                                    }
+                                    return
                                 default: throw AssetError.environment
                                 }
                                 if let pair, !(await self.store.isActiveMCP(pair)) { throw CLIError.refused }
@@ -439,6 +453,15 @@ public final class DeveloperSockets: @unchecked Sendable {
         guardLock.lock()
         defer { guardLock.unlock() }
         return userInitiatedTests.contains(pid)
+    }
+
+    private func monitorSelection(_ grant: SSHAgentScope, owner fd: Int32) async {
+        var epoch: UUID?
+        while !Task.isCancelled, !isStopped, !peerDisconnected(fd) {
+            guard let checked = await store.checkedSSHScope(grant, since: epoch) else { return }
+            epoch = checked
+            try? await Task.sleep(for: .milliseconds(200))
+        }
     }
 
     private func peerDisconnected(_ fd: Int32) -> Bool {

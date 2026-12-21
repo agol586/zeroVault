@@ -32,6 +32,10 @@ public struct CLIUnlockRequest: Identifiable, Sendable {
     public let set: String
     public let argv0: String
     public let cwd: String
+    public internal(set) var target: Box?
+    public internal(set) var peer: SSHAgentPeer?
+    public internal(set) var generation: UUID?
+    public internal(set) var deadline: ContinuousClock.Instant?
 }
 
 public struct CLIApprovalRequest: Identifiable, Sendable {
@@ -51,6 +55,9 @@ public struct CLIApprovalRequest: Identifiable, Sendable {
     public let http: String?
     /// The box was unlocked on behalf of this request, so existing grants cannot approve it automatically.
     public let afterUnlock: Bool
+    public internal(set) var deadline: ContinuousClock.Instant?
+    public internal(set) var peer: SSHAgentPeer?
+    public internal(set) var generation: UUID?
     public var directoryID: String?
     public var project: MCPProject?
     public var bridgePID: Int32?
@@ -71,6 +78,8 @@ public struct CLIApprovalRequest: Identifiable, Sendable {
 /// The host owns the user interface. The store owns every decision about secrets and authorization.
 public struct CLIHost: Sendable {
     public var session: @Sendable () async -> Session?
+    var peer: SSHAgentPeer?
+    public var resolve: (@Sendable (Box) async throws -> (Session?, UUID))?
     /// Throw ApprovalError.denied only when the user declines the unlock prompt.
     public var unlock: @Sendable (CLIUnlockRequest) async throws -> Session
     public var approve: @Sendable (CLIApprovalRequest) async throws -> CLIApprovalDecision
@@ -78,6 +87,7 @@ public struct CLIHost: Sendable {
     public init(session: @escaping @Sendable () async -> Session?,
                 unlock: @escaping @Sendable (CLIUnlockRequest) async throws -> Session,
                 approve: @escaping @Sendable (CLIApprovalRequest) async throws -> CLIApprovalDecision) {
+        self.resolve = nil
         self.session = session
         self.unlock = unlock
         self.approve = approve
@@ -89,9 +99,10 @@ public struct CLIHost: Sendable {
 struct GrantLocation: Codable, Equatable, Sendable {
     let path: String
     let directoryID: String?
+    var sshRevision: UUID?
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.path.utf8.elementsEqual(rhs.path.utf8) && lhs.directoryID == rhs.directoryID
+        lhs.path.utf8.elementsEqual(rhs.path.utf8) && lhs.directoryID == rhs.directoryID && lhs.sshRevision == rhs.sshRevision
     }
 }
 
@@ -285,6 +296,7 @@ extension VaultStore {
         var result = (rules ?? []).compactMap { rule -> ActiveGrant? in
             guard rule.source == "zv", let revision = current[rule.revision], revision.item == rule.item,
                   let entry = revision.value, !entry.isHighRisk, !entry.isHTTPOnly else { return nil }
+            if let key = rule.sshKey, keys[key]?.id != rule.location.sshRevision { return nil }
             return ActiveGrant(id: rule.id, item: rule.item, title: entry.title, scope: rule.variables,
                                location: rule.cwd, directoryID: rule.location.directoryID, sshKey: rule.sshKey, expires: nil, connection: nil,
                                remainingReads: nil, originalCommand: rule.argv0, redact: rule.redact)
@@ -293,6 +305,7 @@ extension VaultStore {
         if cliGrants[session]?.isEmpty == false { pruneExpiredGrants(session) }
         for grant in cliGrants[session] ?? [] {
             guard let revision = current[grant.revision], revision.item == grant.item, let entry = revision.value else { continue }
+            if grant.source == "zv", let key = grant.sshKey, keys[key]?.id != grant.location.sshRevision { continue }
             let pair = grant.lease.flatMap { mcpPairs[$0] }
             if grant.source != "zv" {
                 guard let pair, pair.session == session, isActiveMCP(pair) else { continue }
@@ -401,6 +414,7 @@ extension VaultStore {
     }
 
     private func recordCLI(_ events: [CLIAuditEvent], box: Box, updateRules: ((Database) throws -> Void)? = nil) throws {
+        guard events.allSatisfy({ $0.box == box.id }) else { throw VaultError.invalid }
         let db = try Database(url(box.name))
         _ = try readHeader(db, box: box)
         try db.transaction {
@@ -426,6 +440,8 @@ extension VaultStore {
 
     struct Attempt {
         let id = UUID()
+        let deadline = ContinuousClock.now + .seconds(45)
+        var generation: UUID?
         var trace: AccessTrace
         var box: Box?
         var item: UUID?
@@ -521,18 +537,29 @@ extension VaultStore {
 
     func attemptSession(_ vault: String, set: String = "", host: CLIHost, attempt: inout Attempt) async throws -> Session {
         guard AgentPolicy.scopeName(vault), set.isEmpty || AgentPolicy.scopeName(set) else { throw CLIError.refused }
-        var session = await host.session()
+        let matches = try catalog().boxes.filter { VaultName.key($0.name) == VaultName.key(vault) }
+        guard matches.count == 1, let target = matches.first else { throw CLIError.refused }
+        var session: Session?
+        if let resolve = host.resolve {
+            (session, attempt.generation) = try await resolve(target)
+        } else {
+            session = await host.session()
+        }
         if let current = session, (try? key(current)) == nil { session = nil }
         if session == nil {
             // The unlock prompt is already part of the audited request.
-            let target = try catalogBox(at: url(vault))
             attempt.box = target
             try recordCLI(event(attempt, box: target, .unfinished), box: target)
             try Task.checkCancellation()
-            let request = CLIUnlockRequest(id: attempt.id, source: attempt.source, vault: target.name, set: set,
+            var request = CLIUnlockRequest(id: attempt.id, source: attempt.source, vault: target.name, set: set,
                                            argv0: attempt.argv0, cwd: attempt.cwd)
+            request.peer = host.peer
+            request.target = target
+            request.generation = attempt.generation
+            request.deadline = attempt.deadline
             do {
                 let unlocked = try await host.unlock(request)
+                guard ContinuousClock.now < attempt.deadline else { throw CLIError.timedOut }
                 try Task.checkCancellation()
                 guard unlocked.box == target else { throw VaultError.changed }
                 session = unlocked
@@ -542,7 +569,7 @@ extension VaultStore {
                 throw CLIError.refused
             }
         }
-        guard let session, VaultName.key(vault) == VaultName.key(session.box.name) else { throw AssetError.environment }
+        guard let session, session.box == target, VaultName.key(vault) == VaultName.key(session.box.name) else { throw AssetError.environment }
         _ = try key(session)
         attempt.box = session.box
         return session
@@ -553,8 +580,14 @@ extension VaultStore {
     func pairedSession(_ pair: MCPPairing, host: CLIHost, attempt: inout Attempt) async throws -> Session {
         attempt.box = pair.session.box
         attempt.trace.attach(pair)
-        guard isActiveMCP(pair), await host.session() == pair.session,
-              isActiveMCP(pair) else { throw CLIError.refused }
+        guard isActiveMCP(pair) else { throw CLIError.refused }
+        let active: Session?
+        if let resolve = host.resolve {
+            (active, attempt.generation) = try await resolve(pair.session.box)
+        } else {
+            active = await host.session()
+        }
+        guard active == pair.session, isActiveMCP(pair) else { throw CLIError.refused }
         try Task.checkCancellation()
         return pair.session
     }
@@ -640,7 +673,9 @@ extension VaultStore {
             attempt.trace.sshFingerprint = selected.fingerprint
             if let pair = connection {
                 var approval = CLIApprovalRequest(id: attempt.id, box: session.box, set: "", item: selected.item, variables: [],
-                    argv: request.argv, cwd: request.cwd, highRisk: false, interpreter: false, source: "mcp_ssh",
+                    argv: request.argv, cwd: request.cwd,
+                    highRisk: keys.first(where: { $0.id == selected.revision })?.value?.isHighRisk == true,
+                    interpreter: false, source: "mcp_ssh",
                     sshKey: name, http: nil, afterUnlock: attempt.afterUnlock)
                 approval.connection = pair.info
                 approval.keyFingerprint = selected.fingerprint
@@ -660,6 +695,32 @@ extension VaultStore {
     }
 
     public func releaseEnvironment(_ request: RunRequest, host: CLIHost) async throws -> [String:String] {
+        try await prepareCLIRelease(request, host: host).values
+    }
+
+    struct CLIRelease: Sendable {
+        let attempt: Attempt
+        let session: Session
+        let revision: UUID
+        let values: [String: String]
+        let ssh: SSHAgentScope?
+    }
+
+    func validateCLIRelease(_ release: CLIRelease, set: String) throws {
+        do {
+            try Task.checkCancellation()
+            guard try usable(.environment, release.session).named[set]?.id == release.revision else { throw VaultError.changed }
+            if let ssh = release.ssh, try !matchesSSHScope(ssh) { throw VaultError.changed }
+        } catch {
+            // Encoding the reply and opening its optional socket crossed an actor boundary.
+            // Correct the original event when no bytes could be delivered.
+            var attempt = release.attempt
+            recordRefusal(error, vault: release.session.box.name, attempt: &attempt)
+            throw error
+        }
+    }
+
+    func prepareCLIRelease(_ request: RunRequest, host: CLIHost) async throws -> CLIRelease {
         // Only audit names resolved against the selected entry. Invalid input may contain values.
         var attempt = Attempt(trace: AccessTrace(started: now()), box: nil, item: nil, variables: [],
                               tier: nil, argv0: Self.displayable(request.argv.first ?? ""),
@@ -671,7 +732,7 @@ extension VaultStore {
         }
     }
 
-    private func release(_ request: RunRequest, host: CLIHost, attempt: inout Attempt) async throws -> [String:String] {
+    private func release(_ request: RunRequest, host: CLIHost, attempt: inout Attempt) async throws -> CLIRelease {
         guard request.isCLI, request.op == "run", let delivery = request.delivery, let directoryID = request.directoryID,
               directoryID.utf8.count == 32, directoryID.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
         else { throw CLIError.refused }
@@ -699,6 +760,15 @@ extension VaultStore {
         attempt.variables = names
         guard try JSONEncoder().encode(["values": values]).count <= 1_048_576 else { throw AssetError.environment }
 
+        // Resolve the key before approval, on the very same session as the environment.
+        let ssh = try request.sshKey.map { name -> SSHAgentScope in
+            let keys = try usable(.ssh, session)
+            guard let identities = Self.sshScopes(keys)[name], let key = identities.first else { throw AssetError.environment }
+            attempt.trace.sshFingerprint = key.fingerprint
+            return SSHAgentScope(selectionID: attempt.id, session: session, pair: nil, item: key.item, revision: key.revision,
+                                 blobs: identities.map(\.blob), keyRevisions: Set(keys.map(\.id)),
+                                 environmentRevisions: [entry.title: selected.id])
+        }
         let source = attempt.source, sshKey = request.sshKey
         let cwd = request.cwd, item = selected.item, executableIsInterpreter = Self.isInterpreter(executable)
         let args = try AccessJSON.approval(request.argv)
@@ -707,7 +777,7 @@ extension VaultStore {
             promptText("来源：%@", "zv"), sshKey.map { promptText("SSH 密钥：%@", $0) },
             promptText("变量集：%@", entry.title), promptText("变量：%@", names.joined(separator: ", "))
         ].compactMap { $0 }.joined(separator: "\n")
-        let scope = CLIScope(item: item, names: names, location: GrantLocation(path: cwd, directoryID: directoryID),
+        let scope = CLIScope(item: item, names: names, location: GrantLocation(path: cwd, directoryID: directoryID, sshRevision: ssh?.revision),
                              source: source, sshKey: sshKey, pair: nil, redact: request.redact == true)
         var approval = CLIApprovalRequest(id: attempt.id, box: session.box, set: entry.title, item: item, variables: names,
                                           argv: request.argv, cwd: cwd, highRisk: entry.isHighRisk,
@@ -719,8 +789,9 @@ extension VaultStore {
         attempt.trace.redact = approval.redact
         try await authorize(session, selected: selected, scope: scope, approval: approval, prompt: prompt,
                             attempt: &attempt, host: host)
+        if let ssh, try !matchesSSHScope(ssh) { throw VaultError.changed }
         try commitAuthorization(session, selected: selected, scope: scope, attempt: &attempt, result: .released)
-        return values
+        return CLIRelease(attempt: attempt, session: session, revision: selected.id, values: values, ssh: ssh)
     }
 
     /// Everything a standing rule or Session grant is bound to.
@@ -744,7 +815,14 @@ extension VaultStore {
 
     func ask(_ approval: CLIApprovalRequest, host: CLIHost, attempt: inout Attempt) async throws -> CLIApprovalDecision {
         try recordCLI(event(attempt, box: approval.box, .unfinished), box: approval.box)
+        var approval = approval
+        approval.peer = host.peer
+        approval.deadline = attempt.deadline
+        approval.generation = attempt.generation
+        guard ContinuousClock.now < attempt.deadline else { throw CLIError.timedOut }
         let choice = try await host.approve(approval)
+        try Task.checkCancellation()
+        guard ContinuousClock.now < attempt.deadline else { throw CLIError.timedOut }
         attempt.trace.decide(choice == .deny ? .denied : .approved, at: now())
         return choice
     }

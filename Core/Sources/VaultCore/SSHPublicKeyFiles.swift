@@ -31,10 +31,12 @@ struct SSHPublicKeyFiles {
         return true
     }
 
-    func clear() throws {
+    func clear(for box: Box? = nil) throws {
         guard try hasManagedDirectory() else { return }
         let discarded = stagingDirectory()
-        try FileManager.default.moveItem(at: directory, to: discarded)
+        let target = box.map { directory.appendingPathComponent($0.id.uuidString.lowercased()) } ?? directory
+        guard FileManager.default.fileExists(atPath: target.path) else { return }
+        try FileManager.default.moveItem(at: target, to: discarded)
         try? FileManager.default.removeItem(at: discarded)
     }
 
@@ -70,7 +72,9 @@ struct SSHPublicKeyFiles {
         }
 
         if try hasManagedDirectory() {
-            guard renameatx_np(AT_FDCWD, staging.path, AT_FDCWD, directory.path, UInt32(RENAME_SWAP)) == 0 else {
+            if !files.fileExists(atPath: publishedBox.path) {
+                try files.moveItem(at: stagedBox, to: publishedBox)
+            } else if renameatx_np(AT_FDCWD, stagedBox.path, AT_FDCWD, publishedBox.path, UInt32(RENAME_SWAP)) != 0 {
                 throw VaultError.io
             }
         } else {

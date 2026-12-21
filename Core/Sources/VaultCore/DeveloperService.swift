@@ -122,7 +122,47 @@ public struct SSHAgentRequest: SSHSigningRecord, Sendable {
     public internal(set) var requiresBiometrics = true
 }
 
-public struct SSHAgentIdentity: Sendable {
+public struct SSHAgentDirectory: Sendable {
+    public let entries: [Box: [SSHAgentIdentity]]
+    private let byBlob: [Data: [(Box, SSHAgentIdentity)]]
+    private let active: Set<Box>
+
+    init(entries: [Box: [SSHAgentIdentity]], active: Set<Box>) {
+        self.entries = entries
+        self.active = active
+        byBlob = Dictionary(grouping: entries.flatMap { box, keys in keys.map { (box, $0) } }, by: { $0.1.blob })
+    }
+
+    public func enumeration() -> Data {
+        let keys = byBlob.values.compactMap { matches -> SSHAgentIdentity? in
+            guard matches.count == 1, active.contains(matches[0].0), matches[0].1.available else { return nil }
+            return matches[0].1
+        }.sorted { $0.blob.lexicographicallyPrecedes($1.blob) }
+        return SSHAgentIdentity.enumerate(keys, comments: true)
+    }
+
+    public func uniqueIdentities(for box: Box) -> [SSHAgentIdentity] {
+        (entries[box] ?? []).filter { byBlob[$0.blob]?.count == 1 }
+    }
+
+    public func resolve(_ packet: Data) throws -> (Box, SSHAgentIdentity) {
+        var reader = SSHReader(data: packet)
+        guard try reader.take(1).first == 13, let matches = try byBlob[reader.field()],
+              matches.count == 1, matches[0].1.available else { throw AssetError.key }
+        return matches[0]
+    }
+}
+
+public struct SSHAgentIdentity: Sendable, Equatable {
+    static func enumerate(_ keys: [Self], comments: Bool) -> Data {
+        var reply = Data([12]) + SSHWire.word(keys.count)
+        for key in keys {
+            reply.append(SSHWire.field(key.blob))
+            reply.append(SSHWire.text(comments ? key.comment : ""))
+        }
+        return reply
+    }
+
     public let item: UUID
     let revision: UUID
     let blob: Data
@@ -198,25 +238,44 @@ extension VaultStore {
     /// An agent selects the exact public blob. Skip a damaged entry as a unit,
     /// and never choose between identical blobs from different entries.
     public nonisolated static func sshAgentIdentities(_ heads: [Revision], includeComments: Bool = true, boxName: String? = nil) -> [SSHAgentIdentity] {
-        let candidates = unconflicted(heads).flatMap { revision -> [SSHAgentIdentity] in
+        let candidates = sshCandidates(heads, includeComments: includeComments)
+        let counts = Dictionary(grouping: candidates, by: \.blob)
+        return candidates.filter { counts[$0.blob]?.count == 1 }
+    }
+
+    public nonisolated static func sshCandidates(_ heads: [Revision], includeComments: Bool = false) -> [SSHAgentIdentity] {
+        unconflicted(heads).flatMap { revision -> [SSHAgentIdentity] in
             guard let entry = revision.value, entry.kind == .ssh,
                   let identity = try? SSHIdentity(entry.secret) else { return [] }
             let certificate: Data?
             do { certificate = try identity.certificateBlob(entry.sshCertificate) }
             catch { return [] }
             let comment = includeComments ? SSHIdentity.normalizedComment(entry.sshComment ?? identity.importedComment) : nil
-            let fallback = boxName.map { $0 + " / " + entry.title } ?? entry.title
             return [identity.publicBlob, certificate].compactMap { $0 }.map { blob in
                 SSHAgentIdentity(item: revision.item, revision: revision.id, blob: blob,
                                  fingerprint: identity.fingerprint, algorithm: identity.algorithm,
                                  policy: identity.enclaveSigningPolicy, certificate: blob == certificate,
                                  available: identity.isAvailableOnThisDevice,
                                  title: includeComments ? entry.title : "",
-                                 comment: includeComments ? (comment.flatMap { $0.isEmpty ? nil : $0 } ?? fallback) : "")
+                                 comment: comment ?? "")
             }
         }
-        let counts = Dictionary(grouping: candidates, by: \.blob)
-        return candidates.filter { counts[$0.blob]?.count == 1 }
+    }
+
+    // Rebuild from verified live revisions per packet. Locked projections contribute
+    // to ambiguity but are never enumerated or used to authorize a scoped socket.
+    public func sshDirectory(_ sessions: [UUID: Session], known: [Box: [SSHAgentIdentity]],
+                             disabled: Set<UUID>, selection: SSHSelectionReference?) throws -> SSHAgentDirectory {
+        var entries = known.filter { !disabled.contains($0.key.id) && sessions[$0.key.id] == nil && selection == nil }
+        var active = Set<Box>()
+        for session in sessions.values {
+            if let selection {
+                guard selection.box == session.box.id else { continue }
+            } else if disabled.contains(session.box.id) { continue }
+            entries[session.box] = try Self.sshCandidates(heads(session), includeComments: selection == nil)
+            active.insert(session.box)
+        }
+        return SSHAgentDirectory(entries: entries, active: active)
     }
 
     public func agentReply(_ packet: Data, session: Session, peer: String, selection: SSHSelectionReference? = nil) async throws -> Data {
@@ -234,12 +293,7 @@ extension VaultStore {
         case 11:
             guard reader.offset == packet.count else { throw AssetError.key }
             let keys = identities.filter(\.available)
-            var reply = Data([12]) + SSHWire.word(keys.count)
-            for key in keys {
-                reply.append(SSHWire.field(key.blob))
-                reply.append(SSHWire.text(revealComments ? key.comment : ""))
-            }
-            return reply
+            return SSHAgentIdentity.enumerate(keys, comments: revealComments)
         case 13:
             let blob = try reader.field(), message = try reader.field(), flags = try reader.word()
             guard reader.offset == packet.count else { throw AssetError.key }

@@ -50,6 +50,7 @@ final class CLIAuthorizationTests: XCTestCase {
     }
 
     private func fixture(tags: [String] = [], directoryKey: SymmetricKey = .init(size: .bits256),
+                         sessionClock: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
                          verify: @escaping @Sendable () throws -> Void = {},
                          now: @escaping @Sendable () -> Date = { Date() }) async throws -> Fixture {
         let root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent(UUID().uuidString)
@@ -59,7 +60,7 @@ final class CLIAuthorizationTests: XCTestCase {
                                                 wrap: { box, _, _, _, _ in
             DeviceEnvelope(version: 1, boxID: box.id, protectedKey: Data(), peer: Data(), wrapped: Data())
         }, unwrap: { _, _, _, _ in try verify(); return vek.value })
-        let store = try VaultStore(directory: root, directoryKey: directoryKey, deviceUnlock: operations, now: now)
+        let store = try VaultStore(directory: root, directoryKey: directoryKey, deviceUnlock: operations, now: now, sessionClock: sessionClock)
         let password = "Synthetic fixture CLI passphrase"
         let session = try await store.createAndUnlock(name: "合成箱", password: password)
         vek.value = try await store.key(session)
@@ -342,6 +343,53 @@ final class CLIAuthorizationTests: XCTestCase {
         XCTAssertEqual(script.approvals.first?.variables, ["--file-var DB_FILE=DB_PASSWORD", "--map API_TOKEN=TOKEN"])
     }
 
+    func testCLICombinedReleasePinsSessionAndBothRevisions() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let key = Entry(kind: .ssh, title: "deploy", secret: try SSHIdentity.generate(.ed25519))
+        let item = UUID()
+        try await f.store.save(key, item: item, parents: [], session: f.session)
+        let script = Script([.session, .once], current: f.session)
+        let req = RunRequest(vault: f.session.box.name, set: "dev", argv: ["/usr/bin/git"], cwd: "/mock",
+                             directoryID: String(repeating: "b", count: 32), sshKey: "deploy")
+        let first = try await f.store.prepareCLIRelease(req, host: script.host)
+        let scoped = try XCTUnwrap(first.ssh)
+        XCTAssertEqual(scoped.session, first.session)
+        XCTAssertEqual(scoped.environmentRevisions["dev"], first.revision)
+        try await f.store.validateCLIRelease(first, set: "dev")
+        _ = try await f.store.prepareCLIRelease(req, host: script.host)
+        XCTAssertEqual(script.approvals.count, 1)
+        try await f.store.save(key, item: item, parents: [scoped.revision], session: f.session)
+        do { try await f.store.validateCLIRelease(first, set: "dev"); XCTFail("stale key") }
+        catch VaultError.changed {}
+        let fresh = try await f.store.prepareCLIRelease(req, host: script.host)
+        XCTAssertEqual(script.approvals.count, 2)
+        try await f.store.save(nil, item: f.item, parents: [fresh.revision], session: f.session)
+        do { try await f.store.validateCLIRelease(fresh, set: "dev"); XCTFail("stale set") }
+        catch VaultError.changed {}
+    }
+
+    func testCLICombinedReleaseDoesNotBorrowAnotherVaultKey() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let b = try await f.store.createAndUnlock(name: "Mock B", password: f.password)
+        let key = Entry(kind: .ssh, title: "deploy", secret: try SSHIdentity.generate(.ed25519))
+        try await f.store.save(key, item: UUID(), parents: [], session: b)
+        let script = Script([.once], current: nil)
+        var host = script.host
+        let generation = UUID()
+        host.resolve = { ($0 == b.box ? b : f.session, generation) }
+        let req = RunRequest(vault: f.session.box.name, set: "dev", argv: ["/usr/bin/git"], cwd: "/mock",
+                             directoryID: String(repeating: "c", count: 32), sshKey: "deploy")
+        do { _ = try await f.store.prepareCLIRelease(req, host: host); XCTFail("mixed vaults") }
+        catch AssetError.environment {}
+        XCTAssertTrue(script.approvals.isEmpty)
+        let scope = try await f.store.prepareSSHScope(RunRequest(vault: b.box.name, op: "ssh", sshKey: "deploy"), host: host)
+        await f.store.lock(f.session.box)
+        let current = try await f.store.matchesSSHScope(scope)
+        XCTAssertTrue(current)
+    }
+
     func testScopedSSHReservesDestinationsBeforeApproval() async throws {
         let f = try await fixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
@@ -362,6 +410,8 @@ final class CLIAuthorizationTests: XCTestCase {
             }
         }
         XCTAssertTrue(script.approvals.isEmpty)
+        let key = Entry(kind: .ssh, title: "deploy", secret: try SSHIdentity.generate(.ed25519))
+        try await f.store.save(key, item: UUID(), parents: [], session: f.session)
         let values = try await run("/usr/bin/true", CLIEnvironmentDelivery(renames: ["API_TOKEN": "GIT_SSH_VARIANT"]))
         XCTAssertEqual(values.count, 2)
         XCTAssertEqual(script.approvals.count, 1)
@@ -3025,5 +3075,224 @@ extension CLIAuthorizationTests {
         command.execution = MCPExecution(sets: ["dev"], environment: ["API_TOKEN=\u{301}mock"], identity: String(repeating: "a", count: 64))
         _ = try await f.store.prepareMCPCommand(command, pair: pair, host: script.host)
         XCTAssertEqual(script.approvals.last?.overriddenVariables, ["API_TOKEN"])
+    }
+}
+
+extension CLIAuthorizationTests {
+    func testStoppingDeveloperAccessRetiresTransientGrantsAndPairs() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let script = Script([.session, .pairStatus, .once], current: f.session)
+        _ = try await f.store.releaseEnvironment(request(), host: script.host)
+        _ = try await f.store.pairMCP(describe(op: "lease"), pid: 42, host: script.host)
+        await f.store.stopDeveloperAccess()
+        let grants = try await f.store.activeGrants(f.session)
+        let connections = try await f.store.mcpStatus(f.session).connections
+        XCTAssertTrue(grants.isEmpty)
+        XCTAssertTrue(connections.isEmpty)
+        _ = try await f.store.releaseEnvironment(request(), host: script.host)
+        XCTAssertEqual(script.approvals.count, 3)
+    }
+}
+
+extension CLIAuthorizationTests {
+    func testSessionTimeoutNotRenewedByGrantReuseOrMCPConnectionChecks() async throws {
+        let clock = OSAllocatedUnfairLock(initialState: ContinuousClock.now)
+        let f = try await fixture(sessionClock: { clock.withLock { $0 } })
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let script = Script([.session, .pairStatus], current: f.session)
+        _ = try await f.store.releaseEnvironment(request(), host: script.host)
+        let pair = try await f.store.pairMCP(describe(op: "lease"), pid: 42, host: script.host)
+        clock.withLock { $0 += .seconds(299) }
+        _ = try await f.store.releaseEnvironment(request(), host: script.host)
+        XCTAssertEqual(script.approvals.count, 2)
+        let connected = await f.store.isActiveMCP(pair)
+        XCTAssertTrue(connected)
+        clock.withLock { $0 += .seconds(1) }
+        let expired = await f.store.isActiveMCP(pair)
+        XCTAssertFalse(expired)
+        let grants = await f.store.cliGrants[f.session]
+        XCTAssertNil(grants)
+        let reopened = try await f.store.unlock(f.session.box, password: f.password)
+        script.current = reopened
+        script.push(.once)
+        _ = try await f.store.releaseEnvironment(request(), host: script.host)
+        XCTAssertEqual(script.approvals.count, 3)
+    }
+}
+
+extension CLIAuthorizationTests {
+    func testMCPCommandTwoProjectsKeepKeyAndEnvironmentInTheirOwnVault() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let a = try await f.store.createAndUnlock(name: "Mock A", password: f.password)
+        let b = f.session
+        let item = UUID()
+        var key = Entry(kind: .ssh, title: "deploy", secret: try SSHIdentity.generate(.ed25519))
+        key.tags = ["high-risk"]
+        try await f.store.save(key, item: item, parents: [], session: a)
+        try await f.store.save(Entry(kind: .environment, title: "dev", secret: "API_TOKEN=mock-a"),
+                               item: f.item, parents: [], session: a)
+
+        let script = Script([.pairStatus, .once, .pairStatus], current: a)
+        var host = script.host
+        let generation = UUID()
+        host.resolve = { ($0 == a.box ? a : b, generation) }
+        let projectA = MCPProject(directoryID: "456", services: [], keys: ["deploy"])
+        let leaseA = UUID().uuidString
+        let start = RunRequest(vault: a.box.name, cwd: "/private/tmp/mock-a", op: "lease",
+                               source: "mcp", lease: leaseA, project: projectA)
+        let pairA = try await f.store.pairMCP(start, pid: 42, host: host)
+        let argv = ["/usr/bin/git", "--version"]
+        let ssh = RunRequest(vault: a.box.name, argv: argv, cwd: start.cwd, op: "ssh",
+                             source: "mcp", lease: leaseA, sshKey: "deploy", project: projectA)
+        let scopeA = try await f.store.prepareSSHScope(ssh, connection: pairA, host: host)
+        XCTAssertEqual(script.approvals.last?.highRisk, true)
+
+        let projectB = MCPProject(directoryID: String(repeating: "b", count: 32), services: [], keys: ["deploy"],
+                                  credentials: ["dev": ["API_TOKEN"]], clean: true)
+        let pairB = try await f.store.pairMCP(describe(projectB, op: "lease"), pid: 42, host: host)
+        func command(key: String?) -> RunRequest {
+            var request = RunRequest(vault: b.box.name, argv: argv, cwd: pairB.info.directory,
+                                     op: "execute", source: "mcp", lease: lease.uuidString, sshKey: key, project: projectB)
+            request.execution = MCPExecution(sets: ["dev"], environment: [], identity: String(repeating: "a", count: 64))
+            return request
+        }
+        let both = command(key: "deploy")
+        for pair in [pairA, pairB] {
+            do {
+                _ = try await f.store.prepareMCPCommand(both, pair: pair, host: host)
+                XCTFail("Mixed project or missing local key")
+            } catch CLIError.refused {}
+        }
+        XCTAssertEqual(script.approvals.count, 3)
+        try await f.store.save(Entry(kind: .ssh, title: "deploy", secret: try SSHIdentity.generate(.ed25519)),
+                               item: item, parents: [], session: b)
+        // A CLI session grant on B cannot authorize the same MCP command.
+        let cli = RunRequest(vault: b.box.name, set: "dev", argv: argv, cwd: pairB.info.directory,
+                             directoryID: projectB.directoryID, vars: ["API_TOKEN"])
+        script.push(.session, .deny, .once, .session)
+        _ = try await f.store.prepareCLIRelease(cli, host: host)
+        do {
+            _ = try await f.store.prepareMCPCommand(command(key: nil), pair: pairB, host: host)
+            XCTFail("Reused CLI grant")
+        } catch CLIError.refused {}
+        let injection = try await f.store.prepareMCPCommand(command(key: nil), pair: pairB, host: host)
+        XCTAssertNil(injection.ssh)
+        XCTAssertEqual(injection.input?.values, ["API_TOKEN": "synthetic-token-a"])
+        XCTAssertEqual(injection.input?.clean, true)
+        try await f.store.finishMCPCommand(injection, result: commandSuccess)
+        let permit = try await f.store.prepareMCPCommand(both, pair: pairB, host: host)
+        let scopeB = try XCTUnwrap(permit.ssh)
+        XCTAssertEqual(scopeB.session, b)
+        XCTAssertNotEqual(scopeB.blobs, scopeA.blobs)
+        XCTAssertEqual(permit.input?.values, injection.input?.values)
+        XCTAssertEqual(permit.input?.output, false)
+        await f.store.lock(a.box)
+        let activeA = await f.store.isActiveSSHScope(scopeA)
+        XCTAssertFalse(activeA)
+        try await f.store.finishMCPCommand(permit, result: commandSuccess)
+        let reused = try await f.store.prepareMCPCommand(both, pair: pairB, host: host)
+        XCTAssertEqual(reused.attempt.trace.grantID, permit.attempt.id)
+        XCTAssertEqual(script.approvals.count, 7)
+        try await f.store.finishMCPCommand(reused, result: commandSuccess)
+    }
+}
+
+extension CLIAuthorizationTests {
+    /// Build a second encrypted store from the initial upload. Only the transport is mock.
+    private func remoteChange(_ f: Fixture, item: UUID, value: Entry?) async throws -> @Sendable () async throws -> Void {
+        let session = f.session
+        try await f.store.enableSync(session, account: "mock")
+        let initial = try await f.store.offer(session, account: "mock")
+        let remote = try VaultStore(directory: f.root.appendingPathComponent("remote"), directoryKey: .init(size: .bits256))
+        let box = try await remote.importCloudBox(id: session.box.id, name: session.box.name, password: f.password,
+                                                  manifest: initial.manifest, delta: SyncDelta(records: initial.pending), account: "mock")
+        let other = try await remote.unlock(box, password: f.password)
+        let parents = try await remote.heads(other).filter { $0.item == item }.map(\.id)
+        try await remote.save(value, item: item, parents: Set(parents), session: other)
+        let update = try await remote.offer(other, account: "mock")
+        let store = f.store
+        return {
+            let offer = try await store.offer(session, account: "mock")
+            try await store.commit(SyncDelta(records: update.pending), manifest: update.manifest, offer: offer, session: session)
+        }
+    }
+
+    func testRemoteReplacementDuringApprovalAndConflictBeforeCLIDelivery() async throws {
+        for conflict in [false, true] {
+            let f = try await fixture()
+            defer { try? FileManager.default.removeItem(at: f.root) }
+            let commit = try await remoteChange(f, item: f.item,
+                value: Entry(kind: .environment, title: "dev", secret: "API_TOKEN=mock-remote"))
+            let script = Script([.session], current: f.session)
+            if conflict {
+                let heads = try await f.store.heads(f.session)
+                try await f.store.save(Entry(kind: .environment, title: "dev", secret: "API_TOKEN=mock-local"),
+                                       item: f.item, parents: Set(heads.map(\.id)), session: f.session)
+                let release = try await f.store.prepareCLIRelease(request(), host: script.host)
+                try await commit()
+                let conflicts = try await f.store.heads(f.session)
+                XCTAssertEqual(conflicts.count, 2)
+                do {
+                    try await f.store.validateCLIRelease(release, set: "dev")
+                    XCTFail("Released a conflicting revision")
+                } catch VaultError.changed {}
+            } else {
+                script.onApprove = commit
+                do {
+                    _ = try await f.store.prepareCLIRelease(request(), host: script.host)
+                    XCTFail("Approved a replaced revision")
+                } catch VaultError.changed {}
+            }
+            let active = try await f.store.activeGrants(f.session)
+            XCTAssertTrue(active.isEmpty)
+            let audit = try await f.store.cliAudit(f.session)
+            let text = String(decoding: try JSONEncoder().encode(audit), as: UTF8.self)
+            XCTAssertEqual(audit.first?.result, .changed)
+            for marker in ["synthetic-token-a", "mock-local", "mock-remote"] { XCTAssertFalse(text.contains(marker)) }
+        }
+    }
+
+    func testRemoteDeletionDuringSigningInvalidatesOnlyOriginalVaultAndDropsCommandResult() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let b = try await f.store.createAndUnlock(name: "Mock B", password: f.password)
+        let item = UUID()
+        for session in [f.session, b] {
+            let key = Entry(kind: .ssh, title: "deploy", secret: try SSHIdentity.generate(.ed25519))
+            try await f.store.save(key, item: item, parents: [], session: session)
+        }
+        let commit = try await remoteChange(f, item: item, value: nil)
+        let script = Script([.pairStatus, .session], current: f.session)
+        let (pair, command) = try await commandPair(f, script: script, ssh: true)
+        let permit = try await f.store.prepareMCPCommand(command, pair: pair, host: script.host)
+        let scope = try XCTUnwrap(permit.ssh)
+        let other = try await f.store.prepareSSHScope(RunRequest(vault: b.box.name, op: "ssh", sshKey: "deploy"),
+                                                       host: Script([], current: b).host)
+        let epoch = await f.store.checkedSSHScope(other)
+        XCTAssertNotNil(epoch)
+        let packet = Data([13]) + SSHWire.field(try XCTUnwrap(scope.blobs.first)) + SSHWire.field(Data([1])) + SSHWire.word(0)
+        do {
+            _ = try await f.store.scopedAgentReply(packet, scope: scope) {
+                let signature = Data([14])
+                try await commit()
+                return signature
+            }
+            XCTFail("Returned a signature after remote deletion")
+        } catch CLIError.refused {}
+        let stale = await f.store.checkedSSHScope(scope, since: epoch)
+        let live = await f.store.checkedSSHScope(other, since: epoch)
+        XCTAssertNil(stale)
+        XCTAssertNotNil(live)
+        let running = await f.store.commandAuthorized(permit)
+        XCTAssertFalse(running)
+        do {
+            try await f.store.finishMCPCommand(permit, result: commandSuccess)
+            XCTFail("Accepted late success")
+        } catch CLIError.refused {}
+        let audit = try await f.store.cliAudit(f.session)
+        XCTAssertEqual(audit.first { $0.id == scope.selectionID }?.result, .unfinished)
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(audit), as: UTF8.self).contains("synthetic-token-a"))
     }
 }

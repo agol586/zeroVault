@@ -42,6 +42,13 @@ extension VaultStore {
         return scope.commandGrantID.map { commandGrantActive($0, session: scope.session) } ?? true
     }
 
+    // Keep the owner socket alive only while the selection is usable. Avoid
+    // decrypting the entire history every 200 ms when no revision has changed.
+    func checkedSSHScope(_ scope: SSHAgentScope, since epoch: UUID? = nil) -> UUID? {
+        if epoch == revisionEpoch { return isActiveSSHScope(scope) ? revisionEpoch : nil }
+        return (try? matchesSSHScope(scope)) == true ? revisionEpoch : nil
+    }
+
     func matchesSSHScope(_ scope: SSHAgentScope) throws -> Bool {
         guard isActiveSSHScope(scope) else { throw CLIError.refused }
         if !scope.environmentRevisions.isEmpty {

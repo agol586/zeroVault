@@ -34,3 +34,37 @@ extension VaultStore {
         return true
     }
 }
+
+/// The confirmation shows counts only. A replacement connection with the same
+/// client and directory must still invalidate the previous confirmation.
+public struct MCPPauseScope: Equatable, Sendable {
+    fileprivate let connections: Set<UUID>
+    fileprivate let pending: Set<UUID>
+    fileprivate let grants: Set<UUID>
+
+    public var connectionCount: Int { connections.count }
+    public var pendingCount: Int { pending.count }
+    public var grantCount: Int { grants.count }
+}
+
+extension VaultStore {
+    public func mcpPauseScope(_ session: Session) throws -> MCPPauseScope {
+        _ = try key(session)
+        guard !agentsPaused else { throw CLIError.refused }
+        return MCPPauseScope(connections: Set(mcpPairs.values.map(\.id)),
+                             pending: Set(pendingPairings.keys),
+                             grants: Set(cliGrants.values.joined().compactMap { $0.lease == nil ? nil : $0.id }))
+    }
+
+    public func pauseConfirmed(_ expected: MCPPauseScope, session: Session) throws -> Bool {
+        guard try mcpPauseScope(session) == expected else { return false }
+        try setAgentsPaused(true, session: session)
+        return true
+    }
+
+    public func revokeConfirmed(_ grant: ActiveGrant, session: Session) throws -> Bool {
+        guard try grantSnapshot(session).grants.contains(grant) else { return false }
+        try revokeGrant(grant.id, session: session)
+        return true
+    }
+}
