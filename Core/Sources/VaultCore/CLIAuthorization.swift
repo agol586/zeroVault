@@ -743,6 +743,7 @@ extension VaultStore {
         let ssh = try request.sshKey.map { name -> SSHAgentScope in
             let keys = try usable(.ssh, session)
             guard let identities = Self.sshScopes(keys)[name], let key = identities.first else { throw AssetError.environment }
+            attempt.trace.sshItem = key.item
             attempt.trace.sshFingerprint = key.fingerprint
             return SSHAgentScope(selectionID: attempt.id, session: session, pair: nil, item: key.item, revision: key.revision,
                                  blobs: identities.map(\.blob), keyRevisions: Set(keys.map(\.id)),

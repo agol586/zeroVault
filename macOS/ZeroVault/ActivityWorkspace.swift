@@ -318,8 +318,9 @@ enum ActivityRecord: Identifiable {
             guard let id = event.trace?.sshSelectionID else { return nil }
             return .sshSelection(id, item: event.item, connection: event.trace?.connectionID)
         case .access(let event):
-            if event.source == "mcp_run", let key = event.trace?.sshItem,
-               event.trace?.exitCode != nil || event.result == .unfinished {
+            let cliSelection = event.source == "zv" && event.result == .released
+            let mcpSelection = event.source == "mcp_run" && (event.trace?.exitCode != nil || event.result == .unfinished)
+            if cliSelection || mcpSelection, let key = event.trace?.sshItem {
                 return .sshSelection(event.id, item: key, connection: event.trace?.connectionID)
             }
             guard event.result == .released, let item = event.item,
