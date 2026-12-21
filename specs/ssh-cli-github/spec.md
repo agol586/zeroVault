@@ -18,7 +18,7 @@ ZeroVault 已经建立了高安全基线的本机 SSH Agent、受控 `zv` CLI �
 本规格确立清晰的职责边界：
 - **Git 传输与提交签名全部走 SSH**（私钥不出 VaultCore，走 Secure Enclave / Touch ID 与逐次审批）；
 - **GitHub API / PR / Issue / Actions 全部走 `zv gh`**（统一 `.zv.toml [github]`，按项目切换账号并可联动 SSH 密钥）；
-- **不在本次范围内**：HTTP 代理（`http_request`）与 Git HTTPS 凭据助手（`zv git-credential`——不新增明文输出到 stdout 的 HTTPS PAT 通道，避免与 `zv run` 授权面交叉）。
+- **不在本次范围内**：Git HTTPS 凭据助手（`zv git-credential`——不新增明文输出到 stdout 的 HTTPS PAT 通道，避免与 `zv run` 授权面交叉）。
 
 ## 核心原则与设计取舍
 
@@ -30,7 +30,6 @@ ZeroVault 已经建立了高安全基线的本机 SSH Agent、受控 `zv` CLI �
 | Git 传输与凭据策略 | **Git 全部走 SSH；暂不做 `zv git-credential`** | 充分发挥 ZeroVault 硬件/SEP SSH 优势，避免在 stdout 暴露明文 PAT 及与 `zv run` 目录级授权串用 |
 | CLI 输出脱敏策略 | **`zv run` 默认不脱敏**；**`zv gh` 在非 TTY（Agent/管道/脚本）强制 `--redact`，人类 TTY 终端默认保留原生交互且支持显式 `--redact`** | 兼顾 Agent/脚本场景零明文外泄与人类终端 `gh pr create` 交互向导/彩色表格体验（避免普通管道破坏 `isatty`） |
 | `zv init` 交互形态 | **支持 TTY 交互引导（调用只读 `describe` 列出真实箱/集/密钥）+ 全参数非交互 + `--check` 校验** | 对标 `doppler setup` / `infisical init`，不靠记忆手敲 8 个参数，同时适合脚本与 CI |
-| HTTP 代理范围 | **不在本次范围内** | `http_request` 规则复杂且独立演进，本轮聚焦 SSH / CLI / GitHub |
 | Alpha 阶段兼容性 | 允许按需演进 `.zv.toml`、协议版本和 UI，不维护旧版兼容层 | 遵循[Alpha 阶段兼容策略](../../docs/constitution.md#alpha-阶段兼容策略)，但须保证当前版本数据完整性与失败恢复 |
 
 ---
@@ -161,9 +160,9 @@ ssh_key = "github-work"      # 可选，缺省回退顶层唯一 ssh_key，供 z
 
 校验规则：
 - `host` 必须为合法 ASCII 域名主机名（全小写规范化，不含协议、路径、端口、用户信息、空白或控制字符，默认 `github.com`）。
-- `token_var` 必须匹配 `varName` 且不以 `ZV_HTTP_` 开头。
+- `token_var` 必须匹配 `varName`。
 - `ssh_key` 若提供，须满足 `validScopeName`；若顶层同时声明了 `ssh_key` 白名单，则 `[github].ssh_key` 必须落在顶层白名单内（防止绕过项目密钥收窄）。
-- 未知键、重复键、`http-only` 标记的条目一律拒绝；`[github]` 纳入 `projectSnapshot` 参与 TOCTOU 复核。
+- 未知键、重复键一律拒绝；`[github]` 纳入 `projectSnapshot` 参与 TOCTOU 复核。
 
 ### 4.2 GitHub CLI 受控包装：`zv gh`
 
@@ -193,7 +192,7 @@ ssh_key = "github-work"      # 可选，缺省回退顶层唯一 ssh_key，供 z
   6. **审批与审计**：
      - 通过现有 `cli.sock` 发起 `run` 请求（只申请单个 `token_var`、`delivery.renames` 映射为 `GH_TOKEN` 或 `GH_ENTERPRISE_TOKEN`，可选附带 `sshKey`），无需破坏 VaultCore 现有权限模型，即可原生支持：
        - 审批卡展示目标命令（`gh ...`）、完整参数、目录标识、输出模式（脱敏/直通）与关联 SSH 密钥；
-       - `high-risk` / `production` 标签禁止「始终允许」，`http-only` 标签直接禁止明文交付；
+       - `high-risk` / `production` 标签禁止「始终允许」；
        - Activity 完整审计、Access 查看与随时撤销。
 
 ---

@@ -8,7 +8,7 @@ ZeroVault 是本地加密保险箱，当前处于 Alpha 阶段。Mac 解锁后�
 - **Access · 访问管理**　处理 SSH、CLI 和 MCP 申请，管理有效授权和 MCP 连接。
 - **Activity · 活动记录**　在日志表格筛选申请，在时间线核对批准、执行与中断结果。
 
-**[当前规划](docs/implementation-roadmap.md#当前重点)**　优先完善 macOS 密钥与凭证管理，通过 SSH Agent 为 SSH 和 Git 签名，让 CLI 和 MCP 使用获批的环境变量集和 SSH 密钥。本轮不安排移动端、VoiceOver 或 HTTP 请求审批。
+**[当前规划](docs/implementation-roadmap.md#当前重点)**　优先完善 macOS 密钥与凭证管理，通过 SSH Agent 为 SSH 和 Git 签名，让 CLI 和 MCP 使用获批的环境变量集和 SSH 密钥。本轮不安排移动端或 VoiceOver。
 
 ## 在 Mac 上接入开发工具
 

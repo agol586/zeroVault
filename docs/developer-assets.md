@@ -69,7 +69,7 @@
 | --- | --- |
 | 申请是否获批 | 解锁时点「拒绝」也会记录决定时间。超时或策略拦截等没有审批决定的请求显示「未记录」。批准后仍可能因验证中断、条目变更或连接撤销而失败。 |
 | 谁复用了授权 | 「最初的授权请求」显示编号、申请和批准时间。原记录移出历史后仅保留编号，有效权限仍可撤销。MCP 按连接编号追溯配对，进程号可能重复。配对未通过时无连接编号。 |
-| 为什么没放行 | 撤销或暂停取消的待审批请求归入「取消或中断」。「失败」包括验证失败和审批队列已满。队列满时未作审批决定，请先处理待审批请求再重试。仅限 HTTP 代理的环境变量集不允许交付。 |
+| 为什么没放行 | 撤销或暂停取消的待审批请求归入「取消或中断」。「失败」包括验证失败和审批队列已满。队列满时未作审批决定，请先处理待审批请求再重试。 |
 | 能否重试 | MCP 命令的结果未知时，先核对操作是否已经生效。解锁或审批时退出会留下「结果未知」，重启不会重试。 |
 | 交付了什么 | 「选择 SSH 密钥」记录公钥指纹，签名单独审批。用途来自客户端请求，签名成功无法证明远端操作成功。CLI 放行也无法证明命令执行成功。使用环境变量集的 MCP 命令记录已知退出码，不保存命令输出。 |
 | 查询了哪些信息 | `zv vars` 显示「查看可用名称」，`list_credentials` 显示「查看项目凭证名称」。两者都不创建可复用授权，历史不保存返回的名称列表。 |
@@ -201,11 +201,11 @@ API_TOKEN = "TOKEN"
 
 项目声明的 `vault` 固定本次运行的保险箱。`zv run` 和 `zv vars` 不接受其他 `--set` 覆盖已声明的 `set`，`--vars` 和 `--file-var` 的来源必须属于已声明的 `vars`。审批时展开 UUID 核对目标。变量和所选 SSH 密钥由同一保险箱会话一起交付，密钥修订变化后需要重新批准。
 
-显式传入空的 `--vars` 会报错。`vars = []` 禁止 `zv run` 从项目变量集交付变量。`ssh_key = []` 关闭项目内按名称选取 SSH 密钥的能力。MCP 使用独立的 [环境变量集声明](#mcp-服务)，不接受 `services` 作为配对范围。
+显式传入空的 `--vars` 会报错。`vars = []` 禁止 `zv run` 从项目变量集交付变量。`ssh_key = []` 关闭项目内按名称选取 SSH 密钥的能力。MCP 使用独立的 [环境变量集声明](#mcp-服务)。
 
 | 命令或选项 | 作用 |
 |---|---|
-| `zv vars`、`zv vars --json` | 只返回保险箱、变量集、变量、服务和 SSH 密钥的名称。无需批准，不含服务地址、规则或密钥指纹。 |
+| `zv vars`、`zv vars --json` | 只返回保险箱、变量集、变量和 SSH 密钥的名称。无需批准，不含变量值或密钥指纹。 |
 | `--file-var ENV=KEY` | 把匿名管道路径 `/dev/fd/N` 写入 `ENV`。值参与 `--redact`。子进程可继承描述符，已读数据不能回读。 |
 | `--ssh-key NAME` | 只给叶子命令注入范围受限的 `SSH_AUTH_SOCK`，仅暴露该名称的密钥。只放行 Apple 签名的 `ssh` 和 `ssh-keygen`，签名仍须逐次审批，私钥不出库。`.zv.toml` 声明了 `ssh_key` 时只能选其中之一。 |
 
@@ -219,7 +219,7 @@ API_TOKEN = "TOKEN"
 
 ### 初始化项目与命令补全
 
-先运行 `zv vars --vault Work`，按组查看可用的变量集、变量、服务和 SSH 密钥名称。加 `--set dev` 可指定变量集，脚本使用 `--json`。两种格式都只显示名称，已有项目声明会收窄清单。
+先运行 `zv vars --vault Work`，按组查看可用的变量集、变量和 SSH 密钥名称。加 `--set dev` 可指定变量集，脚本使用 `--json`。两种格式都只显示名称，已有项目声明会收窄清单。
 
 在项目根目录运行 `zv init`。终端向导会询问箱名，向宿主查询名称，依次选择变量集、变量和密钥，还可添加 GitHub 配置。最后预览文件，输入 `y` 确认写入。非交互环境请直接指定参数。以下示例生成下一节的声明。
 
@@ -270,13 +270,13 @@ zv gh --timeout 30s api user
 | --- | --- |
 | `--vault` | 顶层 `vault`、`ZV_VAULT` |
 | `--set` | `[github].set`、顶层 `set`、`ZV_GITHUB_SET` |
-| `--token-var` | `[github].token_var`、`ZV_GITHUB_TOKEN_VAR`。声明了 `[github]` 就必须填写 `token_var`，不能以 `ZV_HTTP_` 开头。 |
+| `--token-var` | `[github].token_var`、`ZV_GITHUB_TOKEN_VAR`。声明了 `[github]` 就必须填写 `token_var`。 |
 | `--host` | `[github].host`、`github.com`。使用 ASCII 主机名，自动转为小写，省略协议、端口和路径。 |
 | `--ssh-key` | `[github].ssh_key`、顶层唯一的 `ssh_key`。顶层有清单时只能选其中一把。 |
 
 `[github]` 独立指定 GitHub 使用的主机、变量集和令牌名。命令行选项不能覆盖这些已声明的范围。
 
-**只交付一个变量**　按上述项目配置运行 `zv gh auth status` 时，仅申请 `github-auth` 中的 `WORK_TOKEN`，忽略顶层 `vars` 与 `[map]`。带 `http-only` 标签的变量集不能交付。子进程清除继承的来源变量、`GH_TOKEN`、`GITHUB_TOKEN`、`GH_ENTERPRISE_TOKEN`、`GITHUB_ENTERPRISE_TOKEN` 和 `GH_HOST`，再按主机设置[GitHub CLI 环境变量](https://cli.github.com/manual/gh_help_environment)。`--clean-env` 进一步限制继承范围。
+**只交付一个变量**　按上述项目配置运行 `zv gh auth status` 时，仅申请 `github-auth` 中的 `WORK_TOKEN`，忽略顶层 `vars` 与 `[map]`。子进程清除继承的来源变量、`GH_TOKEN`、`GITHUB_TOKEN`、`GH_ENTERPRISE_TOKEN`、`GITHUB_ENTERPRISE_TOKEN` 和 `GH_HOST`，再按主机设置[GitHub CLI 环境变量](https://cli.github.com/manual/gh_help_environment)。`--clean-env` 进一步限制继承范围。
 
 - `github.com` 使用 `GH_TOKEN`，不设置 `GH_HOST`。
 - GitHub Enterprise Server 使用 `GH_ENTERPRISE_TOKEN` 和 `GH_HOST=<主机名>`。请核对仓库远程地址与传给 `gh` 的目标，`GH_HOST` 提供默认主机，不限制网络访问。
@@ -289,7 +289,7 @@ zv gh --timeout 30s api user
 
 ### MCP 服务
 
-在「本机代理」启动代理，复制内嵌 `zv` 的路径。MCP 客户端通过本机 stdio 启动 `zv mcp`。切换版本时同步更新命令路径，重启客户端连接并刷新工具清单。当前工具为 `list_credentials` 和 `run`，不再提供 HTTP 代发。
+在「本机代理」启动代理，复制内嵌 `zv` 的路径。MCP 客户端通过本机 stdio 启动 `zv mcp`。切换版本时同步更新命令路径，重启客户端连接并刷新工具清单。当前工具为 `list_credentials` 和 `run`。
 
 #### 准备一个 mock 项目
 
@@ -376,9 +376,9 @@ MCP 从启动环境中过滤 `DYLD_*`、`LD_*`。复制或读取 `[mcp.credentia
 
 Codex 联调使用临时 `CODEX_HOME`、只读线程和回环地址，测试模型只返回预定的工具调用。每次客户端确认只对本轮指定工具和完整 mock 参数生效，不记住许可。工具超时和主动停止分别验收，主动停止须收到中断应答和对话中断事件，重试不等待旧卡关闭。客户端实际点击仍需单独验证。实验性接口验证版本为 `0.179.0-alpha.5.1`。
 
-#### 仅限 HTTP 代理的环境变量集
+#### 编辑环境变量集
 
-现有 `http-only` 标签继续阻止 CLI 和 MCP 交付明文。编辑器中每行写一个 `NAME=value`，变量名不能重复。点击「显示并编辑变量值」才会显示明文。`ZV_HTTP_*` 配置项不交给命令。不要为接入 MCP 自动移除限制，请按需要单独创建权限受限的环境变量集。
+编辑器中每行写一个 `NAME=value`，变量名不能重复。点击「显示并编辑变量值」才会显示明文。
 
 #### 客户端配置
 

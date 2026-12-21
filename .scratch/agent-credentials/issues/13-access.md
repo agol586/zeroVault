@@ -24,6 +24,6 @@ Blocked by: 无
 
 macOS SwiftPM Debug 定向测试 6 项通过。真实运行 460 点 AppKit 窗口及 ⌥⌘R 断开和取消、双语 Access 与 Activity 往返、⌘R、批量撤销过期快照、并发 SSH 申请和未聚焦回车、本地化对照。保险箱、凭证、项目、配对和审批使用 mock。初次测试发现菜单关闭时 ⌘R 不响应，修复后重跑通过。仍待签名版人工验收倒计时结束时焦点、单条 MCP 授权撤销保留连接，以及部分读取失败的界面反馈。
 
-接入 MCP 命令会话授权后，卡片和单条撤销确认框显示可执行文件路径、仅限相同参数、变量名、环境模式、连接短编号及仅返回退出状态。撤销前提示保留 MCP 连接。新增 testMCPCommandRevocationShowsScopeWithoutDisconnectOrHTTPOutput 使用 mock 授权核对继承与精简环境摘要。macOS 定向回归 7 项通过。后续版本仅在当前会话保留转义后的参数预览，审计不保存完整参数。
+接入 MCP 命令会话授权后，卡片和单条撤销确认框显示可执行文件路径、仅限相同参数、变量名、环境模式、连接短编号及仅返回退出状态。撤销前提示保留 MCP 连接。新增 testMCPCommandRevocationShowsScopeWithoutDisconnect 使用 mock 授权核对继承与精简环境摘要。macOS 定向回归 7 项通过。后续版本仅在当前会话保留转义后的参数预览，审计不保存完整参数。
 
 2026-12-20 · 实际运行 420 × 650 点 AppKit 窗口和键盘操作，撤销目标命令后同项目的两条 MCP 连接均保留。并发 SSH 申请期间插入申请和触发 mock 到期，原焦点保持。设备认证、凭证与客户端身份使用 mock。
