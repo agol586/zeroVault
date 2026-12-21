@@ -16,7 +16,7 @@ ZeroVault 是本地加密保险箱，当前处于 Alpha 阶段。Mac 解锁后�
 
 从 SSH 密钥或环境变量集详情复制项目声明，在侧栏「本机代理」启动监听。用 [`zv run`](docs/developer-assets.md#环境变量与项目配置) 运行终端命令，或让本地 MCP 客户端启动 [`zv mcp`](docs/developer-assets.md#mcp-服务)。两者默认继承各自的启动环境，获批的保险箱变量覆盖同名值。需要精简环境时添加 `--clean-env`。
 
-MCP 提供 `list_credentials` 和 `run`。配对后可按项目申请环境变量集、SSH 密钥或两者。仅向可信程序授权，获批命令及其子进程可以读取明文变量。SSH 私钥留在保险箱中，签名另行审批。
+[MCP 模型调用规范](docs/developer-assets.md#mcp-模型调用规范)可直接放进项目指令。已知凭证名称时直接调用 `run`，名称未知时用 `list_credentials` 查询。配对后可按项目申请环境变量集、SSH 密钥或两者。仅向可信程序授权，获批命令及其子进程可以读取明文变量。SSH 私钥留在保险箱中，签名另行审批。
 
 ## 开始使用
 

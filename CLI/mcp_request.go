@@ -53,15 +53,15 @@ func (s *mcpServer) projectRequest(path, vault, op, key string, sets ...string) 
 		return request{}, err
 	}
 	if key != "" && !slices.Contains(cfg.SSHKeys, key) {
-		return request{}, errors.New("项目没有声明该能力")
+		return request{}, errors.New("项目未声明此 ssh_key，请核对 ssh_keys 中的名称")
 	}
 	if op == "execute" {
 		if _, ok := executionVariables(cfg.Credentials, sets, key != ""); !ok {
-			return request{}, errors.New("请检查项目声明和环境变量集中的保留字段")
+			return request{}, errors.New("请核对 credentials 中的变量集名称，确保没有重复、变量名冲突或保留字段")
 		}
 	}
 	if !cfg.permitsVault(vault) {
-		return request{}, errors.New("请确认项目保险箱")
+		return request{}, errors.New("请核对 .zv.toml 的 vault 或启动环境的 ZV_VAULT，确保与当前连接一致")
 	}
 	// A backlog must not reopen pairing after denial, disconnection or revocation.
 	if s.queued {
@@ -167,11 +167,14 @@ func (s *mcpServer) runCommand(arguments json.RawMessage) toolResult {
 		Sets []string  `json:"credentials"`
 	}
 	if decodeWire(arguments, &args) != nil || len(args.Argv) == 0 || args.Argv[0] == "" || slices.ContainsFunc(args.Argv, func(arg string) bool { return strings.ContainsRune(arg, 0) }) {
-		return textResult("请指定有效命令和参数数组", true)
+		return textResult("run 只接受 argv（程序和参数的字符串数组）、credentials（变量集名称数组）、ssh_key（单个密钥名）和 cwd（绝对路径）。请省略不用的字段。", true)
 	}
 	useSet := args.Sets != nil
-	if useSet && len(args.Sets) == 0 || !useSet && args.Key == "" || args.Key != "" && len(args.Argv) < 2 {
-		return textResult("请指定环境变量集或 SSH 密钥及命令", true)
+	if useSet && len(args.Sets) == 0 || !useSet && args.Key == "" {
+		return textResult("请提供非空的 credentials 名称数组或单个 ssh_key，可同时提供。仅选密钥时省略 credentials。", true)
+	}
+	if args.Key != "" && len(args.Argv) < 2 {
+		return textResult("指定 ssh_key 时，argv 中的 ssh 或 Git 程序后至少需要一个参数。", true)
 	}
 	cwd, err := absoluteDir(string(args.Cwd))
 	if err != nil {

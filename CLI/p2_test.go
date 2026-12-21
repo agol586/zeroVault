@@ -624,3 +624,59 @@ func TestRetiredMCPToolsNeverReachBroker(t *testing.T) {
 		}
 	}
 }
+
+func TestMCPRunExamplesUseDeclaredNames(t *testing.T) {
+	root := t.TempDir()
+	config := `vault = "mock"
+ssh_key = ["work-ssh"]
+[mcp.credentials]
+demo = ["APP_MODE"]
+`
+	if err := os.WriteFile(filepath.Join(root, ".zv.toml"), []byte(config), 0600); err != nil {
+		t.Fatal(err)
+	}
+	b := newFake()
+	reply := rpc(t, b, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)[0]
+	for _, raw := range reply["result"].(map[string]any)["tools"].([]any) {
+		tool := raw.(map[string]any)
+		if tool["name"] != "run" {
+			continue
+		}
+		schema := tool["inputSchema"].(map[string]any)
+		for _, example := range schema["examples"].([]any) {
+			args := example.(map[string]any)
+			// SSH-only requests really launch Git, even with a mock broker.
+			if args["credentials"] == nil && !reflect.DeepEqual(args["argv"], []any{"/usr/bin/git", "--version"}) {
+				t.Fatal("expected a local Git version check")
+			}
+			args["cwd"] = root
+			data, err := json.Marshal(args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			call := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run","arguments":` + string(data) + `}}`
+			text, failed := toolText(t, rpc(t, b, call)[0])
+			var result commandResult
+			if failed || decodeWire([]byte(text), &result) != nil || !result.valid() || result.ExitCode == nil || *result.ExitCode != 0 || !*result.Withheld {
+				t.Fatalf("unexpected result for mock example %s: %s", data, text)
+			}
+		}
+	}
+	if len(b.requests) != 3 || b.released != 1 {
+		t.Fatal("expected environment, SSH and combined examples")
+	}
+}
+
+func TestMCPRunExplainsMissingSelectionBeforeApproval(t *testing.T) {
+	b := newFake()
+	for _, args := range []string{
+		`{"argv":["/usr/bin/true"]}`,
+		`{"argv":["/usr/bin/true"],"credentials":[]}`,
+		`{"argv":["/usr/bin/true"],"vault":"mock"}`,
+	} {
+		text, failed := toolText(t, rpc(t, b, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run","arguments":`+args+`}}`)[0])
+		if !failed || !strings.Contains(text, "credentials") || !strings.Contains(text, "ssh_key") || len(b.requests) != 0 {
+			t.Fatalf("missing selection guidance or unexpected request: %s", text)
+		}
+	}
+}
