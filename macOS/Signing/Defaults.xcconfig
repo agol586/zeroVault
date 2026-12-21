@@ -13,7 +13,9 @@ ZV_GOOGLE_DRIVE_CALLBACK_SCHEME[sdk=iphoneos*] = $(ZV_GOOGLE_DRIVE_IOS_CALLBACK_
 ZV_GOOGLE_DRIVE_CALLBACK_SCHEME[sdk=iphonesimulator*] = $(ZV_GOOGLE_DRIVE_IOS_CALLBACK_SCHEME)
 ZV_GOOGLE_DRIVE_MAC_CALLBACK_SCHEME = $(ZV_APP_IDENTIFIER).drive-unconfigured
 ZV_GOOGLE_DRIVE_IOS_CALLBACK_SCHEME = $(ZV_APP_IDENTIFIER).drive-unconfigured
-ZV_GOOGLE_DRIVE_DEV_MAC_CALLBACK_SCHEME = $(ZV_APP_IDENTIFIER).drive-unconfigured
+// Strip .apps.googleusercontent.com from the native OAuth client ID.
+// Cloud.local.xcconfig may still specify the full callback explicitly.
+ZV_GOOGLE_DRIVE_DEV_MAC_CALLBACK_SCHEME = com.googleusercontent.apps.$(ZV_GOOGLE_DRIVE_DEV_MAC_CLIENT_ID:base:base:base:default=zerovault-dev-unconfigured)
 ZV_GOOGLE_DRIVE_DEV_IOS_CALLBACK_SCHEME = $(ZV_APP_IDENTIFIER).drive-unconfigured
 #include? "Cloud.local.xcconfig"
 

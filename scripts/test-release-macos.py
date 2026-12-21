@@ -2,6 +2,7 @@
 """Isolated release orchestration checks. No Apple or GitHub writes."""
 from copy import deepcopy
 from pathlib import Path
+import json
 import plistlib
 import subprocess
 import tempfile
@@ -32,6 +33,36 @@ class ReleaseTests(unittest.TestCase):
         self.bad_upload = False
         self.tags = ""
 
+    def test_drive_settings_only_copy_matching_release_values(self):
+        client = "1234-mock.apps.googleusercontent.com"
+        scheme = "com.googleusercontent.apps.1234-mock"
+        host = dict(PRODUCT_BUNDLE_IDENTIFIER=release.BUNDLE, ZV_GOOGLE_DRIVE_CLIENT_ID=client,
+                    ZV_GOOGLE_DRIVE_CALLBACK_SCHEME=scheme, ZV_GOOGLE_DRIVE_DEV_MAC_CLIENT_ID="mock-dev",
+                    OTHER_SETTING="mock-private")
+        def settings():
+            with patch.object(release, "output", return_value=json.dumps([dict(target="ZeroVault", buildSettings=host)])):
+                return release.drive_settings()
+
+        drive = settings()
+        self.assertEqual(drive, {"ZV_GOOGLE_DRIVE_MAC_CLIENT_ID": client, "ZV_GOOGLE_DRIVE_MAC_CALLBACK_SCHEME": scheme})
+        contents = self.work / "Contents"
+        contents.mkdir()
+        info = dict(ZeroVaultGoogleDriveClientID=client, CFBundleURLTypes=[dict(CFBundleURLSchemes=[scheme])])
+        (contents / "Info.plist").write_bytes(plistlib.dumps(info))
+        release.check_drive(self.work, drive)
+        info.pop("CFBundleURLTypes")
+        (contents / "Info.plist").write_bytes(plistlib.dumps(info))
+        with self.assertRaisesRegex(ValueError, "missing from archive"):
+            release.check_drive(self.work, drive)
+        host["ZV_GOOGLE_DRIVE_CALLBACK_SCHEME"] = "mock.invalid"
+        with self.assertRaisesRegex(ValueError, "callback mismatch"):
+            settings()
+        host["ZV_GOOGLE_DRIVE_CLIENT_ID"] = ""
+        self.assertEqual(settings(), {})
+        host["PRODUCT_BUNDLE_IDENTIFIER"] += ".dev"
+        with self.assertRaisesRegex(ValueError, "bundle identifier"):
+            settings()
+
     def test_wrong_application_version(self):
         contents = self.work / "Contents"
         contents.mkdir()
@@ -61,7 +92,7 @@ class ReleaseTests(unittest.TestCase):
                 patch.object(release, "verify", side_effect=ValueError("wrong CDHash")), \
                 patch.object(release, "xcode") as xcode:
             with self.assertRaisesRegex(ValueError, "CDHash"):
-                release.sign(self.work, self.state)
+                release.sign(self.work, self.state, {})
         self.assertEqual([call.args[1] for call in xcode.call_args_list],
                          ["First", "signing-pass", "Release", "signed"])
         self.assertIn("--signed-cli", (source / "scripts/embed-zv.sh").read_text())

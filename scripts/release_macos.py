@@ -55,7 +55,33 @@ def tag_state(tag):
     return dict(tag=tag, commit=commit, build=numbers.pop())
 
 
-def prepare(state):
+def drive_settings():
+    """Resolve just the public macOS Release OAuth settings, never copy the local signing file."""
+    settings = json.loads(output("xcodebuild", "-project", ROOT / "macOS/ZeroVault.xcodeproj",
+                                 "-scheme", "ZeroVault", "-configuration", "Release",
+                                 "-destination", "generic/platform=macOS", "-showBuildSettings", "-json"))
+    host = next((target["buildSettings"] for target in settings if target["target"] == "ZeroVault"), None)
+    require(host and host["PRODUCT_BUNDLE_IDENTIFIER"] == BUNDLE, "Unexpected Release bundle identifier")
+    client = host.get("ZV_GOOGLE_DRIVE_CLIENT_ID", "")
+    if not client:
+        return {}
+    match = re.fullmatch(r"([a-zA-Z0-9_-]+)\.apps\.googleusercontent\.com", client)
+    require(match, "Invalid Google Drive Release client ID")
+    scheme = "com.googleusercontent.apps." + match[1]
+    require(host.get("ZV_GOOGLE_DRIVE_CALLBACK_SCHEME") == scheme, "Google Drive Release callback mismatch")
+    return {"ZV_GOOGLE_DRIVE_MAC_CLIENT_ID": client, "ZV_GOOGLE_DRIVE_MAC_CALLBACK_SCHEME": scheme}
+
+
+def check_drive(app, settings):
+    if not settings:
+        return
+    info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+    require(info.get("ZeroVaultGoogleDriveClientID") == settings["ZV_GOOGLE_DRIVE_MAC_CLIENT_ID"] and
+            any(settings["ZV_GOOGLE_DRIVE_MAC_CALLBACK_SCHEME"] in item.get("CFBundleURLSchemes", [])
+                for item in info.get("CFBundleURLTypes", [])), "Google Drive configuration missing from archive")
+
+
+def prepare(state, drive):
     tag = state["tag"]
     base = ROOT / "build"
     base.mkdir(exist_ok=True)
@@ -69,6 +95,8 @@ def prepare(state):
     archive.unlink()
     with (source / "macOS/Signing/Cloud.local.xcconfig").open("x") as f:
         f.write(f'#include "Development.xcconfig"\nDEVELOPMENT_TEAM = {TEAM}\n')
+        for key, value in drive.items():
+            f.write(f"{key} = {value}\n")
     (work / "release.json").write_text(json.dumps(state, indent=2))
     return work
 
@@ -105,7 +133,7 @@ def verify(app, state, before=False):
     run("xcrun", "swift", SCRIPTS / "test-localization.swift", app)
 
 
-def sign(work, state):
+def sign(work, state, drive):
     source = work / "source"
     run(sys.executable, "-B", source / "scripts/prepare-dependencies.py", cwd=source)
 
@@ -117,6 +145,7 @@ def sign(work, state):
               "ENABLE_HARDENED_RUNTIME=YES", "archive", cwd=source)
         app = path / "Products/Applications" / APP
         check_version(app, state)
+        check_drive(app, drive)
         run(SCRIPTS / "verify-macos-release.sh", app, "--local")
         return path
 
@@ -315,13 +344,17 @@ def main():
     if args.command in ("check", "build", "verify"):
         state = tag_state(args.tag)
         print("{tag} ({build}) @ {commit}".format(**state), flush=True)
-        if args.command == "check":
-            return
         if args.command == "verify":
             print("SHA-256:", verify_zip(args.zip.resolve(), state))
             return
-        work = prepare(state)
-        archive = sign(work, state)
+        # Xcode resolves the workspace packages even for -showBuildSettings.
+        run(sys.executable, "-B", SCRIPTS / "prepare-dependencies.py", cwd=ROOT)
+        drive = drive_settings()
+        print("Google Drive: " + ("configured" if drive else "not configured"))
+        if args.command == "check":
+            return
+        work = prepare(state, drive)
+        archive = sign(work, state, drive)
         print(f"Resume without resubmitting: {shlex.join([sys.argv[0], 'finish', str(work)])}", flush=True)
         export(work, archive, "upload", "upload")
     else:

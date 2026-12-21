@@ -12,6 +12,7 @@
 
 - 安装完整 Xcode、Python 3.9+ 和[项目要求的 Go](../../README.md#开始使用)。确认 `xcodebuild -version` 指向所用 Xcode。首次构建执行 `(cd CLI && go mod download)`，归档阶段的 Go 构建禁用代理下载。
 - 在 Xcode 登录团队 `Y9L4G2WAGN`，确保本机可使用 Apple Development 身份归档，账号有权使用云托管 Developer ID Application 签名，主应用与扩展已配置[系统能力](../developer-assets.md#配置-apple-系统能力)。v0.5 使用 Xcode 自动签名与公证，无需手动创建 Developer ID 证书或保存公证密码。若权限不足，请团队账户持有人核对云签名权限。
+- 如需 Google Drive，在发布机配置[正式版 Mac OAuth 客户端](../cloud-sync.md#个人箱同步)。`check` 和 `build` 读取本机 Xcode 的 macOS Release 设置，显示 Google Drive 是否已配置。打包时只将公开客户端 ID 和配套回调写入临时签名配置，并在两次归档后核验。
 - 发布到 `agol586/zeroVault` 还需 GitHub CLI。可用 `brew install gh` 安装，运行 `gh auth login` 后用 `gh auth status` 确认账号有仓库发布权限。
 
 ### 构建与公证
