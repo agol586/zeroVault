@@ -352,17 +352,12 @@ struct VaultWindow: View {
         appearance == "system" ? nil : (appearance == "dark" ? .dark : .light)
     }
 
-    var appearanceMenu: some View {
-        Menu {
-            Picker(L("外观"), selection: $appearance) {
-                Text(L("跟随系统")).tag("system")
-                Text(L("浅色")).tag("light")
-                Text(L("深色")).tag("dark")
-            }
-            .pickerStyle(.inline)
-            .labelsHidden()
-        } label: { Label(L("外观"), systemImage: "circle.lefthalf.filled") }
-        .help(L("切换外观"))
+    var appearancePicker: some View {
+        Picker(L("外观"), selection: $appearance) {
+            Text(L("跟随系统")).tag("system")
+            Text(L("浅色")).tag("light")
+            Text(L("深色")).tag("dark")
+        }
     }
     #endif
 
@@ -384,16 +379,16 @@ struct VaultWindow: View {
         }
     }
 
-    var languageMenu: some View {
-        Menu(L("语言")) {
-            Picker(L("语言"), selection: $languageRaw) {
-                ForEach(AppLanguage.allCases) { choice in
-                    Text(choice.menuTitle).tag(choice.rawValue)
-                }
+    var languagePicker: some View {
+        Picker(L("语言"), selection: $languageRaw) {
+            ForEach(AppLanguage.allCases) { choice in
+                Text(choice.menuTitle).tag(choice.rawValue)
             }
-            .pickerStyle(.inline)
-            .labelsHidden()
         }
+    }
+
+    var languageMenu: some View {
+        Menu(L("语言")) { languagePicker.pickerStyle(.inline).labelsHidden() }
     }
 
     #if os(macOS)
@@ -403,7 +398,8 @@ struct VaultWindow: View {
             let origin = model.unlockSelection
             let name = box.name.count > 32 ? String(box.name.prefix(16)) + "…" + String(box.name.suffix(12)) : box.name
             Menu {
-                Text(name + " · " + (origin.session == nil ? L("已锁定") : L("已解锁")))
+                Label(name, systemImage: origin.session == nil ? "lock" : "lock.open")
+                    .accessibilityLabel(origin.session == nil ? L("%@，已锁定", box.name) : L("%@，已解锁", box.name))
                 if let session = origin.session, session.box == box {
                     Group {
                         Button {
@@ -1114,8 +1110,22 @@ struct VaultWindow: View {
     #if os(macOS)
     @ViewBuilder var generalSettings: some View {
         let _ = L10n.setOverride(activeLanguage)
-        languageMenu
-        appearanceMenu
+        HStack(spacing: 10) {
+            Image(systemName: "globe").frame(width: 20)
+            Text(L("语言"))
+            Spacer()
+            languagePicker.labelsHidden()
+        }
+        Divider()
+        HStack(spacing: 10) {
+            Image(systemName: "circle.lefthalf.filled").frame(width: 20)
+            Text(L("外观"))
+            Spacer()
+            appearancePicker.labelsHidden()
+        }
+    }
+
+    @ViewBuilder var settingsActions: some View {
         Button(L("系统环境检测…")) { model.openService(.support) }
         #if DEBUG && ZV_MULTI_VAULT_ACCEPTANCE
         if model.multiVaultTesting {
@@ -1128,6 +1138,21 @@ struct VaultWindow: View {
                 model.requestSingleMode()
             }
         }
+    }
+
+    private func settingsLink(_ page: VaultWorkspace.ServicePage, _ title: String,
+                              _ status: String, _ symbol: String) -> some View {
+        Button { model.openService(page) } label: {
+            HStack(spacing: 10) {
+                Image(systemName: symbol).foregroundStyle(Color.accentColor).frame(width: 20)
+                Text(title)
+                Spacer()
+                Text(status).foregroundStyle(.secondary)
+                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+            }
+            .padding(10).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     @ViewBuilder private func serviceSheet(_ page: VaultWorkspace.ServicePage) -> some View {
@@ -1144,26 +1169,28 @@ struct VaultWindow: View {
                 enrolledAlgorithmID: credentialEnvelopeID, availableAlgorithms: autoFillAlgorithms,
                 onEnrollAutoFill: { _ in }, onDisableAutoFill: {}, diagnosticsOnly: true)
         case .settings:
-            VStack(alignment: .leading, spacing: 14) {
-                VaultHeading(title: L("设置"), subtitle: "", symbol: "gearshape")
-                Form {
-                    Section {
-                        Button { model.openService(.agent) } label: {
-                            Label(L("本机代理") + " · " + model.agentStatusLabel, systemImage: "terminal")
-                        }
-                        Button { model.openService(.cloud) } label: {
-                            Label("iCloud · " + model.iCloudServiceStatus, systemImage: "icloud")
-                        }
+            VStack(alignment: .leading, spacing: 16) {
+                Text(L("设置")).font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                GroupBox {
+                    VStack(spacing: 10) { generalSettings }
+                        .pickerStyle(.menu)
+                        .padding(10)
+                }
+                GroupBox {
+                    VStack(spacing: 0) {
+                        settingsLink(.agent, L("本机代理"), model.agentStatusLabel, "terminal")
+                        Divider()
+                        settingsLink(.cloud, "iCloud", model.iCloudServiceStatus, "icloud")
                     }
-                    Section {
-                        generalSettings
-                    }
-                }.formStyle(.grouped)
+                }
+                VStack(alignment: .leading, spacing: 10) { settingsActions }
+                    .buttonStyle(.link)
+                Divider()
                 HStack {
                     Spacer()
                     Button(L("完成")) { model.servicePage = nil }.keyboardShortcut(.cancelAction)
                 }
-            }.padding(22).frame(width: 420, height: 350)
+            }.padding(22).frame(width: 460).fixedSize(horizontal: false, vertical: true)
             #if DEBUG && ZV_MULTI_VAULT_ACCEPTANCE
             .confirmationDialog(L("锁定全部保险箱并停用多箱测试？"), isPresented: $confirmingRollback, titleVisibility: .visible) {
                 Button(L("全部锁定并停用"), role: .destructive) {

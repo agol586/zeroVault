@@ -1022,7 +1022,7 @@ final class WorkspaceIntegrationTests: XCTestCase {
         }
     }
 
-    private func mountApprovalSheet<V: View>(_ view: V, passwordField: Bool = false, snapshot: AppLanguage? = nil, variant: String = "ZV_CLI_APPROVAL_SNAPSHOT", file: StaticString = #filePath, line: UInt = #line) {
+    private func mountApprovalSheet<V: View>(_ view: V, passwordField: Bool = false, serviceSize: CGSize? = nil, snapshot: AppLanguage? = nil, variant: String = "ZV_CLI_APPROVAL_SNAPSHOT", file: StaticString = #filePath, line: UInt = #line) {
         let host = NSHostingController(rootView: view)
         let window = NSWindow(contentViewController: host)
         defer { window.contentViewController = nil }
@@ -1030,8 +1030,14 @@ final class WorkspaceIntegrationTests: XCTestCase {
         host.view.layoutSubtreeIfNeeded()
         let size = host.view.fittingSize
         XCTAssertGreaterThan(size.width, 0, file: file, line: line)
-        XCTAssertLessThanOrEqual(size.width, 600, file: file, line: line)
-        XCTAssertLessThanOrEqual(size.height, 650, file: file, line: line)
+        if let serviceSize {
+            let available = NSScreen.main?.visibleFrame.insetBy(dx: 24, dy: 40).size ?? serviceSize
+            XCTAssertEqual(size.width, min(serviceSize.width, available.width), accuracy: 1, file: file, line: line)
+            XCTAssertEqual(size.height, min(serviceSize.height, available.height), accuracy: 1, file: file, line: line)
+        } else {
+            XCTAssertLessThanOrEqual(size.width, 600, file: file, line: line)
+            XCTAssertLessThanOrEqual(size.height, 650, file: file, line: line)
+        }
         XCTAssertEqual(firstSecureField(host.view) != nil, passwordField, file: file, line: line)
         XCTAssertFalse(window.isVisible, file: file, line: line)
         if let snapshot, let path = ProcessInfo.processInfo.environment[variant],
@@ -1057,7 +1063,8 @@ final class WorkspaceIntegrationTests: XCTestCase {
                 let view = DeveloperSettings(model: model, showSSHActivity: {}, section: section)
                     .environment(\.locale, language.locale)
                     .preferredColorScheme(state == "CONFIGURED" ? .dark : .light)
-                mountApprovalSheet(view, snapshot: language, variant: "ZV_SETUP_" + state + "_" + section.rawValue)
+                mountApprovalSheet(view, serviceSize: CGSize(width: 720, height: 650),
+                                   snapshot: language, variant: "ZV_SETUP_" + state + "_" + section.rawValue)
             }
         }
         for section in DeveloperSettings.Section.allCases { render(section, state: "OFF") }
@@ -1081,7 +1088,9 @@ final class WorkspaceIntegrationTests: XCTestCase {
     func testDeveloperSheetsFitOffscreenAndOnlyUnlockPromptsMountPasswordFields() async throws {
         _ = NSApplication.shared
         let (model, _, session) = try await fixture()
-        mountApprovalSheet(DeveloperSettings(model: model, showSSHActivity: {}))
+        mountApprovalSheet(DeveloperSettings(model: model, showSSHActivity: {}), serviceSize: CGSize(width: 720, height: 650))
+        mountApprovalSheet(CloudAccounts(model: model).background(Color(nsColor: .windowBackgroundColor)),
+                           serviceSize: CGSize(width: 620, height: 560), snapshot: .zhHans, variant: "ZV_CLOUD_ACCOUNTS")
         mountApprovalSheet(SystemEnvironmentSheet(model: model, environmentConfigured: false, enrolledAlgorithmID: nil,
                                      availableAlgorithms: [], onEnrollAutoFill: { _ in }, onDisableAutoFill: {}))
         let ssh = SSHAgentRequest(id: UUID(), box: session.box, process: "ssh", applicationName: "Fixture",

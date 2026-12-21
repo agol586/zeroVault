@@ -445,6 +445,14 @@ enum VaultFormFieldKind: Equatable {
 }
 
 extension View {
+    #if os(macOS)
+    @MainActor func serviceSheetSize(width: CGFloat, height: CGFloat) -> some View {
+        let available = NSScreen.main?.visibleFrame.insetBy(dx: 24, dy: 40)
+        return frame(width: min(width, available?.width ?? width),
+                     height: min(height, available?.height ?? height))
+    }
+    #endif
+
     func resetRevealOnExit(_ requested: Binding<Bool>, phase: ScenePhase) -> some View {
         onChange(of: phase, initial: true) { _, next in
             if next != .active { requested.wrappedValue = false }

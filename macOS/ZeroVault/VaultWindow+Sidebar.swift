@@ -266,11 +266,10 @@ extension VaultWindow {
         let active = model.unlockedSessions[box.id]?.box == box
         return HStack(spacing: 8) {
             VaultGlyph(symbol: active ? "lock.open" : "lock", color: active ? VaultPalette.teal : VaultPalette.steel, size: 30)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(box.name).font(.callout.weight(.medium)).lineLimit(1)
-                Text(active ? L("已解锁") : L("已锁定")).font(.footnote).foregroundStyle(.secondary)
-            }
+            Text(box.name).font(.callout.weight(.medium)).lineLimit(1)
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(active ? L("%@，已解锁", box.name) : L("%@，已锁定", box.name))
         .padding(.vertical, 3)
     }
 
@@ -310,8 +309,11 @@ extension VaultWindow {
                     let status = active.map { L("已解锁 · 剩余 %d 分钟", $0.remainingMinutes) } ?? L("已锁定")
                     let current = model.selected == box
                     if model.multiVaultTesting {
-                        Label([box.name, current ? L("正在查看") : nil, status].compactMap { $0 }.joined(separator: " · "),
-                              systemImage: current ? "checkmark" : (active == nil ? "lock" : "lock.open"))
+                        Label(current ? "✓  " + box.name : box.name,
+                              systemImage: active == nil ? "lock" : "lock.open")
+                            .accessibilityLabel([box.name, current ? L("正在查看") : nil, status]
+                                .compactMap { $0 }.joined(separator: " · "))
+                            .help(status)
                     } else if current {
                         Label(box.name, systemImage: "checkmark")
                     } else {
@@ -355,7 +357,7 @@ extension VaultWindow {
         .menuStyle(.button)
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
-        .help(L("切换保险箱"))
+        .help(model.session.map { L("已解锁 · 剩余 %d 分钟", $0.remainingMinutes) } ?? L("切换保险箱"))
         .accessibilityLabel(L("切换保险箱"))
         .accessibilityValue(model.selected.map {
             model.session?.box == $0 ? L("%@，已解锁", $0.name) : L("%@，已锁定", $0.name)

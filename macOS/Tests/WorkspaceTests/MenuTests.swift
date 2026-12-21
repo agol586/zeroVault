@@ -330,7 +330,7 @@ final class MenuTests: XCTestCase {
             let entries = try XCTUnwrap(root.items.first?.submenu)
             let rows = entries.items.filter { !$0.isSeparatorItem }
             XCTAssertEqual(rows.map(\.title), [
-                session.box.name + " · " + L("已解锁"), L("保险箱设置…"), L("安全检查…"),
+                session.box.name, L("保险箱设置…"), L("安全检查…"),
                 L("当前箱同步…"), L("导出加密备份…"), L("锁定「%@」", session.box.name)
             ])
             XCTAssertTrue(rows.allSatisfy { $0.submenu == nil })

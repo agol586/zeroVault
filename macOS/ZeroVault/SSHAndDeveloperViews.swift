@@ -718,7 +718,8 @@ struct DeveloperSettings: View {
             Divider()
             footer
         }
-        .frame(width: 556, height: 472)
+        .serviceSheetSize(width: 720, height: 650)
+        .scrollBounceBehavior(.basedOnSize)
         .background(VaultPalette.detail)
         .fileImporter(isPresented: $choosingKnownHosts, allowedContentTypes: [.data]) { result in
             guard let (session, agent) = knownHostsSelection else { return }

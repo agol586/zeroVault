@@ -61,7 +61,8 @@ struct CloudAccounts: View {
             }
         }.padding(24)
         #if os(macOS)
-        .frame(width: 440, height: 380)
+        .serviceSheetSize(width: 620, height: 560)
+        .scrollBounceBehavior(.basedOnSize)
         #endif
         .interactiveDismissDisabled(model.googleDriveAccountBusy)
         .sheet(isPresented: $showingICloudImport) {

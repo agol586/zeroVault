@@ -18,13 +18,18 @@ extension VaultWindow {
     @MainActor @inline(never)
     func hostedGeneralSettings() -> NSMenu {
         _ = NSApplication.shared
-        return NSHostingMenu(rootView: generalSettings)
+        return NSHostingMenu(rootView: Group {
+            let _ = L10n.setOverride(activeLanguage)
+            languagePicker.pickerStyle(.menu)
+            appearancePicker.pickerStyle(.menu)
+            settingsActions
+        })
     }
 
     @MainActor @inline(never)
     func hostedAppearanceMenu() -> NSMenu {
         _ = NSApplication.shared
-        return NSHostingMenu(rootView: appearanceMenu)
+        return NSHostingMenu(rootView: appearancePicker.pickerStyle(.menu))
     }
 
     @MainActor @inline(never)
