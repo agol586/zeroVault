@@ -130,7 +130,7 @@ macOS 全量 XCTest 偶发 `contactsd.persistence` 连接报错。已在 Core �
 [testApprovalPreviewsEscapeFormattingWithoutChangingDeliveryOrAudit]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L1492
 [testAutomaticSyncOnlyRetriesTransientFailures]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L2901
 [testBlockedAfterApprovalIsNotPresentedAsUserDenial]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L469
-[testBulkRevocationRejectsStaleScope]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L1072
+[testBulkRevocationRejectsStaleScope]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L1098
 [testCLIProjectCopiesOnlyNamesAndRechecksHeads]: ../macOS/Tests/WorkspaceTests/MenuTests.swift#L666
 [testCLIProjectRejectsMissingVariablesAndOmitsPrivateKey]: ../macOS/Tests/WorkspaceTests/MenuTests.swift#L692
 [testCancelDuringBackpressureAndPeerExit]: ../Core/Tests/VaultCoreTests/SignedCommandRunnerTests.swift#L86
@@ -145,7 +145,7 @@ macOS 全量 XCTest 偶发 `contactsd.persistence` 连接报错。已在 Core �
 [testConcurrentPasswordHeadsRequireChoiceAndMergeOnResolve]: ../Core/Tests/VaultCoreTests/SyncBackendTests.swift#L588
 [testConcurrentSSHRequestsReuseInboxAndClearOnDisconnectAndSwitch]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L2376
 [testConfirmedTipLossSurvivesPauseAndCannotBeForgottenByRemovingOrChangingBackend]: ../Core/Tests/VaultCoreTests/SyncBackendTests.swift#L166
-[testConnectionRevokeButtonPresentsConfirmation]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L1100
+[testConnectionRevokeButtonPresentsConfirmation]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L1126
 [testConnectionSetupSectionsWithLocalAgentOnAndOff]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L1070
 [testCredentialBackupKeepsMultilineSecretAndPublishesOnlyLoginDomain]: ../Core/Tests/VaultCoreTests/ProviderTests.swift#L85
 [testCredentialRevealIsBoundToCurrentDetailAndExpires]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L1935
@@ -180,7 +180,7 @@ macOS 全量 XCTest 偶发 `contactsd.persistence` 连接报错。已在 Core �
 [testMCPCommandLateSuccessRejectedAfterConnectionOrSessionEnds]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L1988
 [testMCPCommandOutputRequiresOneTimeConsentAndNeverEntersAudit]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L2130
 [testMCPCommandRechecksEverySetAndSelectedKeyBeforeAndAfterApproval]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L2016
-[testMCPCommandRevocationShowsScopeWithoutDisconnect]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L1052
+[testMCPCommandRevocationShowsScopeWithoutDisconnect]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L1078
 [testMCPCommandSeparatesApprovalFromDeliveryAndExit]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L224
 [testMCPCommandSingleUseRequiresFreshApprovalAndAuditsOnlyNames]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L1912
 [testNarrowAccessRevokesOnlyTargetMCPCommandAndKeepsBothConnections]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L2312
@@ -212,7 +212,7 @@ macOS 全量 XCTest 偶发 `contactsd.persistence` 连接报错。已在 Core �
 [testSameNameBackupReplacementReopensOnlyRestoredContents]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L749
 [testSameNameCloudReplacementRetiresDetachedSessionAndWorkspace]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L792
 [testSameNameCloudVaultsRequireIDAndImportOnlyTheSelectedHistory]: ../Core/Tests/VaultCoreTests/GoogleDriveSyncTests.swift#L928
-[testScopedSSHActivityLinksOnlyItsOwnSigningAttempts]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L1378
+[testScopedSSHActivityLinksOnlyItsOwnSigningAttempts]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L1404
 [testScopedSignatureRequiresLivePairAfterUnrelatedEdit]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L1865
 [testSecretContentAndNotesStayOutOfSearch]: ../macOS/Tests/WorkspaceTests/LibraryTests.swift#L934
 [testSecretEditorMasksSavedValuesAndHidesOnExit]: ../macOS/Tests/WorkspaceTests/LibraryTests.swift#L374

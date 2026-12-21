@@ -677,14 +677,16 @@ struct ActivityWorkspace<Sidebar: View>: View {
                     if rows.isEmpty {
                         empty(snapshot)
                     } else {
-                        VSplitView {
-                            activityList(rows).frame(minHeight: 128)
-                            if state.showsTimeline, let row = rows.first(where: { $0.id == state.selection }) {
-                                ActivityDetail(row: row, links: snapshot.links(for: row), manage: manage,
-                                               history: scope == row.selectionScope ? nil : history, details: $state.details)
-                                    .id(row.id)
-                                    .contentMargins(.bottom, bottomMargin, for: .scrollContent)
-                                    .frame(minHeight: 116, idealHeight: 216)
+                        GeometryReader { viewport in
+                            VSplitView {
+                                activityList(rows).frame(minHeight: 128)
+                                if state.showsTimeline, let row = rows.first(where: { $0.id == state.selection }) {
+                                    ActivityDetail(row: row, links: snapshot.links(for: row), manage: manage,
+                                                   history: scope == row.selectionScope ? nil : history, details: $state.details)
+                                        .id(row.id)
+                                        .contentMargins(.bottom, bottomMargin, for: .scrollContent)
+                                        .frame(minHeight: min(288, viewport.size.height / 2))
+                                }
                             }
                         }
                     }

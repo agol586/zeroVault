@@ -839,6 +839,31 @@ final class ActivityTests: XCTestCase {
         return list
     }
 
+    private func checkSigningTimelineFits(_ size: CGSize, language: AppLanguage) throws {
+        let time = Date.now.addingTimeInterval(-86400)
+        var trace = AccessTrace(started: time)
+        trace.decide(.approved, at: time)
+        var event = SSHSigningEvent(id: UUID(), item: UUID(), process: "mock-ssh-add", time: time,
+                                    result: .signed, requestID: "mock", fingerprint: "SHA256:mock",
+                                    keyAlgorithm: "Ed25519", enclavePolicy: nil, usedCertificate: false, purpose: nil)
+        event.trace = trace
+        let detail = ActivityDetail(row: .signature(event)).environment(\.locale, language.locale)
+        let host = NSHostingView(rootView: detail.frame(width: size.width, height: size.height))
+        let window = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: .borderless,
+                              backing: .buffered, defer: false)
+        window.contentView = host
+        defer { window.contentView = nil }
+        host.layoutSubtreeIfNeeded()
+        func scrollView(in view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView { return scroll }
+            return view.subviews.lazy.compactMap { scrollView(in: $0) }.first
+        }
+        let scroll = try XCTUnwrap(scrollView(in: host))
+        let document = try XCTUnwrap(scroll.documentView)
+        XCTAssertLessThanOrEqual(document.frame.height, scroll.contentSize.height + 1)
+        try render(host, language: language, variable: "ZV_SIGNING_TIMELINE_SNAPSHOT")
+    }
+
     private func checkActivityWorkspaceRendersAndClearsOnLock(_ language: AppLanguage) async throws {
         _ = NSApplication.shared
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -863,6 +888,7 @@ final class ActivityTests: XCTestCase {
         }
         let split = try XCTUnwrap(ancestor as? NSSplitView)
         XCTAssertEqual(split.arrangedSubviews.count, 2)
+        try checkSigningTimelineFits(split.arrangedSubviews[1].bounds.size, language: language)
         let initialHeight = split.arrangedSubviews[0].frame.height
         split.setPosition(initialHeight - 32, ofDividerAt: 0)
         host.layoutSubtreeIfNeeded()
