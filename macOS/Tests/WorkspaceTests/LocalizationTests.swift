@@ -147,7 +147,7 @@ final class LocalizationTests: XCTestCase {
     }
 
     @available(macOS 14.4, *)
-    func testOperationsMenuIncludesLanguageSubmenuAndReflectsSelectedLanguage() {
+    func testGeneralSettingsReflectSelectedLanguage() {
         let suite = "LocalizationTests.\(UUID().uuidString)"
         let store = UserDefaults(suiteName: suite)!
         defer { store.removePersistentDomain(forName: suite) }
@@ -157,9 +157,9 @@ final class LocalizationTests: XCTestCase {
 
         store.set(AppLanguage.zhHans.rawValue, forKey: AppLanguage.storageKey)
         let zhView = VaultWindow(model: model, languageStore: store)
-        let zhMenu = zhView.hostedOperationsMenu()
+        let zhMenu = zhView.hostedGeneralSettings()
         zhMenu.update()
-        let zhRoot = zhMenu.items.first?.submenu
+        let zhRoot = Optional(zhMenu)
         let zhLanguageItem = zhRoot?.items.first { $0.title == "语言" }
         XCTAssertNotNil(zhLanguageItem)
         let zhChoices = zhLanguageItem?.submenu?.items.filter { !$0.isSeparatorItem }.map(\.title)
@@ -167,11 +167,11 @@ final class LocalizationTests: XCTestCase {
 
         store.set(AppLanguage.en.rawValue, forKey: AppLanguage.storageKey)
         let enView = VaultWindow(model: model, languageStore: store)
-        let enMenu = enView.hostedOperationsMenu()
+        let enMenu = enView.hostedGeneralSettings()
         enMenu.update()
-        let enRoot = enMenu.items.first?.submenu
+        let enRoot = Optional(enMenu)
         let enTitles = enRoot?.items.map(\.title) ?? []
-        XCTAssertTrue(enTitles.contains("New Vault…"))
+        XCTAssertFalse(enTitles.contains("New Vault…"))
         XCTAssertTrue(enTitles.contains("Language"))
         XCTAssertTrue(enTitles.contains("System Support…"))
         let enLanguageItem = enRoot?.items.first { $0.title == "Language" }

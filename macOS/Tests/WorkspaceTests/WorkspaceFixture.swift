@@ -54,3 +54,36 @@ final class DesktopSessionTests: XCTestCase {
         }
     }
 }
+
+extension DesktopSessionTests {
+    func testWorkspaceTimeoutIsScopedAndTerminationReclaimsAllSessions() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try VaultStore(directory: root, directoryKey: .init(size: .bits256))
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let application = NotificationCenter()
+        let model = VaultWorkspace(clipboard: board, distributed: NotificationCenter(),
+                                   workspace: NotificationCenter(), application: application)
+        model.store = store
+        let password = "Mock desktop passphrase"
+        let a = try await store.createAndUnlock(name: "Mock A", password: password)
+        let b = try await store.createAndUnlock(name: "Mock B", password: password)
+        model.selected = a.box
+        model.session = a
+        XCTAssertTrue(model.copySecret("mock", session: a))
+        model.lastActivity = .now - .seconds(model.autoLockMinutes * 60)
+        model.tick()
+        XCTAssertNil(model.session)
+        XCTAssertNil(model.clipboardChange)
+        XCTAssertTrue(a.isExpired)
+        _ = try await store.heads(b)
+
+        let fresh = try await store.unlock(a.box, password: password)
+        model.session = fresh
+        application.post(name: NSApplication.willTerminateNotification, object: nil)
+        XCTAssertNil(model.session)
+        XCTAssertTrue(fresh.isExpired)
+        XCTAssertTrue(b.isExpired)
+    }
+}

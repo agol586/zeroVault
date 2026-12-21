@@ -10,8 +10,31 @@ extension VaultWindow {
     }
 
     @MainActor @inline(never)
+    func hostedSwitcher() -> NSMenu {
+        _ = NSApplication.shared
+        return NSHostingMenu(rootView: sidebarBoxMenu)
+    }
+
+    @MainActor @inline(never)
+    func hostedGeneralSettings() -> NSMenu {
+        _ = NSApplication.shared
+        return NSHostingMenu(rootView: generalSettings)
+    }
+
+    @MainActor @inline(never)
     func hostedAppearanceMenu() -> NSMenu {
         _ = NSApplication.shared
         return NSHostingMenu(rootView: appearanceMenu)
+    }
+
+    @MainActor @inline(never)
+    func hostedServiceActions() -> NSMenu {
+        _ = NSApplication.shared
+        return NSHostingMenu(rootView: serviceActions)
+    }
+
+    @MainActor @inline(never)
+    func hostedSidebar() -> NSView {
+        NSHostingView(rootView: desktopSidebar.frame(width: 194, height: 450))
     }
 }

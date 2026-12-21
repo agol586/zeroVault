@@ -234,6 +234,19 @@ final class WorkspaceIntegrationTests: XCTestCase {
         } catch VaultError.authentication {}
     }
 
+    func testRescanKeepsOtherSessionWhenSelectedFileWasReplaced() async throws {
+        let (model, store, selected) = try await fixture()
+        let other = try await store.createAndUnlock(name: "Mock other", password: password)
+        let file = await store.url(selected.box.name)
+        try Data(contentsOf: file).write(to: file, options: .atomic)
+        model.rescanDirectory()
+        try await waitForOperation(model)
+        XCTAssertNil(model.session)
+        XCTAssertEqual(model.selected, selected.box)
+        XCTAssertTrue(selected.isExpired)
+        _ = try await store.heads(other)
+    }
+
     func testRescanKeepsHealthySessionAndRecoversAnEntirelyUnreadableCatalog() async throws {
         let (model, store, session) = try await fixture()
         let file = await store.url(session.box.name)
@@ -745,6 +758,20 @@ final class WorkspaceIntegrationTests: XCTestCase {
         let preview = try await store.inspect(data, password: password)
         XCTAssertEqual(preview.route, .new)
         model.restorePreview = preview
+        // Inspecting the catalog retired the detached session. Its sheet cannot
+        // authorize a write, even if the incoming archive has the same name.
+        XCTAssertTrue(previous.isExpired)
+        let stale = try XCTUnwrap(model.presentation)
+        model.restoreBackup(for: stale, alias: "", password: password)
+        try await waitForOperation(model)
+        XCTAssertNil(model.session)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: detached.path))
+
+        model.panel = .restore(data, independent: false)
+        let fresh = try await store.inspect(data, password: password)
+        XCTAssertEqual(fresh.route, .new)
+        model.restorePreview = fresh
         let origin = try XCTUnwrap(model.presentation)
         model.restoreBackup(for: origin, alias: "", password: password)
         try await waitForOperation(model)
@@ -1156,8 +1183,7 @@ final class WorkspaceIntegrationTests: XCTestCase {
         )
         let toolbar = try XCTUnwrap(window.toolbar)
         XCTAssertEqual(toolbar.items.filter { $0.label == L("保险箱操作") }.count, 1)
-        let appearance = try XCTUnwrap(toolbar.items.first { $0.label == L("切换外观") })
-        XCTAssertTrue(appearance.isEnabled)
+        XCTAssertFalse(toolbar.items.contains { $0.label == L("切换外观") })
         XCTAssertFalse(window.isVisible)
     }
 
@@ -1851,7 +1877,7 @@ final class WorkspaceIntegrationTests: XCTestCase {
     }
 
     func testCredentialRevealIsBoundToCurrentDetailAndExpires() async throws {
-        let (model, store, session) = try await fixture()
+        let (model, _, session) = try await fixture()
         defer { model.lock() }
         let row = Revision(id: UUID(), item: UUID(), parents: [],
                            value: Entry(kind: .login, title: "Mock", secret: "mock password"))
@@ -1899,7 +1925,9 @@ final class WorkspaceIntegrationTests: XCTestCase {
         let beforeLock = model.detailID
         model.lock()
         XCTAssertNil(reveal(beforeLock))
-        model.session = try await store.unlock(session.box, password: password)
+        model.unlock(model.unlockSelection, password: password)
+        try await waitForOperation(model)
+        XCTAssertEqual(model.session?.box, session.box)
         model.heads = [row]
         model.itemID = row.item
         XCTAssertNil(reveal(beforeLock))
@@ -2020,7 +2048,7 @@ final class WorkspaceIntegrationTests: XCTestCase {
         } catch VaultError.locked {}
     }
 
-    func testRestoringIntoAnotherVaultStopsThePreviousAgent() async throws {
+    func testRestoringIntoAnotherVaultKeepsGlobalAgentWithoutPreviousSession() async throws {
         let (model, store, source) = try await fixture()
         let root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -2028,6 +2056,7 @@ final class WorkspaceIntegrationTests: XCTestCase {
         let sockets = try XCTUnwrap(model.sockets, model.error ?? "")
         defer { sockets.stop() }
 
+        let other = try await store.createAndUnlock(name: "Mock other", password: password)
         let backup = try await store.export(source, password: password, authorization: .masterPassword(password))
         let preview = try await store.inspect(backup, password: password, asCopy: true)
         model.panel = .restore(backup, independent: true)
@@ -2039,9 +2068,12 @@ final class WorkspaceIntegrationTests: XCTestCase {
         XCTAssertEqual(model.selected?.name, "Restored fixture")
         XCTAssertNotEqual(model.selected?.id, source.box.id)
         XCTAssertNil(model.session)
-        XCTAssertNil(model.sockets)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: sockets.agentURL.path))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: sockets.cliURL.path))
+        XCTAssertTrue(model.sockets === sockets)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sockets.agentURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sockets.cliURL.path))
+        let current = await sockets.cli.session()
+        XCTAssertNil(current)
+        _ = try await store.heads(other)
     }
 
     @MainActor
@@ -2326,8 +2358,9 @@ final class WorkspaceIntegrationTests: XCTestCase {
         model.presentSSHRequest(try XCTUnwrap(requests.first))
         model.presentSSHRequest(try XCTUnwrap(requests.last))
         XCTAssertEqual(model.sshPresentedID, requests.first?.id)
-        let unlock = CLIUnlockRequest(id: UUID(), source: "zv", vault: session.box.name, set: "Mock",
-                                      argv0: "/usr/bin/true", cwd: "/tmp/mock")
+        func requestCLIUnlock() async throws {
+            _ = try await store.describeCapabilities(vault: session.box.name, set: nil, host: sockets.cli)
+        }
         let access = narrowAccess(model, session: session, target: nil)
         access.makeKeyAndOrderFront(nil)
         access.makeKey()
@@ -2337,7 +2370,7 @@ final class WorkspaceIntegrationTests: XCTestCase {
         XCTAssertTrue(focused === access.contentView)
         XCTAssertTrue(access.isKeyWindow)
         XCTAssertTrue(try refreshAccess(access))
-        let cli = Task { try await sockets.cli.unlock(unlock) }
+        let cli = Task { try await requestCLIUnlock() }
         try await waitForCount(3)
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertTrue(access.isKeyWindow)
@@ -2347,18 +2380,18 @@ final class WorkspaceIntegrationTests: XCTestCase {
         XCTAssertFalse(NSApp.windows.contains { $0.title == L("zv 请求") && $0.isVisible })
         XCTAssertEqual(model.sshPresentedID, requests.first?.id)
         XCTAssertEqual(model.approvalDeadlines.count, 3)
-        do { _ = try await sockets.cli.unlock(unlock); XCTFail("Unexpected second unlock") }
+        do { _ = try await requestCLIUnlock(); XCTFail("Unexpected second unlock") }
         catch ApprovalError.queueFull {}
         XCTAssertEqual(model.cliPrompt?.id, prompt.id)
         model.focusCLI(prompt)
         XCTAssertTrue(NSApp.windows.contains { $0.title == L("zv 请求") && $0.isVisible })
         model.answerCLI(prompt, .deny)
-        do { _ = try await cli.value; XCTFail() } catch ApprovalError.denied {}
+        do { _ = try await cli.value; XCTFail() } catch CLIError.refused {}
         XCTAssertEqual(model.approvalDeadlines.count, 2)
         XCTAssertEqual(model.sshPresentedID, requests.first?.id)
 
         // Focusing an expired prompt after waking must not reopen its password field.
-        let late = Task { try await sockets.cli.unlock(unlock) }
+        let late = Task { try await requestCLIUnlock() }
         try await waitForCount(3)
         let retryPrompt = try XCTUnwrap(model.cliPrompt)
         model.focusCLI(prompt)
@@ -2394,7 +2427,7 @@ final class WorkspaceIntegrationTests: XCTestCase {
         model.select(other)
         XCTAssertEqual(model.pendingApprovalCount, 0)
         XCTAssertTrue(model.approvalDeadlines.isEmpty)
-        XCTAssertNil(model.sockets)
+        XCTAssertTrue(model.sockets === sockets)
         do { try await retry.value; XCTFail() } catch AssetError.signatureTest {}
     }
 
@@ -2416,7 +2449,7 @@ final class WorkspaceIntegrationTests: XCTestCase {
         let publicKey = try SSHIdentity(secret).authorizedKey
         XCTAssertEqual(try String(contentsOf: files.publicKey, encoding: .utf8), publicKey + "\n")
 
-        model.lock()
+        model.lockCurrent()
         XCTAssertTrue(model.sockets === sockets)
         XCTAssertTrue(FileManager.default.fileExists(atPath: files.publicKey.path))
         let client = Task { try await sockets.testSignature(publicKey: publicKey) }
@@ -2643,7 +2676,7 @@ extension WorkspaceIntegrationTests {
 }
 
 extension WorkspaceIntegrationTests {
-    func testFullApprovalQueueNeverRecordsAUserDenial() async throws {
+    func testFullApprovalQueueFromOneSourceNeverRecordsAUserDenial() async throws {
         let (model, store, session) = try await fixture()
         let root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -2654,7 +2687,7 @@ extension WorkspaceIntegrationTests {
         model.startSockets(directory: root)
         let sockets = try XCTUnwrap(model.sockets)
         defer { model.stopSockets() }
-        let clients = (0..<4).map { _ in Task { try await sockets.testSignature(publicKey: line) } }
+        let clients = (0..<2).map { _ in Task { try await sockets.testSignature(publicKey: line) } }
         let deadline = SuspendingClock.now + .seconds(5)
         while model.sshRequests.count < clients.count && SuspendingClock.now < deadline {
             try await Task.sleep(for: .milliseconds(10))
@@ -2671,7 +2704,7 @@ extension WorkspaceIntegrationTests {
             do { try await client.value; XCTFail("Unexpected signature") } catch AssetError.signatureTest {}
         }
         let events = try await store.sshAudit(session)
-        XCTAssertEqual(events.count, 5)
+        XCTAssertEqual(events.count, clients.count + 1)
         let overflow = try XCTUnwrap(events.first { $0.result == .queueFull })
         XCTAssertNil(overflow.trace?.decision)
         XCTAssertNil(overflow.trace?.decided)
@@ -2721,7 +2754,7 @@ extension WorkspaceIntegrationTests {
 }
 
 extension WorkspaceIntegrationTests {
-    func testMCPUnlockAndApprovalShareOnlyTheAuditIdentityAndPauseDoesNotDeny() async throws {
+    func testMCPUnlockAndApprovalShareAuditIdentityAndDeadlineAndPauseDoesNotDeny() async throws {
         let (model, store, session) = try await fixture()
         let root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent(UUID().uuidString)
         defer { model.stopSockets(); model.lock(); try? FileManager.default.removeItem(at: root) }
@@ -2753,11 +2786,13 @@ extension WorkspaceIntegrationTests {
             throw CLIError.timedOut
         }
         let unlock = try await nextPrompt()
+        let originalDeadline = try XCTUnwrap(model.approvalDeadlines[unlock.id])
         guard case .unlock = unlock else { return XCTFail("Missing unlock") }
         model.submitCLIUnlock(unlock, password: password, allowMacPassword: false)
         let approval = try await nextPrompt(after: unlock.id)
         guard case .approve = approval else { return XCTFail("Missing pairing prompt") }
         XCTAssertEqual(unlock.eventID, approval.eventID)
+        XCTAssertEqual(originalDeadline, model.approvalDeadlines[approval.id])
         XCTAssertNil(model.approvalDeadlines[unlock.id])
         model.answerCLI(unlock, .deny)
         model.cancelCLI(unlock)
@@ -2798,7 +2833,11 @@ extension WorkspaceIntegrationTests {
         model.show(try await store.contents(session), session: session)
         XCTAssertFalse(model.hasSkippedSSHKeys)
         XCTAssertTrue(model.sockets === agent)
-        XCTAssertNotNil(model.sshIdentityFiles?[valid])
+        let file = try XCTUnwrap(model.sshIdentityFiles?[valid]?.publicKey)
+        model.lock()
+        XCTAssertNil(model.sshIdentityFiles)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        XCTAssertTrue(model.sockets === agent)
     }
 }
 
@@ -2838,5 +2877,353 @@ extension WorkspaceIntegrationTests {
         XCTAssertFalse(model.syncState.allowsAutomaticSync)
         model.lock()
         XCTAssertTrue(model.syncState.allowsAutomaticSync)
+    }
+}
+
+extension WorkspaceIntegrationTests {
+    func testICloudAccountCheckWhileLockedAndStaleResult() async throws {
+        let model = makeWorkspace()
+        XCTAssertNil(model.selected)
+        XCTAssertNil(model.session)
+        XCTAssertNil(model.sockets)
+        let pending = UUID()
+        await model.checkICloudAccount {
+            XCTAssertEqual(model.iCloudServiceState, .checking)
+            return ("mock first", [pending])
+        }
+        XCTAssertEqual(model.pendingICloudUpdates, [pending])
+        XCTAssertEqual(model.iCloudServiceState, .connected("mock first"))
+        await model.checkICloudAccount {
+            await model.checkICloudAccount { throw VaultSyncError.signedOut }
+            return ("mock stale", [pending])
+        }
+        XCTAssertTrue(model.pendingICloudUpdates.isEmpty)
+        XCTAssertEqual(model.iCloudServiceState, .signedOut)
+        await model.checkICloudAccount { throw URLError(.notConnectedToInternet) }
+        XCTAssertEqual(model.iCloudServiceState, .offline)
+        await model.checkICloudAccount { throw VaultSyncError.restricted }
+        XCTAssertEqual(model.iCloudServiceState, .needsAttention(L(VaultSyncError.restricted)))
+        await model.checkICloudAccount { ("mock second", []) }
+        XCTAssertEqual(model.iCloudServiceState, .connected("mock second"))
+        XCTAssertTrue(model.boxes.isEmpty)
+        XCTAssertNil(model.selected)
+        XCTAssertNil(model.session)
+        XCTAssertNil(model.sockets)
+    }
+
+    func testGlobalAgentBeforeFirstUnlockAndRetry() async throws {
+        let root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent(UUID().uuidString)
+        let suite = UUID().uuidString
+        let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let events = NotificationCenter()
+        let model = makeWorkspace(workspace: events), other = makeWorkspace()
+        defer {
+            model.stopSockets()
+            other.stopSockets()
+            preferences.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let store = try VaultStore(directory: root.appendingPathComponent("mock"), directoryKey: .init(size: .bits256))
+        model.store = store
+        other.store = store
+        let directory = root.appendingPathComponent("agent")
+        model.startConfiguredAgent(defaults: preferences, directory: directory)
+        XCTAssertNil(model.sockets)
+        preferences.set(true, forKey: VaultWorkspace.agentStartupKey)
+        model.startConfiguredAgent(defaults: preferences, directory: directory)
+        let sockets = try XCTUnwrap(model.sockets)
+        XCTAssertNil(model.selected)
+        other.startSockets(directory: directory)
+        XCTAssertNil(other.sockets)
+        XCTAssertNotNil(other.agentStartupError)
+        let empty = await sockets.cli.session()
+        XCTAssertNil(empty)
+        for source in ["zv", "mcp"] {
+            do {
+                _ = try await store.describeCapabilities(vault: "Mock", set: nil, source: source, host: sockets.cli)
+                XCTFail("Disclosed credentials without an unlocked vault")
+            } catch CLIError.refused {}
+        }
+        XCTAssertNil(model.cliPrompt)
+        let (status, output) = try await Task.detached {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-add")
+            process.arguments = ["-L"]
+            process.environment = ["SSH_AUTH_SOCK": sockets.agentURL.path, "LC_ALL": "C"]
+            let pipe = Pipe()
+            process.standardOutput = pipe
+            process.standardError = pipe
+            try process.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            return (process.terminationStatus, String(decoding: data, as: UTF8.self))
+        }.value
+        XCTAssertEqual(status, 1)
+        XCTAssertTrue(output.contains("The agent has no identities."), output)
+        model.stopSockets()
+        other.startSockets(directory: directory)
+        XCTAssertNotNil(other.sockets)
+        XCTAssertNil(other.agentStartupError)
+        let session = try await store.createAndUnlock(name: "Mock", password: password)
+        model.select(session.box)
+        events.post(name: NSWorkspace.didWakeNotification, object: nil)
+        await Task.yield()
+        XCTAssertNil(model.sockets)
+    }
+
+    func testStoppingAgentCancelsPendingUnlock() async throws {
+        let (model, store, session) = try await fixture()
+        let root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent(UUID().uuidString)
+        defer { model.stopSockets(); try? FileManager.default.removeItem(at: root) }
+        model.lock()
+        model.startSockets(directory: root)
+        let sockets = try XCTUnwrap(model.sockets)
+        let call = Task {
+            try await store.describeCapabilities(vault: session.box.name, set: nil, host: sockets.cli)
+        }
+        defer { call.cancel() }
+        let deadline = SuspendingClock.now + .seconds(5)
+        while model.cliPrompt == nil && SuspendingClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let pending = try XCTUnwrap(model.cliPrompt)
+        model.stopSockets()
+        XCTAssertNil(model.cliPrompt)
+        XCTAssertNil(model.approvalDeadlines[pending.id])
+        do { _ = try await call.value; XCTFail("Access survived shutdown") }
+        catch is CancellationError {} catch CLIError.refused {}
+        XCTAssertNil(model.session)
+    }
+
+    func testStoppingAgentKeepsVaultEditableAndExpiresOldHost() async throws {
+        let (model, store, session) = try await fixture()
+        let root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent(UUID().uuidString)
+        defer { model.stopSockets(); model.lock(); try? FileManager.default.removeItem(at: root) }
+        let secret = try SSHIdentity.generate(.ed25519)
+        let item = UUID()
+        try await store.save(Entry(kind: .ssh, title: "Mock", secret: secret), item: item, parents: [], session: session)
+        model.show(try await store.contents(session), session: session)
+        model.startSockets(directory: root)
+        let previous = try XCTUnwrap(model.sockets)
+        model.setSSHIdentityFilesEnabled(true)
+        let file = try XCTUnwrap(model.sshIdentityFiles?[item]?.publicKey)
+        model.stopSockets()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        XCTAssertEqual(model.session, session)
+        try await store.save(Entry(kind: .secret, title: "Mock", secret: "mock"), item: UUID(), parents: [], session: session)
+        model.startSockets(directory: root)
+        let stale = await previous.cli.session()
+        let active = await model.sockets?.cli.session()
+        XCTAssertNil(stale)
+        XCTAssertEqual(active, session)
+
+        let restarted = try XCTUnwrap(model.sockets)
+        let publicKey = try SSHIdentity(secret).authorizedKey
+        model.lock()
+        XCTAssertTrue(model.sockets === restarted)
+        do {
+            try await restarted.testSignature(publicKey: publicKey)
+            XCTFail("Full lock retained a signing identity")
+        } catch AssetError.signatureTest {}
+        XCTAssertTrue(model.sshRequests.isEmpty)
+    }
+}
+
+extension WorkspaceIntegrationTests {
+    func testExplicitTargetBackgroundUnlockDoesNotSelectOrRenewCurrentBox() async throws {
+        let (model, store, current) = try await fixture()
+        let target = try await store.create(name: "Mock B", password: password)
+        model.boxes.append(target)
+        let root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent(UUID().uuidString)
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer {
+            model.stopSockets()
+            model.lock()
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        model.startSockets(directory: root)
+        let host = try XCTUnwrap(model.sockets?.cli)
+        do {
+            _ = try await store.describeCapabilities(vault: target.name, set: nil, host: host)
+            XCTFail("Single mode must not silently switch vaults")
+        } catch VaultError.locked {}
+        XCTAssertNil(model.cliPrompt)
+        defaults.set(true, forKey: "MultiVault.Sample.KeepUnlocked")
+        model.enableMultiVaultTesting(defaults: defaults)
+        let activity = model.lastActivity
+        let client = Task { try await store.describeCapabilities(vault: target.name, set: nil, host: host) }
+        defer { client.cancel() }
+        let limit = ContinuousClock.now + .seconds(5)
+        while model.cliPrompt == nil && ContinuousClock.now < limit {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let prompt = try XCTUnwrap(model.cliPrompt)
+        guard case .unlock(let request, _) = prompt else { return XCTFail("Missing unlock") }
+        XCTAssertEqual(request.target, target)
+        XCTAssertEqual(request.deadline, model.approvalDeadlines[prompt.id])
+        do {
+            _ = try await store.describeCapabilities(vault: target.name, set: nil, host: host)
+            XCTFail("Parallel prompt bypassed queue limit")
+        } catch ApprovalError.queueFull {}
+        XCTAssertEqual(model.cliPrompt?.id, prompt.id)
+        model.submitCLIUnlock(prompt, password: password, allowMacPassword: false)
+        _ = try await client.value
+        XCTAssertEqual(model.session, current)
+        XCTAssertEqual(model.selected, current.box)
+        XCTAssertEqual(model.lastActivity, activity)
+        let background = try XCTUnwrap(model.unlockedSessions[target.id])
+        _ = try await store.describeCapabilities(vault: target.name, set: nil, host: host)
+        XCTAssertNil(model.cliPrompt)
+        model.lock()
+        do {
+            _ = try await host.unlock(request)
+            XCTFail("Old request crossed lock generation")
+        } catch VaultError.locked {}
+        XCTAssertNil(model.cliPrompt)
+        XCTAssertTrue(background.isExpired)
+    }
+
+    func testExplicitTargetColdStartWithNoSelectionAndCancellation() async throws {
+        let (model, store, current) = try await fixture()
+        let root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent(UUID().uuidString)
+        defer { model.stopSockets(); model.lock(); try? FileManager.default.removeItem(at: root) }
+        model.lock()
+        model.selected = nil
+        model.startSockets(directory: root)
+        let host = try XCTUnwrap(model.sockets?.cli)
+        for name in ["", "Unknown"] {
+            do {
+                _ = try await store.describeCapabilities(vault: name, set: nil, host: host)
+                XCTFail("Missing target was accepted")
+            } catch CLIError.refused {}
+            XCTAssertNil(model.cliPrompt)
+        }
+        let client = Task { try await store.describeCapabilities(vault: current.box.name, set: nil, host: host) }
+        defer { client.cancel() }
+        let limit = ContinuousClock.now + .seconds(5)
+        while model.cliPrompt == nil && ContinuousClock.now < limit {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let prompt = try XCTUnwrap(model.cliPrompt)
+        XCTAssertNil(model.selected)
+        model.lock()
+        model.submitCLIUnlock(prompt, password: password, allowMacPassword: false)
+        do { _ = try await client.value; XCTFail("Cancelled request completed") } catch is CancellationError {}
+        XCTAssertNil(model.cliPrompt)
+        XCTAssertNil(model.session)
+        XCTAssertNil(model.selected)
+    }
+}
+
+extension WorkspaceIntegrationTests {
+    func testExplicitTargetColdLaunchDoesNotSwitchUntilSuccessfulUnlock() async throws {
+        let (model, store, current) = try await fixture()
+        let other = try await store.create(name: "Mock B", password: password)
+        model.boxes.append(other)
+        let root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent(UUID().uuidString)
+        defer { model.stopSockets(); model.lock(); try? FileManager.default.removeItem(at: root) }
+        model.lock()
+        model.startSockets(directory: root)
+        let host = try XCTUnwrap(model.sockets?.cli)
+        model.panel = .create
+        do {
+            _ = try await store.describeCapabilities(vault: other.name, set: nil, host: host)
+            XCTFail("Prompt displaced open form")
+        } catch VaultError.locked {}
+        XCTAssertNil(model.cliPrompt)
+        model.panel = nil
+        let client = Task { try await store.describeCapabilities(vault: other.name, set: nil, host: host) }
+        defer { client.cancel() }
+        let limit = ContinuousClock.now + .seconds(5)
+        while model.cliPrompt == nil && ContinuousClock.now < limit {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let prompt = try XCTUnwrap(model.cliPrompt)
+        XCTAssertEqual(model.selected, current.box)
+        XCTAssertNil(model.session)
+        model.submitCLIUnlock(prompt, password: password, allowMacPassword: false)
+        _ = try await client.value
+        XCTAssertEqual(model.selected, other)
+        XCTAssertEqual(model.session?.box, other)
+    }
+}
+
+extension WorkspaceIntegrationTests {
+    func testMCPBoxRevocationPreservesOtherPairingAndPauseSurvivesListenerRestart() async throws {
+        let (model, store, a) = try await fixture()
+        let suite = UUID().uuidString
+        let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent(suite)
+        defer {
+            model.stopSockets()
+            model.lock()
+            preferences.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let b = try await store.createAndUnlock(name: "Mock second", password: password)
+        preferences.set(true, forKey: "MultiVault.Sample.KeepUnlocked")
+        model.enableMultiVaultTesting(defaults: preferences)
+        model.boxes.append(b.box)
+        XCTAssertTrue(model.retainBackgroundSession(b))
+        model.startSockets(directory: root)
+
+        func request(_ session: Session) -> RunRequest {
+            let directory = session.box.id.uuidString
+            return RunRequest(vault: session.box.name, cwd: "/tmp/" + directory, op: "lease",
+                              source: "mcp", lease: UUID().uuidString,
+                              project: MCPProject(directoryID: directory, services: [], keys: ["mock-key"]))
+        }
+
+        func pair(_ session: Session, revoking other: MCPPairing? = nil) async throws -> MCPPairing {
+            let host = try XCTUnwrap(model.sockets?.cli)
+            let lease = request(session)
+            let client = Task { try await store.pairMCP(lease, pid: 42, host: host) }
+            defer { client.cancel() }
+            let deadline = ContinuousClock.now + .seconds(5)
+            while model.cliPrompt == nil && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let prompt = try XCTUnwrap(model.cliPrompt)
+            XCTAssertEqual(prompt.targetBox, session.box)
+            if let other {
+                let scope = AccessRevocationScope(grants: [], connections: [other.id], rulesUnavailable: false)
+                let revoked = try await model.revokeBoxAccess(scope, session: a, store: store)
+                XCTAssertTrue(revoked)
+                XCTAssertEqual(model.cliPrompt?.id, prompt.id)
+            }
+            model.answerCLI(prompt, .pairStatus)
+            return try await client.value
+        }
+
+        let first = try await pair(a)
+        let second = try await pair(b, revoking: first)
+        let replacement = try await pair(a)
+        XCTAssertEqual(model.session, a)
+        let statusA = try await store.mcpStatus(a)
+        let statusB = try await store.mcpStatus(b)
+        XCTAssertEqual(statusA.connections, [replacement.info])
+        XCTAssertEqual(statusB.connections, [second.info])
+        try await store.setAgentsPaused(true, session: a)
+        model.stopSockets()
+        model.startSockets(directory: root)
+        let restarted = try XCTUnwrap(model.sockets?.cli)
+        _ = await restarted.session()
+        for session in [a, b] {
+            let status = try await store.mcpStatus(session)
+            XCTAssertTrue(status.paused)
+            XCTAssertTrue(status.connections.isEmpty)
+            do {
+                _ = try await store.pairMCP(request(session), pid: 42, host: restarted)
+                XCTFail("Paused agent accepted pairing")
+            } catch CLIError.refused {}
+        }
+        XCTAssertNil(model.cliPrompt)
+        try await store.setAgentsPaused(false, session: b)
+        let fresh = try await pair(b)
+        XCTAssertNotEqual(fresh.id, second.id)
+        let active = await store.isActiveMCP(second)
+        XCTAssertFalse(active)
     }
 }

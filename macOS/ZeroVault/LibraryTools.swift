@@ -715,7 +715,7 @@ struct VaultCommandPalette: View {
     enum Action: Hashable {
         case create, generator, audit, lock, entry(UUID)
         #if os(macOS)
-        case vault, access, activity
+        case vault, access, activity, vaultSettings
         #endif
     }
 
@@ -797,6 +797,8 @@ struct VaultCommandPalette: View {
         #if os(macOS)
         commands += [
             .init(id: .vault, title: L("保险箱"), symbol: "lock.square.stack", keywords: "Vault", shortcut: "⌘1"),
+            .init(id: .vaultSettings, title: L("保险箱设置…"), symbol: "gearshape",
+                  keywords: "自动锁定 生物识别 修改主密码 自动填充 settings auto lock biometrics change master password autofill"),
             .init(id: .access, title: L("访问管理"), symbol: "person.badge.key", keywords: "Access", shortcut: "⌘2", tint: VaultPalette.teal),
             .init(id: .activity, title: L("活动记录"), symbol: "list.bullet.rectangle", keywords: "Activity", shortcut: "⌘3", tint: VaultPalette.verification)
         ]
@@ -1344,28 +1346,36 @@ struct WalletAddressRows: View {
 struct VaultMenu: View {
     @ObservedObject var model: VaultWorkspace
     var quit: () -> Void = { NSApp.terminate(nil) }
+    var bringForward: (() -> Void)?
     @Environment(\.openWindow) private var openWindow
     @Environment(\.appLanguage) private var appLanguage
     private func showWindow() {
+        if let bringForward { bringForward(); return }
         openWindow(id: "vault")
         NSApp.activate(ignoringOtherApps: true)
     }
     var body: some View {
         Button(L("打开 ZeroVault"), action: showWindow)
-        if !model.boxes.isEmpty {
-            Menu(L("切换保险箱")) {
-                ForEach(model.boxes) { box in
-                    Button {
-                        model.select(box)
-                        showWindow()
-                    } label: { Label(box.name, systemImage: model.session?.box == box ? "lock.open" : "lock") }
+        if model.desktopCanPromptSSH {
+            Divider()
+            Button { model.openService(.agent, bringForward: showWindow) } label: {
+                Label(L("本机代理") + " · " + model.agentStatusLabel, systemImage: "terminal")
+            }.disabled(!model.canOpenServices)
+            Button { model.openService(.cloud, bringForward: showWindow) } label: {
+                Label("iCloud · " + model.iCloudServiceStatus, systemImage: "icloud")
+            }.disabled(!model.canOpenServices)
+            Button(L("设置…")) { model.openService(.settings, bringForward: showWindow) }
+                .disabled(!model.canOpenServices)
+            Divider()
+            Text(L("已解锁保险箱（%d）", model.unlockedSessions.count))
+            if model.visibleApprovalCount > 0 {
+                let ids = model.approvalIDs
+                Button { model.showApprovalInbox(matching: ids) } label: {
+                    Label(L("待审批（%d）", model.visibleApprovalCount), systemImage: "bell.badge.fill")
                 }
-            }.disabled(model.busy || model.panel != nil || model.exporting)
-        }
-        if let session = model.session { Button(L("锁定「%@」", session.box.name)) { model.lock() } }
-        if model.pendingApprovalCount > 0 {
-            Button(action: model.showApprovalInbox) {
-                Label(L("待审批（%d）", model.pendingApprovalCount), systemImage: "bell.badge.fill")
+            }
+            if model.canLockAll {
+                Button(L("锁定全部保险箱")) { model.lock() }
             }
         }
         Divider()

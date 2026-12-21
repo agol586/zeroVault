@@ -55,6 +55,7 @@ struct AgentApprovalView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 9) {
                     LabeledContent(L("保险箱"), value: request.box.name)
+                    DisclosureGroup("UUID") { Text(request.box.id.uuidString).font(.callout.monospaced()) }
                     LabeledContent(L("工作目录"), value: request.cwd)
                     if let project = request.project {
                         AgentScopeView(project: project)

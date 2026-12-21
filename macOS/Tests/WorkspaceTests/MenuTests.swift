@@ -317,34 +317,58 @@ final class MenuTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: url) }
         let store = try VaultStore(directory: url, directoryKey: .init(size: .bits256))
         let session = try await store.createAndUnlock(name: "Menu fixture", password: "Synthetic workspace menu passphrase")
-        for unlocked in [false, true] {
-            model.session = unlocked ? session : nil
-            let root = VaultWindow(model: model).hostedOperationsMenu()
-            XCTAssertEqual(root.items.count, 1)
+        model.store = store
+        model.boxes = [session.box]
+        XCTAssertTrue(VaultWindow(model: model).hostedOperationsMenu().items.isEmpty)
+        model.selected = session.box
+        let locked = VaultWindow(model: model).hostedOperationsMenu()
+        let unlock = try XCTUnwrap(locked.items.first?.submenu)
+        XCTAssertNotNil(unlock.item(withTitle: L("解锁「%@」…", session.box.name)))
+        model.session = session
+        for repair in [false, true] {
+            let root = VaultWindow(model: model).hostedOperationsMenu(needsRepair: repair)
             let entries = try XCTUnwrap(root.items.first?.submenu)
-            let header = try XCTUnwrap(entries.items.firstIndex { $0.title == "备份与恢复" && $0.isSectionHeader })
-            let backup = Array(entries.items.dropFirst(header + 1).filter { !$0.isSeparatorItem })
-            XCTAssertEqual(backup.map(\.title), ["导出当前保险箱的备份…", "从备份恢复…"])
-            XCTAssertEqual(backup.first?.isEnabled, unlocked)
-            XCTAssertEqual(backup.last?.isEnabled, true)
-            XCTAssertEqual(entries.item(withTitle: "本机解锁设置…")?.isEnabled, unlocked)
-            XCTAssertEqual(entries.item(withTitle: "新建保险箱…")?.isEnabled, true)
-            XCTAssertEqual(entries.item(withTitle: "重新载入保险箱目录")?.isEnabled, true)
-            XCTAssertEqual(entries.item(withTitle: "云账号…")?.isEnabled, true)
-            XCTAssertEqual(entries.item(withTitle: "从云端添加保险箱…")?.isEnabled, true)
-            XCTAssertEqual(entries.item(withTitle: "保险箱同步…")?.isEnabled, unlocked)
-            if unlocked {
-                let repair = VaultWindow(model: model).hostedOperationsMenu(needsRepair: true)
-                let actions = try XCTUnwrap(repair.items.first?.submenu)
-                XCTAssertNil(actions.item(withTitle: "本机解锁设置…"))
-                XCTAssertEqual(actions.item(withTitle: "修复本机解锁设置…")?.isEnabled, true)
-                entries.performActionForItem(at: entries.indexOfItem(withTitle: "导出当前保险箱的备份…"))
+            let rows = entries.items.filter { !$0.isSeparatorItem }
+            XCTAssertEqual(rows.map(\.title), [
+                session.box.name + " · " + L("已解锁"), L("保险箱设置…"), L("安全检查…"),
+                L("当前箱同步…"), L("导出加密备份…"), L("锁定「%@」", session.box.name)
+            ])
+            XCTAssertTrue(rows.allSatisfy { $0.submenu == nil })
+            let index = entries.indexOfItem(withTitle: L("导出加密备份…"))
+            guard index >= 0 else { return XCTFail("No export action") }
+            if !repair {
+                entries.performActionForItem(at: index)
                 guard case .backup = model.panel else { return XCTFail("Export must open the backup form") }
+                model.panel = nil
+            } else {
+                model.session = try await store.unlock(session.box, password: "Synthetic workspace menu passphrase")
+                entries.performActionForItem(at: index)
+                XCTAssertNil(model.panel)
+                entries.performActionForItem(at: entries.index(of: try XCTUnwrap(rows.last)))
+                XCTAssertNotNil(model.session)
             }
         }
     }
 
-    func testVaultSwitcherOnlyListsVaultsAndSelectsTheTarget() throws {
+    func testGlobalLockIsAvailableDuringWorkAndCancelsUnlock() async throws {
+        let model = try await unlockedMenuModel()
+        let token = try XCTUnwrap(model.session)
+        model.activity = .working
+        XCTAssertTrue(model.canLockAll)
+        XCTAssertFalse(model.acceptsVaultAction(model.unlockSelection))
+        model.lock()
+        XCTAssertTrue(token.isExpired)
+        XCTAssertFalse(model.canLockAll)
+        model.activity = .unlocking
+        XCTAssertTrue(model.canLockAll)
+        model.lock()
+        XCTAssertFalse(model.canLockAll)
+        for term in ["自动锁定", "修改主密码", "生物识别", "autofill"] {
+            XCTAssertTrue(VaultCommandPalette.results(for: term, entries: []).contains { $0.id == .vaultSettings })
+        }
+    }
+
+    func testVaultSwitcherGroupsVaultsAndSelectsTheTarget() throws {
         guard #available(macOS 14.4, *) else { throw XCTSkip("NSHostingMenu requires macOS 14.4") }
         let model = makeWorkspace()
         let a = Box(id: UUID(), name: "First"), b = Box(id: UUID(), name: "Second")
@@ -352,7 +376,9 @@ final class MenuTests: XCTestCase {
         model.selected = a
         let root = menu(VaultWindow(model: model).sidebarBoxMenu)
         let choices = try XCTUnwrap(root.items.first?.submenu)
-        XCTAssertEqual(choices.items.map(\.title), [a.name, b.name])
+        XCTAssertEqual(choices.items.prefix(2).map(\.title), [a.name, b.name])
+        XCTAssertNotNil(choices.item(withTitle: L("添加保险箱…"))?.submenu)
+        XCTAssertNotNil(choices.item(withTitle: L("重新载入保险箱目录")))
         choices.performActionForItem(at: 1)
         XCTAssertEqual(model.selected, b)
     }
@@ -399,25 +425,13 @@ final class MenuTests: XCTestCase {
         XCTAssertEqual(calls, 1)
     }
 
-    func testOperationsMenuReplacesBoxAutoFillWithSystemEnvironmentCheck() async throws {
-        guard #available(macOS 14.4, *) else { throw XCTSkip("NSHostingMenu requires macOS 14.4") }
+    func testGeneralSettingsOfferSystemSupportWithoutUnlock() throws {
         let model = makeWorkspace()
         model.ready = true
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: url) }
-        let store = try VaultStore(directory: url, directoryKey: .init(size: .bits256))
-        let session = try await store.createAndUnlock(name: "Env check box", password: "Synthetic env check passphrase")
-
-        for unlocked in [false, true] {
-            model.session = unlocked ? session : nil
-            let window = VaultWindow(model: model, autoFillEnvironmentConfigured: false, autoFillAlgorithms: [.p256, .mlkem768])
-            let root = window.hostedOperationsMenu()
-            let entries = try XCTUnwrap(root.items.first?.submenu)
-            XCTAssertNil(entries.item(withTitle: "本箱系统填充"))
-            let envItem = try XCTUnwrap(entries.item(withTitle: "系统支持情况…"))
-            XCTAssertNil(envItem.submenu)
-            XCTAssertTrue(envItem.isEnabled)
-        }
+        let menu = VaultWindow(model: model).hostedGeneralSettings()
+        let item = try XCTUnwrap(menu.item(withTitle: L("系统环境检测…")))
+        menu.performActionForItem(at: menu.index(of: item))
+        XCTAssertEqual(model.servicePage, .support)
     }
 
     func testSystemEnvironmentReportCoversCapabilitiesHardwareAndAlgorithms() {

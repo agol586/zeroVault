@@ -158,14 +158,27 @@ extension VaultWindow {
                 }.navigationTitle("ZeroVault")
             }
         } else if model.boxes.isEmpty {
+            #if os(macOS)
+            NavigationSplitView {
+                sidebar
+            } detail: {
+                welcome.navigationTitle("ZeroVault")
+            }.navigationSplitViewStyle(.balanced)
+            #else
             NavigationStack { welcome.navigationTitle("ZeroVault") }
+            #endif
         } else if let active = model.session {
             #if os(macOS)
             switch destination {
             case .activity:
                 ActivityWorkspace(model: model, session: active, bottomMargin: feedbackScrollMargin,
                                   state: $desktopNavigation.current.activity, cleared: $desktopNavigation.current.cleared,
-                                  back: { desktopNavigation.back() }, manage: { desktopNavigation.openAccess($0) },
+                                  back: {
+                                      if case .request(let link) = desktopNavigation.current.activity.scope,
+                                         model.activityTrip?.link == link {
+                                          model.returnFromActivity(link)
+                                      } else { desktopNavigation.back() }
+                                  }, manage: { desktopNavigation.openAccess($0) },
                                   history: { desktopNavigation.openActivity($0) }) { sidebar }
                     .id(desktopNavigation.current.activity.scope)
                     .id(active)
@@ -175,8 +188,13 @@ extension VaultWindow {
                 } detail: {
                     AccessWorkspace(model: model, session: active, target: accessTarget,
                                     cleared: $desktopNavigation.current.cleared, back: { desktopNavigation.back() },
-                                    setup: { showingDeveloper = true }, history: { desktopNavigation.openActivity($0) },
+                                    setup: { model.openService(.agent) }, history: { desktopNavigation.openActivity($0) },
                                     navigation: desktopNavigation.current.access,
+                                    requestHistory: { link in
+                                        guard model.session == active, !active.isExpired else { return }
+                                        if link.box == active.box.id { desktopNavigation.openActivity(.request(link)) }
+                                        else { model.visitActivity(link, from: active) }
+                                    },
                                     openConnection: { desktopNavigation.openConnection($0, from: $1) })
                     .id(ObjectIdentifier(desktopNavigation.current.access))
                     .contentMargins(.bottom, feedbackScrollMargin, for: .scrollContent)
@@ -203,6 +221,9 @@ extension VaultWindow {
                 sidebar
             } detail: {
                 if let box = model.selected { lockedVault(box).id(box.id) }
+                #if os(macOS)
+                if model.selected == nil { Text(L("请选择保险箱")).foregroundStyle(.secondary) }
+                #endif
             }.navigationSplitViewStyle(.balanced)
         }
     }
@@ -304,6 +325,12 @@ extension VaultWindow {
                                 if let issue = model.autoFillIssue, autoFillEnvironmentConfigured {
                                     Label(issue, systemImage: "exclamationmark.triangle")
                                         .font(.callout).foregroundStyle(VaultPalette.warning)
+                                    if model.credentialRefresh == .failed {
+                                        Button(L("重新读取条目")) {
+                                            guard model.session == session, !session.isExpired else { return }
+                                            model.reloadEntries()
+                                        }.disabled(model.busy)
+                                    }
                                 } else {
                                     EntryAutoFillBanner(
                                         entry: entry,

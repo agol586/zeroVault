@@ -2,6 +2,9 @@
 import SwiftUI
 import VaultCore
 
+// Input here belongs to the referenced request, not necessarily the main window's vault.
+final class ApprovalPanel: NSPanel {}
+
 struct ApprovalCountdown: View {
     let deadline: ContinuousClock.Instant?
 
@@ -104,7 +107,7 @@ final class CLIApprovalPresenter {
 
     func show(model: VaultWorkspace, prompt: CLIPrompt) {
         if let panel { reveal(panel); return }
-        let window = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 460, height: 360),
+        let window = ApprovalPanel(contentRect: NSRect(x: 0, y: 0, width: 460, height: 360),
                              styleMask: [.titled], backing: .buffered, defer: false)
         window.title = prompt.isMCP ? L("MCP 请求") : L("zv 请求")
         window.contentViewController = NSHostingController(rootView: CLIPromptView(model: model, prompt: prompt))
@@ -145,7 +148,7 @@ final class ApprovalInboxPresenter {
             return
         }
         hide()
-        let window = NSPanel(contentRect: .zero,
+        let window = ApprovalPanel(contentRect: .zero,
                              styleMask: expanded ? [.titled, .closable] : [.borderless, .nonactivatingPanel],
                              backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -172,30 +175,53 @@ final class ApprovalInboxPresenter {
     }
 }
 
+struct ApprovalGroup: Identifiable {
+    let box: Box
+    let locked: Bool
+    let requests: [UUID]
+    var id: UUID { box.id }
+}
+
+extension VaultWorkspace {
+    var approvalGroups: [ApprovalGroup] {
+        var entries = sshRequests.map { ($0.box, $0.id) }
+        for prompt in cliPrompts {
+            if let box = prompt.targetBox { entries.append((box, prompt.id)) }
+        }
+        let now = ContinuousClock.now
+        entries.sort { (approvalDeadlines[$0.1] ?? now) < (approvalDeadlines[$1.1] ?? now) }
+        var seen = Set<UUID>()
+        let active = unlockedSessions
+        return entries.compactMap { box, _ in
+            guard seen.insert(box.id).inserted else { return nil }
+            return ApprovalGroup(box: box, locked: active[box.id]?.box != box,
+                                 requests: entries.filter { $0.0 == box }.map { $0.1 })
+        }
+    }
+}
+
 struct ApprovalInbox: View {
     @ObservedObject var model: VaultWorkspace
     let expanded: Bool
     var embedded = false
+    var history: ((ApprovalActivity) -> Void)?
+    var returning: ApprovalActivity?
+    @FocusState private var focusedRequest: UUID?
 
     var body: some View {
         if expanded {
             VStack(alignment: .leading, spacing: 10) {
-                Text(L("待审批（%d）", model.pendingApprovalCount)).font(.title3.bold())
+                Text(L("全部待审批（%d）", model.pendingApprovalCount)).font(.title3.bold())
                 Text(L("选择请求查看详情。超时后请重新发起请求。")).font(.callout).foregroundStyle(.secondary)
-                let ids = model.sshRequests.map(\.id) + (model.cliPrompt.map { [$0.id] } ?? [])
-                let deadlines = model.approvalDeadlines
-                let now = ContinuousClock.now
-                ForEach(ids.sorted { (deadlines[$0] ?? now) < (deadlines[$1] ?? now) }, id: \.self) { id in
-                    if let prompt = model.cliPrompt, prompt.id == id {
-                        let summary = prompt.inboxSummary
-                        row(summary.title, summary.subtitle, summary.symbol, id) { model.focusCLI(prompt) }
-                    } else if let request = model.sshRequests.first(where: { $0.id == id }) {
-                        let blocked = model.sshSigningID != nil || (model.sshPresentedID != nil && model.sshPresentedID != id)
-                        row(request.approvalPurpose, [request.requestReference, request.selectionSummary, request.applicationName, request.process]
-                            .compactMap { $0 }.joined(separator: " · "), "signature", id) {
-                                model.presentSSHRequest(request)
-                            }.disabled(blocked)
+                ForEach(model.approvalGroups) { group in
+                    Label(group.box.name, systemImage: group.locked ? "lock" : "lock.open")
+                        .font(.headline).lineLimit(1).truncationMode(.middle).help(group.box.name)
+                    ForEach(group.requests, id: \.self) { id in
+                        requestRow(id, locked: group.locked)
                     }
+                }
+                if model.cliPresentedID != nil && model.cliPrompts.count > 1 {
+                    Text(L("请先完成当前 CLI 或 MCP 请求。")).font(.caption).foregroundStyle(.secondary)
                 }
                 if model.sshSigningID != nil || model.sshPresentedID != nil {
                     Text(L("请先完成当前 SSH 请求。")).font(.caption).foregroundStyle(.secondary)
@@ -203,7 +229,8 @@ struct ApprovalInbox: View {
             }.padding(embedded ? 0 : 18).frame(width: embedded ? nil : 460).fixedSize(horizontal: false, vertical: true)
         } else {
             HStack(spacing: 12) {
-                Button(action: model.showApprovalInbox) {
+                let ids = model.approvalIDs
+                Button { model.showApprovalInbox(matching: ids) } label: {
                     HStack(spacing: 12) {
                         VaultGlyph(symbol: "bell.badge.fill", color: VaultPalette.ssh)
                         VStack(alignment: .leading, spacing: 4) {
@@ -223,6 +250,36 @@ struct ApprovalInbox: View {
         }
     }
 
+    private func requestRow(_ id: UUID, locked: Bool) -> some View {
+        HStack {
+            if let prompt = model.cliPrompts.first(where: { $0.id == id }) {
+                let summary = prompt.inboxSummary
+                row(summary.title, summary.subtitle, summary.symbol, id) { model.focusCLI(prompt) }
+                    .disabled(model.cliPresentedID != nil && model.cliPresentedID != id)
+            } else if let request = model.sshRequests.first(where: { $0.id == id }) {
+                let blocked = model.sshSigningID != nil || (model.sshPresentedID != nil && model.sshPresentedID != id)
+                row(locked ? "SSH · " + L("解锁") : request.approvalPurpose,
+                    [request.requestReference, locked ? nil : request.selectionSummary, request.applicationName, request.process]
+                    .compactMap { $0 }.joined(separator: " · "), "signature", id) {
+                        model.presentSSHRequest(request)
+                    }.disabled(blocked)
+            }
+            if let history, let link = model.approvalLink(id), let box = model.unlockedSessions[link.box]?.box {
+                Button {
+                    guard model.approvalLink(id) == link else { return }
+                    history(link)
+                } label: {
+                    Label(L("查看「%@」的活动记录", box.name), systemImage: "list.bullet.rectangle")
+                        .lineLimit(1).truncationMode(.middle)
+                }.help(L("查看「%@」的活动记录", box.name))
+            }
+        }
+        .task(id: returning) {
+            guard let returning, model.approvalLink(id) == returning else { return }
+            focusedRequest = id
+        }
+    }
+
     private func row(_ title: String, _ subtitle: String, _ symbol: String, _ id: UUID,
                      action: @escaping () -> Void) -> some View {
         Button(action: action) {
@@ -231,7 +288,7 @@ struct ApprovalInbox: View {
                     .lineLimit(2)
                 Image(systemName: "chevron.right").foregroundStyle(.secondary).accessibilityHidden(true)
             }.padding(12).background(VaultPalette.card, in: RoundedRectangle(cornerRadius: 10))
-        }.buttonStyle(.plain)
+        }.buttonStyle(.plain).focused($focusedRequest, equals: id)
     }
 }
 extension DeviceBiometricsStatus {

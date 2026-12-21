@@ -2,6 +2,28 @@
 import SwiftUI
 import VaultCore
 
+extension VaultWorkspace {
+    // Capture prompt identities before the actor hop. Never dismiss a replacement
+    // request, even if it targets the same box or project.
+    func revokeAccess(_ pending: [CLIPrompt], operation: () async throws -> Bool) async throws -> Bool {
+        do {
+            guard try await operation() else { return false }
+        } catch let error as AccessRevocationError {
+            // The store already dropped ephemeral access before attempting rules or audit.
+            pending.forEach { cancelCLI($0) }
+            throw error
+        }
+        pending.forEach { cancelCLI($0) }
+        return true
+    }
+
+    func revokeBoxAccess(_ scope: AccessRevocationScope, session: Session, store: VaultStore) async throws -> Bool {
+        try await revokeAccess(cliPrompts.filter { $0.targetBox == session.box }) {
+            try await store.revokeConfirmed(scope, connection: nil, session: session)
+        }
+    }
+}
+
 enum AccessTarget: Equatable {
     case item(UUID, String, Bool)
     case grant(UUID)
@@ -198,6 +220,7 @@ struct RefreshAccessOnExpiry: ViewModifier {
 
 @Observable final class AccessNavigation {
     var expanded = Set<ActivityScope>()
+    var returningRequest: ApprovalActivity?
     var returningTo: ActivityScope?
     var origin: ActivityScope?
 }
@@ -316,15 +339,18 @@ struct AccessWorkspace: View {
     let history: (ActivityScope) -> Void
 
     var navigation = AccessNavigation()
+    var requestHistory: ((ApprovalActivity) -> Void)?
     var openConnection: (UUID, UUID) -> Void = { _, _ in }
     @State private var access = AccessState()
     @State private var revocationWarning: String?
+    @State private var retryBulkRemoval = false
     @State private var confirmation: Revocation?
     @State private var busy = false
     @State private var refresh = UUID()
 
     private enum Revocation {
-        case one(ActiveGrant), all(AccessRevocationScope), connection(MCPConnectionInfo, AccessRevocationScope), pause
+        case one(ActiveGrant), all(AccessRevocationScope, Set<UUID>)
+        case connection(MCPConnectionInfo, AccessRevocationScope), pause(MCPPauseScope)
 
         var title: String {
             switch self {
@@ -342,12 +368,22 @@ struct AccessWorkspace: View {
         }
 
         func message(box: String) -> String {
-            let scope = switch self {
-            case .one(let grant): grant.revocationSummary
-            case .all: box
-            case .connection(let pair, let scope):
-                pair.revocationSummary + "\n" + (scope.grants.map { L("将失效的关联授权：%d", $0.count) } ?? L("关联授权数量未知"))
-            case .pause: L("暂停会撤销所有保险箱的 MCP 连接，重启应用后恢复接入。")
+            let scope: String
+            switch self {
+            case .one(let grant): scope = box + "\n" + grant.revocationSummary
+            case .all(let snapshot, let pending):
+                let grants = snapshot.grants.flatMap { snapshot.rulesUnavailable ? nil : $0.count }
+                scope = [box, grants.map { L("将失效的关联授权：%d", $0) } ?? L("关联授权数量未知"),
+                         snapshot.connections.map { L("MCP 连接") + " · " + String($0.count) },
+                         L("待审批（%d）", pending.count)].compactMap { $0 }.joined(separator: "\n")
+            case .connection(let pair, let snapshot):
+                scope = box + "\n" + pair.revocationSummary + "\n"
+                    + (snapshot.grants.map { L("将失效的关联授权：%d", $0.count) } ?? L("关联授权数量未知"))
+            case .pause(let snapshot):
+                scope = [L("暂停会撤销所有保险箱的 MCP 连接，重启应用后恢复接入。"),
+                         L("MCP 连接") + " · " + String(snapshot.connectionCount),
+                         L("将失效的关联授权：%d", snapshot.grantCount),
+                         L("待配对申请：%d", snapshot.pendingCount)].joined(separator: "\n")
             }
             return scope + "\n\n" + L("撤销会停止后续授权，无法撤回已发送的请求。")
         }
@@ -398,12 +434,22 @@ struct AccessWorkspace: View {
                 VStack(alignment: .leading) { heading; actions }
             }
             if filter == nil && model.pendingApprovalCount > 0 {
-                ApprovalInbox(model: model, expanded: true, embedded: true)
+                ApprovalInbox(model: model, expanded: true, embedded: true, history: requestHistory, returning: navigation.returningRequest)
                     .padding(14).background(VaultPalette.card, in: RoundedRectangle(cornerRadius: 12))
             }
             if let revocationWarning {
                 Label(revocationWarning, systemImage: "exclamationmark.triangle")
                     .foregroundStyle(VaultPalette.warning)
+                if retryBulkRemoval && access.canRevokeAll {
+                    Button(L("撤销本箱全部授权与连接"), role: .destructive) {
+                        confirmation = .all(access.scope(), boxRequests)
+                    }.disabled(busy)
+                } else {
+                    Button(L("刷新"), systemImage: "arrow.clockwise") {
+                        refresh = UUID()
+                        self.revocationWarning = nil
+                    }.disabled(busy)
+                }
             }
             if let missingCard {
                 Label(missingCard, systemImage: "clock").foregroundStyle(.secondary)
@@ -466,6 +512,10 @@ struct AccessWorkspace: View {
                      symbol: "person.badge.key", color: VaultPalette.teal)
     }
 
+    private var boxRequests: Set<UUID> {
+        Set(model.cliPrompts.filter { $0.targetBox == session.box }.map(\.id))
+    }
+
     private var actions: some View {
         HStack {
             if model.sockets == nil {
@@ -475,14 +525,20 @@ struct AccessWorkspace: View {
             Menu {
                 Button(L("刷新"), systemImage: "arrow.clockwise") { refresh = UUID() }
                 if filter == nil {
-                    if access.canRevokeAll || model.cliPrompt != nil {
-                        Button(L("撤销本箱全部授权与连接"), role: .destructive) { confirmation = .all(access.scope()) }
+                    if access.canRevokeAll || !boxRequests.isEmpty {
+                        Button(L("撤销本箱全部授权与连接"), role: .destructive) { confirmation = .all(access.scope(), boxRequests) }
                     }
                     if let status = access.mcp, !access.connectionFailed {
                         if status.paused {
                             Button(L("恢复接入")) { resumeMCP() }
                         } else {
-                            Button(L("暂停所有保险箱的 MCP"), role: .destructive) { confirmation = .pause }
+                            Button(L("暂停所有保险箱的 MCP"), role: .destructive) {
+                                performChange { store in
+                                    let scope = try await store.mcpPauseScope(session)
+                                    guard model.session == session, filter == nil else { return }
+                                    confirmation = .pause(scope)
+                                }
+                            }
                         }
                     }
                 }
@@ -612,18 +668,21 @@ struct AccessWorkspace: View {
         performChange(action) { store in
             switch action {
             case .one(let grant):
-                try await store.revokeGrant(grant.id, session: session)
-            case .all(let scope):
-                let pending = model.cliPrompt
-                guard try await store.revokeConfirmed(scope, connection: nil, session: session) else { throw ScopeChanged() }
-                if let pending { model.cancelCLI(pending) }
+                guard try await store.revokeConfirmed(grant, session: session) else { throw ScopeChanged() }
+            case .all(let scope, let pending):
+                guard pending == boxRequests,
+                      try await model.revokeBoxAccess(scope, session: session, store: store) else { throw ScopeChanged() }
             case .connection(let pair, let scope):
-                let prompt = model.cliPrompt
-                guard try await store.revokeConfirmed(scope, connection: pair.id, session: session) else { throw ScopeChanged() }
-                if let prompt, prompt.affectedByMCPRevocation(connectionID: pair.id) { model.cancelCLI(prompt) }
-            case .pause:
-                if let prompt = model.cliPrompt, prompt.isMCP { model.cancelCLI(prompt) }
-                try await store.setAgentsPaused(true, session: session)
+                let affected = model.cliPrompts.filter { $0.affectedByMCPRevocation(connectionID: pair.id) }
+                let revoked = try await model.revokeAccess(affected) {
+                    try await store.revokeConfirmed(scope, connection: pair.id, session: session)
+                }
+                guard revoked else { throw ScopeChanged() }
+            case .pause(let scope):
+                let paused = try await model.revokeAccess(model.cliPrompts.filter(\.isMCP)) {
+                    try await store.pauseConfirmed(scope, session: session)
+                }
+                guard paused else { throw ScopeChanged() }
             }
         }
     }
@@ -631,6 +690,7 @@ struct AccessWorkspace: View {
     private func performChange(_ action: Revocation? = nil, operation: @escaping @MainActor (VaultStore) async throws -> Void) {
         guard let store = model.store, session == model.session, !busy, model.recordActivity() else { return }
         busy = true
+        retryBulkRemoval = false
         Task { @MainActor in
             defer { busy = false; refresh = UUID() }
             guard model.session == session else { return }
@@ -641,6 +701,7 @@ struct AccessWorkspace: View {
                 revocationWarning = L("授权范围已变化，请重新核对。")
             } catch AccessRevocationError.ruleRemovalFailed {
                 if case .all = action {
+                    retryBulkRemoval = true
                     revocationWarning = L("本箱的会话授权和 MCP 连接已结束。长期规则可能仍有效，请重试全部撤销。")
                 } else {
                     revocationWarning = L("长期规则可能仍有效，请核对后重试撤销。")

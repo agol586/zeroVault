@@ -169,7 +169,6 @@ extension VaultWindow {
             Spacer(minLength: 0)
             if model.session != nil {
                 VaultIconAction(L("命令面板"), systemImage: "command", color: VaultPalette.steel) { openTool(.command) }
-                VaultIconAction(L("锁定"), systemImage: "lock", color: VaultPalette.steel) { model.lock() }
             }
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
@@ -264,7 +263,7 @@ extension VaultWindow {
     }
 
     private func sidebarBoxLabel(_ box: Box) -> some View {
-        let active = model.session?.box == box
+        let active = model.unlockedSessions[box.id]?.box == box
         return HStack(spacing: 8) {
             VaultGlyph(symbol: active ? "lock.open" : "lock", color: active ? VaultPalette.teal : VaultPalette.steel, size: 30)
             VStack(alignment: .leading, spacing: 2) {
@@ -307,19 +306,40 @@ extension VaultWindow {
         Menu {
             ForEach(model.boxes) { box in
                 Button { model.select(box) } label: {
-                    if model.selected == box {
+                    let active = model.unlockedSessions[box.id]
+                    let status = active.map { L("已解锁 · 剩余 %d 分钟", $0.remainingMinutes) } ?? L("已锁定")
+                    let current = model.selected == box
+                    if model.multiVaultTesting {
+                        Label([box.name, current ? L("正在查看") : nil, status].compactMap { $0 }.joined(separator: " · "),
+                              systemImage: current ? "checkmark" : (active == nil ? "lock" : "lock.open"))
+                    } else if current {
                         Label(box.name, systemImage: "checkmark")
                     } else {
                         Text(box.name)
                     }
                 }
             }
+            if model.boxes.isEmpty { sidebarSetupActions } else {
+                Divider()
+                Menu(L("添加保险箱…")) { sidebarSetupActions }
+            }
+            if let session = model.session {
+                Button(L("共享保险箱…")) {
+                    guard model.session == session, !session.isExpired else { return }
+                    model.showingSharedVaults = true
+                }
+            }
+            Button(L("重新载入保险箱目录"), action: model.rescanDirectory)
+            if model.keepsVaultsUnlocked {
+                Divider()
+                Button(L("切换时锁定原箱…")) { model.requestSingleMode() }
+            }
         } label: {
             HStack(spacing: 8) {
                 if let selected = model.selected {
                     sidebarBoxLabel(selected)
                 } else {
-                    Text(L("选择保险箱"))
+                    Text(model.boxes.isEmpty ? L("添加保险箱…") : L("选择保险箱"))
                 }
                 Spacer(minLength: 0)
                 Image(systemName: "chevron.down")
@@ -341,6 +361,9 @@ extension VaultWindow {
             model.session?.box == $0 ? L("%@，已解锁", $0.name) : L("%@，已锁定", $0.name)
         } ?? L("未选择"))
         .accessibilityIdentifier("sidebar.vaultSwitcher")
+        .sheet(item: $model.switchConfirmation) { request in
+            VaultSwitchConfirmation(model: model, request: request).modifier(SheetPrivacy())
+        }
         .disabled(model.busy || model.panel != nil || model.exporting)
     }
 
@@ -348,9 +371,13 @@ extension VaultWindow {
         VStack(spacing: 0) {
             workspaceSidebarHeader
             sidebarBoxMenu.padding(.horizontal, 12).padding(.bottom, 6)
-            if model.session != nil {
+            if let session = model.session {
+                vaultSyncRow(session)
                 workspaceNavigation
                 Divider()
+            } else if let box = model.selected, model.pendingICloudUpdates.contains(box.id) {
+                Label(L("有更新，解锁后同步"), systemImage: "icloud.and.arrow.down")
+                    .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 12).padding(.bottom, 6)
             }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 15) {
@@ -382,65 +409,131 @@ extension VaultWindow {
             .scrollBounceBehavior(.basedOnSize)
             .accessibilityIdentifier("library.sidebar")
             Divider()
+            if model.visibleApprovalCount > 0 {
+                let ids = model.approvalIDs
+                Button { model.showApprovalInbox(matching: ids) } label: {
+                    Label(L("待审批（%d）", model.visibleApprovalCount), systemImage: "bell.badge.fill")
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(10).contentShape(Rectangle())
+                }.buttonStyle(.plain).padding(.horizontal, 8)
+            }
             desktopSidebarFooter
         }
         .foregroundStyle(Color(nsColor: .labelColor))
         .background(VaultPalette.sidebar)
     }
 
+    private var iCloudServiceColor: Color {
+        switch model.iCloudServiceState {
+        case .connected: VaultPalette.success
+        case .needsAttention, .offline: VaultPalette.warning
+        case .unavailable, .checking, .signedOut: VaultPalette.steel
+        }
+    }
+
+    private func vaultSyncRow(_ session: Session) -> some View {
+        HStack(spacing: 4) {
+            Button {
+                model.dismissedSyncAlert = nil
+                showingCloud = true
+            } label: {
+                connectionLabel(model.syncDisplayName, status: model.cloudConnectionStatus,
+                                symbol: syncSymbol, color: syncColor)
+            }
+            .accessibilityIdentifier("sidebar.vaultSync")
+            if model.cloudDomainEnabled, !model.hasDamagedRevisions {
+                if model.cloudBusy {
+                    ProgressView().controlSize(.small).accessibilityLabel(L("正在同步"))
+                } else {
+                    VaultIconAction(L("立即同步"), systemImage: "arrow.triangle.2.circlepath") {
+                        Task { await model.synchronize(session, manual: true) }
+                    }
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 18).padding(.bottom, 8)
+        .disabled(model.busy)
+    }
+
+    @ViewBuilder var serviceActions: some View {
+        Button { model.openService(.agent) } label: {
+            connectionLabel(L("本机代理"), status: model.agentStatusLabel,
+                            symbol: "terminal", color: model.agentStartupError != nil ? VaultPalette.warning : (model.sockets == nil ? VaultPalette.steel : VaultPalette.success))
+                .padding(8)
+                .contentShape(Rectangle())
+        }
+        .accessibilityIdentifier("sidebar.agent")
+        Button { model.openService(.cloud) } label: {
+            connectionLabel("iCloud", status: model.iCloudServiceStatus, symbol: "icloud", color: iCloudServiceColor)
+                .padding(8)
+                .contentShape(Rectangle())
+        }
+        .accessibilityIdentifier("sidebar.icloud")
+        Button { model.openService(.settings) } label: {
+            Label(L("设置"), systemImage: "gearshape")
+                .font(.callout.weight(.medium)).padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+        }
+        .accessibilityIdentifier("sidebar.settings")
+    }
+
     private var desktopSidebarFooter: some View {
         VStack(alignment: .leading, spacing: 5) {
-            if model.session != nil || model.sockets != nil {
-                HStack(spacing: 4) {
-                    Button { showingDeveloper = true } label: {
-                        connectionLabel(L("接入方式"), status: model.sockets == nil ? L("代理未启动") : L("代理运行中"),
-                                        symbol: "terminal", color: VaultPalette.teal)
-                    }
-                    Toggle(L("本机 SSH、CLI 与 MCP 代理"), isOn: Binding(
-                        get: { model.sockets != nil },
-                        set: { enabled in
-                            if enabled { model.startSockets() } else { confirmingAgentStop = true }
-                        }))
-                        .labelsHidden().toggleStyle(.switch).controlSize(.small).tint(.green)
-                        .help(model.sockets == nil ? L("启动本机 SSH、CLI 与 MCP 代理") : L("停止代理并锁定当前箱…"))
-                }
-                .padding(8)
-                .background(.quaternary.opacity(0.65), in: RoundedRectangle(cornerRadius: 10))
-                if model.pendingApprovalCount > 0 {
-                    Button { if model.session == nil { model.showApprovalInbox() } else { desktopNavigation.select(.access(nil)) } } label: {
-                        Label(L("待审批（%d）", model.pendingApprovalCount), systemImage: "bell.badge.fill")
-                    }
-                }
-            }
-            HStack(spacing: 4) {
-                Button {
-                    model.dismissedSyncAlert = nil
-                    showingCloud = true
-                } label: {
-                    connectionLabel(model.syncDisplayName,
-                                    status: model.cloudConnectionStatus,
-                                    symbol: syncSymbol, color: syncColor)
-                }.disabled(model.session == nil)
-                if let session = model.session, model.cloudDomainEnabled, !model.hasDamagedRevisions {
-                    if model.cloudBusy {
-                        ProgressView().controlSize(.small).accessibilityLabel(L("正在同步"))
-                    } else {
-                        VaultIconAction(L("立即同步"), systemImage: "arrow.triangle.2.circlepath") {
-                            Task { await model.synchronize(session, manual: true) }
-                        }
-                    }
-                }
-            }
-            .padding(.horizontal, 8).padding(.vertical, 5)
+            serviceActions
         }
         .buttonStyle(.plain)
         .padding(.horizontal, 10).padding(.vertical, 8)
-        .disabled(!model.ready || model.busy)
-        .confirmationDialog(L("停止本机代理并锁定当前保险箱？"), isPresented: $confirmingAgentStop) {
-            Button(L("停止并锁定")) { model.stopSockets(); model.lock() }
-            Button(L("取消"), role: .cancel) {}
-        }
+        .disabled(!model.canOpenServices)
     }
     #endif
 
 }
+
+#if os(macOS)
+private struct VaultSwitchConfirmation: View {
+    @ObservedObject var model: VaultWorkspace
+    let request: VaultWorkspace.SwitchConfirmation
+    @State private var affected: [UUID: [String]] = [:]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            if let target = request.target, let source = request.current {
+                Text(L("切换到「%@」", target.name)).font(.headline)
+                Text(L("保持解锁后，「%@」仍可使用。已允许接入时，运行中的代理可列出其可用 SSH 公钥。此选择只保存在这台 Mac。", source.box.name))
+            } else {
+                Text(L("切换时锁定原箱")).font(.headline)
+                Text(L("仅保留当前箱。下列箱将锁定，相关的会话授权和连接将失效。已交付的内容无法收回。"))
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(request.affected, id: \.box.id) { value in
+                            Text(value.box.name).bold()
+                            ForEach(affected[value.box.id] ?? [], id: \.self) { Text($0).font(.callout) }
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }.frame(maxHeight: 160)
+            }
+            HStack {
+                Button(L("取消"), role: .cancel) { model.switchConfirmation = nil }.keyboardShortcut(.cancelAction)
+                Spacer()
+                Button(request.target == nil ? L("确认切换") : L("锁定原箱并切换")) {
+                    model.resolveSwitch(request, keep: false)
+                }.disabled(request.target == nil && affected.count < request.affected.count)
+                if request.target != nil {
+                    Button(L("保持解锁")) { model.resolveSwitch(request, keep: true) }
+                }
+            }
+        }
+        .padding(22).frame(width: 450)
+        .task(id: request.id) {
+            guard request.target == nil else { return }
+            for value in request.affected {
+                let grants = try? await model.store?.activeGrants(value)
+                guard !Task.isCancelled else { return }
+                affected[value.box.id] = grants.map {
+                    Set($0.compactMap { $0.commandPreview ?? $0.originalCommand }).sorted()
+                } ?? [L("无法读取授权列表")]
+            }
+        }
+    }
+}
+#endif

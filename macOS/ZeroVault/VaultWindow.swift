@@ -23,7 +23,7 @@ struct BackupSelection {
 enum SecurityTool: String, Identifiable {
     case command, generator, audit, repairLocalAuthorization
     #if os(macOS)
-    case localUnlock
+    case localUnlock, vaultSettings
     #endif
     var id: String { rawValue }
 }
@@ -81,7 +81,11 @@ struct DesktopNavigation {
     mutating func back() {
         guard let previous = parents.popLast() else { return }
         if previous.destination.isAccess {
-            previous.access.returningTo = current.access.origin ?? current.activity.scope
+            if case .request(let link) = current.activity.scope {
+                previous.access.returningRequest = link
+            } else {
+                previous.access.returningTo = current.access.origin ?? current.activity.scope
+            }
         }
         current = previous
     }
@@ -131,17 +135,21 @@ struct VaultWindow: View {
     var activeLanguage: AppLanguage { AppLanguage(rawValue: languageRaw) ?? .system }
     @State var credentialEnvelopeID: String?
     @State var confirmingAutoFill = false
+    #if DEBUG && ZV_MULTI_VAULT_ACCEPTANCE
+    @State private var confirmingRollback = false
+    #endif
     @State var showingEnvironmentCheck = false
     @State var pendingAutoFillAlgorithm: DeviceEnvelopeAlgorithm?
     @State var autoFillAlgorithm = DeviceEnvelopeAlgorithm.p256
     @State var autoFillPassword = ""
-    @State var showingDeveloper = false
     @State var securityTool: SecurityTool?
     @State var nextToolAction: (() -> Void)?
     @State var mfaEditor: MFAEditorContext?
     @State var domainFilter: AssetDomainBadge.Domain?
     @State var showingCloud = false
-    @State private var showingCloudAccounts = false
+    #if !os(macOS)
+    @State var showingCloudAccounts = false
+    #endif
     #if DEBUG && os(macOS)
     @ObservedObject private var cloudKitShareProbe = CloudKitShareProbe.shared
     #endif
@@ -180,7 +188,6 @@ struct VaultWindow: View {
     @AppStorage("workspaceAppearance") var appearance = "system"
     @State var recents = LibraryRecents()
     @State var listItemID: UUID?
-    @State var confirmingAgentStop = false
     @State var deletingEntry: EntryActionTarget?
     enum LibraryFocus { case search, entries }
     @FocusState var libraryFocus: LibraryFocus?
@@ -332,8 +339,8 @@ struct VaultWindow: View {
     #if os(macOS)
     private var windowActions: VaultWindowActions? {
         guard model.ready, !model.busy, model.panel == nil, !model.exporting, backupSelection == nil,
-              model.historyTarget == nil, !showingCloud, !showingCloudAccounts, !showingCloudImport,
-              securityTool == nil, !showingDeveloper, !showingEnvironmentCheck, !confirmingAutoFill,
+              model.historyTarget == nil, !showingCloud, model.servicePage == nil, !showingCloudImport,
+              securityTool == nil, !showingEnvironmentCheck, !confirmingAutoFill,
               !model.showingSharedVaults else { return nil }
         return VaultWindowActions(model: model, search: findEntries, restore: { openBackup() },
                                   create: newEntry, command: { securityTool = .command })
@@ -354,7 +361,7 @@ struct VaultWindow: View {
             }
             .pickerStyle(.inline)
             .labelsHidden()
-        } label: { Label(L("切换外观"), systemImage: "circle.lefthalf.filled").labelStyle(.iconOnly) }
+        } label: { Label(L("外观"), systemImage: "circle.lefthalf.filled") }
         .help(L("切换外观"))
     }
     #endif
@@ -389,6 +396,119 @@ struct VaultWindow: View {
         }
     }
 
+    #if os(macOS)
+    @ViewBuilder func operationsMenu(needsRepair: Bool, enrolled: Bool) -> some View {
+        let _ = L10n.setOverride(activeLanguage)
+        if let box = model.selected {
+            let origin = model.unlockSelection
+            let name = box.name.count > 32 ? String(box.name.prefix(16)) + "…" + String(box.name.suffix(12)) : box.name
+            Menu {
+                Text(name + " · " + (origin.session == nil ? L("已锁定") : L("已解锁")))
+                if let session = origin.session, session.box == box {
+                    Group {
+                        Button {
+                            guard model.acceptsVaultAction(origin) else { return }
+                            openTool(.vaultSettings)
+                        } label: { Label(L("保险箱设置…"), systemImage: needsRepair ? "exclamationmark.triangle" : "gearshape") }
+                        Button {
+                            guard model.acceptsVaultAction(origin) else { return }
+                            openTool(.audit)
+                        } label: { Label(L("安全检查…"), systemImage: "checkmark.shield") }
+                        Divider()
+                        Button {
+                            guard model.acceptsVaultAction(origin) else { return }
+                            showingCloud = true
+                        } label: { Label(L("当前箱同步…"), systemImage: "arrow.triangle.2.circlepath") }
+                        Button {
+                            guard model.acceptsVaultAction(origin) else { return }
+                            model.panel = .backup
+                        } label: { Label(L("导出加密备份…"), systemImage: "square.and.arrow.up") }
+                    }.disabled(!model.canOpenServices)
+                    Divider()
+                    Button {
+                        guard model.unlockSelection == origin else { return }
+                        model.lockCurrent()
+                    } label: { Label(L("锁定「%@」", String(name)), systemImage: "lock") }
+                } else {
+                    Button(L("解锁「%@」…", String(name))) {
+                        guard model.unlockSelection == origin, model.canOpenServices else { return }
+                        if unlockGate.page(for: box.id, deviceEnabled: deviceEnabled) == .shortcut {
+                            model.unlockDevice(origin, gate: unlockGate) { unlockGate = $0 }
+                        } else { passwordFocused = true }
+                    }.disabled(!model.canOpenServices)
+                }
+            } label: { Label(L("保险箱操作"), systemImage: "ellipsis.circle").labelStyle(.iconOnly) }
+            .help(L("管理保险箱「%@」", box.name))
+        }
+    }
+
+    var lockAllButton: some View {
+        let count = model.unlockedSessions.count
+        let title = count == 0 && model.canLockAll ? L("取消全部解锁") : L("锁定全部")
+        return Button(action: model.lock) {
+            ViewThatFits(in: .horizontal) {
+                Label(title + " " + String(count), systemImage: "lock").labelStyle(.titleAndIcon).fixedSize()
+                HStack(spacing: 3) { Image(systemName: "lock"); Text(String(count)) }
+            }
+        }
+        .help(count == 0 ? title : L("锁定全部（%d 个保险箱）", count))
+        .disabled(!model.canLockAll)
+    }
+
+    private func vaultSettings(_ session: Session) -> some View {
+        func proceed(_ action: @escaping () -> Void) {
+            guard model.session == session, !session.isExpired else { return }
+            nextToolAction = {
+                guard model.session == session, !session.isExpired else { return }
+                action()
+            }
+            securityTool = nil
+        }
+        return VStack(alignment: .leading, spacing: 12) {
+            VaultHeading(title: session.box.name, subtitle: session.box.id.uuidString, symbol: "gearshape")
+            Form {
+                if authorizationReset != nil {
+                    Button(L("修复本机解锁设置…")) { proceed { openTool(.repairLocalAuthorization) } }
+                        .foregroundStyle(VaultPalette.warning)
+                }
+                Section(L("安全")) {
+                    Picker(L("自动锁定"), selection: Binding(get: { model.autoLockMinutes }, set: {
+                        if model.session == session { model.autoLockMinutes = $0 }
+                    })) {
+                        ForEach(VaultWorkspace.lockIntervals, id: \.self) { Text(L("%d 分钟", $0)).tag($0) }
+                    }
+                    Button(L("修改主密码…")) { proceed { model.panel = .password } }
+                }
+                if authorizationReset == nil {
+                    Section(L("本机解锁")) {
+                        Button(L("本机解锁设置…")) { proceed { openTool(.localUnlock) } }
+                        if VaultStore.biometricsAvailable {
+                            Button(biometricEnrollment == nil ? L("启用本箱生物识别…") : L("重新设置本箱生物识别…")) {
+                                proceed { model.panel = .biometrics }
+                            }
+                        }
+                        if biometricEnrollment != nil {
+                            Button(L("关闭本箱生物识别"), role: .destructive) {
+                                guard model.session == session else { return }
+                                model.run { core in
+                                    try await core.disableBiometrics(session)
+                                    return { if model.session == session { biometricEnrollment = nil } }
+                                }
+                            }
+                        }
+                    }
+                }
+                Section(L("自动填充")) {
+                    Button(L("管理本箱自动填充…")) { proceed { showingEnvironmentCheck = true } }
+                }
+            }.formStyle(.grouped).disabled(model.busy)
+            HStack {
+                Spacer()
+                Button(L("完成")) { securityTool = nil }.keyboardShortcut(.cancelAction)
+            }
+        }.padding(22).frame(width: 470, height: 460)
+    }
+    #else
     func operationsMenu(needsRepair: Bool, enrolled: Bool) -> some View {
         let _ = L10n.setOverride(activeLanguage)
         return Menu {
@@ -404,7 +524,11 @@ struct VaultWindow: View {
             languageMenu
             Button(L("系统环境检测…")) { showingEnvironmentCheck = true }
             Button(L("安全健康度…")) { openTool(.audit) }.disabled(model.session == nil)
+            #if os(macOS)
+            Button(L("云账号…")) { model.openService(.cloud) }.disabled(!model.canOpenServices)
+            #else
             Button(L("云账号…")) { showingCloudAccounts = true }.disabled(!model.ready)
+            #endif
             #if DEBUG
             Button(L("在 DefaultVault 生成各类型示例条目"), action: model.generateDebugSamples)
             #endif
@@ -449,17 +573,14 @@ struct VaultWindow: View {
             .help(L("保险箱操作")).disabled(!model.ready || model.busy)
     }
 
+    #endif
+
     private var workspace: some View {
         ZStack { navigation }
-        #if os(macOS)
         .toolbar {
-            ToolbarItem(placement: .navigation) {
-                appearanceMenu
-            }
-        }
-        #endif
-        .toolbar {
-            #if !os(macOS)
+            #if os(macOS)
+            lockAllButton
+            #else
             if model.session != nil {
                 Button(action: newEntry) { Label(L("新建条目"), systemImage: "plus").labelStyle(.iconOnly) }
                     .help(L("新建条目")).disabled(!model.canModifyEntries)
@@ -469,7 +590,7 @@ struct VaultWindow: View {
             #endif
             operationsMenu(needsRepair: authorizationReset != nil, enrolled: biometricEnrollment != nil)
             #if !os(macOS)
-            Button { model.lock() } label: { Label(L("锁定"), systemImage: "lock").labelStyle(.iconOnly) }
+            Button { model.lockCurrent() } label: { Label(L("锁定"), systemImage: "lock").labelStyle(.iconOnly) }
                 .help(L("锁定"))
                 .keyboardShortcut("l").disabled(model.session == nil && !model.busy)
             #endif
@@ -630,10 +751,19 @@ struct VaultWindow: View {
         #if os(macOS)
         .focusedSceneValue(\.vaultActions, windowActions)
         #endif
-        .task { await model.start() }
+        .task {
+            if model.ready { await model.refreshICloudAccount() }
+            else { await model.start() }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .zeroVaultCloudChanged)) { notice in
-            guard let active = model.session, notice.object as? String == "ZeroVault1-" + active.box.id.uuidString else { return }
-            Task { await model.synchronize(active) }
+            let zone = notice.object as? String
+            Task { await model.receiveCloudChange(zone: zone) }
+        }
+        .task {
+            while !Task.isCancelled {
+                model.synchronizeBackgroundVaults()
+                do { try await Task.sleep(for: .seconds(60)) } catch { return }
+            }
         }
         .task(id: model.session) {
             confirmingAutoFill = false
@@ -681,7 +811,18 @@ struct VaultWindow: View {
             unlockGate.checkedBoxID = box.id
         }
         .onChange(of: password) { _, _ in _ = model.recordActivity() }
-        .onChange(of: model.epoch) { _, _ in
+        .onChange(of: model.unlockSelection) { old, current in
+            // SwiftUI can deliver selection, epoch and session together. Route after clearing the old box.
+            defer {
+                #if os(macOS)
+                if current.session != old.session, let session = current.session,
+                   let page = model.activityDestination(for: session) { desktopNavigation = page }
+                #endif
+            }
+            guard old.epoch != current.epoch else {
+                if old.box != current.box { password = ""; resetFilters(); searching = false }
+                return
+            }
             #if os(macOS)
             desktopNavigation = DesktopNavigation()
             #endif
@@ -694,13 +835,14 @@ struct VaultWindow: View {
             securityTool = nil
             nextToolAction = nil
             mfaEditor = nil
-            showingDeveloper = false
+            #if os(macOS)
+            if model.servicePage == .agent { model.servicePage = nil }
+            #endif
             backupSelection = nil
             password = ""
             resetFilters()
             searching = false
         }
-        .onChange(of: model.selected?.id) { _, _ in password = ""; resetFilters(); searching = false }
         .onChange(of: model.detailID) { revealedCredential = nil }
         .onRevealExpiry(revealedCredential?.window) { if revealedCredential?.window == $0 { revealedCredential = nil } }
         .onChange(of: model.itemID, initial: true) { _, item in
@@ -727,7 +869,6 @@ struct VaultWindow: View {
             libraryFocus = nil
             recents = LibraryRecents()
             deletingEntry = nil
-            confirmingAgentStop = false
         }
         .onChange(of: model.sshSetupSession, initial: true) { _, session in
             guard let session else { return }
@@ -736,9 +877,9 @@ struct VaultWindow: View {
                 guard model.session == session, model.panel == nil else { return }
                 model.panel = .biometrics
             }
-            if showingDeveloper {
+            if model.servicePage == .agent {
                 nextToolAction = present
-                showingDeveloper = false
+                model.servicePage = nil
             } else { present() }
         }
         .onAppear {
@@ -748,11 +889,17 @@ struct VaultWindow: View {
             }
             if eventMonitor == nil {
                 eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .scrollWheel]) { event in
+                    if event.type == .keyDown, event.charactersIgnoringModifiers?.lowercased() == "l",
+                       event.modifierFlags.intersection(.deviceIndependentFlagsMask) == [.command, .option] {
+                        model.lock()
+                        return nil
+                    }
+                    if event.window is ApprovalPanel { return event }
                     guard model.recordActivity() else { return nil }
                     if event.type == .keyDown, event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command {
                         switch event.charactersIgnoringModifiers?.lowercased() {
                         case "l" where model.session != nil || model.busy:
-                            model.lock()
+                            model.lockCurrent()
                             return nil
                         case "k" where windowActions != nil && model.session != nil:
                             securityTool = .command
@@ -764,7 +911,7 @@ struct VaultWindow: View {
                 }
             }
         }
-        .onDisappear { if let eventMonitor { NSEvent.removeMonitor(eventMonitor); self.eventMonitor = nil }; model.lock() }
+        .onDisappear { if let eventMonitor { NSEvent.removeMonitor(eventMonitor); self.eventMonitor = nil }; model.mainWindowClosed() }
         #else
         .simultaneousGesture(TapGesture().onEnded { _ = model.recordActivity() })
         #endif
@@ -825,11 +972,8 @@ struct VaultWindow: View {
                 SharedVaultViews(model: model, shared: model.sharedVaults).modifier(SheetPrivacy())
             }
         }
-        .sheet(isPresented: $showingDeveloper, onDismiss: runNextToolAction) {
-            DeveloperSettings(model: model) {
-                nextToolAction = { desktopNavigation.select(.activity, source: .ssh) }
-                showingDeveloper = false
-            }.modifier(SheetPrivacy())
+        .sheet(item: $model.servicePage, onDismiss: runNextToolAction) { page in
+            serviceSheet(page).modifier(SheetPrivacy())
         }
         #endif
         .sheet(isPresented: $showingCloud, onDismiss: runNextToolAction) {
@@ -841,7 +985,9 @@ struct VaultWindow: View {
                 showingCloud = false
             }).modifier(SheetPrivacy())
         }
+        #if !os(macOS)
         .sheet(isPresented: $showingCloudAccounts) { CloudAccounts(model: model).modifier(SheetPrivacy()) }
+        #endif
         .sheet(isPresented: $showingCloudImport) { CloudVaultImport(model: model).modifier(SheetPrivacy()) }
         #if DEBUG && os(macOS)
         .sheet(isPresented: $cloudKitShareProbe.presented) {
@@ -867,6 +1013,8 @@ struct VaultWindow: View {
         case .generator:
             VaultSecretGenerator(model: model).modifier(SheetPrivacy())
         #if os(macOS)
+        case .vaultSettings:
+            if let session = model.session { vaultSettings(session).modifier(SheetPrivacy()) }
         case .localUnlock:
             if let session = model.session {
                 MacUnlockSettings(model: model, session: session) { allowsSSHPrivateKeyPassword = $0 }.modifier(SheetPrivacy())
@@ -877,8 +1025,9 @@ struct VaultWindow: View {
                 VaultCommandPalette(model: model, session: session) { choice in
                     let action: () -> Void
                     switch choice.action {
-                    case .lock: model.lock(); return
+                    case .lock: if choice.isCurrent(in: model) { model.lockCurrent() }; return
                     #if os(macOS)
+                    case .vaultSettings: action = { openTool(.vaultSettings) }
                     case .vault: action = { desktopNavigation.select(.vault) }
                     case .access: action = { desktopNavigation.select(.access(nil)) }
                     case .activity: action = { desktopNavigation.select(.activity) }
@@ -961,6 +1110,73 @@ struct VaultWindow: View {
             model.finishBackupExport(id)
         }
     }
+
+    #if os(macOS)
+    @ViewBuilder var generalSettings: some View {
+        let _ = L10n.setOverride(activeLanguage)
+        languageMenu
+        appearanceMenu
+        Button(L("系统环境检测…")) { model.openService(.support) }
+        #if DEBUG && ZV_MULTI_VAULT_ACCEPTANCE
+        if model.multiVaultTesting {
+            Button(L("停用多箱测试…"), role: .destructive) { confirmingRollback = true }
+        }
+        #endif
+        if model.keepsVaultsUnlocked {
+            Button(L("切换时锁定原箱…")) {
+                model.servicePage = nil
+                model.requestSingleMode()
+            }
+        }
+    }
+
+    @ViewBuilder private func serviceSheet(_ page: VaultWorkspace.ServicePage) -> some View {
+        switch page {
+        case .agent:
+            DeveloperSettings(model: model) {
+                nextToolAction = { desktopNavigation.select(.activity, source: .ssh) }
+                model.servicePage = nil
+            }
+        case .cloud:
+            CloudAccounts(model: model)
+        case .support:
+            SystemEnvironmentSheet(model: model, environmentConfigured: autoFillEnvironmentConfigured,
+                enrolledAlgorithmID: credentialEnvelopeID, availableAlgorithms: autoFillAlgorithms,
+                onEnrollAutoFill: { _ in }, onDisableAutoFill: {}, diagnosticsOnly: true)
+        case .settings:
+            VStack(alignment: .leading, spacing: 14) {
+                VaultHeading(title: L("设置"), subtitle: "", symbol: "gearshape")
+                Form {
+                    Section {
+                        Button { model.openService(.agent) } label: {
+                            Label(L("本机代理") + " · " + model.agentStatusLabel, systemImage: "terminal")
+                        }
+                        Button { model.openService(.cloud) } label: {
+                            Label("iCloud · " + model.iCloudServiceStatus, systemImage: "icloud")
+                        }
+                    }
+                    Section {
+                        generalSettings
+                    }
+                }.formStyle(.grouped)
+                HStack {
+                    Spacer()
+                    Button(L("完成")) { model.servicePage = nil }.keyboardShortcut(.cancelAction)
+                }
+            }.padding(22).frame(width: 420, height: 350)
+            #if DEBUG && ZV_MULTI_VAULT_ACCEPTANCE
+            .confirmationDialog(L("锁定全部保险箱并停用多箱测试？"), isPresented: $confirmingRollback, titleVisibility: .visible) {
+                Button(L("全部锁定并停用"), role: .destructive) {
+                    Task { await model.disableMultiVaultTesting() }
+                }
+                Button(L("取消"), role: .cancel) {}
+            } message: {
+                Text(L("所有会话和待审批请求将结束。重启后保持单箱模式，已有数据、同步绑定和进度保留。"))
+            }
+            #endif
+        }
+    }
+    #endif
 
     private func runNextToolAction() {
         let action = nextToolAction

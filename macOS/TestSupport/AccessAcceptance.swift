@@ -562,7 +562,7 @@ enum AccessAcceptance {
                     workspaceEvents.post(name: NSWorkspace.didWakeNotification, object: nil)
                 }
             } else {
-                guard model.sockets == nil, model.selected == other else { throw Failure.unexpectedState }
+                guard model.sockets != nil, model.selected == other else { throw Failure.unexpectedState }
                 model.unlock(model.unlockSelection, password: password)
                 try await waitUntil { !model.busy }
                 guard let second = model.session, second.box == other,
@@ -582,7 +582,6 @@ enum AccessAcceptance {
                 guard let event = try await store.cliAudit(current).first(where: { $0.id == interruptedID }),
                       event.trace?.connectionID == prior, event.result == .cancelled else { throw Failure.unexpectedState }
             }
-            if !sleeping { model.startSockets(directory: root) }
             guard model.sockets != nil else { throw Failure.unexpectedState }
             report("ready-to-pair")
             let (replacement, newPanel) = try await nextPrompt()

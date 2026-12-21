@@ -208,7 +208,74 @@ struct ActivityNavigation {
     }
 }
 
+struct ApprovalActivity: Hashable {
+    let box: UUID
+    let source: ActivitySource
+    let event: UUID
+
+    var rowID: String { source.rawValue + "/" + event.uuidString }
+}
+
+// Keep the original tokens and request identity, never a copy of either log.
+struct ActivityTrip {
+    let origin: Session
+    let target: Session
+    let link: ApprovalActivity
+    var returning = false
+}
+
+extension VaultWorkspace {
+    func approvalLink(_ id: UUID) -> ApprovalActivity? {
+        if let prompt = cliPrompts.first(where: { $0.id == id }), case .approve(let request) = prompt,
+           unlockedSessions[request.box.id]?.box == request.box {
+            return ApprovalActivity(box: request.box.id, source: ActivitySource(access: request.source), event: prompt.eventID)
+        }
+        if let request = sshRequests.first(where: { $0.id == id }),
+           unlockedSessions[request.box.id]?.box == request.box {
+            return ApprovalActivity(box: request.box.id, source: .ssh, event: id)
+        }
+        return nil
+    }
+
+    func visitActivity(_ link: ApprovalActivity, from origin: Session) {
+        guard session == origin, !origin.isExpired, canOpenServices, servicePage == nil,
+              let target = unlockedSessions[link.box], target != origin, keepsVaultsUnlocked,
+              boxes.contains(target.box), approvalLink(link.event) == link else { return }
+        select(target.box)
+        guard selected == target.box else { return }
+        activityTrip = ActivityTrip(origin: origin, target: target, link: link)
+    }
+
+    func returnFromActivity(_ link: ApprovalActivity) {
+        guard var trip = activityTrip, trip.link == link, !trip.returning,
+              session == trip.target, canOpenServices, boxes.contains(trip.origin.box) else { return }
+        let previous = unlockedSessions[trip.origin.box.id]
+        guard previous == nil || previous == trip.origin else { return }
+        select(trip.origin.box)
+        if previous == trip.origin, selected == trip.origin.box {
+            trip.returning = true
+            activityTrip = trip
+        }
+    }
+
+    func activityDestination(for active: Session) -> DesktopNavigation? {
+        guard session == active, !active.isExpired, let trip = activityTrip else { return nil }
+        if trip.returning {
+            activityTrip = nil
+            guard active == trip.origin else { return nil }
+            let destination = DesktopNavigation(.access(nil))
+            destination.current.access.returningRequest = trip.link
+            return destination
+        }
+        guard active == trip.target else { activityTrip = nil; return nil }
+        var destination = DesktopNavigation(.activity)
+        destination.current.activity = ActivityNavigation(scope: .request(trip.link), selection: trip.link.rowID)
+        return destination
+    }
+}
+
 enum ActivityScope: Hashable {
+    case request(ApprovalActivity)
     case item(UUID, String)
     case grant(UUID, connection: UUID?)
     case connection(UUID)
@@ -216,6 +283,7 @@ enum ActivityScope: Hashable {
 
     var title: String {
         switch self {
+        case .request(let link): link.source.rawValue + " · " + ApprovalReference.short(link.event)
         case .item(_, let title): title
         case .grant(let id, _): AccessTarget.grant(id).label
         case .connection(let id): AccessTarget.connection(id).label
@@ -227,12 +295,13 @@ enum ActivityScope: Hashable {
         switch self {
         case .item: L("返回条目")
         case .sshSelection: L("返回活动记录")
-        case .connection, .grant: L("返回访问管理")
+        case .connection, .grant, .request: L("返回访问管理")
         }
     }
 
     func matches(_ row: ActivityRecord) -> Bool {
         switch self {
+        case .request(let link): return row.id == link.rowID
         case .item(let id, _): return row.itemID == id
         case .grant(let id, let connection):
             guard case .access = row else { return false }
@@ -425,6 +494,7 @@ struct ActivityLinks {
 }
 
 struct ActivitySnapshot {
+    private(set) var boxID: UUID?
     private(set) var grantIssue: GrantReadIssue?
     private(set) var connectionFailed = false
     private struct GrantLink: Hashable {
@@ -499,7 +569,8 @@ struct ActivitySnapshot {
     }
 
     func filtered(source: ActivitySource?, outcome: ActivityOutcome?, scope: ActivityScope? = nil) -> [ActivityRecord] {
-        records.filter {
+        if case .request(let link) = scope, link.box != boxID { return [] }
+        return records.filter {
             (scope?.matches($0) ?? true) &&
             (source == nil || source == $0.source) &&
             (outcome == nil || outcome == $0.outcome)
@@ -545,6 +616,7 @@ struct ActivitySnapshot {
         let history = readSSH ? try? await store.sshSigningHistory(session) : nil
         let access = readAccess ? try? await store.cliAuditHistory(session) : nil
         var snapshot = ActivitySnapshot(ssh: history?.events, access: access?.events)
+        snapshot.boxID = session.box.id
         snapshot.track(history, source: .ssh)
         snapshot.track(access, source: .access)
         if !readSSH { snapshot.damage[.ssh] = previousDamage[.ssh] }
@@ -559,6 +631,9 @@ struct ActivitySnapshot {
                 state.connectionFailed = state.mcp == nil
             }
             snapshot.updateLinks(state)
+        }
+        guard !Task.isCancelled, !session.isExpired, await store.isCurrentSession(session) else {
+            return ActivitySnapshot(ssh: nil, access: nil)
         }
         return snapshot
     }
@@ -651,11 +726,11 @@ struct ActivityWorkspace<Sidebar: View>: View {
             // Back off only the damaged log. A manual refresh starts a fresh schedule.
             var retrySSH = ContinuousClock.now
             var retryAccess = retrySSH
-            while model.session == session && !Task.isCancelled {
+            while model.session == session && !session.isExpired && !Task.isCancelled {
                 let now = ContinuousClock.now
                 let next = await ActivitySnapshot.read(store, session: session,
                     readSSH: now >= retrySSH, readAccess: now >= retryAccess, previousDamage: snapshot?.damage ?? [:])
-                guard !Task.isCancelled, model.session == session else { return }
+                guard !Task.isCancelled, model.session == session, !session.isExpired, next.boxID == session.box.id else { return }
                 let filtered = next.filtered(source: state.source, outcome: state.outcome, scope: scope)
                 let initial = snapshot == nil
                 let previous = state.selection
@@ -720,6 +795,7 @@ struct ActivityWorkspace<Sidebar: View>: View {
             }
             HStack {
                 Text(L("活动记录")).font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                Text(session.box.name).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
                 if snapshot != nil {
                     Text(count.formatted()).monospacedDigit().foregroundStyle(.secondary)
                 }

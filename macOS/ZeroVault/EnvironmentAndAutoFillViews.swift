@@ -395,6 +395,7 @@ struct SystemEnvironmentSheet: View {
     let availableAlgorithms: [DeviceEnvelopeAlgorithm]
     let onEnrollAutoFill: (DeviceEnvelopeAlgorithm) -> Void
     let onDisableAutoFill: () -> Void
+    var diagnosticsOnly = false
     var readAutoFillEnabled: @MainActor () async -> Bool = { await ASCredentialIdentityStore.shared.state().isEnabled }
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var phase
@@ -471,7 +472,7 @@ struct SystemEnvironmentSheet: View {
                                     #endif
                                 }
                                 Spacer(minLength: 0)
-                                if item.id == "autofill", environmentConfigured, model.session != nil {
+                                if !diagnosticsOnly, item.id == "autofill", environmentConfigured, model.session != nil {
                                     autoFillControl
                                 }
                             }

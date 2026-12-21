@@ -70,7 +70,7 @@ struct SSHSignatureAction: View {
             if setupRequired {
                 Label(L("启用生物识别以签名…"), systemImage: "touchid")
             } else {
-                Label(L("验证本机 SSH 签名"), systemImage: "terminal")
+                Label(model.sockets == nil ? L("启动代理并验证 SSH 签名") : L("验证本机 SSH 签名"), systemImage: "terminal")
             }
         }
         .buttonStyle(.borderedProminent)
@@ -96,7 +96,14 @@ enum CLIPrompt: Identifiable {
 
     var isMCP: Bool { ActivitySource(access: source) == .mcp }
 
-    // One audit event spans both prompts. Each prompt keeps its own timeout and callbacks.
+    var targetBox: Box? {
+        switch self {
+        case .unlock(let request, _): request.target
+        case .approve(let request): request.box
+        }
+    }
+
+    // One audit event spans both prompts. The original deadline spans both prompts, but callbacks are distinct.
     var eventID: UUID {
         switch self {
         case .unlock(let request, _): request.id
@@ -144,7 +151,7 @@ extension VaultWorkspace {
                                update: (ApprovalUnlockShortcut) -> Void) async {
         let started = epoch
         func current() -> Bool {
-            !Task.isCancelled && epoch == started && selected == box && session == nil
+            !Task.isCancelled && epoch == started && unlockedSessions[box.id] == nil && (selected == box || canTargetCLI(box))
         }
         guard current(), let store, let status = try? await store.localUnlockStatus(box),
               current(), !status.requiresMasterPassword else { return }
@@ -224,8 +231,13 @@ struct CLIPromptView: View {
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
-                    details(vault: request.vault, set: request.set,
-                            argv0: request.source == "mcp_pair" ? "" : request.argv0, cwd: request.cwd)
+                    if let peer = request.peer {
+                        LabeledContent(L("调用进程"), value: "\(peer.identifier) · PID \(peer.pid)")
+                    }
+                    if let target = request.target {
+                        LabeledContent("UUID", value: target.id.uuidString)
+                    }
+                    LabeledContent(L("保险箱"), value: request.vault)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .textSelection(.enabled)
@@ -245,7 +257,7 @@ struct CLIPromptView: View {
             HStack {
                 Button(L("拒绝")) { model.answerCLI(prompt, .deny) }.keyboardShortcut(.cancelAction)
                 Spacer()
-                if model.cliBusy { ProgressView().controlSize(.small).accessibilityLabel(L("正在解锁")) }
+                if model.cliUnlockID == prompt.id { ProgressView().controlSize(.small).accessibilityLabel(L("正在解锁")) }
                 if shortcut.canUnlock {
                     Button(shortcut == .macPassword ? L("用 Mac 验证解锁") : L("用 Touch ID 解锁")) { submit(password: nil) }
                         .disabled(model.busy)
@@ -259,7 +271,7 @@ struct CLIPromptView: View {
         .task(id: prompt.id) {
             passwordFocused = true
             shortcut = .none
-            guard let box = model.selected else { return }
+            guard let box = request.target else { return }
             await model.observeUnlockShortcut(for: box) { shortcut = $0 }
         }
     }
@@ -276,6 +288,10 @@ struct CLIPromptView: View {
                             symbol: "terminal", deadline: model.approvalDeadlines[prompt.id], recordID: prompt.eventID)
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
+                    if let peer = request.peer {
+                        LabeledContent(L("调用进程"), value: "\(peer.identifier) · PID \(peer.pid)")
+                    }
+                    DisclosureGroup("UUID") { Text(request.box.id.uuidString).font(.callout.monospaced()) }
                     details(vault: request.box.name, set: request.set, argv0: request.argv.first ?? "", cwd: request.cwd)
                     CLIDeliveryDetails(scope: request.variables)
                     if request.argv.count > 1 {
@@ -340,14 +356,15 @@ struct SSHApprovalView: View {
     @State private var shortcut = ApprovalUnlockShortcut.none
     @FocusState private var passwordFocused: Bool
 
-    private var unlocked: Bool { model.session?.box == request.box }
+    private var unlocked: Bool { model.unlockedSessions[request.box.id]?.box == request.box }
 
     private var setup: Bool { request.requiresBiometricSetup }
     private var primaryTitle: String {
         if setup { return unlocked ? L("启用本箱生物识别…") : L("解锁并设置生物识别…") }
-        return unlocked ? L("允许本次") : L("解锁并允许本次")
+        return unlocked ? L("允许本次") : L("解锁保险箱")
     }
     private var approvalProblem: String? {
+        if setup, model.selected != request.box { return L("请切换到「%@」设置生物识别，再重新运行命令。", request.box.name) }
         if setup, model.panel != nil { return L("请先关闭保险箱中打开的表单。") }
         return model.sshBiometricProblem
     }
@@ -356,35 +373,37 @@ struct SSHApprovalView: View {
         let problem = approvalProblem
         let needsPassword = !unlocked && problem == nil
         VStack(alignment: .leading, spacing: 12) {
-            ApprovalHeading(title: setup ? L("SSH 签名需要生物识别") : L("允许本次 SSH 签名？"),
-                            subtitle: request.approvalPurpose, symbol: setup ? "touchid" : "signature",
+            ApprovalHeading(title: !unlocked ? L("解锁保险箱") : setup ? L("SSH 签名需要生物识别") : L("允许本次 SSH 签名？"),
+                            subtitle: unlocked ? request.approvalPurpose : "SSH · " + request.box.name, symbol: setup ? "touchid" : "signature",
                             deadline: model.approvalDeadlines[request.id])
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
                     LabeledContent(L("调用进程"), value: request.process)
-                    if let summary = request.selectionSummary {
+                    if unlocked, let summary = request.selectionSummary {
                         LabeledContent(L("SSH 选钥"), value: summary)
                     }
                     if let application = request.applicationName {
                         LabeledContent(L("发起应用"), value: application)
                     }
-                    switch request.purpose {
-                    case .login(let user, let knownHost):
-                        LabeledContent(L("用途"), value: L("SSH 登录 · %@", user))
-                        if let knownHost { LabeledContent(L("known_hosts 主机"), value: knownHost) }
-                    case .signature(let namespace):
-                        LabeledContent(L("用途"), value: namespace == "git" ? L("Git 签名") : L("SSHSIG · %@", namespace))
-                    case nil:
-                        Label(L("无法识别签名用途，请核对调用进程。"), systemImage: "exclamationmark.triangle")
-                            .foregroundStyle(VaultPalette.warning)
-                    }
                     LabeledContent(L("保险箱"), value: request.box.name)
-                    if let keyTitle = request.keyTitle {
-                        LabeledContent(L("密钥名称"), value: request.usedCertificate ? L("%@（证书）", keyTitle) : keyTitle)
-                    } else if request.usedCertificate {
-                        LabeledContent(L("身份类型"), value: L("SSH 证书"))
+                    if unlocked {
+                        switch request.purpose {
+                        case .login(let user, let knownHost):
+                            LabeledContent(L("用途"), value: L("SSH 登录 · %@", user))
+                            if let knownHost { LabeledContent(L("known_hosts 主机"), value: knownHost) }
+                        case .signature(let namespace):
+                            LabeledContent(L("用途"), value: namespace == "git" ? L("Git 签名") : L("SSHSIG · %@", namespace))
+                        case nil:
+                            Label(L("无法识别签名用途，请核对调用进程。"), systemImage: "exclamationmark.triangle")
+                                .foregroundStyle(VaultPalette.warning)
+                        }
+                        if let keyTitle = request.keyTitle {
+                            LabeledContent(L("密钥名称"), value: request.usedCertificate ? L("%@（证书）", keyTitle) : keyTitle)
+                        } else if request.usedCertificate {
+                            LabeledContent(L("身份类型"), value: L("SSH 证书"))
+                        }
+                        LabeledContent(L("公钥指纹")) { Text(request.fingerprint).font(.system(.footnote, design: .monospaced)) }
                     }
-                    LabeledContent(L("公钥指纹")) { Text(request.fingerprint).font(.system(.footnote, design: .monospaced)) }
                     LabeledContent(L("请求"), value: request.requestReference)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -412,7 +431,7 @@ struct SSHApprovalView: View {
                 Spacer()
                 if model.approvingSSH { ProgressView().controlSize(.small).accessibilityLabel(L("正在解锁")) }
                 if !unlocked && shortcut.canUnlock && !setup && problem == nil {
-                    Button(shortcut == .macPassword ? L("用 Mac 验证并允许") : L("用 Touch ID 并允许")) { submit(password: nil) }
+                    Button(shortcut == .macPassword ? L("使用 Mac 登录密码解锁") : L("使用 Touch ID 解锁")) { submit(password: nil) }
                         .disabled(model.busy)
                 }
                 if model.sshBiometricProblem != nil {
@@ -653,6 +672,7 @@ struct DeveloperSettings: View {
     @State private var knownHostsSelection: (Session, DeveloperSockets)?
     @State private var knownHostsError: String?
     @State private var confirmingStop = false
+    @AppStorage(VaultWorkspace.agentStartupKey) private var startOnLaunch = false
 
     private var executable: URL { Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/zv") }
 
@@ -660,11 +680,11 @@ struct DeveloperSettings: View {
         VStack(spacing: 0) {
             VStack(spacing: 16) {
                 HStack {
-                    VaultHeading(title: L("接入方式"), subtitle: model.selected?.name ?? "",
+                    VaultHeading(title: L("接入方式"), subtitle: L("本机 SSH、CLI 与 MCP 代理"),
                                  symbol: "terminal", color: VaultPalette.steel)
                         .lineLimit(1).truncationMode(.middle)
                     if model.sockets == nil {
-                        VaultBadge(title: L("代理未启动"), symbol: "circle")
+                        VaultBadge(title: model.agentStatusLabel, symbol: model.agentStartupError == nil ? "circle" : "exclamationmark.triangle")
                     } else {
                         VaultBadge(title: L("代理运行中"), symbol: "checkmark.circle.fill",
                                    foreground: VaultPalette.success, tint: VaultPalette.success)
@@ -680,9 +700,9 @@ struct DeveloperSettings: View {
             .padding(.horizontal, 22).padding(.top, 20).padding(.bottom, 14)
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    if let error = model.error { warning(error) }
-                    if model.sockets == nil {
-                        Text(L("启动本机代理后，SSH、CLI 和 MCP 才能连接此保险箱。"))
+                    if let error = model.agentStartupError { warning(error) }
+                    if model.session == nil {
+                        Text(L("无需解锁即可配置连接。使用凭证前，请解锁目标保险箱。"))
                             .font(.callout).foregroundStyle(.secondary)
                     }
                     switch section {
@@ -720,24 +740,24 @@ struct DeveloperSettings: View {
     private var footer: some View {
         HStack(spacing: 12) {
             if model.sockets != nil {
-                Button(L("停止并锁定…")) { confirmingStop = true }
-                    .confirmationDialog(L("停止本机代理并锁定当前保险箱？"), isPresented: $confirmingStop,
+                Button(L("停止代理…")) { confirmingStop = true }
+                    .confirmationDialog(L("停止本机代理？"), isPresented: $confirmingStop,
                                         titleVisibility: .visible) {
-                        Button(L("停止并锁定"), role: .destructive) {
-                            model.stopSockets()
-                            model.lock()
-                            dismiss()
-                        }
+                        Button(L("停止代理"), role: .destructive) { model.stopSockets() }
                         Button(L("取消"), role: .cancel) {}
+                    } message: {
+                        Text(L("将断开所有保险箱的代理连接并取消待处理请求。保险箱保持解锁，启动偏好不变。"))
                     }
             } else {
-                Button(L("启动本机代理")) { model.startSockets() }
+                Button(model.agentStartupError == nil ? L("启动本机代理") : L("重试")) { model.startSockets() }
                     .buttonStyle(.borderedProminent)
-                    .disabled(model.session == nil)
             }
+            Toggle(L("随 ZeroVault 启动"), isOn: $startOnLaunch)
+                .toggleStyle(.checkbox)
             Spacer()
             if model.pendingApprovalCount > 0 {
-                Button(action: model.showApprovalInbox) {
+                let ids = model.approvalIDs
+                Button { model.showApprovalInbox(matching: ids) } label: {
                     Label(L("待审批（%d）", model.pendingApprovalCount), systemImage: "bell.badge.fill")
                 }
             }
@@ -774,12 +794,22 @@ struct DeveloperSettings: View {
     }
 
     @ViewBuilder private var ssh: some View {
+        let agentURL = model.sockets?.agentURL ?? VaultWorkspace.agentDirectory.appendingPathComponent("agent.sock")
         HStack {
             Text(L("SSH 代理")).font(.headline)
             Spacer()
             if model.session != nil {
                 Button(L("查看 SSH 签名历史"), action: showSSHActivity).buttonStyle(.link)
             }
+        }
+        if let active = model.session {
+            Toggle(L("在普通 SSH 代理中提供「%@」的身份", active.box.name),
+                   isOn: Binding(get: { model.allowsOrdinarySSH }, set: { model.setOrdinarySSH($0, for: active) }))
+            Text(L("本机客户端可枚举已解锁箱的可用公钥。重复身份不会列出，请关闭其中一个箱的身份或使用限钥代理。"))
+                .font(.callout).foregroundStyle(.secondary)
+        } else {
+            Text(L("请先选择并解锁目标保险箱，再运行 Git 或 SSH。全锁后需重新解锁才能选钥。"))
+                .font(.callout).foregroundStyle(.secondary)
         }
         group {
             option(L("OpenSSH 密钥选择文件"),
@@ -788,7 +818,7 @@ struct DeveloperSettings: View {
                 Button(model.sshIdentityFiles == nil ? L("生成") : L("移除")) {
                     model.setSSHIdentityFilesEnabled(model.sshIdentityFiles == nil)
                 }
-                .disabled(model.session == nil || model.sockets == nil)
+                .disabled(!model.allowsOrdinarySSH || model.sockets == nil)
                 .accessibilityLabel(model.sshIdentityFiles == nil ? L("生成 OpenSSH 选钥文件") : L("清除 OpenSSH 选钥文件"))
             }
             if let error = model.sshIdentityFilesError { warning(error).padding(.bottom, 10) }
@@ -809,15 +839,13 @@ struct DeveloperSettings: View {
                 }
             }
             if let knownHostsError { warning(knownHostsError).padding(.bottom, 10) }
-            if let sockets = model.sockets {
-                Divider()
-                SetupValue(title: "SSH_AUTH_SOCK", value: sockets.agentURL.path, symbol: "point.3.connected.trianglepath.dotted")
-            }
+            Divider()
+            SetupValue(title: "SSH_AUTH_SOCK", value: agentURL.path, symbol: "point.3.connected.trianglepath.dotted")
         }
         if model.hasSkippedSSHKeys {
             warning(L("部分 SSH 密钥未列出。请检查密钥和证书是否有效、是否有重复公钥或未解决的版本冲突。"))
         }
-        SSHAgentGuide(agent: model.sockets?.agentURL)
+        SSHAgentGuide(agent: agentURL)
         if model.sockets == nil {
             Label(L("SSH 签名逐次验证，不保留可复用的签名授权。"), systemImage: "signature")
                 .font(.callout).foregroundStyle(VaultPalette.teal)
@@ -830,10 +858,9 @@ struct DeveloperSettings: View {
             SetupValue(title: L("zv 命令"), value: executable.path, symbol: "terminal")
             Divider()
             SetupValue(title: L("添加到 PATH 的目录"), value: executable.deletingLastPathComponent().path, symbol: "folder")
-            if let sockets = model.sockets {
-                Divider()
-                SetupValue(title: "ZV_SOCKET", value: sockets.cliURL.path, symbol: "point.3.connected.trianglepath.dotted")
-            }
+            Divider()
+            let endpoint = model.sockets?.cliURL ?? VaultWorkspace.agentDirectory.appendingPathComponent("cli.sock")
+            SetupValue(title: "ZV_SOCKET", value: endpoint.path, symbol: "point.3.connected.trianglepath.dotted")
         }
         Text(L("将上方目录加入 PATH 后，在终端运行 zv doctor 检查连接。只有自定义连接路径时才需设置 ZV_SOCKET。"))
             .font(.callout).foregroundStyle(.secondary).textSelection(.enabled)

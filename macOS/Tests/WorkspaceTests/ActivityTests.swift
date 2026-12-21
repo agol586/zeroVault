@@ -14,6 +14,109 @@ final class ActivityTests: XCTestCase {
                       item: nil, variables: [action], argv0: "fixture", cwd: "/tmp/demo")
     }
 
+    func testRequestLinksRejectAnotherVaultAndChannelWithSameEventID() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try VaultStore(directory: root, directoryKey: SymmetricKey(size: .bits256))
+        let a = try await store.createAndUnlock(name: "Mock A", password: "mock activity passphrase")
+        let b = try await store.createAndUnlock(name: "Mock B", password: "mock activity passphrase")
+        let id = UUID()
+        let first = access("zv", id: id, box: a.box.id, result: .denied)
+        try await store.recordCLI(first, box: a.box)
+        do {
+            try await store.recordCLI(first, box: b.box)
+            XCTFail("A foreign event must not be written")
+        } catch VaultError.invalid {}
+        try await store.recordCLI(access("zv", id: id, box: b.box.id, result: .unfinished), box: b.box)
+        let link = ApprovalActivity(box: a.box.id, source: .cli, event: id)
+        let logA = await ActivitySnapshot.read(store, session: a)
+        let logB = await ActivitySnapshot.read(store, session: b)
+        XCTAssertEqual(logA.filtered(source: nil, outcome: nil, scope: .request(link)).map(\.outcome), [.denied])
+        XCTAssertTrue(logB.filtered(source: nil, outcome: nil, scope: .request(link)).isEmpty)
+        for channel in [ActivitySource.mcp, .ssh] {
+            let other = ApprovalActivity(box: a.box.id, source: channel, event: id)
+            XCTAssertTrue(logA.filtered(source: nil, outcome: nil, scope: .request(other)).isEmpty)
+        }
+        await store.lock(a.box)
+        let stale = await ActivitySnapshot.read(store, session: a)
+        XCTAssertTrue(stale.records.isEmpty)
+        let remaining = try await store.cliAudit(b)
+        XCTAssertEqual(remaining.map(\.result), [.unfinished])
+    }
+
+    func testApprovalActivityReturnAndOriginExpiry() async throws {
+        let suite = UUID().uuidString
+        let root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent(suite)
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let model = makeWorkspace()
+        defer {
+            model.stopSockets()
+            model.lock()
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let store = try VaultStore(directory: root.appendingPathComponent("data"), directoryKey: .init(size: .bits256))
+        let a = try await store.createAndUnlock(name: "Mock A", password: "mock activity passphrase")
+        let b = try await store.createAndUnlock(name: "Mock B", password: "mock activity passphrase")
+        let item = UUID()
+        for session in [a,b] {
+            try await store.save(Entry(kind: .environment, title: "demo", secret: "KEY=mock-sensitive"),
+                                 item: item, parents: [], session: session)
+        }
+        defaults.set(true, forKey: "MultiVault.Sample.KeepUnlocked")
+        model.enableMultiVaultTesting(defaults: defaults)
+        model.ready = true
+        model.store = store
+        model.boxes = [a.box,b.box]
+        model.selected = a.box
+        model.session = a
+        XCTAssertTrue(model.retainBackgroundSession(b))
+        model.startSockets(directory: root.appendingPathComponent("agent"))
+        let host = try XCTUnwrap(model.sockets?.cli)
+        let request = RunRequest(vault: b.box.name, set: "demo", argv: ["/usr/bin/env"], cwd: "/tmp",
+                                 directoryID: String(repeating: "a", count: 32))
+        let client = Task { try await store.releaseEnvironment(request, host: host) }
+        defer { client.cancel() }
+        func waitUntil(_ predicate: () -> Bool) async throws {
+            let limit = ContinuousClock.now + .seconds(8)
+            while !predicate() && ContinuousClock.now < limit { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertTrue(predicate())
+        }
+        try await waitUntil { model.cliPrompt != nil }
+        let prompt = try XCTUnwrap(model.cliPrompt)
+        let link = try XCTUnwrap(model.approvalLink(prompt.id))
+        XCTAssertEqual(link.box, b.box.id)
+        let deadline = model.approvalDeadlines[prompt.id]
+        for expire in [false,true] {
+            model.visitActivity(link, from: a)
+            try await waitUntil { model.session == b }
+            let page = try XCTUnwrap(model.activityDestination(for: b))
+            XCTAssertEqual(page.current.activity.selection, link.rowID)
+            let snapshot = await ActivitySnapshot.read(store, session: b)
+            XCTAssertEqual(snapshot.filtered(source: nil, outcome: nil, scope: page.current.activity.scope).count, 1)
+            if expire { model.lockSession(a) }
+            model.returnFromActivity(link)
+            try await waitUntil { !model.busy }
+            XCTAssertEqual(model.selected, a.box)
+            if expire {
+                XCTAssertNil(model.session)
+                XCTAssertTrue(model.heads.isEmpty)
+                XCTAssertNil(model.activityTrip)
+            } else {
+                XCTAssertEqual(model.session, a)
+                XCTAssertEqual(model.activityDestination(for: a)?.current.access.returningRequest, link)
+            }
+            XCTAssertEqual(model.approvalDeadlines[prompt.id], deadline)
+        }
+        model.answerCLI(prompt, .deny)
+        do { _ = try await client.value; XCTFail("Denied command received credentials") }
+        catch CLIError.refused {}
+        let events = try await store.cliAudit(b)
+        XCTAssertEqual(events.first?.id, link.event)
+        XCTAssertEqual(events.first?.result, .denied)
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(events), as: UTF8.self).contains("mock-sensitive"))
+    }
+
     func testInboxAndActivityUseTheSameOperationWithoutRequestDetails() {
         defer { L10n.setOverride(.system) }
         let box = Box(id: UUID(), name: "Mock")

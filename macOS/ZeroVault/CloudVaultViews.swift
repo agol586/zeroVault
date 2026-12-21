@@ -6,22 +6,34 @@ struct CloudAccounts: View {
     @ObservedObject var model: VaultWorkspace
     @Environment(\.dismiss) private var dismiss
     @State private var problem: String?
+    @State private var showingICloudImport = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             VaultHeading(title: L("云账号"), subtitle: "", symbol: "icloud")
             Form {
                 Section("iCloud") {
-                    if model.cloud == nil {
+                    switch model.iCloudServiceState {
+                    case .unavailable:
                         Text(L("此构建无法使用 iCloud。"))
-                    } else if let summary = model.iCloudAccountSummary {
-                        Text(summary)
-                    } else if let error = model.iCloudAccountError {
-                        Text(error).foregroundStyle(.secondary)
-                    } else {
+                    case .checking:
                         ProgressView(L("正在检查 iCloud 账号…"))
+                    case .connected(let summary):
+                        LabeledContent(model.iCloudServiceStatus, value: summary)
+                        ForEach(model.boxes.filter { model.pendingICloudUpdates.contains($0.id) && model.unlockedSessions[$0.id] == nil }, id: \.id) { box in
+                            LabeledContent(box.name, value: L("有更新，解锁后同步"))
+                        }
+                        Button(L("从云端添加保险箱…")) { showingICloudImport = true }
+                    case .signedOut:
+                        Text(L(VaultSyncError.signedOut))
+                    case .offline:
+                        Text(L("离线"))
+                    case .needsAttention(let error):
+                        Text(error).foregroundStyle(.secondary)
                     }
                     if model.cloud != nil {
+                        Button(L("重新检查")) { Task { await model.refreshICloudAccount() } }
+                            .disabled(model.iCloudServiceState == .checking)
                         Text(L("在系统设置中管理 iCloud 账号。"))
                             .font(.footnote).foregroundStyle(.secondary)
                     }
@@ -52,7 +64,12 @@ struct CloudAccounts: View {
         .frame(width: 440, height: 380)
         #endif
         .interactiveDismissDisabled(model.googleDriveAccountBusy)
-        .task { await model.refreshICloudAccount() }
+        .sheet(isPresented: $showingICloudImport) {
+            CloudVaultImport(model: model, backend: .cloudKit).modifier(SheetPrivacy())
+        }
+        .task {
+            if model.iCloudServiceState != .checking { await model.refreshICloudAccount() }
+        }
         .task { await model.refreshGoogleDriveAccount() }
     }
 
@@ -112,6 +129,11 @@ struct VaultSyncSettings: View {
                     } else if let error = model.vaultSyncSettingsError {
                         Text(error).foregroundStyle(VaultPalette.danger)
                         Button(L("重新检查")) { Task { await loadSettings(session) } }
+                    } else if model.vaultSyncSummary?.removalPending == true {
+                        Text(L("删除结果未知。本箱同步已暂停，请在原 iCloud 账号下核对副本。"))
+                        if let target = model.cloudCopyTarget {
+                            Button(L("核对 iCloud 副本…")) { removal = target }
+                        }
                     } else if model.vaultSyncSummary?.remoteMissing == true || model.syncState == .remoteMissing {
                         recovery
                     } else if let source = model.vaultSyncBackend, source != backend {
@@ -120,6 +142,9 @@ struct VaultSyncSettings: View {
                         syncControls(for: session)
                     }
                     Section {
+                        if let notice = model.lastSyncNotice {
+                            Text(notice).font(.callout).foregroundStyle(.secondary)
+                        }
                         VaultIdentifier(L("保险箱 ID"), session.box.id)
                     }
                 }.formStyle(.grouped).disabled(model.cloudBusy)
@@ -156,7 +181,8 @@ struct VaultSyncSettings: View {
         .sheet(item: $removal) { target in
             let form = CloudCopyRemovalSheet(model: model, target: target) {
                 problem = nil
-                removed = true
+                removed = model.vaultSyncSummary == nil
+                if !removed { problem = L("iCloud 副本仍在。本箱同步保持暂停。") }
                 removal = nil
             }.modifier(SheetPrivacy())
             #if os(macOS)
@@ -296,10 +322,11 @@ struct CloudCopyRemovalSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Label(L("删除 iCloud 副本？"), systemImage: "icloud.slash").font(.headline)
+            Label(target.paused.removalPending ? L("核对 iCloud 副本") : L("删除 iCloud 副本？"), systemImage: "icloud.slash").font(.headline)
             Text(verbatim: target.session.box.name).font(.title3.bold()).textSelection(.enabled)
             VaultIdentifier(L("保险箱 ID"), target.session.box.id)
-            Text(L("仅保留本机保险箱。云端条目和历史将永久删除，未下载的改动会丢失。请先暂停其他设备的同步并核对备份。"))
+            LabeledContent(L("账号"), value: "iCloud · " + target.paused.accountLabel)
+            Text(target.paused.removalPending ? L("仅查询原账号的副本状态，不会再次删除。") : L("仅保留本机保险箱。云端条目和历史将永久删除，未下载的改动会丢失。请先暂停其他设备的同步并核对备份。"))
                 .fixedSize(horizontal: false, vertical: true)
             if model.unreadableRevisions > 0 {
                 Label(L("本机有无法读取的记录。请先确认其他设备或备份中有完整副本。"), systemImage: "exclamationmark.triangle")
@@ -315,7 +342,7 @@ struct CloudCopyRemovalSheet: View {
                 if submitting { ProgressView().controlSize(.small) }
                 Spacer()
                 Button(L("取消")) { dismiss() }.keyboardShortcut(.cancelAction).disabled(submitting)
-                Button(L("删除 iCloud 副本"), role: .destructive, action: submit)
+                Button(target.paused.removalPending ? L("核对 iCloud 副本") : L("删除 iCloud 副本"), role: target.paused.removalPending ? nil : .destructive, action: submit)
                     .disabled(submitting || password.isEmpty || model.cloudBusy || !model.matchesCloudCopy(target))
             }
         }
@@ -403,9 +430,9 @@ struct CloudVaultImport: View {
     @State private var problem: String?
     @State private var transfer: Task<Void, Never>?
 
-    init(model: VaultWorkspace) {
+    init(model: VaultWorkspace, backend: SyncBackendKind? = nil) {
         self.model = model
-        _backend = State(initialValue: model.activeSyncBackend)
+        _backend = State(initialValue: backend ?? model.activeSyncBackend)
     }
 
     private var query: Query {
@@ -502,7 +529,7 @@ struct CloudVaultImport: View {
                     if let match = proof?[id] {
                         CloudImportRow(match: match, importVault: importVault)
                     } else {
-                        Text(String(id.uuidString.prefix(8))).font(.body.monospaced())
+                        VaultIdentifier(L("保险箱 ID"), id)
                     }
                 }
             }

@@ -233,7 +233,7 @@ final class SharedVaultWorkspaceTests: XCTestCase {
         let owner = try await workspace(files.appendingPathComponent("owner"), cloud: ownerCloud)
         let viewer = try await workspace(files.appendingPathComponent("viewer"), cloud: viewerCloud)
         let shared = owner.sharedVaults, reading = viewer.sharedVaults
-        let menu = VaultWindow(model: owner).hostedOperationsMenu()
+        let menu = VaultWindow(model: owner).hostedSwitcher()
         let actions = try XCTUnwrap(menu.items.first?.submenu)
         let entry = try XCTUnwrap(actions.item(withTitle: L("共享保险箱…")))
         actions.performActionForItem(at: actions.index(of: entry))

@@ -15,7 +15,7 @@ import VaultCore
               let container = Bundle.main.object(forInfoDictionaryKey: "ZeroVaultCloudContainer") as? String,
               notification.containerIdentifier == container else { return false }
         let root = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: false)
-        let core = try VaultStore(directory: root.appendingPathComponent("ZeroVault/Vaults"))
+        let core = try VaultStore(directory: VaultWorkspace.vaultDirectory(in: root))
         let cloud = try CloudVaultSync(containerID: container, store: core)
         let received = try await cloud.receivePush(zoneName: zone.zoneName)
         NotificationCenter.default.post(name: .zeroVaultCloudChanged, object: zone.zoneName)
@@ -301,17 +301,17 @@ struct ZeroVaultApp: App {
             .defaultSize(width: 1400, height: 806)
             .commands {
                 SidebarCommands()
-                VaultCommands()
+                VaultCommands(model: workspace)
             }
         MenuBarExtra {
             VaultMenu(model: workspace)
                 .environment(\.locale, activeLanguage.locale)
                 .environment(\.appLanguage, activeLanguage)
         } label: {
-            Label(appName, systemImage: workspace.pendingApprovalCount == 0 ? "lock.shield" : "\(workspace.pendingApprovalCount).circle.fill")
-                .accessibilityLabel(workspace.pendingApprovalCount == 0
+            Label(appName, systemImage: workspace.visibleApprovalCount == 0 ? "lock.shield" : "\(workspace.visibleApprovalCount).circle.fill")
+                .accessibilityLabel(workspace.visibleApprovalCount == 0
                     ? appName
-                    : appName + " · " + L("待审批（%d）", workspace.pendingApprovalCount))
+                    : appName + " · " + L("待审批（%d）", workspace.visibleApprovalCount))
         }
         #else
         WindowGroup { VaultWindow() }
@@ -337,18 +337,36 @@ extension FocusedValues {
 }
 
 private struct VaultCommands: Commands {
+    @ObservedObject var model: VaultWorkspace
+    @Environment(\.openWindow) private var openWindow
     @FocusedValue(\.vaultActions) private var actions
     @AppStorage(AppLanguage.storageKey) private var languageRaw = AppLanguage.system.rawValue
     var body: some Commands {
         let _ = L10n.setOverride(AppLanguage(rawValue: languageRaw) ?? .system)
+        CommandGroup(replacing: .appSettings) {
+            Button(L("设置…")) {
+                model.openService(.settings) { openWindow(id: "vault") }
+            }.keyboardShortcut(",").disabled(!model.canOpenServices)
+        }
         CommandGroup(replacing: .newItem) {
             Button(L("新建条目…")) { actions?.create() }
                 .keyboardShortcut("n").disabled(actions?.model.canModifyEntries != true)
             Button(L("新建保险箱…")) { actions?.model.panel = .create }
                 .keyboardShortcut("n", modifiers: [.command, .shift]).disabled(actions == nil)
         }
+        #if DEBUG
+        CommandMenu(L("开发")) {
+            Button(L("在 DefaultVault 生成各类型示例条目"), action: model.generateDebugSamples)
+                .disabled(actions == nil)
+            Button(L("CloudKit 共享验收…")) { CloudKitShareProbe.shared.presented = true }
+                .disabled(actions == nil || model.cloud == nil)
+        }
+        #endif
         CommandMenu(L("保险箱")) {
+            Button(L("锁定全部保险箱"), action: model.lock)
+                .keyboardShortcut("l", modifiers: [.command, .option]).disabled(!model.canLockAll)
             if let actions {
+                let origin = actions.model.unlockSelection
                 Picker(L("切换保险箱"), selection: Binding(get: { actions.model.selected?.id }, set: { id in
                     if let box = actions.model.boxes.first(where: { $0.id == id }) { actions.model.select(box) }
                 })) {
@@ -356,9 +374,9 @@ private struct VaultCommands: Commands {
                 }.disabled(actions.model.boxes.isEmpty)
                 Button(L("命令面板"), action: actions.command).keyboardShortcut("k").disabled(actions.model.session == nil)
                 Button(L("搜索当前保险箱"), action: actions.search).keyboardShortcut("f").disabled(actions.model.heads.isEmpty)
-                Button(L("锁定当前保险箱")) { actions.model.lock() }.keyboardShortcut("l").disabled(actions.model.session == nil)
+                Button(L("锁定当前保险箱")) { if model.unlockSelection == origin { model.lockCurrent() } }.keyboardShortcut("l").disabled(actions.model.session == nil)
                 Divider()
-                Button(L("导出当前箱备份…")) { actions.model.panel = .backup }.disabled(actions.model.session == nil)
+                Button(L("导出当前箱备份…")) { if model.acceptsVaultAction(origin) { model.panel = .backup } }.disabled(actions.model.session == nil)
                 Button(L("从备份恢复…"), action: actions.restore)
             }
         }
