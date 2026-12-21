@@ -362,6 +362,89 @@ final class CLIAuthorizationTests: XCTestCase {
         XCTAssertEqual(script.approvals.first?.variables, ["--file-var DB_FILE=DB_PASSWORD", "--map API_TOKEN=TOKEN"])
     }
 
+    func testCLIReleaseRejectsRevokedGrantEvenAfterReplacement() async throws {
+        for tier in [CLIApprovalDecision.session, .always] {
+            let f = try await fixture()
+            defer { try? FileManager.default.removeItem(at: f.root) }
+            let script = Script([tier, tier], current: f.session)
+            let first = try await f.store.prepareCLIRelease(request(), host: script.host)
+            let reused = try await f.store.prepareCLIRelease(request(), host: script.host)
+            XCTAssertEqual(reused.attempt.trace.grantID, first.attempt.id)
+            try await f.store.revokeGrant(first.attempt.id, session: f.session)
+            let replacement = try await f.store.prepareCLIRelease(request(), host: script.host)
+            for pending in [first, reused] {
+                do {
+                    try await f.store.validateCLIRelease(pending, set: "dev")
+                    XCTFail("A replacement grant authorized a pending reply")
+                } catch CLIError.refused {}
+                let audit = try await f.store.cliAudit(f.session)
+                XCTAssertEqual(audit.first { $0.id == pending.attempt.id }?.result, .denied)
+            }
+            try await f.store.validateCLIRelease(replacement, set: "dev")
+        }
+    }
+
+    func testCLIReleaseRejectsExpiredGrantAfterSocketPreparation() async throws {
+        let clock = OSAllocatedUnfairLock(initialState: Date())
+        let f = try await fixture(now: { clock.withLock { $0 } })
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let script = Script([.session], current: f.session)
+        let release = try await f.store.prepareCLIRelease(request(), host: script.host)
+        clock.withLock { $0.addTimeInterval(VaultStore.cliSessionTTL + 1) }
+        do {
+            try await f.store.validateCLIRelease(release, set: "dev")
+            XCTFail("Expired grant authorized delivery")
+        } catch CLIError.refused {}
+        let audit = try await f.store.cliAudit(f.session)
+        XCTAssertTrue(audit.contains { $0.result == .expired && $0.trace?.grantID == release.attempt.id })
+    }
+
+    #if os(macOS)
+    func testCombinedCLISocketSetupFailureCorrectsOriginalAudit() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        // agent.sock fits in sun_path, but the longer scoped socket name does not.
+        let directory = f.root.appendingPathComponent(String(repeating: "s", count: 90 - f.root.path.utf8.count))
+        let sockets = try DeveloperSockets(directory: directory, store: f.store, session: f.session)
+        defer { sockets.stop() }
+        let key = Entry(kind: .ssh, title: "deploy", secret: try SSHIdentity.generate(.ed25519))
+        try await f.store.save(key, item: UUID(), parents: [], session: f.session)
+        let req = RunRequest(vault: f.session.box.name, set: "dev", argv: ["/usr/bin/git"], cwd: "/mock",
+                             directoryID: String(repeating: "b", count: 32), sshKey: "deploy")
+        let release = try await f.store.prepareCLIRelease(req, host: Script([.once], current: f.session).host)
+        do {
+            try await sockets.sendCLIRelease(release, set: req.set, fd: -1, pid: getpid())
+            XCTFail("Scoped socket unexpectedly fit")
+        } catch VaultError.io {}
+        let audit = try await f.store.cliAudit(f.session)
+        XCTAssertEqual(audit.filter { $0.id == release.attempt.id }.map(\.result), [.failed])
+    }
+
+    func testCombinedCLIReplyOverLimitCorrectsAuditAndClosesSocket() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let directory = f.root.appendingPathComponent("s")
+        let sockets = try DeveloperSockets(directory: directory, store: f.store, session: f.session)
+        defer { sockets.stop() }
+        let key = Entry(kind: .ssh, title: "deploy", secret: try SSHIdentity.generate(.ed25519))
+        try await f.store.save(key, item: UUID(), parents: [], session: f.session)
+        // The values alone fit, but the scoped socket path exceeds the reply limit.
+        let entry = Entry(kind: .environment, title: "large", secret: "TOKEN=" + String(repeating: "x", count: 1_048_576 - 48))
+        try await f.store.save(entry, item: UUID(), parents: [], session: f.session)
+        let req = RunRequest(vault: f.session.box.name, set: entry.title, argv: ["/usr/bin/git"], cwd: "/mock",
+                             directoryID: String(repeating: "b", count: 32), sshKey: key.title)
+        let release = try await f.store.prepareCLIRelease(req, host: Script([.once], current: f.session).host)
+        do {
+            try await sockets.sendCLIRelease(release, set: req.set, fd: -1, pid: getpid())
+            XCTFail("Oversized payload accepted")
+        } catch AssetError.environment {}
+        let audit = try await f.store.cliAudit(f.session)
+        XCTAssertEqual(audit.filter { $0.id == release.attempt.id }.map(\.result), [.failed])
+        let files = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        XCTAssertFalse(files.contains { $0.hasPrefix("s-") })
+    }
+    #endif
+
     func testCLICombinedReleasePinsSessionAndBothRevisions() async throws {
         let f = try await fixture()
         defer { try? FileManager.default.removeItem(at: f.root) }

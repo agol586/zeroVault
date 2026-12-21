@@ -367,23 +367,8 @@ public final class DeveloperSockets: @unchecked Sendable {
                                     response = try JSONEncoder().encode(result)
                                     guard await active() else { throw CLIError.refused }
                                 case "run":
-                                    struct Delivery: Encodable {
-                                        let values: [String: String]
-                                        let socket: String?
-                                    }
                                     let release = try await self.store.prepareCLIRelease(request, host: caller)
-                                    let scoped = try release.ssh.map { try self.scopedSocket(grant: $0, owner: fd) }
-                                    defer { if let scoped { self.removeScopedSocket(scoped.0, scoped.1) } }
-                                    let payload = try JSONEncoder().encode(Delivery(values: release.values, socket: scoped?.0.path))
-                                    guard payload.count <= 1_048_576, try self.verifyPeer(fd, agent: false).pid == peer.pid else {
-                                        throw CLIError.refused
-                                    }
-                                    try await self.store.validateCLIRelease(release, set: request.set)
-                                    guard !Task.isCancelled, !self.isStopped, !self.peerDisconnected(fd) else { return }
-                                    await finish(payload)
-                                    if let grant = release.ssh {
-                                        await self.monitorSelection(grant, owner: fd)
-                                    }
+                                    try await self.sendCLIRelease(release, set: request.set, fd: fd, pid: peer.pid)
                                     return
                                 default: throw AssetError.environment
                                 }
@@ -404,6 +389,36 @@ public final class DeveloperSockets: @unchecked Sendable {
             } catch { return }
         }
     }
+
+    func sendCLIRelease(_ release: VaultStore.CLIRelease, set: String, fd: Int32, pid: pid_t) async throws {
+        struct Delivery: Encodable {
+            let values: [String: String]
+            let socket: String?
+        }
+        var scoped: (URL, DispatchSourceRead)?
+        defer { if let scoped { removeScopedSocket(scoped.0, scoped.1) } }
+        let payload: Data
+        do {
+            scoped = try release.ssh.map { try scopedSocket(grant: $0, owner: fd) }
+            payload = try JSONEncoder().encode(Delivery(values: release.values, socket: scoped?.0.path))
+            guard payload.count <= 1_048_576 else { throw AssetError.environment }
+            guard try verifyPeer(fd, agent: false).pid == pid else { throw CLIError.refused }
+        } catch {
+            await store.failCLIRelease(release, error: error)
+            throw error
+        }
+        try await store.validateCLIRelease(release, set: set)
+        do {
+            guard !Task.isCancelled, !isStopped, !peerDisconnected(fd) else { throw CancellationError() }
+            try sendBytes(SSHWire.field(payload), fd: fd)
+        } catch {
+            // A partial write must not be followed by another response frame.
+            await store.failCLIRelease(release, error: error)
+            return
+        }
+        if let grant = release.ssh { await monitorSelection(grant, owner: fd) }
+    }
+
     private var isStopped: Bool {
         guardLock.lock()
         defer { guardLock.unlock() }

@@ -657,7 +657,9 @@ extension VaultStore {
     }
 
     public func releaseEnvironment(_ request: RunRequest, host: CLIHost) async throws -> [String:String] {
-        try await prepareCLIRelease(request, host: host).values
+        let release = try await prepareCLIRelease(request, host: host)
+        try validateCLIRelease(release, set: request.set)
+        return release.values
     }
 
     struct CLIRelease: Sendable {
@@ -673,13 +675,29 @@ extension VaultStore {
             try Task.checkCancellation()
             guard try usable(.environment, release.session).named[set]?.id == release.revision else { throw VaultError.changed }
             if let ssh = release.ssh, try !matchesSSHScope(ssh) { throw VaultError.changed }
+            let session = release.session
+            let grantID = release.attempt.trace.grantID
+            switch release.attempt.tier {
+            case .once: break
+            case .session:
+                pruneExpiredGrants(session)
+                guard let grantID, cliGrants[session]?.contains(where: { $0.id == grantID }) == true
+                else { throw CLIError.refused }
+            case .always:
+                guard let grantID, try readCLIRules(Database(url(session.box.name)), box: session.box)
+                    .items.contains(where: { $0.id == grantID }) else { throw CLIError.refused }
+            case nil: throw CLIError.refused
+            }
         } catch {
-            // Encoding the reply and opening its optional socket crossed an actor boundary.
-            // Correct the original event when no bytes could be delivered.
-            var attempt = release.attempt
-            recordRefusal(error, vault: release.session.box.name, attempt: &attempt)
+            failCLIRelease(release, error: error)
             throw error
         }
+    }
+
+    // Correct the original event when the prepared reply cannot be delivered.
+    func failCLIRelease(_ release: CLIRelease, error: Error) {
+        var attempt = release.attempt
+        recordRefusal(error, vault: release.session.box.name, attempt: &attempt)
     }
 
     func prepareCLIRelease(_ request: RunRequest, host: CLIHost) async throws -> CLIRelease {
