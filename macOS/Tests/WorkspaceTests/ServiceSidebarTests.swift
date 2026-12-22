@@ -102,12 +102,12 @@ final class ServiceSidebarTests: XCTestCase {
         model.session = session
         await model.checkICloudAccount { ("mock", []) }
         await model.refreshCloudDomain(session)
-        XCTAssertEqual(model.cloudConnectionStatus, L("本箱未启用同步"))
+        XCTAssertEqual(model.vaultSyncPresentation, .off)
         XCTAssertEqual(model.iCloudServiceStatus, L("已连接"))
         try await store.enableSync(session, account: "mock")
         try await store.pauseSync(session.box)
         await model.refreshCloudDomain(session)
-        XCTAssertEqual(model.cloudConnectionStatus, L("本箱已暂停同步"))
+        XCTAssertEqual(model.vaultSyncPresentation, .paused)
         XCTAssertEqual(model.iCloudServiceStatus, L("已连接"))
         model.startSockets(directory: root.appendingPathComponent("agent"))
         let sockets = try XCTUnwrap(model.sockets)

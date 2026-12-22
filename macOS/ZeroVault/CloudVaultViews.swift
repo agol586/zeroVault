@@ -28,22 +28,30 @@ struct CloudSyncSheet: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(verbatim: box.name).font(.headline).lineLimit(1).truncationMode(.middle)
                         .help(box.name).textSelection(.enabled)
-                    VaultIDRow(id: box.id)
+                    if model.boxes.contains(where: { $0.id != box.id && VaultName.key($0.name) == VaultName.key(box.name) }) {
+                        CloudShortID(id: box.id)
+                    } else {
+                        DisclosureGroup(L("保险箱详情")) { CloudShortID(id: box.id) }
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             switch page {
             case .accounts:
-                CloudAccounts(model: model)
+                CloudAccounts(model: model, openVault: { box in
+                    if model.session?.box.id == box.id { page = .vault }
+                    else { model.select(box); dismiss() }
+                })
             case .vault:
                 if let session = model.session, !session.isExpired {
-                    VaultSyncSettings(model: model, exportBackup: exportBackup, restoreCopy: restoreCopy)
+                    VaultSyncSettings(model: model, exportBackup: exportBackup, restoreCopy: restoreCopy,
+                                      showAccounts: { page = .accounts })
                         .id(session)
                 } else {
                     ContentUnavailableView {
-                        Label(L("保险箱已锁定"), systemImage: "lock")
+                        Label(L("解锁以管理同步"), systemImage: "lock")
                     } description: {
-                        Text(L("请先在主窗口选择并解锁保险箱，再管理同步。"))
+                        Text(L("保险箱已锁定"))
                     } actions: {
                         Button(L("返回主窗口")) { dismiss() }
                     }
@@ -76,6 +84,16 @@ struct CloudVaultSummaryList: View {
         case unconfigured
         case unreadable
 
+        var summary: VaultSyncSummary? {
+            if case let .configured(summary) = self { return summary }
+            return nil
+        }
+
+        var isUnreadable: Bool {
+            if case .unreadable = self { return true }
+            return false
+        }
+
         static func load(_ box: Box, from store: VaultStore) async -> Status {
             do { return try await store.syncSummary(box).map(Status.configured) ?? .unconfigured }
             catch { return .unreadable }
@@ -83,6 +101,7 @@ struct CloudVaultSummaryList: View {
     }
 
     @State var statuses: [UUID: Status] = [:]
+    var openVault: (Box) -> Void
 
     var body: some View {
         let query = Query(boxes: model.boxes, syncing: model.syncingBoxIDs, current: model.vaultSyncSummary)
@@ -95,7 +114,7 @@ struct CloudVaultSummaryList: View {
                         Text(L("保险箱名称"))
                         Text(L("同步方式"))
                         Text(L("本机条目数")).gridColumnAlignment(.trailing)
-                        Text(L("上次成功同步"))
+                        Text(L("同步状态"))
                     }.font(.callout).foregroundStyle(.secondary)
                     ForEach(query.boxes) { box in
                         let status = statuses[box.id]
@@ -113,41 +132,29 @@ struct CloudVaultSummaryList: View {
                                         }
                                     }
                                     .accessibilityAddTraits(current ? .isSelected : [])
-                                if case let .configured(summary) = status {
-                                    if query.syncing.contains(box.id) {
-                                        Text(L("正在同步")).foregroundStyle(.secondary).font(.caption)
-                                    } else if summary.remoteMissing || summary.removalPending || summary.removalIncomplete {
-                                        Text(L("需检查")).foregroundStyle(VaultPalette.warning).font(.caption)
-                                    } else if !summary.enabled {
-                                        Text(L("已暂停")).foregroundStyle(.secondary).font(.caption)
-                                    } else if summary.backend == .cloudKit, model.pendingICloudUpdates.contains(box.id),
-                                              model.unlockedSessions[box.id] == nil {
-                                        Text(L("有更新，解锁后同步")).foregroundStyle(.secondary).font(.caption)
-                                    }
-                                }
+                                CloudShortID(id: box.id)
                             }.frame(maxWidth: .infinity, alignment: .leading)
-                            if case let .configured(summary) = status {
-                                Text(summary.backend.displayName)
-                                Text(summary.itemCount.map(String.init) ?? "—").monospacedDigit()
-                                Text(summary.lastSyncedAt.map { L10n.timestamp($0) } ?? L("尚未成功同步"))
-                            } else {
-                                Group {
-                                    switch status {
-                                    case .unconfigured: Text(L("未配置")).foregroundStyle(.secondary)
-                                    case .unreadable: Text(L("需检查")).foregroundStyle(VaultPalette.warning)
-                                    default: Text("—")
+                            let summary = current && model.cloudSyncEnabled != nil ? query.current : status?.summary
+                            Text(summary?.backend.displayName ?? "—")
+                            Text(summary?.itemCount.map(String.init) ?? "—").monospacedDigit()
+                            VStack(alignment: .leading, spacing: 2) {
+                                if let status {
+                                    let presentation = model.syncPresentation(for: box, summary: summary, unreadable: status.isUnreadable)
+                                    Text(presentation.title)
+                                    if let reason = model.syncReason(for: box, summary: summary) {
+                                        Text(reason).foregroundStyle(.secondary).font(.caption)
                                     }
+                                    Button(current && model.session != nil ? L("查看同步详情") : L("前往保险箱")) { openVault(box) }
+                                        .buttonStyle(.link)
+                                } else {
+                                    ProgressView().controlSize(.small)
                                 }
-                                Text("—")
-                                Text("—")
                             }
-                        }
-                        GridRow {
-                            VaultIDRow(id: box.id).gridCellColumns(4).gridCellUnsizedAxes(.horizontal)
                         }
                     }
                 }.padding(.vertical, 4)
             }
+
         }
         .task(id: query) {
             guard let store = model.store else { return }
@@ -171,6 +178,7 @@ struct CloudAccounts: View {
         let id: SyncBackendKind
     }
     @State private var importTarget: ImportTarget?
+    var openVault: ((Box) -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -228,7 +236,10 @@ struct CloudAccounts: View {
                 }
                 .disabled(model.googleDriveAccountBusy)
                 #if os(macOS)
-                CloudVaultSummaryList(model: model)
+                CloudVaultSummaryList(model: model, openVault: { box in
+                    if let openVault { openVault(box) }
+                    else { model.select(box); dismiss() }
+                })
                 #endif
             }.formStyle(.grouped)
             #if !os(macOS)
@@ -266,13 +277,16 @@ struct VaultSyncSettings: View {
     @ObservedObject var model: VaultWorkspace
     let exportBackup: () -> Void
     let restoreCopy: () -> Void
+    var showAccounts: (() -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
     @State private var backend: SyncBackendKind = .cloudKit
     @State private var problem: String?
     @State private var passwordReview: SyncPasswordConflict?
+    @State private var stoppingRemoval: VaultWorkspace.CloudCopyTarget?
     @State private var removal: VaultWorkspace.CloudCopyTarget?
-    @State private var removed: SyncBackendKind?
+    @State private var removed = false
+    @State private var confirmsMigration = false
 
     private var syncFailed: Bool {
         if case .error = model.syncState { return true }
@@ -286,41 +300,39 @@ struct VaultSyncSettings: View {
                 VaultHeading(title: L("当前箱同步"), subtitle: session.box.name,
                              symbol: model.cloudSyncEnabled == nil ? "arrow.triangle.2.circlepath" : backend.symbol)
                 #endif
-                if model.cloudSyncEnabled != nil, !model.hasDamagedRevisions {
-                    Picker(L("同步方式"), selection: $backend) {
-                        Text("iCloud").tag(SyncBackendKind.cloudKit)
-                        Text("Google Drive").tag(SyncBackendKind.googleDrive)
-                    }
-                    #if !os(macOS)
-                    .pickerStyle(.segmented).labelsHidden()
-                    #endif
-                    .disabled(model.cloudBusy)
-                }
                 Form {
-                    #if os(macOS)
                     Section {
-                        if let summary = model.vaultSyncSummary {
-                            LabeledContent(L("已绑定服务"), value: summary.backend.displayName)
+                        LabeledContent(L("同步状态"), value: model.vaultSyncPresentation.title)
+                        if let reason = model.syncReason(for: session.box, summary: model.vaultSyncSummary) {
+                            Text(reason).font(.footnote).foregroundStyle(.secondary)
                         }
+                        if let summary = model.vaultSyncSummary {
+                            LabeledContent(L("已绑定"), value: summary.backend.displayName)
+                        } else if model.cloudSyncEnabled == false && !model.hasDamagedRevisions {
+                            servicePicker
+                            Text(L("请确认其他设备也选择同一云服务。")).font(.footnote).foregroundStyle(.secondary)
+                        }
+                        #if os(macOS)
                         LabeledContent(L("本机条目数"), value: model.hasDamagedRevisions ? "—" : String(model.groups.count))
-                        LabeledContent(L("上次成功同步"), value: model.vaultSyncSummary?.lastSyncedAt.map { L10n.timestamp($0) } ?? "—")
                         if let date = model.vaultSyncSummary?.lastModifiedAt {
                             LabeledContent(L("最后修改"), value: L10n.timestamp(date))
                         }
-                        if model.syncState.needsAttention || (model.vaultSyncBackend == .cloudKit && model.iCloudServiceState == .offline) {
-                            Text(L("其他设备上的撤销可能尚未生效。")).font(.callout).foregroundStyle(VaultPalette.warning)
-                        }
+                        #endif
                     }
-                    #endif
                     if model.unavailableRevisions > 0 {
                         Label(VaultWorkspace.unavailableNotice, systemImage: "info.circle")
+                    }
+                    if model.vaultSyncSummary?.hasDeferredRevisions == true {
+                        Label(L("部分云端条目需要较新版本才能读取。其他条目仍会同步。"), systemImage: "info.circle")
                     }
                     if model.hasDamagedRevisions {
                         Section(L("恢复选项")) {
                             Label(L("本机历史不完整，无法同步或删除云端副本。请保留原箱，用已验证的备份恢复为独立副本。"),
                                   systemImage: "exclamationmark.triangle")
                             Button(L("重新读取条目"), action: model.reloadEntries).disabled(model.busy)
-                            Button(L("恢复为独立副本…"), action: restoreCopy)
+                            DisclosureGroup(L("更多恢复选项")) {
+                                Button(L("恢复为独立副本…"), action: restoreCopy)
+                            }
                         }
                         if model.cloudSyncEnabled == true {
                             Button(L("暂停本箱同步")) { pauseSync(session) }
@@ -329,36 +341,65 @@ struct VaultSyncSettings: View {
                         Text(error).foregroundStyle(VaultPalette.danger)
                         Button(L("重新检查")) { Task { await loadSettings(session) } }
                     } else if model.vaultSyncSummary?.removalPending == true {
-                        if let target = model.cloudCopyTarget {
-                            Text(L("删除结果未知。本箱同步已暂停，请在原 %@ 账号下核对副本。", target.paused.backend.displayName))
-                            Button(L("核对 %@ 副本…", target.paused.backend.displayName)) { removal = target }
+                        if model.cloudCopyRecovery == .changed {
+                            Label(L("发现新更改。新增或未知的云端对象已保留；原删除任务不能继续。"),
+                                  systemImage: "exclamationmark.triangle")
+                        } else if model.cloudCopyRecovery == .remaining, let target = model.cloudCopyTarget {
+                            Text(L("原删除范围内仍有残留。本箱同步保持暂停。"))
+                            Button(L("继续清理…"), role: .destructive) { removal = target }
+                        } else {
+                            Text(L("删除结果未知。本箱同步已暂停；连回原账号后自动核对。"))
                         }
-                    } else if model.vaultSyncSummary?.removalIncomplete == true {
-                        Text(L("Google Drive 副本尚未删除完毕。清理剩余文件前无法恢复同步。"))
-                            .foregroundStyle(VaultPalette.warning)
-                        if let target = model.cloudCopyTarget {
-                            Button(L("继续删除 Google Drive 副本…"), role: .destructive) { removal = target }
+                        if let showAccounts, model.syncState.requiresCloudAccount ||
+                            model.syncAvailabilityIssue(for: model.activeSyncBackend) != nil {
+                            Button(L("切回原账号"), action: showAccounts)
+                        } else {
+                            Button(L("重新核对")) { Task { await model.synchronize(session, manual: true) } }
+                            if model.cloudCopyRecovery == .changed, let target = model.cloudCopyTarget {
+                                Button(L("停止删除…")) { stoppingRemoval = target }
+                            } else if let target = model.cloudCopyTarget {
+                                Button(L("取消删除并恢复同步")) {
+                                    Task {
+                                        do { try await model.cancelCloudCopyRemoval(target); problem = nil }
+                                        catch { problem = L(error) }
+                                    }
+                                }
+                            }
                         }
                     } else if model.vaultSyncSummary?.remoteMissing == true || model.syncState == .remoteMissing {
                         recovery
-                    } else if let source = model.vaultSyncBackend, source != backend {
-                        migration(from: source, session: session)
+                    } else if let progress = model.vaultSyncSummary?.migration {
+                        migration(from: progress.source, to: progress.target, session: session, progress: progress)
                     } else {
-                        syncControls(for: session)
+                        syncControls(for: session, service: model.vaultSyncBackend ?? backend)
+                        if let source = model.vaultSyncBackend, model.vaultSyncPresentation != .attention {
+                            let target: SyncBackendKind = source == .cloudKit ? .googleDrive : .cloudKit
+                            DisclosureGroup(L("更换同步服务…")) {
+                                migrationContent(from: source, to: target, session: session)
+                            }
+                        }
+                    }
+                    if model.vaultSyncSummary?.removalPending != true, let target = model.cloudCopyTarget {
+                        Section {
+                            DisclosureGroup(L("更多")) {
+                                Button(L("删除云端副本…"), role: .destructive) { removal = target }
+                            }
+                        }
                     }
                     #if !os(macOS)
                     Section {
-                        if let notice = model.lastSyncNotice {
-                            Text(notice).font(.callout).foregroundStyle(.secondary)
-                        }
-                        VaultIdentifier(L("保险箱 ID"), session.box.id)
+                        DisclosureGroup(L("保险箱详情")) { CloudShortID(id: session.box.id) }
                     }
                     #endif
                 }.formStyle(.grouped).disabled(model.cloudBusy)
-                if let removed, model.vaultSyncSummary == nil, model.syncState == .idle, problem == nil {
-                    Label(L("%@ 副本已移除。本机保险箱已保留，同步未开启。", removed.displayName), systemImage: "checkmark.circle")
+                if model.settingUpSync {
+                    Button(L("暂停本箱同步")) { pauseSync(session) }
+                }
+                if (removed || model.cloudCopyRecovery == .removed), model.vaultSyncSummary == nil, problem == nil {
+                    Label(L("云端副本已移除。本机保险箱已保留，同步未开启。"), systemImage: "checkmark.circle")
                         .font(.callout)
-                } else if model.vaultSyncSettingsError == nil, let status = problem ?? (model.hasDamagedRevisions ? nil : model.syncStatusText) {
+                } else if model.vaultSyncSettingsError == nil,
+                          let status = problem ?? (model.vaultSyncPresentation == .attention ? model.syncStatusText : nil) {
                     if problem != nil || syncFailed || model.syncState.formatIssue != nil {
                         Label(status, systemImage: "exclamationmark.triangle")
                             .font(.callout).foregroundStyle(VaultPalette.danger)
@@ -381,22 +422,41 @@ struct VaultSyncSettings: View {
         .task {
             if let session = model.session { await loadSettings(session) }
         }
-        .onChange(of: backend) { _, _ in problem = nil; removed = nil }
-        .onChange(of: model.session) { _, _ in removal = nil; removed = nil }
+        .onChange(of: backend) { _, _ in problem = nil; removed = false }
+        .onChange(of: model.session) { _, _ in removal = nil; stoppingRemoval = nil; removed = false }
         .onChange(of: model.hasDamagedRevisions) { _, damaged in
-            if damaged { removal = nil; passwordReview = nil; removed = nil }
+            if damaged { removal = nil; stoppingRemoval = nil; passwordReview = nil; removed = false }
         }
         .onChange(of: model.iCloudAccountGeneration) { _, _ in
-            if removal?.paused.backend == .cloudKit || removed == .cloudKit { removal = nil; removed = nil }
+            if removal?.paused.backend == .cloudKit { removal = nil }
+            if stoppingRemoval?.paused.backend == .cloudKit { stoppingRemoval = nil }
+            removed = false
         }
         .onChange(of: model.googleDriveAccountGeneration) { _, _ in
-            if removal?.paused.backend == .googleDrive || removed == .googleDrive { removal = nil; removed = nil }
+            if removal?.paused.backend == .googleDrive { removal = nil }
+            if stoppingRemoval?.paused.backend == .googleDrive { stoppingRemoval = nil }
+            removed = false
+        }
+        .onChange(of: model.vaultSyncBackend) { _, current in
+            if let current { backend = current }
+        }
+        .alert(L("停止删除并恢复原同步设置？"), isPresented: Binding(
+            get: { stoppingRemoval != nil }, set: { if !$0 { stoppingRemoval = nil } }
+        ), presenting: stoppingRemoval) { target in
+            Button(L("停止删除")) {
+                Task {
+                    do { try await model.cancelCloudCopyRemoval(target, stopChangedRemoval: true); problem = nil }
+                    catch { problem = L(error) }
+                }
+            }
+            Button(L("取消"), role: .cancel) {}
+        } message: { _ in
+            Text(L("将保留云端现有对象。已删除的对象不会自动还原。如需再次删除，请先同步，再重新核对并确认。"))
         }
         .sheet(item: $removal) { target in
             let form = CloudCopyRemovalSheet(model: model, target: target) {
                 problem = nil
-                removed = model.vaultSyncSummary == nil ? target.paused.backend : nil
-                if removed == nil { problem = L("%@ 副本仍在。本箱同步保持暂停。", target.paused.backend.displayName) }
+                removed = model.vaultSyncSummary == nil
                 removal = nil
             }.modifier(SheetPrivacy())
             #if os(macOS)
@@ -406,38 +466,57 @@ struct VaultSyncSettings: View {
             #endif
         }
         .onChange(of: model.syncState.passwordReview) { _, _ in passwordReview = nil }
-        .confirmationDialog(L("同步后，所有设备将使用所选的主密码。"), isPresented: Binding(
+        .confirmationDialog(L("请选择所有设备下次解锁时使用的主密码。"), isPresented: Binding(
             get: { passwordReview != nil }, set: { if !$0 { passwordReview = nil } }
         ), titleVisibility: .visible, presenting: passwordReview) { review in
             if let session = model.session {
-                Button(L("保留本机主密码")) { sync(session, backend: backend, choice: .local(review)) }
+                Button(L("保留本机主密码")) { sync(session, backend: model.activeSyncBackend, choice: .local(review)) }
                 if review.canUseCloud {
-                    Button(L("采用云端主密码")) { sync(session, backend: backend, choice: .cloud(review)) }
+                    Button(L("采用云端主密码")) { sync(session, backend: model.activeSyncBackend, choice: .cloud(review)) }
                 }
             }
             Button(L("取消"), role: .cancel) {}
+        } message: { review in
+            if !review.canUseCloud {
+                Text(L("云端有多个不同的主密码，只能保留本机主密码。"))
+            }
         }
     }
 
     private func loadSettings(_ session: Session) async {
         await model.refreshCloudDomain(session)
         guard model.session == session else { return }
-        backend = model.activeSyncBackend
+        backend = model.vaultSyncBackend ?? .cloudKit
     }
 
-    @ViewBuilder private func syncControls(for session: Session) -> some View {
+    private var servicePicker: some View {
+        VStack(alignment: .leading) {
+            Picker(L("同步方式"), selection: $backend) {
+                Text(SyncBackendKind.cloudKit.pickerTitle).tag(SyncBackendKind.cloudKit)
+                Text(SyncBackendKind.googleDrive.pickerTitle).tag(SyncBackendKind.googleDrive)
+            }
+            if backend == .googleDrive {
+                Text(L("共享保险箱目前仅支持 iCloud。")).font(.footnote).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    @ViewBuilder private func syncControls(for session: Session, service: SyncBackendKind) -> some View {
+        let needsDriveLogin = service == .googleDrive && model.googleDrive != nil && !model.googleDriveSignedIn
         if let enabled = model.cloudSyncEnabled, let issue = model.syncState.formatIssue {
             Section {
                 Text(L("本次解锁期间已停止自动重试。请保留原箱，核对各设备的应用版本后再试。"))
-                if let unavailable = model.syncAvailabilityIssue(for: backend) {
+                if needsDriveLogin {
+                    driveLoginButton(session, enable: !enabled)
+                } else if let unavailable = model.syncAvailabilityIssue(for: service) {
                     Text(unavailable).foregroundStyle(.secondary)
                 } else {
                     Button(enabled ? L("重新检查") : L("为本箱开启同步")) {
-                        sync(session, backend: backend, enable: !enabled)
+                        sync(session, backend: service, enable: !enabled)
                     }
                 }
             }
-            Section(L("恢复选项")) {
+            DisclosureGroup(L("更多恢复选项")) {
                 if issue == .localVault {
                     Text(L("如需恢复，请用已验证的加密备份另存为独立副本。"))
                 } else {
@@ -446,55 +525,93 @@ struct VaultSyncSettings: View {
                 }
                 Button(L("恢复为独立副本…"), action: restoreCopy)
             }
-        } else if let issue = model.syncAvailabilityIssue(for: backend) {
+        } else if let issue = model.syncAvailabilityIssue(for: service), !needsDriveLogin {
             Text(issue).foregroundStyle(.secondary)
+            if let showAccounts, model.vaultSyncBackend != nil {
+                Button(L("切回原账号"), action: showAccounts)
+            }
+        } else if service == .cloudKit, model.iCloudServiceState == .signedOut {
+            Text(L("在系统设置中管理 iCloud 账号。"))
+            Button(L("重新检查")) { Task { await model.refreshICloudAccount() } }
         } else if let enabled = model.cloudSyncEnabled {
             Section {
                 if enabled && !model.syncState.allowsAutomaticSync {
                     Text(L("本次解锁期间已停止自动重试。请处理同步问题后手动重试。"))
                 } else {
                     Text(enabled ? L("保存条目后自动同步，解锁期间也会定期检查变更。")
-                                 : L("开启后，加密的修订将上传到 %@。", backend.displayName))
-                }
-                let action = syncFailed ? L("重试同步") : L("立即同步")
-                Button(enabled ? action : L("为本箱开启同步")) {
-                    sync(session, backend: backend, enable: !enabled)
+                                 : L("开启后，加密的修订将上传到 %@。", service.displayName))
                 }
                 if let conflict = model.syncState.passwordReview {
                     Button(L("选择要保留的主密码…")) { passwordReview = conflict }
+                } else if case .error(_, .auth) = model.syncState {
+                    if let showAccounts { Button(L("切回原账号"), action: showAccounts) }
+                    else { Text(L("请切回此保险箱原先绑定的云账号。")) }
+                } else if case .error(_, .quota) = model.syncState {
+                    Button(L("释放云端空间后重试")) { sync(session, backend: service, enable: !enabled) }
+                } else if needsDriveLogin {
+                    driveLoginButton(session, enable: !enabled)
+                } else {
+                    let action = syncFailed ? L("重试同步") : L("立即同步")
+                    Button(enabled ? action : L("为本箱开启同步")) {
+                        sync(session, backend: service, enable: !enabled)
+                    }
                 }
             }
         } else {
             ProgressView()
         }
-        if model.vaultSyncBackend == backend, model.cloudSyncEnabled == true {
+        if model.vaultSyncBackend == service, model.cloudSyncEnabled == true {
             Button(L("暂停本箱同步")) { pauseSync(session) }
-            Text(L("要删除 %@ 副本，请先暂停本箱同步。", backend.displayName)).font(.footnote).foregroundStyle(.secondary)
-        } else if let target = model.cloudCopyTarget, target.paused.backend == backend,
-                  (backend == .cloudKit ? model.cloud != nil : model.googleDrive != nil) {
-            Section {
-                #if os(macOS)
-                DisclosureGroup(L("高级操作")) {
-                    Button(L("删除 %@ 副本…", target.paused.backend.displayName), role: .destructive) { removal = target }
-                }
-                #else
-                Button(L("删除 %@ 副本…", target.paused.backend.displayName), role: .destructive) { removal = target }
-                #endif
-            }
         }
     }
 
-    private func migration(from source: SyncBackendKind, session: Session) -> some View {
-        DisclosureGroup(L("通过加密备份迁移")) {
-            Text(L("先暂停其他设备编辑，等改动到齐，再完成最后一次 %@ 同步。", source.displayName))
-            Button(L("同步源箱")) {
-                sync(session, backend: source, enable: model.cloudSyncEnabled == false)
-            }.disabled(model.syncAvailabilityIssue(for: source) != nil)
-            Text(L("导出源箱备份，恢复为独立副本并核对条目和历史。在新箱上启用 %@ 同步，再通知其他设备选择新箱。", backend.displayName))
-            Button(L("导出加密备份…"), action: exportBackup).disabled(model.syncState != .synced(vaultName: session.box.name))
-            Button(L("恢复为独立副本…"), action: restoreCopy)
-            Text(L("目标同步失败时，可重试或继续用原箱。目标箱已有新改动时，先暂停其他设备编辑，收齐改动并导出备份。要回到原后端时，将备份恢复为独立副本。"))
-                .font(.footnote).foregroundStyle(.secondary)
+    private func driveLoginButton(_ session: Session, enable: Bool) -> some View {
+        Button(enable ? L("登录 Google 账号并开启同步") : L("登录 Google 账号并同步")) {
+            model.startSyncSetup(session, backend: .googleDrive, enable: enable)
+        }.disabled(model.googleDriveAccountBusy)
+    }
+
+    private func migration(from source: SyncBackendKind, to target: SyncBackendKind, session: Session,
+                           progress: VaultMigrationSummary? = nil) -> some View {
+        Section(L("切换同步服务")) {
+            migrationContent(from: source, to: target, session: session, progress: progress)
+        }
+    }
+
+    @ViewBuilder
+    private func migrationContent(from source: SyncBackendKind, to target: SyncBackendKind, session: Session,
+                                  progress: VaultMigrationSummary? = nil) -> some View {
+        let availability = model.syncAvailabilityIssue(for: source) ?? model.syncAvailabilityIssue(for: target)
+        Group {
+            if progress?.isFollowing == true {
+                Text(L("此保险箱已切换至 %@。连接后会合并本机改动。", target.displayName))
+            } else {
+                Text(L("将保险箱从 %@ 迁移至 %@。原云端会停止写入，历史仍会保留。", source.displayName, target.displayName))
+            }
+            if target == .googleDrive {
+                Text(L("共享保险箱目前仅支持 iCloud。")).font(.footnote).foregroundStyle(.secondary)
+            }
+            if let availability { Text(availability).foregroundStyle(.secondary) }
+            if progress?.isCancelling != true {
+                Button(progress == nil ? L("迁移到 %@…", target.displayName) :
+                        progress?.isFollowing == true ? L("连接并合并本地改动") : L("继续完成迁移")) {
+                    problem = nil
+                    if progress == nil { confirmsMigration = true }
+                    else { Task { await model.migrateSync(session, from: source, to: target) } }
+                }.disabled(availability != nil)
+            }
+            if progress?.canCancel == true {
+                Button(L("撤销停写、回到原云")) {
+                    problem = nil
+                    Task { await model.migrateSync(session, from: source, to: target, cancel: true) }
+                }.disabled(availability != nil)
+            }
+        }
+        .confirmationDialog(L("迁移到 %@？", target.displayName), isPresented: $confirmsMigration, titleVisibility: .visible) {
+            Button(L("开始迁移")) { Task { await model.migrateSync(session, from: source, to: target) } }
+            Button(L("取消"), role: .cancel) {}
+        } message: {
+            Text(L("迁移会保留修订历史。其他设备需要重新连接，并可合并离线改动。"))
         }
     }
 
@@ -502,7 +619,18 @@ struct VaultSyncSettings: View {
         Section(L("恢复云端副本")) {
             Text(L("云端副本已确认丢失，本箱同步已暂停。用完整本机箱导出加密备份，或选用已有的有效备份。"))
             Button(L("导出加密备份…"), action: exportBackup)
-            Button(L("恢复为独立副本…"), action: restoreCopy)
+            Button(L("改为仅本机使用")) {
+                guard let session = model.session, let store = model.store else { return }
+                Task {
+                    do {
+                        try await store.detachMissingCloudCopy(session)
+                        guard model.session == session else { return }
+                        model.syncState = .idle
+                        await model.refreshCloudDomain(session)
+                    } catch { problem = L(error) }
+                }
+            }
+            Button(L("作为新云端副本重新上传…"), action: restoreCopy)
             Text(L("恢复为独立副本后核对条目和历史，再对新箱启用同步。没有完整本机箱或有效备份时，无法找回只在已丢失云端的改动。"))
                 .font(.footnote).foregroundStyle(.secondary)
         }
@@ -511,17 +639,14 @@ struct VaultSyncSettings: View {
     private func sync(_ session: Session, backend: SyncBackendKind, enable: Bool = false,
                       choice: PasswordChoice = .automatic) {
         problem = nil
-        Task { await model.synchronize(session, backend: backend, enable: enable, choice: choice, manual: true) }
+        if enable { model.startSyncSetup(session, backend: backend) }
+        else { Task { await model.synchronize(session, backend: backend, choice: choice, manual: true) } }
     }
 
     private func pauseSync(_ session: Session) {
-        guard let store = model.store else { return }
         Task {
             do {
-                try await store.pauseSync(session.box)
-                await model.refreshCloudDomain(session)
-                guard model.session == session else { return }
-                model.syncState = .paused
+                try await model.pausePersonalSync(session)
             } catch {
                 guard model.session == session else { return }
                 problem = L(error)
@@ -538,21 +663,31 @@ struct CloudCopyRemovalSheet: View {
     @State private var password = ""
     @State private var problem: String?
     @State private var submitting = false
+    @State private var inventory: CloudCopyInventory?
+    @State private var currentTarget: VaultWorkspace.CloudCopyTarget?
+
+    private var activeTarget: VaultWorkspace.CloudCopyTarget { currentTarget ?? target }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Label(target.paused.removalPending ? L("核对 %@ 副本", target.paused.backend.displayName) : L("删除 %@ 副本？", target.paused.backend.displayName), systemImage: "icloud.slash").font(.headline)
+            Label(activeTarget.paused.removalPending ? L("继续清理云端副本？") : L("删除云端副本？"), systemImage: "icloud.slash").font(.headline)
             VStack(alignment: .leading, spacing: 4) {
-                Text(verbatim: target.session.box.name).font(.title3.bold()).textSelection(.enabled)
+                Text(verbatim: activeTarget.session.box.name).font(.title3.bold()).textSelection(.enabled)
                 #if os(macOS)
-                VaultIDRow(id: target.session.box.id)
+                VaultIDRow(id: activeTarget.session.box.id)
                 #else
-                VaultIdentifier(L("保险箱 ID"), target.session.box.id)
+                VaultIdentifier(L("保险箱 ID"), activeTarget.session.box.id)
                 #endif
             }
-            LabeledContent(L("账号"), value: target.paused.backend.displayName + " · " + target.paused.accountLabel)
-            Text(target.paused.removalPending ? L("仅查询原账号的副本状态，不会再次删除。") : L("仅保留本机保险箱。%@ 条目和历史将永久删除，未下载的改动会丢失。请先暂停其他设备的同步并核对备份。", target.paused.backend.displayName))
+            LabeledContent(L("账号"), value: activeTarget.paused.backend.displayName + " · " + activeTarget.paused.accountLabel)
+            LabeledContent(L("上次成功同步"), value: activeTarget.paused.lastSyncedAt.map { L10n.timestamp($0) } ?? L("尚未成功同步"))
+            if let inventory { LabeledContent(L("预检：云端对象数"), value: String(inventory.count)) }
+            else if problem == nil { ProgressView(L("正在核对云端副本…")) }
+            Text(L("仅保留本机保险箱。确认后本机会自动暂停同步。云端条目和历史将永久删除，未下载的改动会丢失。请先暂停其他设备的同步并核对备份。"))
                 .fixedSize(horizontal: false, vertical: true)
+            if !activeTarget.paused.removalPending {
+                Button(activeTarget.paused.enabled ? L("同步并检查") : L("恢复同步并检查")) { syncAndRecheck() }.disabled(submitting || model.cloudBusy)
+            }
             if model.unreadableRevisions > 0 {
                 Label(L("本机有无法读取的记录。请先确认其他设备或备份中有完整副本。"), systemImage: "exclamationmark.triangle")
                     .font(.callout).foregroundStyle(VaultPalette.warning)
@@ -567,8 +702,8 @@ struct CloudCopyRemovalSheet: View {
                 if submitting { ProgressView().controlSize(.small) }
                 Spacer()
                 Button(L("取消")) { dismiss() }.keyboardShortcut(.cancelAction).disabled(submitting)
-                Button(target.paused.removalPending ? L("核对 %@ 副本", target.paused.backend.displayName) : L("删除 %@ 副本", target.paused.backend.displayName), role: target.paused.removalPending ? nil : .destructive, action: submit)
-                    .disabled(submitting || password.isEmpty || model.cloudBusy || !model.matchesCloudCopy(target))
+                Button(activeTarget.paused.removalPending ? L("继续清理") : L("删除云端副本"), role: .destructive, action: submit)
+                    .disabled(submitting || inventory?.canDelete != true || password.isEmpty || !model.matchesCloudCopy(activeTarget))
             }
         }
         .padding(24)
@@ -579,18 +714,61 @@ struct CloudCopyRemovalSheet: View {
         #endif
         .interactiveDismissDisabled(submitting)
         .onDisappear { password = "" }
+        .task {
+            do {
+                let result = try await model.inspectCloudCopy(activeTarget)
+                guard !Task.isCancelled, !submitting, currentTarget == nil else { return }
+                inventory = result
+                if !result.canDelete { problem = L("发现未知云端对象或迁移标记，未执行删除。") }
+            } catch {
+                if !Task.isCancelled, currentTarget == nil { problem = L(error) }
+            }
+        }
+    }
+
+    private func syncAndRecheck() {
+        guard !submitting else { return }
+        submitting = true
+        problem = nil
+        inventory = nil
+        let target = activeTarget
+        currentTarget = target
+        Task {
+            defer { submitting = false }
+            guard model.matchesCloudCopy(target) else { problem = L(VaultError.changed); return }
+            let synced = await model.synchronizeForRemoval(target)
+            if let refreshed = model.cloudCopyTarget, refreshed.session == target.session,
+               refreshed.accountGeneration == target.accountGeneration, refreshed.paused.backend == target.paused.backend {
+                currentTarget = refreshed
+            }
+            guard synced, model.matchesCloudCopy(activeTarget) else {
+                if case .error(let message, _) = model.syncState { problem = message }
+                else if model.syncState.needsAttention { problem = model.syncStatusText }
+                else { problem = L("同步未完成，请重试。") }
+                return
+            }
+            let refreshed = activeTarget
+            do {
+                let result = try await model.inspectCloudCopy(refreshed)
+                inventory = result
+                if !result.canDelete { problem = L("发现未知云端对象或迁移标记，未执行删除。") }
+            } catch {
+                problem = L(error)
+            }
+        }
     }
 
     private func submit() {
-        guard !submitting, !password.isEmpty else { return }
+        guard !submitting, !password.isEmpty, let inventory else { return }
         submitting = true
         problem = nil
         let confirmation = password
+        let target = activeTarget
         password = ""
         Task {
             defer { submitting = false }
             do {
-                try await model.removeCloudCopy(target, password: confirmation)
+                try await model.removeCloudCopy(target, password: confirmation, inventory: inventory)
                 completed()
             } catch {
                 guard model.matchesCloudCopy(target) else { dismiss(); return }
@@ -603,31 +781,89 @@ struct CloudCopyRemovalSheet: View {
 private protocol VaultImportSource: Actor {
     func remoteVaultCatalog() async throws -> CloudVaultCatalog
     func discoverVaults(password: String) async throws -> CloudVaultDiscovery
-    func download(vaultID: UUID, password: String) async throws -> Box
+    func download(vaultID: UUID, password: String, localName: String?) async throws -> Box
 }
 
 extension CloudVaultSync: VaultImportSource {}
 extension GoogleDriveVaultSync: VaultImportSource {}
 
+private struct CloudShortID: View {
+    let id: UUID
+    static func label(_ id: UUID) -> String { "\(id.uuidString.prefix(8))…\(id.uuidString.suffix(4))" }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(L("保险箱 ID"))
+            Text(verbatim: Self.label(id)).monospaced().speechSpellsOutCharacters()
+            Button(L("复制完整 ID")) {
+                #if os(macOS)
+                _ = NSPasteboard.general.writeLocalText(id.uuidString)
+                #elseif canImport(UIKit)
+                UIPasteboard.general.string = id.uuidString
+                #endif
+            }.buttonStyle(.borderless)
+        }.font(.caption).foregroundStyle(.secondary)
+    }
+}
+
 struct CloudImportRow: View {
     let match: CloudVaultDiscovery.Match
-    let importVault: (UUID) -> Void
+    let localNames: Set<String>
+    let sameRemoteName: Bool
+    let openLocal: (UUID) -> Void
+    let importVault: (UUID, String?) -> Void
+    @State private var name: String
 
-    var importLabel: String { L("导入「%@」，保险箱 ID %@", match.box.name, match.id.uuidString) }
+    init(match: CloudVaultDiscovery.Match, localNames: Set<String>, sameRemoteName: Bool, openLocal: @escaping (UUID) -> Void, importVault: @escaping (UUID, String?) -> Void) {
+        self.match = match
+        self.localNames = localNames
+        self.sameRemoteName = sameRemoteName
+        self.openLocal = openLocal
+        self.importVault = importVault
+        var base = match.box.name
+        while (try? VaultName.display(L("%@（云端）", base))) == nil, !base.isEmpty { base.removeLast() }
+        _name = State(initialValue: L("%@（云端）", base))
+    }
+
+    static func validateName(_ input: String, localNames: Set<String>) throws -> String {
+        let name = try VaultName.display(input)
+        guard !localNames.contains(VaultName.key(name)) else { throw VaultError.duplicate }
+        return name
+    }
+
+    private var nameConflict: Bool { match.nameConflict || localNames.contains(VaultName.key(match.box.name)) }
+    private var validName: String? { try? Self.validateName(name, localNames: localNames) }
+
+    var importLabel: String {
+        if nameConflict || sameRemoteName {
+            return L("导入「%@」，保险箱 ID %@", match.box.name, CloudShortID.label(match.id))
+        }
+        return L("导入「%@」", match.box.name)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             Label(match.box.name, systemImage: "lock.shield")
-            VaultIdentifier(L("保险箱 ID"), match.id)
+            if nameConflict || sameRemoteName { CloudShortID(id: match.id) }
+            else { DisclosureGroup(L("保险箱详情")) { CloudShortID(id: match.id) } }
             if match.alreadyLocal {
-                Text(L("本机已有")).font(.footnote).foregroundStyle(.secondary)
-            } else if match.nameConflict {
-                Text(L("本机有同名的其他箱。请在源设备导出加密备份，再恢复为独立副本。"))
-                    .font(.footnote).foregroundStyle(.secondary)
+                HStack {
+                    Text(L("本机已有")).font(.footnote).foregroundStyle(.secondary)
+                    Button(L("打开")) { openLocal(match.id) }.buttonStyle(.bordered)
+                }
             } else {
-                Button(L("导入")) { importVault(match.id) }
+                if nameConflict {
+                    Text(L("本机已有同名保险箱，请为导入的保险箱选择本机名称。"))
+                        .font(.footnote).foregroundStyle(.secondary)
+                    TextField(L("本机名称"), text: $name)
+                    if validName == nil {
+                        Text(L("请输入有效且未使用的保险箱名称。")).font(.footnote).foregroundStyle(VaultPalette.warning)
+                    }
+                }
+                Button(L("导入")) { importVault(match.id, nameConflict ? validName : nil) }
                     .buttonStyle(.bordered)
                     .accessibilityLabel(importLabel)
+                    .disabled(nameConflict && validName == nil)
             }
         }
     }
@@ -657,7 +893,7 @@ struct CloudVaultImport: View {
 
     init(model: VaultWorkspace, backend: SyncBackendKind? = nil) {
         self.model = model
-        _backend = State(initialValue: backend ?? model.activeSyncBackend)
+        _backend = State(initialValue: backend ?? .cloudKit)
     }
 
     private var query: Query {
@@ -670,11 +906,25 @@ struct CloudVaultImport: View {
         VStack(alignment: .leading, spacing: 14) {
             VaultHeading(title: L("从云端添加保险箱"), subtitle: "", symbol: backend.symbol)
             Picker(L("同步方式"), selection: $backend) {
-                Text("iCloud").tag(SyncBackendKind.cloudKit)
-                Text("Google Drive").tag(SyncBackendKind.googleDrive)
+                Text(SyncBackendKind.cloudKit.pickerTitle).tag(SyncBackendKind.cloudKit)
+                Text(SyncBackendKind.googleDrive.pickerTitle).tag(SyncBackendKind.googleDrive)
             }.pickerStyle(.segmented).labelsHidden().disabled(transfer != nil)
+            if backend == .googleDrive {
+                Text(L("共享保险箱目前仅支持 iCloud。")).font(.footnote).foregroundStyle(.secondary)
+            }
             Form {
-                if let issue = model.syncAvailabilityIssue(for: backend) {
+                if backend == .googleDrive, model.googleDrive != nil, !model.googleDriveSignedIn {
+                    Button(L("登录 Google 账号")) {
+                        problem = nil
+                        Task {
+                            do { try await model.signInGoogleDrive(resumeSync: false) }
+                            catch is CancellationError {}
+                            catch let error as ASWebAuthenticationSessionError where error.code == .canceledLogin {}
+                            catch { if query == request { problem = L(error) } }
+                        }
+                    }.disabled(model.googleDriveAccountBusy)
+                    if let problem { Text(problem).foregroundStyle(VaultPalette.danger) }
+                } else if let issue = model.syncAvailabilityIssue(for: backend) {
                     Text(issue).foregroundStyle(.secondary)
                 } else if resultQuery != request {
                     ProgressView()
@@ -722,7 +972,7 @@ struct CloudVaultImport: View {
                 ForEach(local) { box in
                     VStack(alignment: .leading, spacing: 5) {
                         Label(box.name, systemImage: "lock.shield")
-                        VaultIdentifier(L("保险箱 ID"), box.id)
+                        DisclosureGroup(L("保险箱详情")) { CloudShortID(id: box.id) }
                         if let summary = summaries[box.id], summary.backend == backend {
                             if let count = summary.itemCount { Text(L("%d 个条目", count)).font(.footnote).foregroundStyle(.secondary) }
                             if let date = summary.lastModifiedAt {
@@ -733,7 +983,7 @@ struct CloudVaultImport: View {
                             }
                         }
                         if model.selected != box {
-                            Button(L("切换到此箱")) { model.select(box); dismiss() }.buttonStyle(.bordered)
+                            Button(L("打开")) { model.select(box); dismiss() }.buttonStyle(.bordered)
                         }
                     }
                 }
@@ -746,15 +996,21 @@ struct CloudVaultImport: View {
                 if let proof, pending.allSatisfy({ proof[$0] == nil }) {
                     Text(L("当前主密码未能解开待导入的保险箱。")).font(.footnote).foregroundStyle(.secondary)
                 }
-                if pending.count > 1, let proof, pending.contains(where: { proof[$0] != nil }) {
-                    Text(L("导入前，请与源设备「当前箱同步」中的保险箱 ID 核对。"))
-                        .font(.footnote).foregroundStyle(.secondary)
+                let localNames = Set(model.boxes.map { VaultName.key($0.name) })
+                let matches = pending.compactMap { proof?[$0] }
+                ForEach(matches) { match in
+                    CloudImportRow(match: match, localNames: localNames, sameRemoteName: matches.contains {
+                        $0.id != match.id && VaultName.key($0.box.name) == VaultName.key(match.box.name)
+                    }, openLocal: { id in
+                        guard let box = model.boxes.first(where: { $0.id == id }) else { return }
+                        model.select(box)
+                        dismiss()
+                    }, importVault: importVault)
                 }
-                ForEach(pending, id: \.self) { id in
-                    if let match = proof?[id] {
-                        CloudImportRow(match: match, importVault: importVault)
-                    } else {
-                        VaultIdentifier(L("保险箱 ID"), id)
+                let unverified = pending.filter { proof?[$0] == nil }
+                if !unverified.isEmpty {
+                    DisclosureGroup(L("%d 个待验证的保险箱", unverified.count)) {
+                        ForEach(unverified, id: \.self) { CloudShortID(id: $0) }
                     }
                 }
             }
@@ -766,7 +1022,7 @@ struct CloudVaultImport: View {
                 ForEach(unsupported, id: \.self) { id in
                     VStack(alignment: .leading, spacing: 5) {
                         if let box = localBoxes[id] { Text(verbatim: box.name) }
-                        VaultIdentifier(L("保险箱 ID"), id)
+                        DisclosureGroup(L("保险箱详情")) { CloudShortID(id: id) }
                     }
                 }
             }
@@ -816,12 +1072,12 @@ struct CloudVaultImport: View {
         }
     }
 
-    private func importVault(_ id: UUID) {
-        guard let match = proof?[id], !match.nameConflict, !match.alreadyLocal else { return }
+    private func importVault(_ id: UUID, _ localName: String?) {
+        guard let match = proof?[id], !match.alreadyLocal else { return }
         let password = password
         perform { origin in
             guard let store = model.store else { return }
-            let box = try await source(for: origin.backend).download(vaultID: id, password: password)
+            let box = try await source(for: origin.backend).download(vaultID: id, password: password, localName: localName)
             do {
                 let summary = try await model.finishCloudImport(box, from: store)
                 guard isCurrent(origin) else { return }

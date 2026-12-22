@@ -229,7 +229,7 @@ final class MultiVaultNavigationTests: XCTestCase {
     }
 
     func testLastCopyWarnings() {
-        for risk: VaultStore.LocalRemovalPreview.Risk in [.deleting, .missing, .noConfirmedCopy, .unconfirmedChanges] {
+        for risk: VaultStore.LocalRemovalPreview.Risk in [.deleting, .migrating, .missing, .noConfirmedCopy, .unconfirmedChanges] {
             XCTAssertNotNil(LocalVaultChangeSheet.warning(for: risk))
         }
         XCTAssertNil(LocalVaultChangeSheet.warning(for: .synced))

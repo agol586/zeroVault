@@ -290,7 +290,7 @@ extension VaultWindow {
                         Button(L("从备份恢复独立副本…")) { openBackup(independent: true) }.disabled(model.busy)
                     }
                 } else if model.groups.isEmpty && !hasActiveFilters {
-                    let hasDeleted = model.deletedCount > 0
+                    let hasDeleted = model.allGroups.contains { $0.versions.isDeletedItem }
                     ContentUnavailableView {
                         Label(hasDeleted ? L("所有可见条目均已删除") : L("保险箱还是空的"), systemImage: hasDeleted ? "trash" : "tray")
                     } description: {
@@ -492,7 +492,7 @@ extension VaultWindow {
     }
 
     private func entryRowMetadata(type: EntryTypeAppearance, revision: Revision?, versions: [Revision]) -> some View {
-        let conflicted = versions.count > 1 && !VaultWorkspace.isDeleted(versions)
+        let conflicted = versions.count > 1 && !versions.isDeletedItem
         return HStack(alignment: .firstTextBaseline, spacing: 5) {
             VaultEntryTypeCaption(type: type).lineLimit(1).layoutPriority(1)
             if conflicted {

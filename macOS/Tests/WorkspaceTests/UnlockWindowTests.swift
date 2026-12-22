@@ -567,13 +567,14 @@ final class WorkspaceIntegrationTests: XCTestCase {
         defer { L10n.setOverride(nil) }
         for language in [AppLanguage.zhHans, .en] {
             L10n.setOverride(language)
-            var selected: [UUID] = []
-            for (id, local, conflict) in [(first, false, false), (second, false, false), (first, true, false), (second, false, true)] {
+            var labels = Set<String>()
+            for id in [first, second] {
                 let box = Box(id: id, name: "Mock Vault")
-                let match = CloudVaultDiscovery.Match(box: box, alreadyLocal: local, nameConflict: conflict)
-                let row = CloudImportRow(match: match) { selected.append($0) }
-                XCTAssertTrue(row.importLabel.contains(id.uuidString))
+                let match = CloudVaultDiscovery.Match(box: box, alreadyLocal: false, nameConflict: true)
+                let row = CloudImportRow(match: match, localNames: [VaultName.key(box.name)], sameRemoteName: true, openLocal: { _ in }) { _, _ in }
+                XCTAssertFalse(row.importLabel.contains(id.uuidString))
                 XCTAssertTrue(row.importLabel.contains(box.name))
+                labels.insert(row.importLabel)
                 let host = NSHostingController(rootView: row.frame(width: 300, alignment: .leading))
                 let window = NSWindow(contentViewController: host)
                 defer { window.orderOut(nil); window.contentViewController = nil }
@@ -582,26 +583,17 @@ final class WorkspaceIntegrationTests: XCTestCase {
                 window.layoutIfNeeded()
                 host.view.layoutSubtreeIfNeeded()
                 XCTAssertLessThanOrEqual(host.view.fittingSize.width, 300)
-                // The import button is the leading control at the bottom of the row.
-                for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-                    let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: NSPoint(x: 25, y: 12),
-                        modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-                        context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
-                    window.sendEvent(event)
-                }
-                await Task.yield()
             }
-            XCTAssertEqual(selected, [first, second])
+            XCTAssertEqual(labels.count, 2)
         }
+        XCTAssertThrowsError(try CloudImportRow.validateName("  MOCK VAULT ", localNames: ["mock vault"]))
+        XCTAssertEqual(try CloudImportRow.validateName(" Mock Vault (Cloud) ", localNames: ["mock vault"]), "Mock Vault (Cloud)")
     }
 
-    func testCloudCopyRemovalIsBoundToPausedVaultAndSession() async throws {
+    func testCloudCopyRemovalCanStartEnabledAndBindsReviewToSession() async throws {
         let (model, store, session) = try await fixture()
         XCTAssertNil(model.cloudCopyTarget)
         try await store.enableSync(session, account: "mock")
-        await model.refreshCloudDomain(session)
-        XCTAssertNil(model.cloudCopyTarget)
-        try await store.pauseSync(session.box)
         await model.refreshCloudDomain(session)
         let target = try XCTUnwrap(model.cloudCopyTarget)
         XCTAssertTrue(model.matchesCloudCopy(target))
@@ -612,7 +604,8 @@ final class WorkspaceIntegrationTests: XCTestCase {
             }, passwordField: true)
         }
         L10n.setOverride(nil)
-        try await store.enableSync(session, account: "mock")
+        let unchanged = try await store.syncEnabled(session.box)
+        XCTAssertTrue(unchanged, "opening or closing the preflight must not pause sync")
         try await store.pauseSync(session.box)
         await model.refreshCloudDomain(session)
         XCTAssertFalse(model.matchesCloudCopy(target))
@@ -620,6 +613,34 @@ final class WorkspaceIntegrationTests: XCTestCase {
         model.lock()
         XCTAssertFalse(model.matchesCloudCopy(fresh))
         XCTAssertNil(model.cloudCopyTarget)
+    }
+
+    func testPausedDriveRecheckRequiresSuccessfulSync() async throws {
+        let (model, store, session) = try await fixture()
+        try await store.enableSync(session, account: "mock", backend: .googleDrive)
+        await model.refreshCloudDomain(session)
+        model.updateSyncConnectivity(false)
+        XCTAssertEqual(model.syncReason(for: session.box, summary: model.vaultSyncSummary), L("离线"))
+        try await model.pausePersonalSync(session)
+        let paused = try XCTUnwrap(model.cloudCopyTarget)
+        var attempted = false
+        let failed = await model.synchronizeForRemoval(paused) { _, backend, enable, _ in
+            attempted = true
+            XCTAssertEqual(backend, .googleDrive)
+            XCTAssertTrue(enable)
+            throw VaultSyncError.interrupted
+        }
+        XCTAssertTrue(attempted)
+        XCTAssertFalse(failed)
+        let success = await model.synchronizeForRemoval(paused) { active, backend, enable, _ in
+            XCTAssertTrue(enable)
+            try await store.enableSync(active, account: "mock", backend: backend)
+        }
+        XCTAssertTrue(success)
+        XCTAssertFalse(model.matchesCloudCopy(paused))
+        let stale = await model.synchronizeForRemoval(paused) { _, _, _, _ in XCTFail("Used stale review") }
+        XCTAssertFalse(stale)
+        model.lock()
     }
 
     func testSyncFormatRecoveryStaysVisibleUntilRetryOrLock() async throws {
@@ -648,6 +669,30 @@ final class WorkspaceIntegrationTests: XCTestCase {
         XCTAssertEqual(model.syncState, .idle)
     }
 
+    func testSyncPresentationRequiresAttentionForDeferredRevisionsAndMigration() {
+        let now = Date()
+        let synced = VaultSyncSummary(generation: UUID(), bindingEpoch: UUID(), backend: .googleDrive, enabled: true,
+                                      itemCount: 1, lastModifiedAt: now, lastSyncedAt: now, hasPendingChanges: false,
+                                      remoteMissing: false, removalPending: false, hasDeferredRevisions: false,
+                                      migration: nil, accountLabel: "mock")
+        XCTAssertEqual(VaultSyncPresentation.resolve(summary: synced), .synced(now))
+
+        let deferred = VaultSyncSummary(generation: UUID(), bindingEpoch: UUID(), backend: .googleDrive, enabled: true,
+                                        itemCount: 1, lastModifiedAt: now, lastSyncedAt: now, hasPendingChanges: false,
+                                        remoteMissing: false, removalPending: false, hasDeferredRevisions: true,
+                                        migration: nil, accountLabel: "mock")
+        XCTAssertEqual(VaultSyncPresentation.resolve(summary: deferred), .attention)
+
+        let migrating = VaultSyncSummary(generation: UUID(), bindingEpoch: UUID(), backend: .googleDrive, enabled: true,
+                                         itemCount: 1, lastModifiedAt: now, lastSyncedAt: now, hasPendingChanges: false,
+                                         remoteMissing: false, removalPending: false, hasDeferredRevisions: false,
+                                         migration: VaultMigrationSummary(source: .googleDrive, target: .cloudKit,
+                                                                          isFollowing: false, canCancel: true,
+                                                                          isCancelling: false),
+                                         accountLabel: "mock")
+        XCTAssertEqual(VaultSyncPresentation.resolve(summary: migrating), .attention)
+    }
+
     func testSyncSettingsReportUnreadableStateAndRecoverOnRetryWhileSignedOut() async throws {
         let (model, store, session) = try await fixture()
         try await store.enableSync(session, account: "synthetic-drive", backend: .googleDrive)
@@ -667,7 +712,7 @@ final class WorkspaceIntegrationTests: XCTestCase {
         XCTAssertEqual(model.syncState, .idle)
         XCTAssertEqual(model.cloudSyncEnabled, true)
         XCTAssertEqual(model.vaultSyncBackend, .googleDrive)
-        XCTAssertNil(model.cloudCopyTarget)
+        XCTAssertEqual(model.cloudCopyTarget?.paused.enabled, true)
         XCTAssertNotNil(model.syncAvailabilityIssue(for: .googleDrive))
         try await store.pauseSync(session.box)
         await model.refreshCloudDomain(session)
@@ -1118,13 +1163,15 @@ final class WorkspaceIntegrationTests: XCTestCase {
         let initial = try await store.offer(session, account: "mock")
         try await store.commit(SyncDelta(checkpoint: Data([1])), manifest: initial.manifest, offer: initial, session: session)
         let synced = try await store.syncSummary(session.box)
-        XCTAssertNotNil(synced?.lastSyncedAt)
+        let lastSync = try XCTUnwrap(synced?.lastSyncedAt)
+        XCTAssertEqual(model.syncPresentation(for: session.box, summary: synced), .synced(lastSync))
         try await store.save(Entry(kind: .secret, title: "mock", secret: "mock"), item: UUID(), parents: [], session: session)
         model.heads = try await store.heads(session)
         await model.refreshCloudDomain(session)
         let current = try XCTUnwrap(model.vaultSyncSummary)
         XCTAssertEqual(current.itemCount, 1)
         XCTAssertEqual(current.lastSyncedAt, synced?.lastSyncedAt)
+        XCTAssertEqual(model.vaultSyncPresentation, .pending)
         let paused = try await store.syncSummary(other.box)
         XCTAssertEqual(paused?.enabled, false)
         XCTAssertNil(paused?.lastSyncedAt)
@@ -1134,7 +1181,7 @@ final class WorkspaceIntegrationTests: XCTestCase {
         guard case .unconfigured = status else { return XCTFail("Expected a local-only vault") }
         let list = CloudVaultSummaryList(model: model, statuses: [
             session.box.id: .configured(current), other.box.id: .configured(try XCTUnwrap(paused)), local.box.id: status
-        ])
+        ], openVault: { _ in })
         mountApprovalSheet(Form { list }.formStyle(.grouped).frame(width: 590, height: 260)
             .background(Color(nsColor: .windowBackgroundColor)), snapshot: .zhHans, variant: "ZV_CLOUD_LIST")
         let sheet = CloudSyncSheet(model: model, page: .vault, exportBackup: {}, restoreCopy: {})
@@ -2928,6 +2975,7 @@ extension WorkspaceIntegrationTests {
         }
         for error: Error in [VaultSyncError.interrupted, URLError(.networkConnectionLost)] {
             XCTAssertTrue(VaultSyncState.failure(error).allowsAutomaticSync)
+            XCTAssertFalse(VaultSyncState.failure(error).needsAttention)
         }
         XCTAssertTrue(VaultSyncState.syncing(vaultName: session.box.name).allowsAutomaticSync)
         model.syncState = .failure(VaultError.immutablePrivateKey)
@@ -2941,6 +2989,7 @@ extension WorkspaceIntegrationTests {
         await model.refreshCloudDomain(session)
         XCTAssertEqual(model.syncState, .remoteMissing)
         XCTAssertFalse(model.syncState.allowsAutomaticSync)
+        await model.synchronize(session, perform: { _, _, _, _ in XCTFail("Automatically retried a missing cloud copy") })
         model.lock()
         XCTAssertTrue(model.syncState.allowsAutomaticSync)
     }

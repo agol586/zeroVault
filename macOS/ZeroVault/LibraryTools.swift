@@ -500,7 +500,7 @@ struct PasswordReview: View {
                     HStack(alignment: .top, spacing: 10) {
                         auditMetric(L("待处理问题"), count: findings.count + missingMFA.count, symbol: "exclamationmark.shield", tint: .teal)
                         auditMetric(L("SEP 硬件密钥"), count: review.hardwareCount, symbol: "cpu", tint: .orange)
-                        auditMetric(softwareDomain == .cloud ? model.activeSyncBackend.shortE2EETitle : softwareDomain.localizedTitle,
+                        auditMetric(softwareDomain == .cloud ? model.activeSyncBackend.displayName : softwareDomain.localizedTitle,
                                     count: review.softwareCount,
                                     symbol: softwareDomain == .cloud ? model.activeSyncBackend.symbol : softwareDomain.symbol, tint: .blue)
                     }
@@ -1011,7 +1011,7 @@ struct AssetDomainBadge: View {
     @Environment(\.backgroundProminence) private var backgroundProminence
     @Environment(\.activeSyncBackend) private var activeSyncBackend
 
-    private var resolvedTitle: String { domain == .cloud ? activeSyncBackend.e2eeTitle : domain.localizedTitle }
+    private var resolvedTitle: String { domain == .cloud ? activeSyncBackend.displayName : domain.localizedTitle }
     private var resolvedSymbol: String { domain == .cloud ? activeSyncBackend.symbol : domain.symbol }
 
     private var foreground: Color {

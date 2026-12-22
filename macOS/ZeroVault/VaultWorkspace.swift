@@ -4,6 +4,7 @@ import Combine
 import CryptoKit
 import CloudKit
 import LocalAuthentication
+import Network
 import UniformTypeIdentifiers
 import VaultCore
 
@@ -11,6 +12,35 @@ extension ContinuousClock.Instant {
     func secondsRemaining(at now: Self) -> Int {
         let remaining = now.duration(to: self).components
         return max(0, Int(remaining.seconds) + (remaining.attoseconds > 0 ? 1 : 0))
+    }
+}
+
+enum VaultSyncPresentation: Equatable {
+    case off, pending, syncing, synced(Date), paused, attention
+
+    var title: String {
+        switch self {
+        case .off: L("未开启")
+        case .pending: L("待同步")
+        case .syncing: L("正在同步")
+        case .synced(let date): L("已同步 · %@", L10n.timestamp(date))
+        case .paused: L("已暂停")
+        case .attention: L("需处理")
+        }
+    }
+
+    static func resolve(summary: VaultSyncSummary?, state: VaultSyncState = .idle,
+                        busy: Bool = false, pending: Bool = false, attention: Bool = false) -> Self {
+        if attention || summary?.remoteMissing == true || summary?.removalPending == true ||
+            summary?.hasDeferredRevisions == true || summary?.migration != nil { return .attention }
+        if busy { return .syncing }
+        if state.needsAttention { return .attention }
+        guard let summary else { return state.isRetrying ? .pending : .off }
+        guard summary.enabled else { return .paused }
+        if !pending, !state.isRetrying, !summary.hasPendingChanges, let date = summary.lastSyncedAt {
+            return .synced(date)
+        }
+        return .pending
     }
 }
 
@@ -158,8 +188,7 @@ final class CoordinatedFileRead: @unchecked Sendable {
 
 extension SyncBackendKind {
     var displayName: String { self == .googleDrive ? "Google Drive" : "iCloud" }
-    var shortE2EETitle: String { self == .googleDrive ? "Drive E2EE" : "CloudKit E2EE" }
-    var e2eeTitle: String { self == .googleDrive ? "Google Drive E2EE" : "iCloud CloudKit E2EE" }
+    var pickerTitle: String { self == .googleDrive ? displayName : L("iCloud（默认推荐）") }
     var symbol: String { self == .googleDrive ? "externaldrive.badge.icloud" : "icloud" }
 }
 
@@ -212,7 +241,7 @@ enum VaultSyncState: Equatable {
     var allowsAutomaticSync: Bool {
         switch self {
         case .idle, .syncing, .synced: true
-        case .error(_, let kind): kind == .retryable
+        case .error(_, let kind): kind == .retryable || kind == .offline
         case .paused, .passwordConflict, .remoteMissing, .unsupportedFormat: false
         }
     }
@@ -220,6 +249,16 @@ enum VaultSyncState: Equatable {
     var passwordReview: SyncPasswordConflict? {
         if case .passwordConflict(let conflict) = self { return conflict }
         return nil
+    }
+
+    var isRetrying: Bool {
+        if case .error(_, let kind) = self, kind == .retryable || kind == .offline { return true }
+        return false
+    }
+
+    var requiresCloudAccount: Bool {
+        if case .error(_, .auth) = self { return true }
+        return false
     }
 
     var formatIssue: SyncFormatIssue? {
@@ -239,9 +278,15 @@ enum VaultSyncState: Equatable {
     /// States that need user attention and may surface in the floating bar.
     var needsAttention: Bool {
         switch self {
-        case .passwordConflict, .remoteMissing, .unsupportedFormat, .error: true
+        case .passwordConflict, .remoteMissing, .unsupportedFormat: true
+        case .error(_, let kind): kind != .retryable && kind != .offline
         default: false
         }
+    }
+
+    var isOffline: Bool {
+        if case .error(_, .offline) = self { return true }
+        return false
     }
 }
 
@@ -386,11 +431,15 @@ enum ICloudServiceState: Equatable {
             verifiedWalletAddresses = [:]
             invalidWalletRevisionIDs = []
             walletIndexFailed = false
+            cancelSyncSetup()
+            if let oldValue { cancelQueuedSync(for: oldValue, foregroundOnly: true) }
+            localSyncPending = nil
             backgroundSyncStates = backgroundSyncStates.filter { !$0.key.isExpired }
             cloudSyncEnabled = nil
             vaultSyncBackend = nil
             vaultSyncSummary = nil
             vaultSyncSettingsError = nil
+            cloudCopyRecovery = nil
             syncState = session.flatMap { backgroundSyncStates.removeValue(forKey: $0)?.status } ?? .idle
             dismissedSyncAlert = nil
         }
@@ -402,7 +451,7 @@ enum ICloudServiceState: Equatable {
             if let itemID, previous != allGroups.first(where: { $0.item == itemID })?.versions {
                 detailID = UUID()
             }
-            groups = allGroups.filter { !Self.isDeleted($0.versions) }
+            groups = allGroups.filter { !$0.versions.isDeletedItem }
             validateClipboard(previous: oldValue)
             availableTags = Entry.uniqueTags(heads.flatMap { $0.value?.tags ?? [] })
                 .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
@@ -499,14 +548,28 @@ enum ICloudServiceState: Equatable {
         return activity != nil || readingBackup
     }
     @Published private var removingCopy: CloudCopyTarget?
-    @Published private var syncWriters: [UUID: SyncBackendKind] = [:]
+    @Published private(set) var settingUpSync = false
+    private var syncSetupTask: Task<Void, Never>?
+    private var syncSetupID: UUID?
+    private var suppressDriveAccountSync = false
+    private var syncPauseEpochs: [UUID: UUID] = [:]
+    @Published private(set) var cloudCopyRecovery: CloudCopyRecovery?
+    private var drainingSync: [UUID: CheckedContinuation<Void, Never>] = [:]
+    @Published private var syncWriters: [UUID: Set<SyncBackendKind>] = [:]
+    private func hasSyncWriter(_ backend: SyncBackendKind) -> Bool { syncWriters.values.contains { $0.contains(backend) } }
     var syncingBoxIDs: Set<UUID> { Set(syncWriters.keys) }
-    private var syncQueue: [(session: Session, backend: SyncBackendKind, resume: CheckedContinuation<Void, Never>)] = []
+    private var syncQueue: [(session: Session, backend: SyncBackendKind, foregroundOnly: Bool,
+                             resume: CheckedContinuation<Bool, Never>)] = []
     private var retryAfter: [SyncBackendKind: ContinuousClock.Instant] = [:]
+    private var retryDelay: [SyncBackendKind: Int] = [:]
+    private var scheduledSync: [UUID: Task<Void, Never>] = [:]
+    private var nextPoll: [Session: ContinuousClock.Instant] = [:]
+    private var networkMonitor: NWPathMonitor?
+    @Published private var networkAvailable: Bool?
     private var backgroundSyncStates: [Session: (backend: SyncBackendKind, status: VaultSyncState)] = [:]
     var cloudBusy: Bool {
         guard let session else { return false }
-        return removingCopy?.session.box.id == session.box.id || syncWriters[session.box.id] != nil ||
+        return settingUpSync || removingCopy?.session.box.id == session.box.id || syncWriters[session.box.id] != nil ||
             syncQueue.contains { $0.session == session }
     }
     @Published var syncState: VaultSyncState = .idle {
@@ -561,13 +624,38 @@ enum ICloudServiceState: Equatable {
         }
     }
 
-    var lastSyncNotice: String? {
-        guard let session, !session.isExpired, let summary = vaultSyncSummary else { return nil }
-        let time = summary.lastSyncedAt.map { L("最后同步 %@", L10n.timestamp($0)) } ?? L("尚未成功同步")
-        let offline = summary.backend == .cloudKit && iCloudServiceState == .offline
-        return offline || syncState.needsAttention ? time + " · " + L("其他设备上的撤销可能尚未生效。") : time
+    func syncPresentation(for box: Box, summary: VaultSyncSummary?, unreadable: Bool = false) -> VaultSyncPresentation {
+        let current = session?.box.id == box.id
+        let active = unlockedSessions[box.id]
+        let state = current ? syncState : active.flatMap { backgroundSyncStates[$0]?.status } ?? .idle
+        let offline = isOffline(summary)
+        return .resolve(summary: summary, state: state,
+                        busy: syncingBoxIDs.contains(box.id) || (current && cloudBusy),
+                        pending: offline || pendingICloudUpdates.contains(box.id) ||
+                            (current && localSyncPending == session),
+                        attention: unreadable || (current && (hasDamagedRevisions || vaultSyncSettingsError != nil)) ||
+                            (summary?.enabled == true && !offline &&
+                             (summary?.backend == .googleDrive ? !googleDriveSignedIn : iCloudServiceState == .signedOut)))
     }
 
+    private var localSyncPending: Session?
+    var vaultSyncPresentation: VaultSyncPresentation {
+        guard let box = session?.box ?? selected else { return .off }
+        return syncPresentation(for: box, summary: vaultSyncSummary)
+    }
+
+    private func isOffline(_ summary: VaultSyncSummary?) -> Bool {
+        (summary?.backend == .cloudKit && iCloudServiceState == .offline) ||
+            (summary?.backend == .googleDrive && networkAvailable == false)
+    }
+
+    func syncReason(for box: Box, summary: VaultSyncSummary?) -> String? {
+        let state = session?.box.id == box.id ? syncState : unlockedSessions[box.id].flatMap { backgroundSyncStates[$0]?.status } ?? .idle
+        var reasons: [String] = []
+        if summary?.enabled == true && unlockedSessions[box.id] == nil { reasons.append(L("保险箱已锁定")) }
+        if state.isOffline || isOffline(summary) { reasons.append(L("离线")) }
+        return reasons.isEmpty ? nil : reasons.joined(separator: " · ")
+    }
     var syncStatusText: String? {
         switch syncState {
         case .idle: nil
@@ -577,25 +665,11 @@ enum ICloudServiceState: Equatable {
         case .passwordConflict(let conflict): L(VaultSyncError.passwords(conflict))
         case .remoteMissing: L("云端副本已丢失，本箱同步已暂停。")
         case .unsupportedFormat(let issue): L(issue)
+        case .error(_, .retryable), .error(_, .offline): L("连接恢复后自动重试")
         case .error(let message, _): message
         }
     }
 
-    var cloudConnectionStatus: String {
-        guard session != nil else { return L("保险箱已锁定") }
-        if hasDamagedRevisions { return L("本机历史不完整") }
-        if let syncStatusText { return syncStatusText }
-        guard let cloudSyncEnabled else { return L("同步设置待确认") }
-        guard cloudSyncEnabled else { return L("本箱未启用同步") }
-        switch activeSyncBackend {
-        case .cloudKit:
-            guard cloud != nil else { return cloudConfigurationInvalid ? L("容器配置无效") : L("尚未配置") }
-        case .googleDrive:
-            guard googleDrive != nil else { return L("尚未配置") }
-            guard googleDriveSignedIn else { return L("需要登录 Google 账号") }
-        }
-        return L("E2EE 已启用")
-    }
     private(set) var usesSampleStore = false
     var cloud: CloudVaultSync?
     var googleDrive: GoogleDriveVaultSync?
@@ -1355,6 +1429,7 @@ enum ICloudServiceState: Equatable {
             publisher.receive(on: DispatchQueue.main).sink { [weak self] _ in
                 guard let self else { return }
                 self[keyPath: property] = value
+                if property == \VaultWorkspace.sleeping && !value { self.checkCloudUpdates() }
                 if !self.desktopCanPromptSSH {
                     self.servicePage = nil
                     self.lock()
@@ -1629,18 +1704,22 @@ enum ICloudServiceState: Equatable {
         let generation = googleDrive.accountGeneration()
         guard googleDriveAccountGeneration != generation else { return }
         googleDriveAccountGeneration = generation
-        googleDriveSignedIn = false
-        googleDriveAccountSummary = nil
+        updateDriveAccount(signedIn: false)
         resetSyncStatus(afterAccountChange: .googleDrive)
+        let origin = suppressDriveAccountSync ? nil : session
+        let navigation = epoch
+        let pauseEpoch = origin.flatMap { syncPauseEpochs[$0.box.id] }
         Task {
             let signedIn = await googleDrive.isSignedIn()
             guard googleDrive.accountGeneration() == generation else { return }
             googleDriveSignedIn = signedIn
             guard signedIn else { return }
             await refreshGoogleDriveAccount()
-            guard googleDrive.accountGeneration() == generation, googleDriveSignedIn,
-                  let session, vaultSyncBackend == .googleDrive else { return }
-            await synchronize(session, backend: .googleDrive, queueIfBusy: true)
+            guard googleDrive.accountGeneration() == generation, googleDriveSignedIn, epoch == navigation,
+                  let origin, session == origin, syncPauseEpochs[origin.box.id] == pauseEpoch,
+                  vaultSyncBackend == .googleDrive else { return }
+            await synchronize(origin, backend: .googleDrive, queueIfBusy: true, requiredEpoch: navigation,
+                              accountGeneration: generation)
         }
     }
 
@@ -1676,29 +1755,28 @@ enum ICloudServiceState: Equatable {
         iCloudServiceState = Task.isCancelled ? previous : result
     }
 
+    func updateDriveAccount(signedIn: Bool, summary: String? = nil) {
+        googleDriveSignedIn = signedIn
+        googleDriveAccountSummary = signedIn ? summary : nil
+    }
+
     func refreshGoogleDriveAccount() async {
         guard let googleDrive, googleDriveSignedIn else { return }
         let generation = googleDrive.accountGeneration()
         do {
             let summary = try await googleDrive.accountSummary()
             guard !Task.isCancelled, googleDrive.accountGeneration() == generation else { return }
-            googleDriveAccountSummary = summary
+            updateDriveAccount(signedIn: true, summary: summary)
         } catch VaultSyncError.authRequired {
             guard !Task.isCancelled, googleDrive.accountGeneration() == generation else { return }
-            googleDriveSignedIn = false
-            googleDriveAccountSummary = nil
+            updateDriveAccount(signedIn: false)
         } catch {
             // A temporarily unavailable Drive connection can still be retried with the stored credentials.
         }
     }
 
-    func signInGoogleDrive() async throws {
-        guard let googleDrive else { throw VaultSyncError.configuration }
-        guard !googleDriveAccountBusy else { return }
-        googleDriveAccountBusy = true
-        defer { googleDriveAccountBusy = false }
-        try await googleDrive.signIn()
-        googleDriveAccountDidChange()
+    func signInGoogleDrive(resumeSync: Bool = true) async throws {
+        _ = try await connectGoogleDrive(expecting: nil, resumeSync: resumeSync)
     }
 
     func signOutGoogleDrive() async throws {
@@ -1709,20 +1787,91 @@ enum ICloudServiceState: Equatable {
         googleDriveAccountDidChange()
     }
 
+    private func connectGoogleDrive(expecting expected: UUID?, resumeSync: Bool) async throws -> UUID {
+        guard let googleDrive else { throw VaultSyncError.configuration }
+        guard !googleDriveAccountBusy else { throw VaultError.changed }
+        googleDriveAccountBusy = true
+        suppressDriveAccountSync = !resumeSync
+        defer { suppressDriveAccountSync = false; googleDriveAccountBusy = false }
+        let connected = try await googleDrive.signIn(expecting: expected)
+        googleDriveAccountDidChange()
+        guard googleDrive.accountGeneration() == connected else { throw VaultSyncError.account }
+        googleDriveSignedIn = true
+        return connected
+    }
+
+    @discardableResult
+    func startSyncSetup(_ origin: Session, backend: SyncBackendKind, enable: Bool = true,
+                        signIn: ((UUID) async throws -> UUID)? = nil,
+                        perform: SyncExchange? = nil) -> Task<Void, Never>? {
+        guard session == origin, !origin.isExpired, !cloudBusy, !hasDamagedRevisions else { return nil }
+        let id = UUID()
+        let navigation = epoch
+        let requestedAccount = accountGeneration(for: backend)
+        syncSetupID = id
+        settingUpSync = true
+        let task = Task {
+            defer {
+                if syncSetupID == id { cancelSyncSetup() }
+            }
+            @MainActor func current() -> Bool {
+                !Task.isCancelled && syncSetupID == id && epoch == navigation && session == origin && !origin.isExpired
+            }
+            guard current(), accountGeneration(for: backend) == requestedAccount else { return }
+            do {
+                let expected: UUID
+                if backend == .googleDrive && (!googleDriveSignedIn || signIn != nil) {
+                    if let signIn { expected = try await signIn(requestedAccount) }
+                    else { expected = try await connectGoogleDrive(expecting: requestedAccount, resumeSync: false) }
+                } else {
+                    expected = requestedAccount
+                }
+                guard current(), accountGeneration(for: backend) == expected else { return }
+                await synchronize(origin, backend: backend, enable: enable, manual: true, perform: perform,
+                                  requiredEpoch: navigation, accountGeneration: expected)
+            } catch is CancellationError {
+            } catch let error as ASWebAuthenticationSessionError where error.code == .canceledLogin {
+            } catch {
+                if current() { applySyncError(error, for: origin) }
+            }
+        }
+        syncSetupTask = task
+        return task
+    }
+
+    private func cancelSyncSetup() {
+        syncSetupTask?.cancel()
+        syncSetupTask = nil
+        syncSetupID = nil
+        settingUpSync = false
+    }
+
+    func pausePersonalSync(_ origin: Session) async throws {
+        guard let store, session == origin, !origin.isExpired else { throw VaultError.changed }
+        cancelSyncSetup()
+        syncPauseEpochs[origin.box.id] = UUID()
+        cancelQueuedSync(for: origin)
+        try await store.pauseSync(origin.box)
+        await refreshCloudDomain(origin)
+        if session == origin { syncState = vaultSyncSummary == nil ? .idle : .paused }
+    }
+
     private func resetSyncStatus(afterAccountChange backend: SyncBackendKind) {
         retryAfter[backend] = nil
+        retryDelay[backend] = nil
+        nextPoll.removeAll()
         backgroundSyncStates = backgroundSyncStates.filter { $0.value.backend != backend }
         guard activeSyncBackend == backend else { return }
+        cloudCopyRecovery = nil
         syncState = storedSyncStatus
         dismissedSyncAlert = nil
     }
 
-    private func applySyncError(_ error: Error, for active: Session, backend: SyncBackendKind) {
+    private func applySyncError(_ error: Error, for active: Session) {
         guard session == active else { return }
         syncState = .failure(error)
-        if case VaultSyncError.authRequired = error, backend == .googleDrive {
-            googleDriveSignedIn = false
-            googleDriveAccountSummary = nil
+        if case VaultSyncError.authRequired = error {
+            updateDriveAccount(signedIn: false)
         }
     }
 
@@ -2161,14 +2310,16 @@ enum ICloudServiceState: Equatable {
         guard case .restore = origin.panel, let preview = restorePreview else { return }
         run(for: origin) { store in
             guard self.restorePreview == preview else { return {} }
-            let box = try await store.restore(preview, alias: alias, newPassword: password)
+            let (box, revokedTitles) = try await store.restoreWithAccessNotice(preview, alias: alias, newPassword: password)
             self.recordCommittedBox(box)
             let replaced = preview.route == .new || (preview.route == .merge(box) && preview.hasChanges)
             if replaced { self.refreshReplacedVault(box) }
             // A committed replacement invalidates the displayed contents even if the sheet closed.
-            if self.presentation?.id != origin.id, replaced,
-               self.session == origin.session, self.session?.box.conflictsInCatalog(with: box) == true {
-                self.lockCurrent()
+            if self.presentation?.id != origin.id {
+                if replaced, self.session == origin.session, self.session?.box.conflictsInCatalog(with: box) == true {
+                    self.lockCurrent()
+                }
+                if self.store === store, self.selected?.id == box.id { self.notifyRevokedAccess(revokedTitles, box: box) }
             }
             return {
                 if case .merge = preview.route, !preview.hasChanges {
@@ -2179,16 +2330,26 @@ enum ICloudServiceState: Equatable {
                 }
                 if self.selected == box { self.lockCurrent() }
                 else { self.select(box) }
-                self.notify(preview.conflicts > 0
-                    ? L("已恢复「%@」。解锁后可在条目列表查看冲突。", box.name)
-                    : L("已恢复「%@」，解锁后可查看条目。", box.name),
-                            severity: preview.conflicts > 0 ? .warning : .success,
-                            autoDismissAfter: preview.conflicts > 0 ? nil : .seconds(5))
+                if !revokedTitles.isEmpty {
+                    self.notifyRevokedAccess(revokedTitles, box: box)
+                } else {
+                    self.notify(preview.conflicts > 0
+                                ? L("已恢复「%@」。解锁后可在条目列表查看冲突。", box.name)
+                                : L("已恢复「%@」，解锁后可查看条目。", box.name),
+                                severity: preview.conflicts > 0 ? .warning : .success,
+                                autoDismissAfter: preview.conflicts > 0 ? nil : .seconds(5))
+                }
             }
         }
     }
 
-    func show(_ contents: VaultContents, session: Session, afterEdit: Bool = false) {
+    private func notifyRevokedAccess(_ titles: [String], box: Box) {
+        guard !titles.isEmpty else { return }
+        notify(L("「%@」中的条目已更新，需在此设备重新审批：%@", box.name, titles.joined(separator: " · ")),
+               severity: .info, autoDismissAfter: .seconds(8))
+    }
+
+    func show(_ contents: VaultContents, session: Session, afterEdit: Bool = false, preservingToast: Bool = false) {
         self.session = session
         let previousHeads = heads
         heads = contents.heads
@@ -2210,7 +2371,7 @@ enum ICloudServiceState: Equatable {
         credentialRefresh = contents.credentialRefresh
         if credentialRefresh != .current, let autoFillIssue {
             notify(autoFillIssue, severity: .warning)
-        } else { dismissToast() }
+        } else if !preservingToast { dismissToast() }
         refreshSystemIdentities()
         if afterEdit { syncAfterPersonalEdit(session) }
     }
@@ -2238,10 +2399,47 @@ enum ICloudServiceState: Equatable {
         }
     }
 
-    func syncAfterPersonalEdit(_ session: Session) {
+    func syncAfterPersonalEdit(_ session: Session, perform: SyncExchange? = nil) {
         if case .synced = syncState { syncState = .idle }
-        if activeSyncServiceReady {
-            Task { await synchronize(session, queueIfBusy: true) }
+        if cloudDomainEnabled { localSyncPending = session }
+        scheduleCloudCheck(session, after: .seconds(2), perform: perform)
+    }
+
+    func monitorSyncConnectivity() {
+        guard networkMonitor == nil else { return }
+        let monitor = NWPathMonitor()
+        networkMonitor = monitor
+        monitor.pathUpdateHandler = { [weak self] path in
+            let available = path.status == .satisfied
+            Task { @MainActor [weak self] in
+                self?.updateSyncConnectivity(available)
+            }
+        }
+        monitor.start(queue: DispatchQueue(label: "ZeroVault.SyncConnectivity"))
+    }
+
+    func updateSyncConnectivity(_ available: Bool) {
+        let recovered = networkAvailable == false && available
+        networkAvailable = available
+        if recovered { checkCloudUpdates() }
+    }
+
+    func checkCloudUpdates(dueOnly: Bool = false) {
+        nextPoll = nextPoll.filter { unlockedSessions[$0.key.box.id] == $0.key }
+        for active in unlockedSessions.values where !dueOnly || (nextPoll[active] ?? .now) <= .now {
+            if dueOnly && scheduledSync[active.box.id] != nil { continue }
+            scheduleCloudCheck(active, after: .zero)
+        }
+    }
+
+    private func scheduleCloudCheck(_ active: Session, after delay: Duration, perform: SyncExchange? = nil) {
+        let id = active.box.id
+        scheduledSync[id]?.cancel()
+        scheduledSync[id] = Task { [weak self] in
+            do { try await Task.sleep(for: delay) } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            self.scheduledSync[id] = nil
+            await self.synchronize(active, queueIfBusy: true, perform: perform)
         }
     }
 
@@ -2319,6 +2517,7 @@ enum ICloudServiceState: Equatable {
             cloudSyncEnabled = summary?.enabled ?? false
             vaultSyncBackend = summary?.backend
             vaultSyncSummary = summary
+            localSyncPending = nil
             if summary?.enabled != true || summary?.backend != .cloudKit { pendingICloudUpdates.remove(active.box.id) }
             let hadSettingsError = vaultSyncSettingsError.map { syncState == .error(message: $0) } ?? false
             vaultSyncSettingsError = nil
@@ -2358,29 +2557,64 @@ enum ICloudServiceState: Equatable {
     }
 
     func matchesCloudCopy(_ target: CloudCopyTarget) -> Bool {
-        !hasDamagedRevisions && session == target.session && target.paused == vaultSyncSummary &&
+        !hasDamagedRevisions && session == target.session &&
+            target.paused.bindingMatches(vaultSyncSummary) &&
             accountGeneration(for: target.paused.backend) == target.accountGeneration
     }
 
-    func removeCloudCopy(_ target: CloudCopyTarget, password: String) async throws {
-        guard removingCopy == nil, !cloudBusy, matchesCloudCopy(target), recordActivity() else { throw VaultError.changed }
+    func synchronizeForRemoval(_ target: CloudCopyTarget, perform: SyncExchange? = nil) async -> Bool {
+        guard matchesCloudCopy(target), !target.paused.removalPending else { return false }
+        let completed = await synchronize(target.session, backend: target.paused.backend,
+                                          enable: !target.paused.enabled, manual: true, perform: perform,
+                                          requiredEpoch: epoch, accountGeneration: target.accountGeneration)
+        guard completed, case .synced = syncState, let refreshed = cloudCopyTarget,
+              refreshed.session == target.session, refreshed.accountGeneration == target.accountGeneration,
+              refreshed.paused.backend == target.paused.backend, refreshed.paused.enabled,
+              !refreshed.paused.hasDeferredRevisions, !refreshed.paused.removalPending else { return false }
+        return true
+    }
+
+    func inspectCloudCopy(_ target: CloudCopyTarget) async throws -> CloudCopyInventory {
+        guard matchesCloudCopy(target) else { throw VaultError.changed }
+        switch target.paused.backend {
+        case .cloudKit:
+            guard let cloud else { throw VaultSyncError.configuration }
+            return try await cloud.inspectPersonalCopy(target.session, reviewed: target.paused)
+        case .googleDrive:
+            guard let googleDrive else { throw VaultSyncError.configuration }
+            return try await googleDrive.inspectPersonalCopy(target.session, reviewed: target.paused)
+        }
+    }
+
+    func removeCloudCopy(_ target: CloudCopyTarget, password: String, inventory: CloudCopyInventory) async throws {
+        guard removingCopy == nil, matchesCloudCopy(target), recordActivity() else { throw VaultError.changed }
         removingCopy = target
         defer { removingCopy = nil }
+        let id = target.session.box.id
+        if syncWriters[id] != nil {
+            await withCheckedContinuation { drainingSync[id] = $0 }
+        }
+        guard matchesCloudCopy(target), !Task.isCancelled else { throw VaultError.changed }
+        let result: CloudCopyRecovery
         do {
             switch target.paused.backend {
             case .cloudKit:
-                guard let cloud else { throw VaultError.changed }
-                try await cloud.removePersonalCopy(target.session, paused: target.paused, password: password)
+                guard let cloud else { throw VaultSyncError.configuration }
+                result = try await cloud.deletePersonalCopy(target.session, reviewed: target.paused, password: password, inventory: inventory)
             case .googleDrive:
-                guard let googleDrive else { throw VaultError.changed }
-                try await googleDrive.removePersonalCopy(target.session, paused: target.paused, password: password)
+                guard let googleDrive else { throw VaultSyncError.configuration }
+                result = try await googleDrive.deletePersonalCopy(target.session, reviewed: target.paused, password: password, inventory: inventory)
             }
         } catch {
-            if session == target.session { await refreshCloudDomain(target.session) }
+            if session == target.session {
+                await refreshCloudDomain(target.session)
+                if vaultSyncSummary?.removalPending == true { scheduleCloudCheck(target.session, after: .seconds(2)) }
+            }
             throw error
         }
         guard removingCopy?.id == target.id, session == target.session,
               accountGeneration(for: target.paused.backend) == target.accountGeneration else { throw VaultError.changed }
+        cloudCopyRecovery = result
         syncState = .idle
         await refreshCloudDomain(target.session)
         guard session == target.session, removingCopy?.id == target.id, vaultSyncSettingsError == nil else { throw VaultError.changed }
@@ -2388,14 +2622,21 @@ enum ICloudServiceState: Equatable {
 
     // Reserve one writer per vault and one network round per backend. Waiting
     // sessions never hold the store actor or block local edits.
+    private func cancelQueuedSync(for session: Session, foregroundOnly: Bool = false) {
+        let cancelled = syncQueue.filter { $0.session == session && (!foregroundOnly || $0.foregroundOnly) }
+        syncQueue.removeAll { $0.session == session && (!foregroundOnly || $0.foregroundOnly) }
+        for request in cancelled { request.resume.resume(returning: false) }
+    }
+
     private func releaseSyncWriter(_ id: UUID) {
         syncWriters[id] = nil
+        drainingSync.removeValue(forKey: id)?.resume()
         while let index = syncQueue.firstIndex(where: {
-            syncWriters[$0.session.box.id] == nil && !syncWriters.values.contains($0.backend)
+            syncWriters[$0.session.box.id] == nil && !hasSyncWriter($0.backend)
         }) {
             let next = syncQueue.remove(at: index)
-            syncWriters[next.session.box.id] = next.backend
-            next.resume.resume()
+            syncWriters[next.session.box.id] = [next.backend]
+            next.resume.resume(returning: true)
         }
     }
 
@@ -2407,22 +2648,105 @@ enum ICloudServiceState: Equatable {
         await synchronize(active, backend: .cloudKit, queueIfBusy: true, perform: perform)
     }
 
-    func synchronizeBackgroundVaults() {
-        for active in unlockedSessions.values where active != session {
-            Task { await synchronize(active) }
+    private func reconcileCloudCopy(_ active: Session, summary: VaultSyncSummary) async throws -> CloudCopyRecovery {
+        switch summary.backend {
+        case .cloudKit:
+            guard let cloud else { throw VaultSyncError.configuration }
+            return try await cloud.recoverPersonalCopy(active, reviewed: summary)
+        case .googleDrive:
+            guard let googleDrive else { throw VaultSyncError.configuration }
+            return try await googleDrive.recoverPersonalCopy(active, reviewed: summary)
         }
+    }
+
+    func cancelCloudCopyRemoval(_ target: CloudCopyTarget, stopChangedRemoval: Bool = false) async throws {
+        guard removingCopy == nil, matchesCloudCopy(target), recordActivity() else { throw VaultError.changed }
+        removingCopy = target
+        defer { removingCopy = nil }
+        let id = target.session.box.id
+        if syncWriters[id] != nil {
+            await withCheckedContinuation { drainingSync[id] = $0 }
+        }
+        guard matchesCloudCopy(target), !Task.isCancelled else { throw VaultError.changed }
+        switch target.paused.backend {
+        case .cloudKit:
+            guard let cloud else { throw VaultSyncError.configuration }
+            try await cloud.cancelPersonalCopyRemoval(target.session, reviewed: target.paused,
+                                                     stopChangedRemoval: stopChangedRemoval, accountGeneration: target.accountGeneration)
+        case .googleDrive:
+            guard let googleDrive else { throw VaultSyncError.configuration }
+            try await googleDrive.cancelPersonalCopyRemoval(target.session, reviewed: target.paused,
+                                                           stopChangedRemoval: stopChangedRemoval, accountGeneration: target.accountGeneration)
+        }
+        guard removingCopy?.id == target.id, session == target.session,
+              accountGeneration(for: target.paused.backend) == target.accountGeneration else { throw VaultError.changed }
+        cloudCopyRecovery = nil
+        syncState = .paused
+        await refreshCloudDomain(target.session)
+    }
+
+    func migrateSync(_ active: Session, from source: SyncBackendKind, to target: SyncBackendKind,
+                     cancel: Bool = false) async {
+        let id = active.box.id
+        guard session == active, let store, let cloud, let googleDrive, !cloudBusy,
+              removingCopy == nil,
+              syncWriters[id] == nil,
+              !hasSyncWriter(source),
+              !hasSyncWriter(target),
+              syncAvailabilityIssue(for: source) == nil,
+              syncAvailabilityIssue(for: target) == nil else { return }
+        syncWriters[id] = [source, target]
+        syncState = .syncing(vaultName: active.box.name)
+        defer { releaseSyncWriter(id) }
+        await runMigration(active, store: store) {
+            switch (source, target, cancel) {
+            case (.cloudKit, .googleDrive, false): try await googleDrive.migrate(active, from: cloud)
+            case (.googleDrive, .cloudKit, false): try await cloud.migrate(active, from: googleDrive)
+            case (.cloudKit, .googleDrive, true): try await googleDrive.cancelMigration(active, from: cloud)
+            case (.googleDrive, .cloudKit, true): try await cloud.cancelMigration(active, from: googleDrive)
+            default: throw VaultSyncError.migration
+            }
+        }
+    }
+
+    func runMigration(_ active: Session, store: VaultStore,
+                      perform: () async throws -> Void) async {
+        // A source merge can commit revocations before a later network step fails.
+        var revoked: [String] = []
+        defer {
+            if self.store === store, unlockedSessions[active.box.id] == active, !active.isExpired {
+                notifyRevokedAccess(revoked, box: active.box)
+            }
+        }
+        do {
+            try await perform()
+            revoked = await store.takeRevisionAccessNotice(for: active)
+            guard self.store === store, unlockedSessions[active.box.id] == active, !active.isExpired else { return }
+            if await applyPendingNameIfSafe(active) { return }
+            guard session == active else { return }
+            let contents = try await store.contents(active)
+            guard session == active else { return }
+            show(contents, session: active)
+            syncState = .synced(vaultName: active.box.name)
+        } catch {
+            revoked += await store.takeRevisionAccessNotice(for: active)
+            guard self.store === store, session == active else { return }
+            applySyncError(error, for: active)
+        }
+        await refreshCloudDomain(active)
     }
 
     typealias SyncExchange = @MainActor (Session, SyncBackendKind, Bool, PasswordChoice) async throws -> Void
 
-    private func exchange(_ active: Session, _ target: SyncBackendKind, _ enable: Bool, _ choice: PasswordChoice) async throws {
+    private func exchange(_ active: Session, _ target: SyncBackendKind, _ enable: Bool, _ choice: PasswordChoice,
+                          generation: UUID) async throws {
         switch target {
         case .cloudKit:
             guard let cloud else { throw VaultSyncError.configuration }
-            try await cloud.synchronize(active, enable: enable, passwordChoice: choice)
+            try await cloud.synchronize(active, enable: enable, passwordChoice: choice, accountGeneration: generation)
         case .googleDrive:
             guard let googleDrive else { throw VaultSyncError.configuration }
-            try await googleDrive.synchronize(active, enable: enable, passwordChoice: choice)
+            try await googleDrive.synchronize(active, enable: enable, passwordChoice: choice, accountGeneration: generation)
         }
     }
 
@@ -2456,65 +2780,117 @@ enum ICloudServiceState: Equatable {
         }
     }
 
+    @discardableResult
     func synchronize(_ active: Session, backend: SyncBackendKind? = nil, enable: Bool = false,
                      choice: PasswordChoice = .automatic, queueIfBusy: Bool = false, manual: Bool = false,
-                     perform: SyncExchange? = nil) async {
+                     perform: SyncExchange? = nil, requiredEpoch: UUID? = nil, accountGeneration expected: UUID? = nil) async -> Bool {
         let id = active.box.id
-        guard let store, unlockedSessions[id] == active, removingCopy?.session.box.id != id else { return }
+        guard let store, unlockedSessions[id] == active, removingCopy?.session.box.id != id else { return false }
+        guard manual || perform != nil || networkAvailable != false else { return false }
+        let pauseEpoch = syncPauseEpochs[id]
 
         func allowed() -> Bool {
-            guard !Task.isCancelled, !active.isExpired, unlockedSessions[id] == active else { return false }
+            guard !Task.isCancelled, !active.isExpired, unlockedSessions[id] == active,
+                  syncPauseEpochs[id] == pauseEpoch else { return false }
+            if let requiredEpoch, requiredEpoch != epoch || session != active { return false }
             if session == active { return !hasDamagedRevisions && (manual || syncState.allowsAutomaticSync) }
             guard !enable, !manual, case .automatic = choice else { return false }
             return backgroundSyncStates[active]?.status.allowsAutomaticSync != false
         }
-        guard allowed() else { return }
         // Capture both before the store hop. A queued round must not follow an account change.
         let iCloudGeneration = accountGeneration(for: .cloudKit)
         let driveGeneration = accountGeneration(for: .googleDrive)
         let target: SyncBackendKind
+        var recovery: VaultSyncSummary?
         if enable {
             target = backend ?? selectedSyncBackend
         } else {
             do {
-                guard let summary = try await store.syncSummary(active.box), summary.enabled, !summary.remoteMissing else {
+                guard let summary = try await store.syncSummary(active.box), !summary.remoteMissing,
+                      summary.enabled || summary.removalPending else {
                     if session == active { await refreshCloudDomain(active) }
-                    return
+                    return false
                 }
-                guard backend == nil || backend == summary.backend else { return }
+                guard backend == nil || backend == summary.backend else { return false }
                 target = summary.backend
+                if summary.removalPending { recovery = summary }
             } catch {
                 if session == active { await refreshCloudDomain(active) }
-                return
+                return false
             }
         }
-        guard allowed(), perform != nil || syncAvailabilityIssue(for: target) == nil,
-              removingCopy?.session.box.id != id else { return }
-        let generation = target == .cloudKit ? iCloudGeneration : driveGeneration
-        func valid() -> Bool {
-            !Task.isCancelled && !active.isExpired && unlockedSessions[id] == active && accountGeneration(for: target) == generation
+        func mayCheck() -> Bool {
+            if recovery != nil && session == active && syncState == .paused { return true }
+            return allowed()
         }
-        if syncWriters[id] != nil || syncWriters.values.contains(target) {
+        guard mayCheck(), perform != nil || syncAvailabilityIssue(for: target) == nil,
+              removingCopy?.session.box.id != id else { return false }
+        let generation = target == .cloudKit ? iCloudGeneration : driveGeneration
+        guard expected == nil || generation == expected else { return false }
+        func valid() -> Bool {
+            !Task.isCancelled && !active.isExpired && unlockedSessions[id] == active && accountGeneration(for: target) == generation &&
+                syncPauseEpochs[id] == pauseEpoch && (requiredEpoch == nil || (requiredEpoch == epoch && session == active))
+        }
+        if syncWriters[id] != nil || hasSyncWriter(target) {
             guard (syncWriters[id] == nil || queueIfBusy || manual),
-                  !syncQueue.contains(where: { $0.session == active }) else { return }
-            await withCheckedContinuation { syncQueue.append((active, target, $0)) }
+                  !syncQueue.contains(where: { $0.session == active }) else { return false }
+            let reserved = await withCheckedContinuation { syncQueue.append((active, target, requiredEpoch != nil, $0)) }
+            guard reserved else { return false }
         } else {
-            syncWriters[id] = target
+            syncWriters[id] = [target]
         }
         defer { releaseSyncWriter(id) }
-        guard valid(), allowed(), removingCopy?.session.box.id != id else { return }
-        if let deadline = retryAfter[target], deadline > .now {
-            let issue = VaultSyncState.failure(VaultSyncError.interrupted)
-            if session == active { syncState = issue } else { backgroundSyncStates[active] = (target, issue) }
-            return
+        guard valid(), mayCheck(), removingCopy?.session.box.id != id else { return false }
+        if !enable && recovery == nil {
+            do {
+                guard try await store.syncSummary(active.box)?.enabled == true, valid(), allowed() else { return false }
+            } catch {
+                if valid() { applySyncError(error, for: active) }
+                return false
+            }
+        }
+        if !manual, let deadline = retryAfter[target], deadline > .now {
+            if scheduledSync[id] == nil {
+                scheduleCloudCheck(active, after: ContinuousClock.now.duration(to: deadline), perform: perform)
+            }
+            return false
+        }
+        nextPoll[active] = .now + .seconds(target == .googleDrive ? 300 : 60)
+        if let recovery {
+            do {
+                let result = try await reconcileCloudCopy(active, summary: recovery)
+                retryAfter[target] = nil
+                retryDelay[target] = nil
+                guard valid(), session == active else { return false }
+                cloudCopyRecovery = result
+                syncState = result == .removed ? .idle : .paused
+                await refreshCloudDomain(active)
+            } catch {
+                guard valid() else { return false }
+                let kind = SyncErrorKind(error: error)
+                if kind == .retryable || kind == .offline { deferCloudRetry(active, target: target, error: error) }
+                else if session == active { applySyncError(error, for: active) }
+            }
+            return false
         }
         if session == active {
             syncState = .syncing(vaultName: active.box.name)
             dismissedSyncAlert = nil
         }
+        var completed = false
+        var revokedTitles: [String] = []
+        defer {
+            if self.store === store, unlockedSessions[id] == active, !active.isExpired {
+                notifyRevokedAccess(revokedTitles, box: active.box)
+            }
+        }
         do {
-            try await (perform ?? exchange)(active, target, enable, choice)
-            guard valid() else { return }
+            if let perform { try await perform(active, target, enable, choice) }
+            else { try await exchange(active, target, enable, choice, generation: generation) }
+            revokedTitles = await store.takeRevisionAccessNotice(for: active)
+            guard valid() else { return false }
+            retryDelay[target] = nil
+            retryAfter[target] = nil
             if target == .cloudKit {
                 pendingICloudUpdates.remove(id)
                 if perform == nil && !UserDefaults.standard.bool(forKey: "CloudNotificationsEnabled") {
@@ -2522,17 +2898,17 @@ enum ICloudServiceState: Equatable {
                     registerCloudNotifications()
                 }
             }
-            if await applyPendingNameIfSafe(active) { return }
-            guard valid() else { return }
+            if await applyPendingNameIfSafe(active) { return false }
+            guard valid() else { return false }
             let status: VaultSyncState = syncQueue.contains { $0.session == active } ? .idle : .synced(vaultName: active.box.name)
             if session != active {
                 let index = await store.refreshCredentialIndex(active)
-                guard valid() else { return }
+                guard valid() else { return false }
                 refreshSystemIdentities()
                 #if os(macOS)
                 if let listener = sockets, !disabledSSH.contains(id), session != active {
                     let routes = try await store.sshDirectory([id: active], known: [:], disabled: [], selection: nil)
-                    guard valid() else { return }
+                    guard valid() else { return false }
                     if sockets === listener, !disabledSSH.contains(id), session != active {
                         knownSSH[active.box] = routes.entries[active.box]?.map(\.publicOnly)
                         if filesByBox[id] != nil {
@@ -2546,31 +2922,43 @@ enum ICloudServiceState: Equatable {
                     if index != .current {
                         notify(L("「%@」的自动填充索引更新失败。切换到该箱重试。", active.box.name), severity: .warning)
                     }
-                    return
+                    return false
                 }
             }
             let previous = heads
             let contents = try await store.contents(active)
-            guard valid(), session == active else { return }
-            if heads == previous { show(contents, session: active) }
+            guard valid(), session == active else { return false }
+            if heads == previous { show(contents, session: active, preservingToast: true) }
+            completed = true
             syncState = status
             if enable, selectedSyncBackend != target { selectedSyncBackend = target }
         } catch {
-            guard valid() else { return }
-            if let issue = error as? CKError, issue.code == .requestRateLimited || issue.code == .serviceUnavailable {
-                let seconds = min(3600, max(1, issue.retryAfterSeconds ?? 60))
-                retryAfter[target] = .now + .seconds(seconds)
-            }
+            revokedTitles += await store.takeRevisionAccessNotice(for: active)
+            guard valid() else { return false }
+            let kind = SyncErrorKind(error: error)
+            if kind == .retryable || kind == .offline { deferCloudRetry(active, target: target, error: error, perform: perform) }
             switch error {
-            case VaultError.invalid, VaultError.authentication, VaultSyncError.record:
+            case VaultError.invalid, VaultError.authentication:
                 lockSession(active)
-                return
+                return false
             default: break
             }
-            guard session == active else { backgroundSyncStates[active] = (target, .failure(error)); return }
-            applySyncError(error, for: active, backend: target)
+            guard session == active else { backgroundSyncStates[active] = (target, .failure(error)); return false }
+            applySyncError(error, for: active)
         }
         await refreshCloudDomain(active)
+        return completed && valid()
+    }
+
+    private func deferCloudRetry(_ active: Session, target: SyncBackendKind, error: Error, perform: SyncExchange? = nil) {
+        let exponential = min(300, (retryDelay[target] ?? 2) * 2)
+        retryDelay[target] = exponential
+        let requested: Double
+        if case VaultSyncError.retryAfter(let seconds) = error { requested = seconds }
+        else { requested = (error as? CKError)?.retryAfterSeconds ?? 0 }
+        let delay = Duration.seconds(max(Double(exponential), min(3600, requested)))
+        retryAfter[target] = .now + delay
+        scheduleCloudCheck(active, after: delay, perform: perform)
     }
     static let lockIntervals = Session.lockIntervals
     var autoLockMinutes: Int {
@@ -2651,6 +3039,7 @@ enum ICloudServiceState: Equatable {
             panel = .edit(target.item, versions)
             return
         }
+
         let selection = itemID
         func current() -> [Revision]? {
             !hasDamagedRevisions && itemID == selection ? currentVersions(target) : nil
@@ -2666,6 +3055,16 @@ enum ICloudServiceState: Equatable {
                 guard let versions = current() else { return }
                 self.panel = .edit(target.item, versions)
             }
+        }
+    }
+
+    func keepDeletion(_ revision: Revision, among versions: [Revision], session: Session) {
+        guard canModifyEntries, self.session == session, revision.value == nil,
+              versions.count > 1, !versions.isDeletedItem else { return }
+        let parents = Set(versions.map(\.id))
+        runEntryEdit(session: session) { store in
+            try await store.restoreVersion(revision.id, of: revision.item, currentHeads: parents,
+                                           keepingDeletion: true, session: session)
         }
     }
 

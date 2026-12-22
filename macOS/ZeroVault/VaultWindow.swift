@@ -201,7 +201,7 @@ struct VaultWindow: View {
         if !hasActiveFilters { return model.groups }
         let query = self.query.trimmingCharacters(in: .whitespacesAndNewlines)
         let groups = model.allGroups.compactMap { group -> (item: UUID, versions: [Revision])? in
-            let deleted = VaultWorkspace.isDeleted(group.versions)
+            let deleted = group.versions.isDeletedItem
             if deletedOnly {
                 guard deleted, query.isEmpty || model.deletedTitles[group.item]?.localizedCaseInsensitiveContains(query) == true else { return nil }
                 return group
@@ -304,7 +304,7 @@ struct VaultWindow: View {
                         .fontWeight(selected ? .semibold : .regular)
                         .lineLimit(2)
                     if domain == .cloud {
-                        Text(model.activeSyncBackend.shortE2EETitle).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
+                        Text(model.vaultSyncPresentation.title).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
                     }
                 }
                 .layoutPriority(1)
@@ -669,8 +669,8 @@ struct VaultWindow: View {
                     } else if model.hasDamagedRevisions || alert == .remoteMissing || alert.formatIssue != nil {
                         Button(L("恢复选项")) { showingCloud = true }
                             .buttonStyle(.borderless).font(.footnote.weight(.medium)).touchTarget()
-                    } else if let session = model.session {
-                        Button(L("重试")) { Task { await model.synchronize(session, manual: true) } }
+                    } else {
+                        Button(L("查看同步详情")) { showingCloud = true }
                             .buttonStyle(.borderless).font(.footnote.weight(.medium)).touchTarget()
                             .disabled(model.cloudBusy)
                     }
@@ -731,6 +731,7 @@ struct VaultWindow: View {
         .focusedSceneValue(\.vaultActions, windowActions)
         #endif
         .task {
+            model.monitorSyncConnectivity()
             if model.ready { await model.refreshICloudAccount() }
             else { await model.start() }
         }
@@ -740,8 +741,8 @@ struct VaultWindow: View {
         }
         .task {
             while !Task.isCancelled {
-                model.synchronizeBackgroundVaults()
-                do { try await Task.sleep(for: .seconds(60)) } catch { return }
+                model.checkCloudUpdates(dueOnly: true)
+                do { try await Task.sleep(for: .seconds(15)) } catch { return }
             }
         }
         .task(id: model.session) {
@@ -754,12 +755,7 @@ struct VaultWindow: View {
             guard !Task.isCancelled else { return }
             credentialEnvelopeID = enrolled
             await model.refreshCloudDomain(active)
-            while !Task.isCancelled {
-                if model.activeSyncServiceReady, !model.busy && model.panel == nil && !showingCloud {
-                    await model.synchronize(active)
-                }
-                do { try await Task.sleep(for: .seconds(60)) } catch { return }
-            }
+            await model.synchronize(active, queueIfBusy: true)
         }
         .task(id: model.unlockSelection) {
             unlockGate.checkedBoxID = nil

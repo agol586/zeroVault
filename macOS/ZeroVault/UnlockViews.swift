@@ -434,6 +434,7 @@ struct LocalVaultChangeSheet: View {
         switch risk {
         case .noConfirmedCopy: return L("没有已确认的云端副本。这可能是最后一份数据，请先导出并验证备份。")
         case .missing: return L("云端副本已丢失。这可能是最后一份数据，请先导出并验证备份。")
+        case .migrating: return L("请先在本机完成或撤销同步迁移，再移除保险箱。")
         case .deleting: return L("云端删除尚未完成。这可能是最后一份数据，请先核对云端删除结果。")
         case .unconfirmedChanges: return L("部分更改可能只保存在此 Mac 上。移除前请先同步或验证备份。")
         case .synced: return nil
@@ -450,7 +451,7 @@ struct LocalVaultChangeSheet: View {
                 VaultIDRow(id: session.box.id)
             }
             if removing {
-                Text(L("将永久删除本机的全部条目、已删除条目和版本历史。未同步的内容会丢失。云端副本、其他设备和已导出的备份不受影响。"))
+                Text(L("本机保险箱及其全部版本历史将移入废纸篓。清空废纸篓前请确认已备份未同步的内容。云端副本、其他设备和已导出的备份不受影响。"))
                 if let review, let warning = Self.warning(for: review.risk) {
                     Label(warning, systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(VaultPalette.warning).fixedSize(horizontal: false, vertical: true)
@@ -461,7 +462,7 @@ struct LocalVaultChangeSheet: View {
                 }
                 if review?.risk == .synced { Text(L("建议先导出并验证加密备份。")).foregroundStyle(.secondary) }
             } else {
-                Text(L("保险箱 ID 保持不变。改名后请重新解锁，名称将在下次同步时更新到其他设备。请更新引用旧箱名的项目配置。"))
+                Text(L("保险箱 ID 保持不变。若使用本机别名，只会更改别名。其他保险箱的新名称会在重新解锁并同步后更新到其他设备。请更新引用旧箱名的项目配置。"))
                 TextField(L("新保险箱名称"), text: $name)
             }
             SecureField(L("当前保险箱主密码"), text: $password).vaultPlainTextInput()
@@ -473,7 +474,7 @@ struct LocalVaultChangeSheet: View {
                 Button(L("取消")) { dismiss() }.keyboardShortcut(.cancelAction)
                 if removing {
                     Button(L("从本机移除…"), role: .destructive) { confirming = true }
-                        .disabled(password.isEmpty || review == nil || review?.risk == .deleting || model.busy || model.cloudBusy)
+                        .disabled(password.isEmpty || review?.canRemove != true || model.busy || model.cloudBusy)
                 } else {
                     let proposed = try? VaultName.display(name)
                     Button(L("重命名"), action: submit).keyboardShortcut(.defaultAction)
@@ -494,7 +495,7 @@ struct LocalVaultChangeSheet: View {
             Button(L("从本机移除"), role: .destructive, action: submit)
             Button(L("取消"), role: .cancel) {}
         } message: {
-            Text([review.flatMap { Self.warning(for: $0.risk) }, L("整个保险箱不会进入「已删除」。此操作无法撤销。")]
+            Text([review.flatMap { Self.warning(for: $0.risk) }, L("保险箱将移入 Mac 废纸篓，不会出现在应用的「已删除」中。")]
                 .compactMap { $0 }.joined(separator: "\n"))
         }
     }
@@ -510,7 +511,7 @@ struct LocalVaultChangeSheet: View {
             do {
                 let change: VaultWorkspace.LocalVaultChange
                 if removing {
-                    guard let review, review.risk != .deleting else { throw VaultError.changed }
+                    guard let review, review.canRemove else { throw VaultError.changed }
                     change = .remove(review)
                 } else { change = .rename(name) }
                 try await model.changeLocalVault(session, change: change, password: submitted)

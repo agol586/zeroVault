@@ -181,20 +181,20 @@ extension VaultWindow {
     }
 
     private var syncSymbol: String {
-        switch model.syncState {
-        case .passwordConflict, .remoteMissing, .unsupportedFormat, .error: "exclamationmark.icloud.fill"
+        switch model.vaultSyncPresentation {
+        case .attention: "exclamationmark.icloud.fill"
         case .synced: "checkmark.icloud.fill"
         default: "icloud"
         }
     }
 
     private var syncColor: Color {
-        switch model.syncState {
-        case .passwordConflict, .remoteMissing, .unsupportedFormat, .error: VaultPalette.danger
+        switch model.vaultSyncPresentation {
+        case .attention: VaultPalette.danger
         case .syncing: VaultPalette.info
         case .synced: VaultPalette.success
         case .paused: VaultPalette.warning
-        case .idle: VaultPalette.steel
+        case .off, .pending: VaultPalette.steel
         }
     }
 
@@ -424,8 +424,9 @@ extension VaultWindow {
                 workspaceNavigation
                 Divider()
             } else if let box = model.selected, model.pendingICloudUpdates.contains(box.id) {
-                Label(L("有更新，解锁后同步"), systemImage: "icloud.and.arrow.down")
-                    .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 12).padding(.bottom, 6)
+                connectionLabel(VaultSyncPresentation.pending.title, status: L("保险箱已锁定"),
+                                symbol: "icloud.and.arrow.down", color: VaultPalette.steel)
+                    .padding(.horizontal, 18).padding(.bottom, 8)
             }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 15) {
@@ -484,14 +485,19 @@ extension VaultWindow {
                 model.dismissedSyncAlert = nil
                 showingCloud = true
             } label: {
-                connectionLabel(model.syncDisplayName, status: model.cloudConnectionStatus,
-                                symbol: syncSymbol, color: syncColor)
+                if case .synced(let date) = model.vaultSyncPresentation {
+                    connectionLabel(L("已同步"), status: L10n.timestamp(date), symbol: syncSymbol, color: syncColor)
+                } else {
+                    let reason = model.syncReason(for: session.box, summary: model.vaultSyncSummary)
+                    connectionLabel(model.vaultSyncPresentation.title, status: reason ?? model.syncDisplayName,
+                                    symbol: syncSymbol, color: syncColor)
+                }
             }
             .accessibilityIdentifier("sidebar.vaultSync")
-            if model.cloudDomainEnabled, !model.hasDamagedRevisions {
+            if model.cloudDomainEnabled, model.vaultSyncPresentation != .attention {
                 if model.cloudBusy {
                     ProgressView().controlSize(.small).accessibilityLabel(L("正在同步"))
-                } else {
+                } else if model.vaultSyncSummary?.enabled == true {
                     VaultIconAction(L("立即同步"), systemImage: "arrow.triangle.2.circlepath") {
                         Task { await model.synchronize(session, manual: true) }
                     }

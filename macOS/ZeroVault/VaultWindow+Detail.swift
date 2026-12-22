@@ -278,12 +278,13 @@ extension VaultWindow {
 
     @ViewBuilder var entryDetail: some View {
         if let session = model.session, let group = visibleGroups.first(where: { $0.item == model.itemID }) {
-            let deleted = VaultWorkspace.isDeleted(group.versions)
-            let singleVersion = deleted || group.versions.count == 1
+            let deleted = group.versions.isDeletedItem
+            let singleVersion = group.versions.count == 1 || deleted
+            let firstLive = group.versions.first { $0.value != nil }?.id
             VaultDetailSurface {
                 if !singleVersion {
                     VaultDetailSection(title: L("版本冲突")) {
-                        Label(L("选择要保留的版本，再保存合并结果。"), systemImage: "arrow.triangle.branch")
+                        Label(L("这些改动发生在不同设备上。解决冲突后，保留的条目将恢复自动填充。"), systemImage: "arrow.triangle.branch")
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -349,7 +350,7 @@ extension VaultWindow {
                             }
                             if !singleVersion {
                                 Button { model.editEntry(EntryActionTarget(revision, session: session, among: group.versions)) } label: {
-                                    Label(L("选择此版本…"), systemImage: "pencil")
+                                    Label(revision.id == firstLive ? L("保留修改") : L("采用另一端"), systemImage: "pencil")
                                 }
                                 .accessibilityIdentifier("entry.edit")
                                 .disabled(!model.canModifyEntries)
@@ -377,7 +378,8 @@ extension VaultWindow {
                                     .disabled(model.busy)
                             }
                         } else {
-                            Button(L("选择删除版本…")) { model.showHistory(for: group.item, session: session) }
+                            Button(L("移入已删除")) { model.keepDeletion(revision, among: group.versions, session: session) }
+                                .disabled(!model.canModifyEntries)
                         }
                     }
                 }
