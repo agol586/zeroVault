@@ -252,6 +252,53 @@ extension VaultStore {
         return snapshot.grants
     }
 
+    func hasRevisionAccess(_ session: Session) -> Bool {
+        cliGrants[session]?.isEmpty == false || sshSelections[session]?.isEmpty == false
+    }
+
+    /// Both sync and restore call this after the revision transaction commits.
+    func revokeChangedAccess(_ session: Session, before: [Revision], after: [Revision]) -> Set<String> {
+        let current = Self.unconflicted(after)
+        let old = Dictionary(uniqueKeysWithValues: Self.unconflicted(before).map { ($0.id, $0) })
+        let sets = current.filter { $0.value?.kind == .environment }.named.mapValues(\.id)
+        let keys = current.filter { $0.value?.kind == .ssh }.named.mapValues(\.id)
+        let revisions = Set(sets.values)
+        let now = ContinuousClock.now
+        var affected = Set<UUID>()
+        var revoked = Set<UUID>()
+        for grant in cliGrants[session] ?? [] {
+            var changed = Set<UUID>()
+            if !revisions.contains(grant.revision) { changed.insert(grant.revision) }
+            if let name = grant.sshKey, let revision = grant.command?.keyRevision ?? grant.location.sshRevision,
+               keys[name] != revision { changed.insert(revision) }
+            for (name, revision) in grant.command?.revisions ?? [:] where sets[name] != revision {
+                changed.insert(revision)
+            }
+            if grant.deadline > now, grant.lease.map({ mcpPairs[$0].map(isActiveMCP) == true }) ?? true {
+                affected.formUnion(changed)
+            }
+            if !changed.isEmpty { revoked.insert(grant.id) }
+        }
+        cliGrants[session]?.removeAll { revoked.contains($0.id) }
+        for scope in (sshSelections[session] ?? [:]).values where isActiveSSHScope(scope) {
+            var changed = Set<UUID>()
+            if !keys.values.contains(scope.revision) { changed.insert(scope.revision) }
+            for (name, revision) in scope.environmentRevisions where sets[name] != revision {
+                changed.insert(revision)
+            }
+            if !changed.isEmpty {
+                scope.revoked.withLock { $0 = true }
+                affected.formUnion(changed)
+                endSSHSelection(scope)
+            }
+        }
+        return Set(affected.compactMap { old[$0]?.value?.title })
+    }
+
+    public func takeRevisionAccessNotice(for session: Session) -> [String] {
+        (revisionAccessNotices.removeValue(forKey: session) ?? []).sorted()
+    }
+
     public func grantSnapshot(_ session: Session) throws -> GrantSnapshot {
         _ = try key(session)
         // Expiry is final even if the rule log or revision graph cannot be read.

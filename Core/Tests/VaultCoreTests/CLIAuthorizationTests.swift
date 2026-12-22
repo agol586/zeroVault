@@ -2185,6 +2185,73 @@ extension CLIAuthorizationTests {
 }
 
 extension CLIAuthorizationTests {
+    func testSyncAndRestoreRevokeOnlyChangedAccessAndReportTitlesAfterCommit() async throws {
+        for useRestore in [false, true] {
+            let f = try await fixture()
+            let mirrorRoot = f.root.appendingPathComponent("mock-mirror")
+            defer { try? FileManager.default.removeItem(at: f.root) }
+            let sshItem = UUID()
+            try await f.store.save(Entry(kind: .ssh, title: "deploy", secret: SSHIdentity.generate(.ed25519)),
+                                   item: sshItem, parents: [], session: f.session)
+            let otherItem = UUID()
+            try await f.store.save(Entry(kind: .environment, title: "other", secret: "API_TOKEN=mock"),
+                                   item: otherItem, parents: [], session: f.session)
+            let script = Script([.session, .session, .pair, .session], current: f.session)
+            _ = try await f.store.releaseEnvironment(request(), host: script.host)
+            let otherRequest = RunRequest(vault: f.session.box.name, set: "other", argv: ["/usr/bin/env"],
+                                          cwd: "/private/tmp/project", directoryID: String(repeating: "a", count: 32), vars: ["API_TOKEN"])
+            _ = try await f.store.releaseEnvironment(otherRequest, host: script.host)
+            let (pair, command) = try await commandPair(f, script: script)
+            let permit = try await f.store.prepareMCPCommand(command, pair: pair, host: script.host)
+            let ssh = try await f.store.prepareSSHScope(RunRequest(vault: f.session.box.name, op: "ssh", sshKey: "deploy"),
+                                                        host: script.host)
+            try await f.store.beginSSHSelection(ssh)
+            try await f.store.enableSync(f.session, account: "mock")
+            let initial = try await f.store.offer(f.session, account: "mock")
+            let mirror = try VaultStore(directory: mirrorRoot, directoryKey: .init(size: .bits256))
+            let box = try await mirror.importCloudBox(id: f.session.box.id, name: f.session.box.name, password: f.password,
+                                                      manifest: initial.manifest, delta: SyncDelta(records: initial.pending), account: "mock")
+            let session = try await mirror.unlock(box, password: f.password)
+            let heads = try await mirror.heads(session)
+            let dev = try XCTUnwrap(heads.first { $0.item == f.item })
+            let key = try XCTUnwrap(heads.first { $0.item == sshItem })
+            try await mirror.save(Entry(kind: .environment, title: "dev", secret: "API_TOKEN=mock-updated"),
+                                  item: dev.item, parents: [dev.id], session: session)
+            try await mirror.save(nil, item: key.item, parents: [key.id], session: session)
+            let titles: [String]
+            if useRestore {
+                let backup = try await mirror.export(session, password: f.password, authorization: .masterPassword(f.password))
+                let preview = try await f.store.inspect(backup, password: f.password)
+                XCTAssertEqual(preview.route, .merge(f.session.box))
+                titles = try await f.store.restoreWithAccessNotice(preview).revokedTitles
+            } else {
+                let update = try await mirror.offer(session, account: "mock")
+                do {
+                    try await f.store.commit(SyncDelta(records: update.pending, acknowledged: [UUID()]),
+                                             manifest: update.manifest, offer: initial, session: f.session)
+                    XCTFail("Accepted invalid acknowledgement")
+                } catch VaultError.invalid {}
+                let before = await f.store.takeRevisionAccessNotice(for: f.session)
+                let stillActive = await f.store.commandIsActive(permit)
+                XCTAssertTrue(before.isEmpty)
+                XCTAssertTrue(stillActive)
+                try await f.store.commit(SyncDelta(records: update.pending), manifest: update.manifest, offer: initial, session: f.session)
+                titles = await f.store.takeRevisionAccessNotice(for: f.session)
+                let after = await f.store.takeRevisionAccessNotice(for: f.session)
+                XCTAssertTrue(after.isEmpty)
+            }
+            XCTAssertEqual(titles, ["deploy", "dev"])
+            let grants = try await f.store.activeGrants(f.session)
+            let sshActive = await f.store.isActiveSSHScope(ssh)
+            let commandActive = await f.store.commandIsActive(permit)
+            let paired = await f.store.isActiveMCP(pair)
+            XCTAssertEqual(grants.map(\.title), ["other"])
+            XCTAssertFalse(sshActive)
+            XCTAssertFalse(commandActive)
+            XCTAssertTrue(paired)
+        }
+    }
+
     func testMCPCommandGrantRevokedDuringScopedSignatureDoesNotReleaseIt() async throws {
         let f = try await fixture()
         defer { try? FileManager.default.removeItem(at: f.root) }

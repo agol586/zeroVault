@@ -177,7 +177,7 @@ extension VaultStore {
                 guard history.sharedAdministrationItems.isEmpty else { continue }
                 let tips = history.heads()
                 heads += tips
-                if tips.allSatisfy({ $0.value == nil }) {
+                if tips.isDeletedItem {
                     let titles = history.deletedTitles()
                     deletedTitles[item] = tips.lazy.compactMap { titles[$0.id] }.first
                 }

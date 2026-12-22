@@ -1,6 +1,4 @@
-#if os(macOS)
 import Foundation
-import Security
 import Darwin
 
 public struct SSHAgentPeer: Sendable {
@@ -8,7 +6,12 @@ public struct SSHAgentPeer: Sendable {
     public let initiatedByVault: Bool
     public let pid: pid_t
     public let selection: SSHSelectionReference?
+}
 
+#if os(macOS)
+import Security
+
+extension SSHAgentPeer {
     public func isForeground(applicationPID: pid_t) -> Bool {
         guard applicationPID > 1, let info = Self.processInfo(pid),
               info.e_tpgid != 0, info.e_tpgid == info.pbi_pgid else { return false }
@@ -339,7 +342,8 @@ public final class DeveloperSockets: @unchecked Sendable {
                                         vault: request.vault, set: request.set, source: request.source, cwd: request.cwd, connection: pair, host: caller))
                                 case "ssh":
                                     let grant = try await self.store.prepareSSHScope(request, connection: pair, host: caller)
-                                    guard await self.store.checkedSSHScope(grant) != nil else { throw CLIError.refused }
+                                    try await self.store.beginSSHSelection(grant)
+                                    defer { Task { await self.store.endSSHSelection(grant) } }
                                     let (url, source) = try self.scopedSocket(grant: grant, owner: fd)
                                     try? self.sendBytes(SSHWire.field(JSONEncoder().encode(["socket": url.path])), fd: fd)
                                     await self.monitorSelection(grant, owner: fd)
@@ -397,8 +401,10 @@ public final class DeveloperSockets: @unchecked Sendable {
         }
         var scoped: (URL, DispatchSourceRead)?
         defer { if let scoped { removeScopedSocket(scoped.0, scoped.1) } }
+        defer { if let grant = release.ssh { Task { await store.endSSHSelection(grant) } } }
         let payload: Data
         do {
+            if let grant = release.ssh { try await store.beginSSHSelection(grant) }
             scoped = try release.ssh.map { try scopedSocket(grant: $0, owner: fd) }
             payload = try JSONEncoder().encode(Delivery(values: release.values, socket: scoped?.0.path))
             guard payload.count <= 1_048_576 else { throw AssetError.environment }

@@ -227,6 +227,21 @@ final class ProviderTests: XCTestCase {
         try await store.commit(valid, manifest: offer.manifest, offer: offer, session: session)
         XCTAssertTrue(try reader.identities().isEmpty)
         XCTAssertThrowsError(try reader.value(identity, context: LAContext()))
+
+        login.secret = "mock-edited-password"
+        let edit = Revision(id: UUID(), item: identity.item, parents: [identity.revision], value: login)
+        let editBytes = try Cipher.seal(JSONEncoder().encode(edit), key: key,
+                                       domain: "revision/1/" + box.id.uuidString + "/" + edit.id.uuidString)
+        let next = try await store.offer(session, account: "mock")
+        try await store.commit(SyncDelta(records: [edit.id: editBytes]), manifest: next.manifest, offer: next, session: session)
+        let conflict = try await store.contents(session)
+        XCTAssertEqual(Set(conflict.heads.map(\.id)), [deletion.id, edit.id])
+        XCTAssertTrue(try reader.identities().isEmpty)
+        try await store.restoreVersion(edit.id, of: identity.item, currentHeads: [deletion.id, edit.id], session: session)
+        let resolved = try await store.contents(session)
+        let published = try XCTUnwrap(reader.identities().first)
+        XCTAssertEqual(published.revision, resolved.heads.first?.id)
+        XCTAssertNotEqual(published.revision, identity.revision)
     }
 
     func testUnverifiedHistorySuspendsOnlyItsProviderAndRecoversPendingRegistration() async throws {

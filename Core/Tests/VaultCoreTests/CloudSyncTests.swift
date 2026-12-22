@@ -90,6 +90,7 @@ final class CloudSyncTests: XCTestCase {
         let heads = try await a.heads(sa)
         XCTAssertEqual(heads.count, 2)
         XCTAssertTrue(heads.contains { $0.value == nil })
+        XCTAssertFalse(heads.isDeletedItem)
         let replay = try await a.offer(sa, account: "accountA")
         XCTAssertTrue(replay.pending.isEmpty)
         try await a.commit(SyncDelta(records: outgoingB.pending), manifest: initial.manifest, offer: replay, session: sa)
@@ -104,6 +105,28 @@ final class CloudSyncTests: XCTestCase {
         try await a.commit(SyncDelta(), manifest: changedB.manifest, offer: changedA, session: sa)
         await a.lockAll()
         _ = try await a.unlock(sa.box, password: "Synthetic fixture b passphrase")
+    }
+
+    func testConcurrentDeletionsStayOneDeletedItemAndRestoreBothBranches() async throws {
+        let store = try device()
+        let session = try await store.createAndUnlock(name: "Mock", password: "Synthetic fixture passphrase")
+        let item = UUID(), value = Entry(kind: .secret, title: "Mock deletion", secret: "mock")
+        try await store.save(value, item: item, parents: [], session: session)
+        let initialHeads = try await store.heads(session)
+        let root = try XCTUnwrap(initialHeads.first)
+        try await store.save(nil, item: item, parents: [root.id], session: session)
+        let db = try Database(await store.url(session.box.name))
+        let other = Revision(id: UUID(), item: item, parents: [root.id], value: nil)
+        try await store.appendMockRevision(other, in: db, box: session.box, key: store.key(session))
+        let contents = try await store.contents(session)
+        XCTAssertEqual(contents.heads.count, 2)
+        XCTAssertTrue(contents.heads.isDeletedItem)
+        XCTAssertEqual(contents.deletedTitles, [item: value.title])
+        let parents = Set(contents.heads.map(\.id))
+        try await store.restoreVersion(root.id, of: item, currentHeads: parents, session: session)
+        let restored = try await store.heads(session)
+        XCTAssertEqual(restored.map(\.value), [value])
+        XCTAssertEqual(restored.first?.parents, parents)
     }
 
     func testEditDuringUploadRemainsPendingForTheFollowingSync() async throws {

@@ -274,6 +274,11 @@ public struct RevisionSummary: Identifiable, Sendable {
     public let environmentRestrictions: EnvironmentRestrictions?
 }
 
+public extension Array where Element == Revision {
+    /// Presentation only: all tombstones still count as parents when restoring.
+    var isDeletedItem: Bool { !isEmpty && allSatisfy { $0.value == nil && !$0.isUnavailable } }
+}
+
 struct History {
     private(set) var byID: [UUID: Revision] = [:]
     private(set) var unavailableItems = Set<UUID>()
@@ -349,17 +354,20 @@ struct History {
     /// A partial import may extend hidden history. It must never hide an existing
     /// readable item or install a usable credential in place of an unknown one.
     func validateMergeVisibility(_ additions: [Revision]) throws {
-        var newlyHidden = Set<UUID>()
+        guard deferredItems(in: additions).isEmpty else { throw VaultError.version }
+    }
+
+    func deferredItems(in additions: [Revision]) -> Set<UUID> {
+        var deferred = Set<UUID>()
+        let existing = Set(byID.values.map(\.item))
         for revision in additions where byID[revision.id] == nil {
             if unavailableItems.contains(revision.item) {
-                guard revision.value == nil else { throw VaultError.version }
-            } else if revision.isUnavailable {
-                newlyHidden.insert(revision.item)
+                if revision.value != nil { deferred.insert(revision.item) }
+            } else if revision.isUnavailable, existing.contains(revision.item) {
+                deferred.insert(revision.item)
             }
         }
-        if !newlyHidden.isEmpty && byID.values.contains(where: { newlyHidden.contains($0.item) }) {
-            throw VaultError.version
-        }
+        return deferred
     }
 
     func validate() throws {

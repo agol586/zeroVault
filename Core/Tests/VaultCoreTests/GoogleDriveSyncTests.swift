@@ -6,7 +6,7 @@ private let pw = "Synthetic fixture pw passphrase"
 
 /// In-memory Drive v3 subset: appDataFolder files, changes feed, multipart/resumable upload and OAuth token endpoint.
 private final class MockDrive: DriveTransport, @unchecked Sendable {
-    struct File { var name: String; var props: [String: String]; var data: Data; var trashed = false }
+    struct File { var name: String; var props: [String: String]; var data: Data; var trashed = false; var version = "1" }
     private let lock = NSLock()
     var files: [String: File] = [:]
     var log: [String] = []
@@ -20,6 +20,8 @@ private final class MockDrive: DriveTransport, @unchecked Sendable {
     var failDeletesAfter: Int?
     var failUploadsAfter: Int?
     var uploads = 0
+    var loseDeleteReply = false
+    var loseUploadReply = false
     var pendingResumable: (Data, URL)?
     var nextID = 0
     var folderCreated = true
@@ -101,13 +103,17 @@ private final class MockDrive: DriveTransport, @unchecked Sendable {
                 let name = String(q[r.upperBound..<end])
                 matches = matches.filter { $0.value.name == name }
             }
+            if let r = q.range(of: "name contains '"), let end = q[r.upperBound...].firstIndex(of: "'") {
+                let prefix = String(q[r.upperBound..<end])
+                matches = matches.filter { $0.value.name.hasPrefix(prefix) }
+            }
             if q.hasPrefix("name = '"), let end = q.dropFirst(8).firstIndex(of: "'") {
                 let name = String(q[q.index(q.startIndex, offsetBy: 8)..<end])
                 matches = matches.filter { $0.value.name == name }
             }
             let list: [[String: Any]] = matches.sorted { $0.key < $1.key }.map {
                 ["id": $0.key, "name": $0.value.name, "size": String($0.value.data.count),
-                 "mimeType": "application/octet-stream", "appProperties": $0.value.props]
+                 "mimeType": "application/octet-stream", "version": $0.value.version, "appProperties": $0.value.props]
             }
             return reply(200, ["files": list])
         case ("POST", "/drive/v3/files"):
@@ -128,25 +134,30 @@ private final class MockDrive: DriveTransport, @unchecked Sendable {
             let jsonEnd = body.range(of: Data("\r\n--zv".utf8), in: first.upperBound..<body.endIndex)!
             let meta = try! JSONSerialization.jsonObject(with: body[first.upperBound..<jsonEnd.lowerBound]) as! [String: Any]
             let closing = body.range(of: Data("\r\n--zv".utf8), options: .backwards)!
-            return reply(200, ["id": add(meta, body[second.upperBound..<closing.lowerBound]) ])
+            let id = add(meta, body[second.upperBound..<closing.lowerBound])
+            return reply(loseUploadReply ? 503 : 200, ["id": id])
         case ("PUT", "/upload/session/\(uploads)"):
             guard let (meta, _) = pendingResumable else { return reply(400) }
             let object = try! JSONSerialization.jsonObject(with: meta) as! [String: Any]
             return reply(200, ["id": add(object, request.httpBody ?? Data())])
         default:
-            if request.httpMethod == "DELETE", path.hasPrefix("/drive/v3/files/") {
-                if let remaining = failDeletesAfter {
-                    guard remaining > 0 else { return reply(503) }
-                    failDeletesAfter = remaining - 1
-                }
+            if path.hasPrefix("/drive/v3/files/") {
                 let id = String(path.dropFirst("/drive/v3/files/".count))
-                guard files.removeValue(forKey: id) != nil else { return reply(404) }
-                changes.append(id)
-                return reply(204)
-            }
-            if request.httpMethod == "GET", path.hasPrefix("/drive/v3/files/"), query["alt"] == "media" {
-                guard let file = files[String(path.dropFirst("/drive/v3/files/".count))] else { return reply(404) }
-                return reply(200, raw: file.data)
+                if request.httpMethod == "DELETE" {
+                    if let remaining = failDeletesAfter {
+                        guard remaining > 0 else { return reply(503) }
+                        failDeletesAfter = remaining - 1
+                    }
+                    guard files.removeValue(forKey: id) != nil else { return reply(404) }
+                    changes.append(id)
+                    return reply(loseDeleteReply ? 503 : 204)
+                }
+                guard let file = files[id] else { return reply(404) }
+                if request.httpMethod == "GET" {
+                    if query["alt"] == "media" { return reply(200, raw: file.data) }
+                    return reply(200, ["id": id, "name": file.name, "size": String(file.data.count),
+                                       "mimeType": "application/octet-stream", "version": file.version, "appProperties": file.props])
+                }
             }
             return reply(404)
         }
@@ -204,6 +215,10 @@ private final class OldBackend: SyncBackend, @unchecked Sendable {
                                                immutableManifests: false, externalObjects: false, limit: .standard)
     var manifest: CloudManifest?
     var revisions: [UUID: Data] = [:]
+    var migrationJournal: [MigrationRecord] = []
+    var failMarker: MigrationRecord.Phase?
+    var renameAtFreeze: CloudManifest?
+    var inFlightAtFreeze: [UUID: Data] = [:]
     var offline = false
     func probeNamespace() async throws -> SyncNamespace { SyncNamespace(kind: .cloudKit, id: "old-account") }
     func stageBackground(box: Box, state: SyncState, validate: @escaping @Sendable () async throws -> Void) async throws -> SyncDelta { SyncDelta() }
@@ -211,9 +226,28 @@ private final class OldBackend: SyncBackend, @unchecked Sendable {
                   resolve: @Sendable ([CloudManifest]) async throws -> ManifestResolution) async throws -> SyncExchangeResult {
         guard !offline else { throw VaultSyncError.interrupted }
         let resolution = try await resolve(manifest.map { [$0] } ?? [])
+        try await validate()
+        try await offer.authorizeWrite()
         if resolution.action == .upload { manifest = resolution.selected }
         revisions.merge(offer.pending) { old, _ in old }
         return SyncExchangeResult(delta: SyncDelta(records: revisions, acknowledged: Set(offer.pending.keys), checkpoint: Data([1])), manifest: resolution.selected)
+    }
+    func migrationRecords(vault: UUID, account: String) async throws -> [MigrationRecord] {
+        migrationJournal.filter { $0.move.vault == vault }
+    }
+    func publishMigration(_ record: MigrationRecord, validate: @Sendable () async throws -> Void) async throws {
+        try await validate()
+        guard record.phase != failMarker else { throw VaultSyncError.interrupted }
+        migrationJournal.append(record)
+        if record.phase == .frozen {
+            if let renameAtFreeze { manifest = renameAtFreeze }
+            revisions.merge(inFlightAtFreeze) { old, _ in old }
+            inFlightAtFreeze = [:]
+        }
+    }
+    func migrationSnapshot(vault: UUID) async throws -> MigrationSnapshot {
+        guard !offline else { throw VaultSyncError.interrupted }
+        return MigrationSnapshot(heads: manifest.map { [$0] } ?? [], delta: SyncDelta(records: revisions))
     }
 }
 
@@ -473,103 +507,6 @@ final class GoogleDriveSyncTests: XCTestCase {
         }
     }
 
-    func testDriveDeletionStopsOnAmbiguousNotFoundAndChecksWithoutAnotherDelete() async throws {
-        let drive = MockDrive()
-        let store = try device()
-        let sync = GoogleDriveVaultSync(backend: backend(drive), store: store)
-        let session = try await store.createAndUnlock(name: "Mock paused", password: pw)
-        try await note(store, session, "Mock kept")
-        try await sync.synchronize(session, enable: true)
-        try await store.pauseSync(session.box)
-        let snapshot = try await store.syncSummary(session.box)
-        let paused = try XCTUnwrap(snapshot)
-        drive.intercept = { request in
-            guard request.httpMethod == "DELETE" else { return nil }
-            drive.log.append("DELETE mock")
-            return (Data(), HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!)
-        }
-        do {
-            try await sync.removePersonalCopy(session, paused: paused, password: pw)
-            XCTFail("Unconfirmed deletion discarded the binding")
-        } catch VaultSyncError.record {}
-        XCTAssertEqual(drive.log.filter { $0.hasPrefix("DELETE") }.count, 1)
-        let pending = try await store.syncSummary(session.box)
-        XCTAssertEqual(pending?.removalPending, true)
-        // The remote deletion finished while this device was offline.
-        drive.files.removeAll()
-        try await sync.removePersonalCopy(session, paused: XCTUnwrap(pending), password: pw)
-        XCTAssertEqual(drive.log.filter { $0.hasPrefix("DELETE") }.count, 1)
-        let cleared = try await store.syncSummary(session.box)
-        XCTAssertNil(cleared)
-        let local = try await store.heads(session)
-        XCTAssertEqual(local.count, 1)
-    }
-
-    func testDriveRemovalRequiresConfirmationAndRecoversAfterPartialDeletion() async throws {
-        let drive = MockDrive()
-        let store = try device()
-        let sync = GoogleDriveVaultSync(backend: backend(drive), store: store)
-        let first = try await store.createAndUnlock(name: "Mock first", password: pw)
-        let other = try await store.createAndUnlock(name: "Mock other", password: pw)
-        try await note(store, first, "Mock local")
-        try await note(store, other, "Mock preserved")
-        for session in [first, other] { try await sync.synchronize(session, enable: true) }
-        let original = try await store.heads(first)
-        let preserved = drive.files.filter { $0.value.props["zv"] == other.box.id.uuidString }
-        func summary() async throws -> VaultSyncSummary {
-            let value = try await store.syncSummary(first.box)
-            return try XCTUnwrap(value)
-        }
-        let enabled = try await summary()
-        XCTAssertFalse(enabled.canRemoveCloudCopy)
-        try await store.pauseSync(first.box)
-        let paused = try await summary()
-        XCTAssertTrue(paused.canRemoveCloudCopy)
-        do {
-            try await sync.removePersonalCopy(first, paused: paused, password: "mock wrong")
-            XCTFail("Wrong password accepted")
-        } catch VaultError.authentication {}
-        let folder = drive.folder
-        drive.folder = "mock-other-folder"
-        do {
-            try await sync.removePersonalCopy(first, paused: paused, password: pw)
-            XCTFail("Wrong namespace accepted")
-        } catch VaultSyncError.account {}
-        drive.folder = folder
-        XCTAssertFalse(drive.log.contains { $0.hasPrefix("DELETE") })
-        drive.failDeletesAfter = 1
-        do {
-            try await sync.removePersonalCopy(first, paused: paused, password: pw)
-            XCTFail("Partial deletion accepted")
-        } catch VaultSyncError.interrupted {}
-        let pending = try await summary()
-        XCTAssertTrue(pending.removalPending)
-        XCTAssertEqual(drive.files.count, preserved.count + 1)
-        drive.failDeletesAfter = nil
-        drive.log.removeAll()
-        try await sync.removePersonalCopy(first, paused: pending, password: pw)
-        XCTAssertFalse(drive.log.contains { $0.hasPrefix("DELETE") })
-        let retry = try await summary()
-        XCTAssertFalse(retry.removalPending)
-        XCTAssertTrue(retry.removalIncomplete)
-        XCTAssertTrue(retry.canRemoveCloudCopy)
-        do {
-            try await sync.synchronize(first, enable: true)
-            XCTFail("Resumed a partially deleted vault")
-        } catch VaultSyncError.interrupted {}
-        let blocked = try await summary()
-        XCTAssertEqual(blocked, retry)
-        let warning = try await store.localRemovalPreview(first)
-        XCTAssertEqual(warning.risk, .deleting)
-        try await sync.removePersonalCopy(first, paused: retry, password: pw)
-        let cleared = try await store.syncSummary(first.box)
-        XCTAssertNil(cleared)
-        let local = try await store.heads(first)
-        XCTAssertEqual(local, original)
-        XCTAssertEqual(Set(drive.files.keys), Set(preserved.keys))
-        for (id, file) in preserved { XCTAssertEqual(drive.files[id]?.data, file.data) }
-    }
-
     func testDiscoveryAndImportChooseNewestNameEvenWithOldBranchPassword() async throws {
         let drive = MockDrive(), source = try device(), receiver = try device()
         let session = try await source.createAndUnlock(name: "Mock old", password: pw)
@@ -699,21 +636,21 @@ final class GoogleDriveSyncTests: XCTestCase {
         XCTAssertNil(GoogleDriveVaultSync.defaultRedirectURI(for: "bad/id.apps.googleusercontent.com"))
     }
 
-    func testSyncBackendReportsCloudKitWhenPersistedBackendIsNilAndGoogleDriveAfterBind() async throws {
+    func testSyncBackendPersistsExplicitBackendForCloudKitAndGoogleDrive() async throws {
         let store = try device()
-        let session = try await store.createAndUnlock(name: "兼容箱", password: pw)
+        let session = try await store.createAndUnlock(name: "Mock CloudKit", password: pw)
         let before = try await store.syncBackend(session.box)
         XCTAssertNil(before)
 
         try await store.enableSync(session, account: "icloud-acct", backend: .cloudKit)
         let rawCloudState = try await store.syncState(session.box)
-        XCTAssertNil(rawCloudState?.backend, "CloudKit persists backend as nil for backward compatibility")
+        XCTAssertEqual(rawCloudState?.backend, .cloudKit)
         let cloudBackend = try await store.syncBackend(session.box)
         XCTAssertEqual(cloudBackend, .cloudKit)
 
         let drive = MockDrive()
         let store2 = try device()
-        let session2 = try await store2.createAndUnlock(name: "云盘箱", password: pw)
+        let session2 = try await store2.createAndUnlock(name: "Mock Drive", password: pw)
         let coordinator = SyncCoordinator(backend: backend(drive), store: store2)
         try await coordinator.synchronize(session2, enable: true, passwordChoice: .automatic)
         let driveBackend = try await store2.syncBackend(session2.box)
@@ -766,16 +703,21 @@ final class GoogleDriveSyncTests: XCTestCase {
         XCTAssertEqual(state?.confirmed.count, 1)
 
         // A crash after upload but before commit: reset local confirmation, remote name already exists.
-        try await a.switchBackendStateForTesting(sa)
+        let key = try XCTUnwrap(drive.files.first { $0.value.props["kind"] == "rev" }).key
+        drive.files["duplicate"] = drive.files[key]
+        var exactReadback = try XCTUnwrap(state)
+        exactReadback.confirmed = []
+        exactReadback.checkpoint = Data("{\"drive\":1,\"token\":\"\(drive.changes.count)\"}".utf8)
+        let db = try Database(await a.url(sa.box.name))
+        try db.setCloudState(JSONEncoder().encode(exactReadback))
         drive.uploads = 0
         try await sync.synchronize(sa, enable: false, passwordChoice: .automatic)
-        XCTAssertEqual(drive.names(kind: "rev").count, 1)
+        XCTAssertEqual(drive.names(kind: "rev").count, 2, "verified duplicates must not be blindly deleted")
         XCTAssertEqual(drive.uploads, 0, "existing same-name revision was verified, not uploaded")
         let confirmed = try await a.syncState(sa.box)?.confirmed.count
         XCTAssertEqual(confirmed, 1)
 
         try await a.switchBackendStateForTesting(sa)
-        let key = try XCTUnwrap(drive.files.first { $0.value.props["kind"] == "rev" }).key
         drive.files[key]!.data[drive.files[key]!.data.count / 2] ^= 0x01
         do {
             try await sync.synchronize(sa, enable: false, passwordChoice: .automatic)
@@ -783,6 +725,90 @@ final class GoogleDriveSyncTests: XCTestCase {
         } catch {}
         let after = try await a.syncState(sa.box)
         XCTAssertTrue(after?.confirmed.isEmpty == true, "rejected round commits nothing")
+    }
+
+    func testInterruptedCloudDeleteReconcilesWithoutDeletingNewFiles() async throws {
+        let drive = MockDrive(), store = try device()
+        let session = try await store.createAndUnlock(name: "Mock removal", password: pw)
+        try await note(store, session, "mock")
+        let sync = GoogleDriveVaultSync(backend: backend(drive), store: store)
+        try await sync.synchronize(session, enable: true)
+        let enabled = try await store.syncSummary(session.box)
+        let reviewed = try XCTUnwrap(enabled)
+        let inventory = try await sync.inspectPersonalCopy(session, reviewed: reviewed)
+        XCTAssertEqual(inventory.count, 2)
+        do {
+            _ = try await sync.deletePersonalCopy(session, reviewed: reviewed, password: "mock wrong", inventory: inventory)
+            XCTFail("Accepted the wrong master password")
+        } catch VaultError.authentication {}
+        let unchanged = try await store.syncSummary(session.box)
+        XCTAssertEqual(unchanged, enabled)
+        XCTAssertFalse(drive.log.contains { $0.hasPrefix("DELETE ") })
+
+        drive.loseDeleteReply = true
+        do {
+            _ = try await sync.deletePersonalCopy(session, reviewed: reviewed, password: pw, inventory: inventory)
+            XCTFail("Lost deletion reply was treated as confirmed")
+        } catch VaultSyncError.interrupted {}
+        let pending = try await store.syncSummary(session.box)
+        let paused = try XCTUnwrap(pending)
+        XCTAssertFalse(paused.enabled)
+        XCTAssertTrue(paused.removalPending)
+        let deletes = drive.log.filter { $0.hasPrefix("DELETE ") }
+        XCTAssertEqual(deletes.count, 1)
+
+        drive.permission = "replacement"
+        do {
+            _ = try await sync.recoverPersonalCopy(session, reviewed: paused)
+            XCTFail("Reconciled against the wrong account")
+        } catch VaultSyncError.account {}
+        drive.permission = "synthetic-sub"
+        let residual = try await sync.recoverPersonalCopy(session, reviewed: paused)
+        XCTAssertEqual(residual, .remaining)
+        let vault = session.box.id
+        drive.files["migration"] = .init(name: "zv2/\(vault.uuidString)/ext/migration", props: [:], data: Data([1]))
+        let control = try await sync.recoverPersonalCopy(session, reviewed: paused)
+        XCTAssertEqual(control, .changed)
+        drive.files["migration"] = nil
+        drive.files["new-revision"] = .init(name: "zv2/\(vault.uuidString)/e/0/r/\(UUID().uuidString)",
+                                           props: ["zv": vault.uuidString, "kind": "rev"], data: Data([2]))
+        let newer = try await sync.inspectPersonalCopy(session, reviewed: paused)
+        do {
+            _ = try await sync.deletePersonalCopy(session, reviewed: paused, password: pw, inventory: newer)
+            XCTFail("Expanded a pending deletion")
+        } catch VaultError.changed {}
+        let changed = try await sync.recoverPersonalCopy(session, reviewed: paused)
+        XCTAssertEqual(changed, .changed)
+        XCTAssertNotNil(drive.files["new-revision"])
+        XCTAssertEqual(drive.log.filter { $0.hasPrefix("DELETE ") }, deletes)
+
+        drive.files.removeAll() // Mock peer completes cleanup; recovery must only read.
+        let recovered = try await sync.recoverPersonalCopy(session, reviewed: paused)
+        let detached = try await store.syncSummary(session.box)
+        let heads = try await store.heads(session)
+        XCTAssertEqual(recovered, .removed)
+        XCTAssertNil(detached)
+        XCTAssertEqual(heads.count, 1)
+        XCTAssertEqual(drive.log.filter { $0.hasPrefix("DELETE ") }, deletes)
+    }
+
+    func testDriveRetriesLostUploadWithoutRewritingDeliveredRevision() async throws {
+        let drive = MockDrive(), store = try device()
+        let session = try await store.createAndUnlock(name: "Mock lost upload", password: pw)
+        try await note(store, session, "mock")
+        let sync = GoogleDriveVaultSync(backend: backend(drive), store: store)
+        try await sync.synchronize(session, enable: true)
+        try await note(store, session, "second mock")
+        let uploads = drive.uploads
+        drive.loseUploadReply = true
+        do {
+            try await sync.synchronize(session)
+            XCTFail("Lost upload reply was treated as confirmed")
+        } catch VaultSyncError.interrupted {}
+        drive.loseUploadReply = false
+        try await sync.synchronize(session)
+        XCTAssertEqual(drive.uploads, uploads + 1)
+        XCTAssertEqual(drive.names(kind: "rev").count, 2)
     }
 
     func testAccountSwitchIsBlockedAndTokenRefreshContinues() async throws {
@@ -877,6 +903,102 @@ final class GoogleDriveSyncTests: XCTestCase {
         } catch is VaultSyncError {}
     }
 
+    private func reopen(_ store: VaultStore, _ session: Session) async throws -> (VaultStore, Session) {
+        let root = await store.url(session.box.name).deletingLastPathComponent()
+        await store.endSession(session)
+        let reopened = try await VaultStore(directory: root, directoryKey: store.directoryKey)
+        return try await (reopened, reopened.unlock(session.box, password: pw))
+    }
+
+    func testMigrationRecoveryInFlightRename() async throws {
+        for cancel in [false, true] {
+            let a = try device(), old = OldBackend(), drive = MockDrive()
+            let sa = try await a.createAndUnlock(name: "Mock", password: pw)
+            try await note(a, sa, "one")
+            let source = SyncCoordinator(backend: old, store: a)
+            try await source.synchronize(sa, enable: true, passwordChoice: .automatic)
+            let renamed = Box(id: sa.box.id, name: "Mock late rename", nameRevision: 1)
+            old.renameAtFreeze = try await CloudManifest(box: renamed, master: XCTUnwrap(old.manifest).master, key: a.key(sa))
+            drive.failUploadsAfter = 1
+            do {
+                try await source.migrate(sa, to: SyncCoordinator(backend: backend(drive), store: a))
+                XCTFail("Expected interrupted transfer")
+            } catch VaultSyncError.interrupted {}
+            drive.failUploadsAfter = nil
+            let (b, sb) = try await reopen(a, sa)
+            let resumed = SyncCoordinator(backend: old, store: b)
+            let target = SyncCoordinator(backend: backend(drive), store: b)
+            if cancel { try await resumed.cancelMigration(sb, to: target) }
+            else { try await resumed.migrate(sb, to: target) }
+            let result = try await b.syncState(sb.box)
+            XCTAssertNil(result?.migration)
+            XCTAssertEqual(result?.backend, cancel ? .cloudKit : .googleDrive)
+            let applied = try await b.applySyncedName(sb)
+            XCTAssertEqual(applied, renamed)
+            let unlocked = try await b.unlock(renamed, password: pw)
+            let entries = try await b.heads(unlocked)
+            XCTAssertEqual(entries.compactMap { $0.value?.title }, ["one"])
+        }
+    }
+
+    func testMigrationRecoveryRetryAfterRotation() async throws {
+        let a = try device(), old = OldBackend(), drive = MockDrive()
+        let sa = try await a.createAndUnlock(name: "Mock", password: pw)
+        try await note(a, sa, "one")
+        let source = SyncCoordinator(backend: old, store: a)
+        let target = SyncCoordinator(backend: backend(drive), store: a)
+        try await source.synchronize(sa, enable: true, passwordChoice: .automatic)
+        drive.failUploadsAfter = 2
+        do { try await source.migrate(sa, to: target); XCTFail("Expected partial transfer") }
+        catch VaultSyncError.interrupted {}
+        drive.failUploadsAfter = nil
+        try await source.cancelMigration(sa, to: target)
+        let rotated = "Mock new passphrase after rollback"
+        try await a.changePassword(sa, current: pw, new: rotated)
+        let renamed = try await a.renameLocalVault(sa, to: "Mock new name", password: rotated)
+        let current = try await a.unlock(renamed, password: rotated)
+        try await source.migrate(current, to: target)
+        let other = try device()
+        let imported = try await GoogleDriveVaultSync(backend: backend(drive), store: other)
+            .download(vaultID: renamed.id, password: rotated)
+        XCTAssertEqual(imported, renamed)
+        let opened = try await other.unlock(imported, password: rotated)
+        let entries = try await other.heads(opened)
+        XCTAssertEqual(entries.compactMap { $0.value?.title }, ["one"])
+    }
+
+    func testMigrationRecoveryPartialDeletionAfterRestart() async throws {
+        let a = try device(), drive = MockDrive()
+        let sa = try await a.createAndUnlock(name: "Mock", password: pw)
+        try await note(a, sa, "one")
+        let sync = GoogleDriveVaultSync(backend: backend(drive), store: a)
+        try await sync.synchronize(sa, enable: true)
+        let summary = try await a.syncSummary(sa.box)
+        let reviewed = try XCTUnwrap(summary)
+        let inventory = try await sync.inspectPersonalCopy(sa, reviewed: reviewed)
+        drive.failDeletesAfter = 1
+        do {
+            _ = try await sync.deletePersonalCopy(sa, reviewed: reviewed, password: pw, inventory: inventory)
+            XCTFail("Expected partial deletion")
+        } catch VaultSyncError.interrupted {}
+        XCTAssertTrue(drive.names(kind: "manifest").isEmpty)
+        let (b, sb) = try await reopen(a, sa)
+        let resumed = GoogleDriveVaultSync(backend: backend(drive), store: b)
+        let persisted = try await b.syncSummary(sb.box)
+        let pending = try XCTUnwrap(persisted)
+        let file = try XCTUnwrap(drive.files.first { $0.value.props["kind"] == "rev" })
+        drive.files[file.key]?.version = "2"
+        let status = try await resumed.recoverPersonalCopy(sb, reviewed: pending)
+        XCTAssertEqual(status, .changed)
+        try await resumed.cancelPersonalCopyRemoval(sb, reviewed: pending, stopChangedRemoval: true)
+        let preview = try await b.localRemovalPreview(sb)
+        XCTAssertNotEqual(preview.risk, .synced)
+        do { try await resumed.synchronize(sb, enable: false); XCTFail("Recreated lost manifest") }
+        catch VaultSyncError.remoteDataLost {}
+        let entries = try await b.heads(sb)
+        XCTAssertEqual(entries.compactMap { $0.value?.title }, ["one"])
+    }
+
     func testMigrationFromICloudResumesAfterInterruptionAndKeepsOldData() async throws {
         let drive = MockDrive()
         let store = try device()
@@ -889,17 +1011,28 @@ final class GoogleDriveSyncTests: XCTestCase {
         let oldState = try await store.syncState(session.box)
 
         let target = SyncCoordinator(backend: backend(drive), store: store)
-        drive.failUploadsAfter = 2 // manifest + first revision, then the network drops
+        drive.failUploadsAfter = 3 // target fence + manifest + first revision, then the network drops
         do {
             try await oldSync.migrate(session, to: target)
             XCTFail("Interrupted migration reported success")
         } catch VaultSyncError.interrupted {}
         var state = try await store.syncState(session.box)
         XCTAssertEqual(state?.backend, .googleDrive)
-        XCTAssertEqual(state?.previous?.account, oldState?.account)
+        XCTAssertEqual(state?.migration?.move.source.account, oldState?.account)
         XCTAssertNotEqual(state?.account, oldState?.account)
         XCTAssertTrue(state?.confirmed.isEmpty == true, "nothing is confirmed until a verified round commits")
 
+        let preview = try await store.localRemovalPreview(session)
+        XCTAssertEqual(preview.risk, .migrating)
+        XCTAssertFalse(preview.canRemove)
+        do {
+            try await store.removeLocalVault(session, password: pw, reviewed: preview)
+            XCTFail("Removed the only device that can resume migration")
+        } catch VaultStore.LocalChangeError.migration {}
+        do {
+            _ = try await store.renameLocalVault(session, to: "Mock renamed", password: pw)
+            XCTFail("Renamed during interrupted migration")
+        } catch VaultStore.LocalChangeError.migration {}
         drive.failUploadsAfter = nil
         try await oldSync.migrate(session, to: target)
         state = try await store.syncState(session.box)
@@ -907,11 +1040,336 @@ final class GoogleDriveSyncTests: XCTestCase {
         XCTAssertEqual(drive.names(kind: "rev").count, 3, "resumed run did not duplicate revisions")
         XCTAssertEqual(old.revisions.count, 3, "old backend data kept for rollback")
 
-        try await store.rollbackBackend(session)
-        state = try await store.syncState(session.box)
-        XCTAssertNil(state?.backend)
-        XCTAssertEqual(state?.account, oldState?.account)
-        try await oldSync.synchronize(session, enable: false, passwordChoice: .automatic)
+        XCTAssertNil(state?.migration)
+        do {
+            try await oldSync.cancelMigration(session, to: target)
+            XCTFail("An already active destination was rolled back")
+        } catch VaultSyncError.migrationRollbackUnsafe {}
+    }
+
+    func testMigrationCanCancelAfterPartialUploadButNotAfterTargetAddsNewData() async throws {
+        for extraTargetData in [false, true] {
+            let local = try device(), drive = MockDrive(), old = OldBackend()
+            let session = try await local.createAndUnlock(name: "Mock", password: pw)
+            for title in ["first", "second"] { try await note(local, session, title) }
+            let source = SyncCoordinator(backend: old, store: local)
+            let target = SyncCoordinator(backend: backend(drive), store: local)
+            try await source.synchronize(session, enable: true, passwordChoice: .automatic)
+            drive.failUploadsAfter = 3
+            do { try await source.migrate(session, to: target); XCTFail("Expected interruption") }
+            catch VaultSyncError.interrupted {}
+            drive.failUploadsAfter = nil
+            if extraTargetData {
+                let other = try device()
+                let remote = backend(drive)
+                let manifests = try await remote.remoteManifests()
+                let manifest = try XCTUnwrap(manifests.readable[session.box.id]?.first)
+                let binding = try await remote.probeNamespace()
+                let delta = try await remote.fetchVault(id: session.box.id)
+                let box = try await other.importCloudBox(id: session.box.id, name: "Mock", password: pw, manifest: manifest,
+                                                         delta: delta, account: binding.id, backend: .googleDrive)
+                let opened = try await other.unlock(box, password: pw)
+                try await note(other, opened, "target-only")
+                let offer = try await other.offer(opened, account: binding.id, backend: .googleDrive)
+                // Simulate an out-of-band write, bypassing the coordinator's target fence.
+                _ = try await remote.exchange(offer: offer, batchLimit: .standard, validate: {}) { heads in
+                    ManifestResolution(action: .keep, selected: try XCTUnwrap(heads.first), publish: nil)
+                }
+                do { try await source.cancelMigration(session, to: target); XCTFail("Target-only data abandoned") }
+                catch VaultSyncError.migrationRollbackUnsafe {}
+                XCTAssertEqual(old.migrationJournal.last?.phase, .frozen)
+            } else {
+                try await source.cancelMigration(session, to: target)
+                let restored = try await local.syncSummary(session.box)
+                XCTAssertEqual(restored?.backend, .cloudKit)
+                XCTAssertNil(restored?.migration)
+                XCTAssertEqual(old.migrationJournal.last?.phase, .cancelled)
+                try await source.migrate(session, to: target)
+                let retry = try await local.syncSummary(session.box)
+                XCTAssertEqual(retry?.backend, .googleDrive)
+                XCTAssertNil(retry?.migration)
+            }
+        }
+    }
+
+    func testMigrationFromDriveResumesIfTargetFreezeFails() async throws {
+        let store = try device(), drive = MockDrive(), destination = OldBackend()
+        let session = try await store.createAndUnlock(name: "Mock", password: pw)
+        try await note(store, session, "original")
+        let source = SyncCoordinator(backend: backend(drive), store: store)
+        let target = SyncCoordinator(backend: destination, store: store)
+        try await source.synchronize(session, enable: true, passwordChoice: .automatic)
+        destination.failMarker = .frozen
+        do { try await source.migrate(session, to: target); XCTFail("Expected failure writing target stop marker") }
+        catch VaultSyncError.interrupted {}
+        let interrupted = try await store.syncState(session.box)
+        XCTAssertEqual(interrupted?.binding.backend, .googleDrive)
+        XCTAssertEqual(interrupted?.migration?.phase, .preparing)
+        XCTAssertEqual(drive.names(kind: "migration").count, 1)
+        destination.failMarker = nil
+        try await source.migrate(session, to: target)
+        let complete = try await store.syncState(session.box)
+        XCTAssertEqual(complete?.binding.backend, .cloudKit)
+        XCTAssertEqual(destination.revisions.count, 1)
+        XCTAssertNil(complete?.migration)
+    }
+
+    func testDriveFollowerAcceptsCompetingFreezeDecision() async throws {
+        for cancel in [true, false] {
+            let drive = MockDrive(), destination = OldBackend(), a = try device(), b = try device()
+            let sa = try await a.createAndUnlock(name: "Mock", password: pw)
+            let source = SyncCoordinator(backend: backend(drive), store: a)
+            let follower = SyncCoordinator(backend: backend(drive), store: b)
+            let target = SyncCoordinator(backend: destination, store: a)
+            try await source.synchronize(sa, enable: true, passwordChoice: .automatic)
+            let box = try await follower.download(name: "Mock", credential: .masterPassword(pw))
+            let sb = try await b.unlock(box, password: pw)
+            destination.failMarker = .frozen
+            do { try await source.migrate(sa, to: target); XCTFail("Expected interrupted freeze") }
+            catch VaultSyncError.interrupted {}
+            let state = try await a.syncState(sa.box)
+            let winner = try XCTUnwrap(state?.migration?.move)
+            let competing = MigrationMove(vault: box.id, id: UUID(), generation: winner.generation,
+                                          source: winner.source, target: winner.target, sourceMaster: winner.sourceMaster)
+            let marker = try MigrationRecord(move: competing, binding: winner.source, phase: .frozen, key: await a.key(sa))
+            // Mock Drive initially exposes only the competing create to the follower.
+            let (id, file) = try XCTUnwrap(drive.files.first { $0.value.props["kind"] == "migration" })
+            drive.files[id]?.data = try marker.encoded()
+            do { try await follower.synchronize(sb, enable: false, passwordChoice: .automatic); XCTFail("Source writable") }
+            catch VaultSyncError.migrationStopped {}
+            let following = try await b.syncState(box)
+            XCTAssertEqual(following?.migration?.move, competing)
+            let preview = try await b.localRemovalPreview(sb)
+            XCTAssertFalse(preview.canRemove)
+            XCTAssertEqual(preview.risk, .migrating)
+            let late = drive.files[id]
+            drive.files[id] = file
+            destination.failMarker = nil
+            if cancel { try await source.cancelMigration(sa, to: target) }
+            else { try await source.migrate(sa, to: target) }
+            drive.files["late"] = late
+            if cancel { try await follower.synchronize(sb, enable: false, passwordChoice: .automatic) }
+            else { try await follower.migrate(sb, to: SyncCoordinator(backend: destination, store: b)) }
+            let final = try await b.syncState(box)
+            XCTAssertNil(final?.migration)
+            XCTAssertEqual(final?.acceptedMigration?.move, winner)
+            XCTAssertEqual(final?.backend, cancel ? .googleDrive : .cloudKit)
+        }
+    }
+
+    func testCancelMigrationWritesSourceCancellationPastSmallerCompetingDriveFreeze() async throws {
+        let drive = MockDrive(), destination = OldBackend(), a = try device(), b = try device()
+        let sa = try await a.createAndUnlock(name: "Mock", password: pw)
+        try await note(a, sa, "one")
+        let sourceA = SyncCoordinator(backend: backend(drive), store: a)
+        try await sourceA.synchronize(sa, enable: true, passwordChoice: .automatic)
+        let box = try await SyncCoordinator(backend: backend(drive), store: b)
+            .download(name: "Mock", credential: .masterPassword(pw))
+        let sb = try await b.unlock(box, password: pw)
+        let sourceB = SyncCoordinator(backend: backend(drive), store: b)
+        let targetB = SyncCoordinator(backend: destination, store: b)
+
+        // Ensure B's move ID sorts after A's competing freeze so MigrationRecord.head
+        // without targetFence would prefer A instead of B's CloudKit-fenced move.
+        let smallerID = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000001"))
+        let largerID = try XCTUnwrap(UUID(uuidString: "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF"))
+        let loaded = try await b.syncState(sb.box)
+        let stateB = try XCTUnwrap(loaded)
+        let sourceBinding = MigrationBinding(backend: .googleDrive, account: stateB.account)
+        let targetBinding = MigrationBinding(backend: .cloudKit, account: try await destination.probeNamespace().id)
+        let digest = try XCTUnwrap(stateB.masterDigest)
+        let moveB = MigrationMove(vault: box.id, id: largerID, generation: 1, source: sourceBinding,
+                                  target: targetBinding, sourceMaster: digest)
+        let moveA = MigrationMove(vault: box.id, id: smallerID, generation: 1, source: sourceBinding,
+                                  target: targetBinding, sourceMaster: digest)
+        let keyB = try await b.key(sb)
+        let frozenBSource = try MigrationRecord(move: moveB, binding: sourceBinding, phase: .frozen, key: keyB)
+        let frozenBTarget = try MigrationRecord(move: moveB, binding: targetBinding, phase: .frozen, key: keyB)
+        let frozenASource = try MigrationRecord(move: moveA, binding: sourceBinding, phase: .frozen, key: keyB)
+        try await b.changeMigration(sb, expected: stateB,
+                                    progress: MigrationProgress(move: moveB, phase: .preparing, sourceConfirmed: stateB.confirmed),
+                                    binding: sourceBinding, validate: .unrestricted)
+        try await backend(drive).publishMigration(frozenBSource) {}
+        try await destination.publishMigration(frozenBTarget) {}
+        // Simulate a competing Drive create with a smaller UUID that also exists remotely.
+        let path = "zv2/\(box.id.uuidString)/ext/migration-g1-frozen"
+        drive.files["competing-a"] = MockDrive.File(
+            name: path, props: ["kind": "migration", "zv": box.id.uuidString],
+            data: try frozenASource.encoded()
+        )
+
+        // Device B cancels: it must fence source lookup with CloudKit's targetHead (moveB)
+        // and publish cancelled(moveB) to Drive rather than skipping it and entering .following.
+        try await sourceB.cancelMigration(sb, to: targetB)
+        let afterCancel = try await b.syncState(box)
+        XCTAssertNil(afterCancel?.migration)
+        XCTAssertEqual(afterCancel?.backend, .googleDrive)
+        XCTAssertEqual(afterCancel?.acceptedMigration?.phase, .cancelled)
+        XCTAssertEqual(afterCancel?.acceptedMigration?.move, moveB)
+
+        // Device A can now start a fresh generation-2 migration cleanly.
+        try await sourceA.synchronize(sa, enable: false, passwordChoice: .automatic)
+        let afterA = try await a.syncState(sa.box)
+        XCTAssertNil(afterA?.migration)
+        XCTAssertEqual(afterA?.acceptedMigration?.phase, .cancelled)
+        XCTAssertEqual(afterA?.acceptedMigration?.move, moveB)
+    }
+
+    func testDriveFreezeCollisionAndRetryLimit() async throws {
+        let drive = MockDrive(), service = backend(drive)
+        let account = try await service.probeNamespace().id
+        let source = MigrationBinding(backend: .googleDrive, account: account)
+        let target = MigrationBinding(backend: .cloudKit, account: "mock")
+        let vault = UUID(), key = SymmetricKey(size: .bits256)
+        func freeze() throws -> MigrationRecord {
+            let move = MigrationMove(vault: vault, id: UUID(), generation: 1, source: source,
+                                     target: target, sourceMaster: Data(repeating: 1, count: 32))
+            return try MigrationRecord(move: move, binding: source, phase: .frozen, key: key)
+        }
+        let a = try freeze(), b = try freeze()
+        try await service.publishMigration(a) {}
+        do { try await service.publishMigration(b) {}; XCTFail("Overwrote freeze") }
+        catch VaultSyncError.migration {}
+        XCTAssertEqual(drive.names(kind: "migration"), ["zv2/\(vault.uuidString)/ext/migration-g1-frozen"])
+        func head(_ records: [MigrationRecord]) throws -> MigrationRecord? {
+            try MigrationRecord.head(in: records, vault: vault, binding: source, key: key)
+        }
+        XCTAssertEqual(try head([a, b]), try head([b, a]))
+        let other = try head([a, b]) == a ? b : a
+        let fence = try MigrationRecord(move: other.move, binding: target, phase: .frozen, key: key)
+        XCTAssertEqual(try MigrationRecord.head(in: [a, b], vault: vault, binding: source, key: key, accepted: fence), other)
+        let active = try MigrationRecord(move: a.move, binding: source, phase: .activated, key: key)
+        XCTAssertEqual(try head([a, b, active]), active)
+        drive.intercept = { request in
+            (Data(), HTTPURLResponse(url: request.url!, statusCode: 429, httpVersion: nil,
+                                     headerFields: ["Retry-After": "9223372036854775807"])!)
+        }
+        do { _ = try await service.probeNamespace(); XCTFail("Ignored backoff") }
+        catch VaultSyncError.retryAfter(let delay) { XCTAssertEqual(delay, 3600) }
+    }
+
+    func testMigrationJournalRejectsWrongSignatureAndMissingAcceptedStop() throws {
+        let key = SymmetricKey(size: .bits256)
+        let source = MigrationBinding(backend: .cloudKit, account: "mock-source")
+        let target = MigrationBinding(backend: .googleDrive, account: "mock-target")
+        let move = MigrationMove(vault: UUID(), id: UUID(), generation: 1, source: source, target: target,
+                                 sourceMaster: Data(repeating: 1, count: 32))
+        let frozen = try MigrationRecord(move: move, binding: source, phase: .frozen, key: key)
+        let forged = try MigrationRecord(move: move, binding: source, phase: .cancelled, key: SymmetricKey(size: .bits256))
+        XCTAssertThrowsError(try MigrationRecord.head(in: [frozen, forged], vault: move.vault, binding: source, key: key))
+        XCTAssertThrowsError(try MigrationRecord.head(in: [], vault: move.vault, binding: source, key: key, accepted: frozen))
+        XCTAssertThrowsError(try MigrationRecord.head(in: [frozen], vault: move.vault, binding: target, key: key))
+    }
+
+    func testMigrationFollowerAfterOfflineRename() async throws {
+        let a = try device(), b = try device(), old = OldBackend(), drive = MockDrive()
+        let original = try await a.createAndUnlock(name: "Mock", password: pw)
+        let source = SyncCoordinator(backend: old, store: a)
+        try await source.synchronize(original, enable: true, passwordChoice: .automatic)
+        let box = try await b.importCloudBox(id: original.box.id, name: "Mock", password: pw,
+            manifest: XCTUnwrap(old.manifest), delta: SyncDelta(records: old.revisions), account: "old-account")
+        let sb = try await b.unlock(box, password: pw)
+        try await note(b, sb, "offline")
+        let initiator = try device()
+        let local = try await initiator.importCloudBox(id: original.box.id, name: "Mock", password: pw,
+            manifest: XCTUnwrap(old.manifest), delta: SyncDelta(records: old.revisions), account: "old-account")
+        let stale = try await initiator.unlock(local, password: pw)
+        let rotated = "Mock rotated password 123"
+        try await a.changePassword(original, current: pw, new: rotated)
+        let renamed = try await a.renameLocalVault(original, to: "Mock renamed", password: rotated)
+        let sa = try await a.unlock(renamed, password: rotated)
+        try await source.synchronize(sa, enable: false, passwordChoice: .automatic)
+        let follower = SyncCoordinator(backend: old, store: b)
+        do {
+            try await SyncCoordinator(backend: old, store: initiator).migrate(stale, to: SyncCoordinator(backend: backend(drive), store: initiator))
+            XCTFail("Started with pending rename")
+        } catch VaultSyncError.migration {}
+        let stopped = try await initiator.syncState(local)
+        XCTAssertNil(stopped?.migration)
+        XCTAssertTrue(old.migrationJournal.isEmpty)
+        try await source.migrate(sa, to: SyncCoordinator(backend: backend(drive), store: a))
+        do { try await follower.synchronize(sb, enable: false, passwordChoice: .automatic); XCTFail("Source writable") }
+        catch VaultSyncError.migrationStopped {}
+        try await follower.migrate(sb, to: SyncCoordinator(backend: backend(drive), store: b))
+        let applied = try await b.applySyncedName(sb)
+        XCTAssertEqual(applied, renamed)
+        _ = try await b.unlock(renamed, password: rotated)
+        let fresh = try device()
+        _ = try await GoogleDriveVaultSync(backend: backend(drive), store: fresh).download(vaultID: renamed.id, password: rotated)
+        XCTAssertEqual(drive.names(kind: "rev").count, 1)
+    }
+
+    func testMigrationFollowerMissesTwoCancellations() async throws {
+        try await checkMissedCancellations(resumeManually: false)
+        try await checkMissedCancellations(resumeManually: true)
+    }
+
+    private func checkMissedCancellations(resumeManually: Bool) async throws {
+        let a = try device(), b = try device(), old = OldBackend(), drive = MockDrive()
+        let sa = try await a.createAndUnlock(name: "Mock", password: pw)
+        let source = SyncCoordinator(backend: old, store: a)
+        let target = SyncCoordinator(backend: backend(drive), store: a)
+        try await source.synchronize(sa, enable: true, passwordChoice: .automatic)
+        let box = try await b.importCloudBox(id: sa.box.id, name: "Mock", password: pw,
+            manifest: XCTUnwrap(old.manifest), delta: SyncDelta(records: old.revisions), account: "old-account")
+        let sb = try await b.unlock(box, password: pw)
+        let follower = SyncCoordinator(backend: old, store: b)
+        drive.failUploadsAfter = 0
+        for attempt in 1...2 {
+            do { try await source.migrate(sa, to: target); XCTFail("Expected interrupted target freeze") }
+            catch VaultSyncError.interrupted {}
+            if attempt == 1 {
+                do { try await follower.synchronize(sb, enable: false, passwordChoice: .automatic); XCTFail("Source writable") }
+                catch VaultSyncError.migrationStopped {}
+            }
+            try await source.cancelMigration(sa, to: target)
+        }
+        try await note(b, sb, "offline")
+        if resumeManually {
+            try await follower.migrate(sb, to: SyncCoordinator(backend: backend(drive), store: b))
+        }
+        try await follower.synchronize(sb, enable: false, passwordChoice: .automatic)
+        let state = try await b.syncState(box)
+        XCTAssertNil(state?.migration)
+        XCTAssertEqual(state?.acceptedMigration?.move.generation, 2)
+        XCTAssertEqual(old.revisions.count, 1)
+    }
+
+    func testMigrationFollowerStopsOldWritesAndMergesOfflineAndInFlightRevisions() async throws {
+        let a = try device(), b = try device(), old = OldBackend(), drive = MockDrive()
+        let sa = try await a.createAndUnlock(name: "Mock", password: pw)
+        try await note(a, sa, "before")
+        let source = SyncCoordinator(backend: old, store: a)
+        try await source.synchronize(sa, enable: true, passwordChoice: .automatic)
+        let box = try await b.importCloudBox(id: sa.box.id, name: "Mock", password: pw, manifest: XCTUnwrap(old.manifest),
+                                             delta: SyncDelta(records: old.revisions), account: "old-account")
+        let sb = try await b.unlock(box, password: pw)
+        try await note(b, sb, "in-flight")
+        old.inFlightAtFreeze = try await b.offer(sb, account: "old-account").pending
+        try await note(b, sb, "offline")
+        let target = SyncCoordinator(backend: backend(drive), store: a)
+        old.failMarker = .activated
+        do { try await source.migrate(sa, to: target); XCTFail("Expected activation interruption") }
+        catch VaultSyncError.interrupted {}
+        let follower = SyncCoordinator(backend: old, store: b)
+        let next = SyncCoordinator(backend: backend(drive), store: b)
+        do { try await follower.synchronize(sb, enable: false, passwordChoice: .automatic); XCTFail("Wrote frozen source") }
+        catch VaultSyncError.migrationStopped {}
+        XCTAssertEqual(old.revisions.count, 2)
+        let stopped = try await b.syncSummary(box)
+        XCTAssertEqual(stopped?.migration?.isFollowing, true)
+        XCTAssertEqual(stopped?.migration?.target, .googleDrive)
+        do { try await follower.migrate(sb, to: next); XCTFail("Followed before source activation") }
+        catch VaultSyncError.migrationStopped {}
+        old.failMarker = nil
+        // A fresh coordinator simulates reopening after the interrupted activation.
+        let reopened = SyncCoordinator(backend: old, store: a)
+        try await reopened.migrate(sa, to: target)
+        try await follower.migrate(sb, to: next)
+        try await target.synchronize(sa, enable: false, passwordChoice: .automatic)
+        let entries = try await a.heads(sa)
+        XCTAssertEqual(Set(entries.compactMap { $0.value?.title }), ["before", "in-flight", "offline"])
+        XCTAssertEqual(old.revisions.count, 2)
     }
 
     func testBackupMigrationAndRollbackPreserveOriginalOfflineAndTargetEdits() async throws {
@@ -1015,7 +1473,7 @@ final class GoogleDriveSyncTests: XCTestCase {
             XCTFail("Conflicting vault migrated")
         } catch {}
         let state = try await store.syncState(session.box)
-        XCTAssertNil(state?.backend, "still bound to the original backend")
+        XCTAssertEqual(state?.backend, .cloudKit, "still bound to the original backend")
         XCTAssertTrue(drive.files.isEmpty)
     }
 
@@ -1210,6 +1668,164 @@ final class GoogleDriveSyncTests: XCTestCase {
         let remoteTitles = try await other.heads(opened).compactMap(\.value?.title)
         XCTAssertEqual(remoteTitles, ["云端原件"])
     }
+
+    func testAccountChangeDuringDeletionLeavesRemovalPending() async throws {
+        let drive = MockDrive(), store = try device()
+        let service = backend(drive)
+        let sync = GoogleDriveVaultSync(backend: service, store: store)
+        let session = try await store.createAndUnlock(name: "Mock account switch", password: pw)
+        try await note(store, session, "mock")
+        try await sync.synchronize(session, enable: true)
+        let before = try await store.syncSummary(session.box)
+        let summary = try XCTUnwrap(before)
+        let inventory = try await sync.inspectPersonalCopy(session, reviewed: summary)
+        let pause = PausedDriveResponse()
+        drive.intercept = { request in
+            guard request.httpMethod == "DELETE" else { return nil }
+            return await pause.intercept(request, status: 401)
+        }
+        let deletion = Task { try await sync.deletePersonalCopy(session, reviewed: summary, password: pw, inventory: inventory) }
+        await pause.waitUntilBlocked()
+        try await connect(service)
+        await pause.resume()
+        do { _ = try await deletion.value; XCTFail("Switched accounts during deletion") }
+        catch VaultSyncError.account {}
+        let after = try await store.syncSummary(session.box)
+        let pending = try XCTUnwrap(after)
+        XCTAssertTrue(pending.removalPending)
+        XCTAssertFalse(pending.enabled)
+        do { _ = try await sync.recoverPersonalCopy(session, reviewed: pending); XCTFail("Recovered on another account") }
+        catch VaultSyncError.account {}
+        do { try await sync.cancelPersonalCopyRemoval(session, reviewed: pending); XCTFail("Cancelled on another account") }
+        catch VaultSyncError.account {}
+    }
+
+    func testCloudCopyDeletionDeletesManifestBeforeRevisionsAndCancelRestoresWhenIntact() async throws {
+        try await checkCancellation(paused: false)
+        try await checkCancellation(paused: true)
+    }
+
+    func testStopChangedRemovalPreservesPeerWriteAndResumesSync() async throws {
+        try await checkCancellation(paused: false, peerWrite: true)
+    }
+
+    private func checkCancellation(paused: Bool, peerWrite: Bool = false) async throws {
+        let drive = MockDrive(), store = try device()
+        let sync = GoogleDriveVaultSync(backend: backend(drive), store: store)
+        let session = try await store.createAndUnlock(name: "Mock Delete Order", password: pw)
+        try await note(store, session, "item-1")
+        try await sync.synchronize(session, enable: true)
+        if paused { try await store.pauseSync(session.box) }
+
+        let summaryOpt = try await store.syncSummary(session.box)
+        let summary = try XCTUnwrap(summaryOpt)
+        let inventory = try await sync.inspectPersonalCopy(session, reviewed: summary)
+
+        // Fail before any delete succeeds, then verify cancelPersonalCopyRemoval restores sync.
+        drive.intercept = { request in
+            guard request.httpMethod == "DELETE", let url = request.url else { return nil }
+            return (Data(), HTTPURLResponse(url: url, statusCode: 503, httpVersion: nil, headerFields: nil)!)
+        }
+        do {
+            _ = try await sync.deletePersonalCopy(session, reviewed: summary, password: pw, inventory: inventory)
+            XCTFail("Expected interrupted deletion")
+        } catch VaultSyncError.interrupted {}
+        let pendingOpt = try await store.syncSummary(session.box)
+        let pending = try XCTUnwrap(pendingOpt)
+        XCTAssertTrue(pending.removalPending)
+
+        drive.intercept = nil
+        if peerWrite {
+            let peer = try device()
+            let other = SyncCoordinator(backend: backend(drive), store: peer)
+            let box = try await other.download(name: session.box.name, credential: .masterPassword(pw))
+            let unlocked = try await peer.unlock(box, password: pw)
+            try await note(peer, unlocked, "Mock peer write")
+            try await other.synchronize(unlocked, enable: false, passwordChoice: .automatic)
+            let recovery = try await sync.recoverPersonalCopy(session, reviewed: pending)
+            XCTAssertEqual(recovery, .changed)
+            do {
+                try await sync.cancelPersonalCopyRemoval(session, reviewed: pending)
+                XCTFail("Cancelled without confirming the changed inventory")
+            } catch VaultError.changed {}
+            do {
+                try await sync.cancelPersonalCopyRemoval(session, reviewed: pending, stopChangedRemoval: true,
+                                                         accountGeneration: UUID())
+                XCTFail("Accepted a stale account generation")
+            } catch VaultSyncError.account {}
+        }
+        let before = drive.names(kind: "rev")
+        try await sync.cancelPersonalCopyRemoval(session, reviewed: pending, stopChangedRemoval: peerWrite)
+        let restoredOpt = try await store.syncSummary(session.box)
+        let restored = try XCTUnwrap(restoredOpt)
+        XCTAssertFalse(restored.removalPending)
+        XCTAssertEqual(restored.enabled, !paused)
+
+        if peerWrite {
+            try await sync.synchronize(session, enable: false)
+            let heads = try await store.heads(session)
+            XCTAssertEqual(heads.count, 2)
+            XCTAssertEqual(Set(drive.names(kind: "rev")), Set(before))
+            return
+        }
+
+        // Now perform actual deletion and verify manifest is deleted before revisions.
+        actor DeleteLog {
+            var kinds: [String] = []
+            func append(_ kind: String) { kinds.append(kind) }
+        }
+        let deletedKinds = DeleteLog()
+        let kindsByID = drive.files.mapValues { $0.props["kind"] ?? "" }
+        drive.intercept = { request in
+            guard request.httpMethod == "DELETE", let id = request.url?.lastPathComponent,
+                  let kind = kindsByID[id] else { return nil }
+            await deletedKinds.append(kind)
+            return nil
+        }
+        let freshInventory = try await sync.inspectPersonalCopy(session, reviewed: restored)
+        let result = try await sync.deletePersonalCopy(session, reviewed: restored, password: pw, inventory: freshInventory)
+        XCTAssertEqual(result, .removed)
+        let order = await deletedKinds.kinds
+        XCTAssertEqual(order.first, "manifest")
+        XCTAssertTrue(order.contains("rev"))
+    }
+
+    func testAliasedVaultLocalRemovalPreviewAndMigrationSucceed() async throws {
+        let drive = MockDrive(), source = try device(), aliased = try device(), destination = OldBackend()
+        let original = try await source.createAndUnlock(name: "Mock", password: pw)
+        let renamed = try await source.renameLocalVault(original, to: "共享原名", password: pw)
+        let remote = try await source.unlock(renamed, password: pw)
+        try await note(source, remote, "云端记录")
+        try await GoogleDriveVaultSync(backend: backend(drive), store: source).synchronize(remote, enable: true)
+
+        let aliasedSync = GoogleDriveVaultSync(backend: backend(drive), store: aliased)
+        let imported = try await aliasedSync.download(vaultID: remote.box.id, password: pw, localName: "本机别名")
+        let firstAlias = try await aliased.unlock(imported, password: pw)
+        let alias = try await aliased.renameLocalVault(firstAlias, to: "Mock alias", password: pw)
+        let opened = try await aliased.unlock(alias, password: pw)
+        try await aliasedSync.synchronize(opened, enable: false)
+        let remoteOffer = try await aliased.offer(opened, account: backend(drive).probeNamespace().id, backend: .googleDrive)
+        let key = try await aliased.key(opened)
+        XCTAssertEqual(try remoteOffer.manifest.verify(id: alias.id, key: key), renamed)
+        let preview = try await aliased.localRemovalPreview(opened)
+        XCTAssertFalse(preview.hasUnconfirmedChanges)
+
+        let updated = try await source.renameLocalVault(remote, to: "Mock updated", password: pw)
+        let current = try await source.unlock(updated, password: pw)
+        try await GoogleDriveVaultSync(backend: backend(drive), store: source).synchronize(current, enable: false)
+        try await aliasedSync.synchronize(opened, enable: false)
+        let replacement = try await aliased.applySyncedName(opened)
+        XCTAssertNil(replacement, "A cloud rename must preserve the local alias")
+        let afterSync = try await aliased.localRemovalPreview(opened)
+        XCTAssertFalse(afterSync.hasUnconfirmedChanges)
+
+        let sourceCoordinator = SyncCoordinator(backend: backend(drive), store: aliased)
+        let targetCoordinator = SyncCoordinator(backend: destination, store: aliased)
+        try await sourceCoordinator.migrate(opened, to: targetCoordinator)
+        let migrated = try await aliased.syncSummary(opened.box)
+        XCTAssertEqual(migrated?.backend, .cloudKit)
+        XCTAssertNil(migrated?.migration)
+    }
 }
 
 private extension SyncState {
@@ -1229,7 +1845,7 @@ private extension VaultStore {
         guard var state = try syncState(session.box) else { return }
         state.confirmed = []
         state.checkpoint = nil
-        state.confirmedManifests = nil
+        state.confirmedManifests = []
         state.masterDigest = nil
         let db = try Database(url(session.box.name))
         try db.transaction { try db.setCloudState(JSONEncoder().encode(state)) }

@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Local audit reference. Contains neither a grant nor the socket lease.
 public struct SSHSelectionReference: Sendable {
@@ -22,6 +23,7 @@ struct SSHAgentScope: Sendable {
     // A combined selection is valid only while the entire command remains authorized.
     var commandGrantID: UUID?
     var environmentRevisions: [String: UUID] = [:]
+    let revoked = OSAllocatedUnfairLock(initialState: false)
 
     var selection: SSHSelectionReference {
         SSHSelectionReference(id: selectionID, connectionID: pair?.id, bridgePID: pair?.info.pid,
@@ -38,8 +40,19 @@ extension VaultStore {
     }
 
     func isActiveSSHScope(_ scope: SSHAgentScope) -> Bool {
-        guard isCurrentSession(scope.session), scope.pair.map(isActiveMCP) ?? true else { return false }
+        guard !scope.revoked.withLock({ $0 }), isCurrentSession(scope.session),
+              scope.pair.map(isActiveMCP) ?? true else { return false }
         return scope.commandGrantID.map { commandGrantActive($0, session: scope.session) } ?? true
+    }
+
+    func beginSSHSelection(_ scope: SSHAgentScope) throws {
+        guard try matchesSSHScope(scope) else { throw VaultError.changed }
+        sshSelections[scope.session, default: [:]][scope.selectionID] = scope
+    }
+
+    func endSSHSelection(_ scope: SSHAgentScope) {
+        sshSelections[scope.session]?[scope.selectionID] = nil
+        if sshSelections[scope.session]?.isEmpty == true { sshSelections[scope.session] = nil }
     }
 
     // Keep the owner socket alive only while the selection is usable. Avoid

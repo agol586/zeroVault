@@ -113,6 +113,8 @@ public actor VaultStore {
     // A hint for idle socket monitors only. Packet and delivery checks always verify the vault.
     var revisionEpoch = UUID()
     var cliGrants: [Session: [CLISessionGrant]] = [:]
+    var sshSelections: [Session: [UUID: SSHAgentScope]] = [:]
+    var revisionAccessNotices: [Session: Set<String>] = [:]
     var mcpPairs: [UUID: MCPPairing] = [:]
     var pendingPairings: [UUID: String] = [:]
     var pendingGrants: [Session: Set<UUID>] = [:]
@@ -269,11 +271,12 @@ public actor VaultStore {
         return file
     }
     public enum LocalChangeError: LocalizedError {
-        case autoFill, sharing, cloudRemoval
+        case autoFill, sharing, cloudRemoval, migration
         public var errorDescription: String? {
             switch self {
             case .autoFill: return "请先完成待导入的通行密钥登记，并在保险箱设置中停用本箱的自动填充。"
             case .sharing: return "本箱仍关联共享保险箱。请先处理共享关系，避免丢失管理权限。"
+            case .migration: return "迁移期间无法改名或从本机移除保险箱。请先在保险箱同步中完成或撤销迁移。"
             case .cloudRemoval: return "云端副本删除结果尚未确认，请先在保险箱同步中核对。"
             }
         }
@@ -287,6 +290,7 @@ public actor VaultStore {
         let (header, state) = try syncBinding(box, in: db)
         guard try masterKey(header.master, for: box, password: password) == vek else { throw VaultError.authentication }
         guard !removingCloudCopies.contains(box.id), state?.removalInProgress != true else { throw LocalChangeError.cloudRemoval }
+        guard state?.migration == nil else { throw LocalChangeError.migration }
         guard try provider?.enrollment(for: box) == nil, try provider?.pending(box, vek: vek).isEmpty != false else {
             throw LocalChangeError.autoFill
         }
@@ -320,6 +324,7 @@ public actor VaultStore {
         let state = try syncState(box)
         guard let remote = try pendingName(state, session: session) else { return nil }
         guard !removingCloudCopies.contains(box.id), state?.removalInProgress != true else { throw LocalChangeError.cloudRemoval }
+        guard state?.migration == nil else { throw LocalChangeError.migration }
         guard try provider?.enrollment(for: box) == nil, try provider?.pending(box, vek: vek).isEmpty != false else {
             throw LocalChangeError.autoFill
         }
@@ -359,14 +364,18 @@ public actor VaultStore {
 
     public func removeLocalVault(_ session: Session, password: String, reviewed: LocalRemovalPreview) throws {
         _ = try verifyLocalChange(session, password: password)
-        guard try localRemovalPreview(session) == reviewed else { throw VaultError.changed }
+        guard reviewed.canRemove, try localRemovalPreview(session) == reviewed else { throw VaultError.changed }
         guard try sharedRegistrations(session).allSatisfy({ $0.retirement == .retired }),
               try recoverableSharedOwnerIDs(session).isEmpty else {
             throw LocalChangeError.sharing
         }
         try Task.checkCancellation()
         guard isCurrentSession(session) else { throw VaultError.locked }
+        #if os(macOS)
+        try FileManager.default.trashItem(at: url(session.box.name), resultingItemURL: nil)
+        #else
         guard unlink(url(session.box.name).path) == 0 else { throw VaultError.io }
+        #endif
         lock(session.box)
     }
 
@@ -557,6 +566,8 @@ public actor VaultStore {
         guard let (old, _) = sessions.removeValue(forKey: box.id) else { return }
         old.invalidate()
         cliGrants[old] = nil
+        sshSelections[old] = nil
+        revisionAccessNotices[old] = nil
         pendingGrants[old] = nil
         endAgentSessions(for: old.box)
     }
@@ -582,6 +593,8 @@ public actor VaultStore {
         for (session, _) in sessions.values { session.invalidate() }
         sessions.removeAll()
         cliGrants.removeAll()
+        sshSelections.removeAll()
+        revisionAccessNotices.removeAll()
         pendingGrants.removeAll()
         endAgentSessions()
         cancelRestore()
@@ -704,10 +717,16 @@ public actor VaultStore {
     }
 
     public func restore(_ approved: RestorePreview, alias: String = "", newPassword: String = "") throws -> Box {
+        try restoreWithAccessNotice(approved, alias: alias, newPassword: newPassword).box
+    }
+
+    public func restoreWithAccessNotice(_ approved: RestorePreview, alias: String = "",
+                                        newPassword: String = "") throws -> (box: Box, revokedTitles: [String]) {
         try Task.checkCancellation()
         guard let archive = pending, archive.id == approved.archive,
               try restoreRoute(for: archive) == approved.route else { throw VaultError.changed }
         let box: Box
+        var revokedTitles: [String] = []
         switch approved.route {
         case .unlock: throw VaultError.locked
         case .new, .independent:
@@ -725,6 +744,7 @@ public actor VaultStore {
             guard let (session, protectedKey) = activeSession(for: target) else { throw VaultError.locked }
             let vek = protectedKey.temporaryKey()
             let db = try Database(url(target.name))
+            var accessHeads: (before: [Revision], after: [Revision])?
             try db.transaction {
                 let local = try history(db, target, vek)
                 let plan = try archive.plan(.merge(target), local: local, session: session.token)
@@ -732,14 +752,21 @@ public actor VaultStore {
                 let changed = try withRevisionBatch(in: db, box: target, key: vek) { write in
                     try plan.applyMerge { try write($0, nil) }
                 }
-                if try db.cloudState() != nil { try updateSyncSummary(history(db, target, vek), in: db) }
+                if !changed.isEmpty {
+                    let merged = try history(db, target, vek)
+                    if try db.cloudState() != nil { try updateSyncSummary(merged, in: db) }
+                    if hasRevisionAccess(session) { accessHeads = (local.visibleHeads(), merged.visibleHeads()) }
+                }
                 // Invalidation and the vault commit must finish together once started.
                 try Task.checkCancellation()
                 try provider?.invalidate(target, items: changed, committed: Set(local.byID.keys))
             }
+            if let accessHeads {
+                revokedTitles = revokeChangedAccess(session, before: accessHeads.before, after: accessHeads.after).sorted()
+            }
             box = target
         }
         cancelRestore()
-        return box
+        return (box, revokedTitles)
     }
 }
