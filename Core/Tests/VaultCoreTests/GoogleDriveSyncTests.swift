@@ -17,6 +17,7 @@ private final class MockDrive: DriveTransport, @unchecked Sendable {
     var refreshCount = 0
     var refreshFails = false
     var cursorInvalid = false
+    var failDeletesAfter: Int?
     var failUploadsAfter: Int?
     var uploads = 0
     var pendingResumable: (Data, URL)?
@@ -104,7 +105,10 @@ private final class MockDrive: DriveTransport, @unchecked Sendable {
                 let name = String(q[q.index(q.startIndex, offsetBy: 8)..<end])
                 matches = matches.filter { $0.value.name == name }
             }
-            let list = matches.sorted { $0.key < $1.key }.map { ["id": $0.key, "name": $0.value.name, "size": String($0.value.data.count)] }
+            let list: [[String: Any]] = matches.sorted { $0.key < $1.key }.map {
+                ["id": $0.key, "name": $0.value.name, "size": String($0.value.data.count),
+                 "mimeType": "application/octet-stream", "appProperties": $0.value.props]
+            }
             return reply(200, ["files": list])
         case ("POST", "/drive/v3/files"):
             folderCreated = true
@@ -130,6 +134,16 @@ private final class MockDrive: DriveTransport, @unchecked Sendable {
             let object = try! JSONSerialization.jsonObject(with: meta) as! [String: Any]
             return reply(200, ["id": add(object, request.httpBody ?? Data())])
         default:
+            if request.httpMethod == "DELETE", path.hasPrefix("/drive/v3/files/") {
+                if let remaining = failDeletesAfter {
+                    guard remaining > 0 else { return reply(503) }
+                    failDeletesAfter = remaining - 1
+                }
+                let id = String(path.dropFirst("/drive/v3/files/".count))
+                guard files.removeValue(forKey: id) != nil else { return reply(404) }
+                changes.append(id)
+                return reply(204)
+            }
             if request.httpMethod == "GET", path.hasPrefix("/drive/v3/files/"), query["alt"] == "media" {
                 guard let file = files[String(path.dropFirst("/drive/v3/files/".count))] else { return reply(404) }
                 return reply(200, raw: file.data)
@@ -457,6 +471,193 @@ final class GoogleDriveSyncTests: XCTestCase {
             let titles = try await store.heads(reopened).compactMap(\.value?.title)
             XCTAssertEqual(titles, ["mock note"])
         }
+    }
+
+    func testDriveDeletionStopsOnAmbiguousNotFoundAndChecksWithoutAnotherDelete() async throws {
+        let drive = MockDrive()
+        let store = try device()
+        let sync = GoogleDriveVaultSync(backend: backend(drive), store: store)
+        let session = try await store.createAndUnlock(name: "Mock paused", password: pw)
+        try await note(store, session, "Mock kept")
+        try await sync.synchronize(session, enable: true)
+        try await store.pauseSync(session.box)
+        let snapshot = try await store.syncSummary(session.box)
+        let paused = try XCTUnwrap(snapshot)
+        drive.intercept = { request in
+            guard request.httpMethod == "DELETE" else { return nil }
+            drive.log.append("DELETE mock")
+            return (Data(), HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!)
+        }
+        do {
+            try await sync.removePersonalCopy(session, paused: paused, password: pw)
+            XCTFail("Unconfirmed deletion discarded the binding")
+        } catch VaultSyncError.record {}
+        XCTAssertEqual(drive.log.filter { $0.hasPrefix("DELETE") }.count, 1)
+        let pending = try await store.syncSummary(session.box)
+        XCTAssertEqual(pending?.removalPending, true)
+        // The remote deletion finished while this device was offline.
+        drive.files.removeAll()
+        try await sync.removePersonalCopy(session, paused: XCTUnwrap(pending), password: pw)
+        XCTAssertEqual(drive.log.filter { $0.hasPrefix("DELETE") }.count, 1)
+        let cleared = try await store.syncSummary(session.box)
+        XCTAssertNil(cleared)
+        let local = try await store.heads(session)
+        XCTAssertEqual(local.count, 1)
+    }
+
+    func testDriveRemovalRequiresConfirmationAndRecoversAfterPartialDeletion() async throws {
+        let drive = MockDrive()
+        let store = try device()
+        let sync = GoogleDriveVaultSync(backend: backend(drive), store: store)
+        let first = try await store.createAndUnlock(name: "Mock first", password: pw)
+        let other = try await store.createAndUnlock(name: "Mock other", password: pw)
+        try await note(store, first, "Mock local")
+        try await note(store, other, "Mock preserved")
+        for session in [first, other] { try await sync.synchronize(session, enable: true) }
+        let original = try await store.heads(first)
+        let preserved = drive.files.filter { $0.value.props["zv"] == other.box.id.uuidString }
+        func summary() async throws -> VaultSyncSummary {
+            let value = try await store.syncSummary(first.box)
+            return try XCTUnwrap(value)
+        }
+        let enabled = try await summary()
+        XCTAssertFalse(enabled.canRemoveCloudCopy)
+        try await store.pauseSync(first.box)
+        let paused = try await summary()
+        XCTAssertTrue(paused.canRemoveCloudCopy)
+        do {
+            try await sync.removePersonalCopy(first, paused: paused, password: "mock wrong")
+            XCTFail("Wrong password accepted")
+        } catch VaultError.authentication {}
+        let folder = drive.folder
+        drive.folder = "mock-other-folder"
+        do {
+            try await sync.removePersonalCopy(first, paused: paused, password: pw)
+            XCTFail("Wrong namespace accepted")
+        } catch VaultSyncError.account {}
+        drive.folder = folder
+        XCTAssertFalse(drive.log.contains { $0.hasPrefix("DELETE") })
+        drive.failDeletesAfter = 1
+        do {
+            try await sync.removePersonalCopy(first, paused: paused, password: pw)
+            XCTFail("Partial deletion accepted")
+        } catch VaultSyncError.interrupted {}
+        let pending = try await summary()
+        XCTAssertTrue(pending.removalPending)
+        XCTAssertEqual(drive.files.count, preserved.count + 1)
+        drive.failDeletesAfter = nil
+        drive.log.removeAll()
+        try await sync.removePersonalCopy(first, paused: pending, password: pw)
+        XCTAssertFalse(drive.log.contains { $0.hasPrefix("DELETE") })
+        let retry = try await summary()
+        XCTAssertFalse(retry.removalPending)
+        XCTAssertTrue(retry.removalIncomplete)
+        XCTAssertTrue(retry.canRemoveCloudCopy)
+        do {
+            try await sync.synchronize(first, enable: true)
+            XCTFail("Resumed a partially deleted vault")
+        } catch VaultSyncError.interrupted {}
+        let blocked = try await summary()
+        XCTAssertEqual(blocked, retry)
+        let warning = try await store.localRemovalPreview(first)
+        XCTAssertEqual(warning.risk, .deleting)
+        try await sync.removePersonalCopy(first, paused: retry, password: pw)
+        let cleared = try await store.syncSummary(first.box)
+        XCTAssertNil(cleared)
+        let local = try await store.heads(first)
+        XCTAssertEqual(local, original)
+        XCTAssertEqual(Set(drive.files.keys), Set(preserved.keys))
+        for (id, file) in preserved { XCTAssertEqual(drive.files[id]?.data, file.data) }
+    }
+
+    func testDiscoveryAndImportChooseNewestNameEvenWithOldBranchPassword() async throws {
+        let drive = MockDrive(), source = try device(), receiver = try device()
+        let session = try await source.createAndUnlock(name: "Mock old", password: pw)
+        try await GoogleDriveVaultSync(backend: backend(drive), store: source).synchronize(session, enable: true)
+        let root = try XCTUnwrap(drive.files.values.first { $0.props["kind"] == "manifest" })
+        let key = try await source.key(session)
+        let domain = await source.masterDomain(session.box)
+        let latest = Box(id: session.box.id, name: "Mock newest", nameRevision: 2)
+        for box in [session.box, latest] {
+            let password = box == latest ? "Mock other device password" : pw
+            let master = try Envelope(key.withUnsafeBytes { Data($0) }, password: password, domain: domain)
+            let branch = try CloudManifest(box: box, master: master, key: key, parents: [Data(SHA256.hash(data: root.data))])
+            let hash = try branch.hash()
+            let path = "zv2/" + box.id.uuidString + "/" + SyncObjectPath.manifest(hash: hash).path
+            drive.files[hash.hexString] = .init(name: path, props: root.props, data: try branch.encoded())
+        }
+        _ = try await receiver.create(name: session.box.name, password: pw)
+        let sync = GoogleDriveVaultSync(backend: backend(drive), store: receiver)
+        let discovery = try await sync.discoverVaults(password: pw)
+        XCTAssertEqual(discovery.matches.first?.box, latest)
+        XCTAssertEqual(discovery.matches.first?.nameConflict, false)
+        let imported = try await sync.download(name: latest.name, password: pw)
+        XCTAssertEqual(imported, latest)
+        let active = try await receiver.unlock(imported, password: pw)
+        do {
+            try await sync.synchronize(active)
+            XCTFail("Lost concurrent password conflict")
+        } catch VaultSyncError.passwords {}
+    }
+
+    func testConcurrentDeletesRetainTitleAndRestoreAllHeads() async throws {
+        let drive = MockDrive(), a = try device(), b = try device()
+        let sa = try await a.createAndUnlock(name: "Mock bin", password: pw)
+        try await note(a, sa, "Mock deleted")
+        let syncA = GoogleDriveVaultSync(backend: backend(drive), store: a)
+        let syncB = GoogleDriveVaultSync(backend: backend(drive), store: b)
+        try await syncA.synchronize(sa, enable: true)
+        let box = try await syncB.download(vaultID: sa.box.id, password: pw)
+        let sb = try await b.unlock(box, password: pw)
+        let heads = try await a.heads(sa)
+        let live = try XCTUnwrap(heads.first)
+        try await a.save(nil, item: live.item, parents: [live.id], session: sa)
+        try await b.save(nil, item: live.item, parents: [live.id], session: sb)
+        try await syncA.synchronize(sa)
+        try await syncB.synchronize(sb)
+        let deleted = try await b.contents(sb)
+        XCTAssertEqual(deleted.heads.count, 2)
+        XCTAssertEqual(deleted.deletedTitles[live.item], "Mock deleted")
+        try await b.restoreVersion(live.id, of: live.item, currentHeads: Set(deleted.heads.map(\.id)), session: sb)
+        try await syncB.synchronize(sb)
+        try await syncA.synchronize(sa)
+        let restored = try await a.heads(sa)
+        XCTAssertEqual(restored.count, 1)
+        XCTAssertEqual(restored.first?.value, live.value)
+        XCTAssertEqual(restored.first?.parents.count, 2)
+    }
+
+    func testOfflineRenamesConvergeThroughDriveWithoutOverwritingLocalVault() async throws {
+        let drive = MockDrive()
+        let a = try device(), b = try device()
+        let sa = try await a.createAndUnlock(name: "Mock base", password: pw)
+        let syncA = SyncCoordinator(backend: backend(drive), store: a)
+        let syncB = SyncCoordinator(backend: backend(drive), store: b)
+        try await syncA.synchronize(sa, enable: true, passwordChoice: .automatic)
+        let box = try await syncB.download(name: sa.box.name, credential: .masterPassword(pw))
+        let sb = try await b.unlock(box, password: pw)
+        let first = try await a.renameLocalVault(sa, to: "Mock A", password: pw)
+        let second = try await b.renameLocalVault(sb, to: "Mock B", password: pw)
+        let occupied = try await a.createAndUnlock(name: second.name, password: pw)
+        let left = try await a.unlock(first, password: pw)
+        let right = try await b.unlock(second, password: pw)
+        try await note(b, right, "Mock offline edit")
+        try await syncA.synchronize(left, enable: false, passwordChoice: .automatic)
+        try await syncB.synchronize(right, enable: false, passwordChoice: .automatic)
+        try await syncA.synchronize(left, enable: false, passwordChoice: .automatic)
+        do {
+            _ = try await a.applySyncedName(left)
+            XCTFail("Name collision was ignored")
+        } catch VaultError.duplicate {}
+        let heads = try await a.heads(left)
+        XCTAssertEqual(heads.count, 1)
+        _ = try await a.renameLocalVault(occupied, to: "Mock other", password: pw)
+        let applied = try await a.applySyncedName(left)
+        XCTAssertEqual(applied, second)
+        let reopened = try await a.unlock(second, password: pw)
+        let count = drive.names(kind: "manifest").count
+        try await syncA.synchronize(reopened, enable: false, passwordChoice: .automatic)
+        XCTAssertEqual(drive.names(kind: "manifest").count, count)
     }
 
     func testTwoDevicesConvergeThroughDriveIncrementally() async throws {

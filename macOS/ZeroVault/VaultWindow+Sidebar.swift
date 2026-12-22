@@ -127,7 +127,7 @@ extension VaultWindow {
                 }.accessibilityIdentifier("library.all")
                 sidebarFilter(L("个人收藏"), symbol: "star.fill", color: VaultPalette.brass,
                               count: groups.count { $0.versions.contains { $0.value?.isFavorite == true } },
-                              selected: destination == .vault && favoritesOnly) {
+                              selected: destination == .vault && favoritesOnly && !deletedOnly) {
                     resetFilters()
                     favoritesOnly = true
                     libraryColumn = .content
@@ -139,6 +139,12 @@ extension VaultWindow {
                     recents.isBrowsing = true
                     libraryColumn = .content
                 }.accessibilityIdentifier("library.recent")
+                sidebarFilter(L("已删除"), symbol: "trash", color: .orange,
+                              count: model.deletedCount, selected: destination == .vault && deletedOnly) {
+                    resetFilters()
+                    deletedOnly = true
+                    libraryColumn = .content
+                }.accessibilityIdentifier("library.deleted")
             }
             sidebarFilter(L("共享保险箱"), symbol: "person.2", color: VaultPalette.steel, selected: false) {
                 model.showingSharedVaults = true
@@ -155,7 +161,7 @@ extension VaultWindow {
         let count = model.groups.count { group in group.versions.contains { $0.value.map(item.contains) == true } }
         let type = item.appearance
         return sidebarFilter(item.title, symbol: type.symbol, color: type.color, count: count,
-                             selected: destination == .vault && collection == item) {
+                             selected: destination == .vault && collection == item && !deletedOnly) {
             resetFilters()
             collection = item
             libraryColumn = .content
@@ -358,6 +364,10 @@ extension VaultWindow {
                 Divider()
                 Menu(L("添加保险箱…")) { sidebarSetupActions }
             }
+            Button(L("管理保险箱…")) { [session = model.session] in
+                guard let session, model.session == session, !session.isExpired else { return }
+                openTool(.manageVault)
+            }.disabled(model.session == nil)
             if let session = model.session {
                 Button(L("共享保险箱…")) {
                     guard model.session == session, !session.isExpired else { return }

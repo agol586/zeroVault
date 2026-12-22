@@ -47,6 +47,15 @@ public struct Box: Identifiable, Codable, Hashable, Sendable {
     public let id: UUID
     public let name: String
 
+    // Authenticated with the name. Equal counters converge independently of clock skew.
+    var nameRevision: UInt64?
+    func precedesName(of other: Box) -> Bool {
+        if (nameRevision ?? 0) != (other.nameRevision ?? 0) {
+            return (nameRevision ?? 0) < (other.nameRevision ?? 0)
+        }
+        return name.utf8.lexicographicallyPrecedes(other.name.utf8)
+    }
+
     /// The local catalog admits only one vault per identity and per normalized filename.
     public func conflictsInCatalog(with other: Box) -> Bool {
         id == other.id || VaultName.key(name) == VaultName.key(other.name)

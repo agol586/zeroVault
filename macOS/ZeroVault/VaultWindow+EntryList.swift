@@ -290,7 +290,7 @@ extension VaultWindow {
                         Button(L("从备份恢复独立副本…")) { openBackup(independent: true) }.disabled(model.busy)
                     }
                 } else if model.groups.isEmpty && !hasActiveFilters {
-                    let hasDeleted = model.allGroups.contains { $0.versions.count == 1 && $0.versions.first?.value == nil }
+                    let hasDeleted = model.deletedCount > 0
                     ContentUnavailableView {
                         Label(hasDeleted ? L("所有可见条目均已删除") : L("保险箱还是空的"), systemImage: hasDeleted ? "trash" : "tray")
                     } description: {
@@ -354,7 +354,7 @@ extension VaultWindow {
                     #endif
                 }
                 activeFilterChips
-                let conflictCount = model.allGroups.count { $0.versions.count > 1 }
+                let conflictCount = model.groups.count { $0.versions.count > 1 }
                 if conflictCount > 0 && !conflictsOnly {
                     Button {
                         resetFilters()
@@ -492,12 +492,14 @@ extension VaultWindow {
     }
 
     private func entryRowMetadata(type: EntryTypeAppearance, revision: Revision?, versions: [Revision]) -> some View {
-        let conflicted = versions.count > 1
+        let conflicted = versions.count > 1 && !VaultWorkspace.isDeleted(versions)
         return HStack(alignment: .firstTextBaseline, spacing: 5) {
             VaultEntryTypeCaption(type: type).lineLimit(1).layoutPriority(1)
             if conflicted {
                 VaultBadge(title: L("冲突"), symbol: "arrow.triangle.branch")
                     .fixedSize().accessibilityLabel(L("版本冲突")).help(L("版本冲突"))
+            } else if deletedOnly, let deletedAt = versions.compactMap(\.createdAt).max() {
+                Text(L10n.timestamp(deletedAt)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             } else if let revision, let entry = revision.value {
                 if entry.isDeviceBound {
                     SigningDeviceLabel(entry: entry, compact: true).id(revision.id)

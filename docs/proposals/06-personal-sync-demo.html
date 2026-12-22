@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-Hans"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>ZeroVault · 同步体验原型</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#edf0f4;color:#172433;font:14px/1.55 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif}
+main{max-width:960px;margin:5vh auto;padding:22px}header,.line,.account,.vault,footer,.tools{display:flex;align-items:center;gap:12px}header,.line,footer{justify-content:space-between}
+h1{font-size:26px;letter-spacing:-.6px;margin:0}h2{font-size:20px;margin:0}h3{font-size:15px;margin:0}small,.sub{color:#617080;font-size:12px}button,select{font:inherit;color:inherit;border:1px solid #d6dce1;background:white;padding:5px 12px;border-radius:8px;cursor:pointer}
+button:hover,select:hover{background:#eef5fd}button:focus-visible,select:focus-visible{outline:3px solid #69a7ed}button.on,.primary{background:#1769cf;color:white;border-color:transparent}.primary:hover{background:#1258a8}.warn{color:#a14616}.delete{color:#b92a31}.delete.primary{background:#b92a31;color:white}
+.tools{margin:21px 0 15px;flex-wrap:wrap}.tools select{margin-left:auto}article{display:grid;grid-template-columns:32% 1fr;min-height:414px;background:white;border-radius:17px;border:1px solid #d6dce1;box-shadow:0 12px 38px #253a5810;overflow:hidden}
+aside{padding:22px 14px;background:#f8f9fb;border-right:1px solid #e0e4ea}.dots{height:28px;padding-left:8px;display:flex;gap:7px}.dots i{width:11px;height:11px;border-radius:100%;background:#ff655a}.dots i+i{background:#ffbe37}.dots i+i+i{background:#35c74b}
+aside h3{margin:5px 9px 12px}.vault{padding:12px 9px;border-radius:10px;gap:9px}.selected{background:#e0edff;color:#0d57aa}.badge{background:#e7edf4;display:grid;place-items:center;width:34px;height:34px;border-radius:10px;font-weight:600}.selected .badge{background:#1769cf;color:white}
+.vault b,.vault small{display:block}.vault small{font-variant-numeric:tabular-nums}.vault span:last-child{margin-left:auto}section{padding:30px 34px}.account{margin:16px 0;gap:8px}.dot{height:8px;width:8px;border-radius:50%;background:#19846d}.account em{font-style:normal;color:#497263}
+.box{padding:19px;border:1px solid #e1e6eb;border-radius:12px;margin-top:20px;background:#fbfcfe}.box p{margin:8px 0 18px;min-height:46px}.box h3{font-size:17px}#actions{display:flex;gap:8px;flex-wrap:wrap}.links{margin-top:22px;display:flex;gap:10px;flex-wrap:wrap}.links button{padding:3px 0;border:0;font-size:13px}hr{border:0;border-top:1px solid #e1e6eb;margin:20px 0}
+footer{align-items:flex-start;padding:19px 4px;gap:22px}footer b{white-space:nowrap}#why{flex:1;color:#485968}code{font-size:11px;overflow-wrap:anywhere}
+@media(max-width:720px){main{margin:0;padding:16px}article{display:block}aside{padding:10px}.vault:not(.selected),aside h3,.dots{display:none}section{padding:18px}.tools select{margin-left:0}header,footer{align-items:flex-start;flex-direction:column;gap:6px}.line{flex-wrap:wrap}}
+</style>
+<main>
+<header><h1>云同步体验</h1><small>交互原型 · 全部使用 mock 数据 · 不连接真实账号</small></header>
+<div class="tools"><button id="apple">iCloud</button><button id="drive">Google Drive</button><select id="scene" aria-label="模拟场景"></select><button id="reset">重置</button></div>
+<article>
+<aside><div class="dots" aria-hidden="true"><i></i><i></i><i></i></div><h3>所有保险箱</h3>
+<div class="vault selected"><div class="badge">工</div><div><b>工作</b><small id="brief"></small></div><span aria-label="当前保险箱">◉</span></div>
+<div class="vault"><div class="badge">个</div><div><b>个人</b><small>6B24 · iCloud</small></div></div>
+<div class="vault"><div class="badge">旅</div><div><b>旅行</b><small>3A10 · 未开启</small></div></div>
+<hr><h3>云账号</h3><div class="vault"><span class="dot"></span>iCloud<small>已连接</small></div><div class="vault"><span class="dot"></span>Google Drive<small>已连接</small></div>
+</aside>
+<section aria-live="polite">
+<div class="line"><h2>工作</h2><small>128 个条目 · 已删除 2</small></div>
+<small>保险箱 ID　<code>7CA8B056-19F2-4522-B321-207D15ED048C</code></small>
+<div class="account" id="service"></div>
+<div class="box"><h3 id="title"></h3><p id="message"></p><div id="actions"></div></div>
+
+</section></article>
+<footer><b>设计说明</b><div id="why"></div></footer>
+<small>顶部控件用于模拟场景。左侧为账号和保险箱示例，右侧演示当前箱的操作。时间、授权和网络响应均为 mock。</small>
+</main>
+<script>
+const $=id=>document.getElementById(id)
+let cloud='iCloud', state='ok', cancelTo='ok'
+function states(){
+ const drive=cloud==='Google Drive'
+ return {
+ ok:['日常同步','上次同步 14:32','本机更改已保存。此保险箱会自动同步。',{'暂停同步':'paused','更多操作…':'more'},drive?'修改后主动同步，唤醒、解锁和空闲期间检查变化，无需常驻公网服务。':'收到通知后拉取，解锁或唤醒时补查。成功时间只代表本机与 iCloud 的最近一次交换。'],
+ offline:['离线修改','已保存到本机','有 3 项更改等待上传。恢复联网后会自动同步。',{'模拟恢复联网':'ok'},'断网时不弹出失败对话框。恢复网络是环境事件，无需用户手动重试。'],
+ draft:['另一台设备改名','名称将在编辑结束后更新','另一台设备将「工作」改为「工作资料」。当前草稿仍可编辑。',{'模拟保存并关闭草稿':'renamed'},'先提交条目，再安全应用改名。当前阶段改名后仍需重新解锁。'],
+ renamed:['改名已应用','请重新解锁','保险箱 ID 保持不变。请检查引用旧箱名的项目配置。',{},'名称和密码分开处理。名称变化不改变保险箱身份。'],
+ paused:['已暂停','同步已暂停','本机和云端数据都保留。新更改只保存在本机。',{'恢复同步':'ok','更多操作…':'more'},'手动暂停优先于定时调度，重启或联网不会擅自恢复。'],
+ more:['云端操作','管理 '+cloud+' 副本','只想停用这台 Mac？请从「管理保险箱」选择「从本机移除」。',{['删除 '+cloud+' 副本…']:'review'},'云端删除放在同步详情。本机移除在独立入口。'],
+ review:['删除前确认','删除 '+cloud+' 副本？','本机保留。云端条目和历史将永久删除，未下载的更改会丢失。请先暂停其他设备同步并核对备份。',{'取消':cancelTo,'模拟主密码确认并删除':'cleared'},'目标流程在授权后自动暂停本机、复核账号和内容。检测到变化时必须停止。可从顶部选择中断场景。'],
+ pending:['删除时断网','正在核对删除结果','本机数据已保留，同步已暂停。联机后只查询删除结果。',{'模拟已删除':'cleared','模拟仍有数据':drive?'partial':'review','模拟发现新改动':'late'},'不会因超时自动补发删除请求。核对是只读操作。'],
+ late:['核对时发现新改动','有新的云端更改','已停止删除。请先核对其他设备上的内容，原来的确认不适用于这些更改。',{},'不得将新对象加入已确认的删除范围。若无法恢复完整历史，先保护本机和其他设备的副本。'],
+ cleared:['云端删除完成','仅保存在本机','已确认 '+cloud+' 副本不存在。本机条目和历史仍在，自动同步已关闭。',{},'只有用户明确选择重新开启时，才可重新上传。不能证明其他设备和备份已清空。'],
+ missing:['原副本不可见','暂时找不到云端副本','本机数据已保留，上传已暂停。请确认使用的是原来的账号。',{'模拟原账号恢复':'ok'},'无权限、账号变更和真实删除可能呈现相似结果。禁止直接清空本机或重新上传。'],
+ local:['从本机移除','这可能是最后一份数据','尚未确认云端副本。移除此 Mac 上的保险箱也会移除已删除条目和历史。请先导出并验证备份。',{'模拟导出备份':'backup'},'这是独立的本机管理入口。演示在产生破坏性操作前停止。'],
+ backup:['备份已导出','请验证备份','核对可恢复的内容后，再决定是否移除本机保险箱。',{},'导出成功不能替代恢复验证。'],
+ ...(drive?{partial:['删除中断后有残留','部分文件尚未删除','已暂停同步。本机数据完整。仅处理上次确认范围内的剩余文件。',{'继续删除…':'review'},'Drive 文件分开删除。继续清理需要重新授权，不能恢复普通同步。']}: {})
+ }
+}
+function show(next){
+ if(cloud==='iCloud'&&cancelTo==='partial') cancelTo='paused'
+ const all=states()
+ state=all[next]?next:'ok'
+ const [,title,message,actions,why]=all[state]
+ $('scene').replaceChildren(...Object.entries(all).map(([k,[label]])=>new Option(label,k,false,k===state)))
+ $('apple').className=cloud==='iCloud'?'on':''
+ $('drive').className=cloud==='Google Drive'?'on':''
+ $('title').textContent=title;$('message').textContent=message;$('why').textContent=why
+ $('title').className=['ok','renamed','cleared'].includes(state)?'':'warn'
+ const local=['cleared','local','backup'].includes(state)
+ $('brief').textContent='7CA8 · '+(local?'未开启':cloud)
+ $('service').textContent=local?'本机保险箱':cloud+'　·　'+(cloud==='iCloud'?'iCloud 账号 · 4D2F':'work@example.com')
+ document.querySelector('h2').textContent=document.querySelector('.selected b').textContent=state==='renamed'?'工作资料':'工作'
+ $('actions').replaceChildren()
+ for(const [label,dest] of Object.entries(actions)){
+  const b=document.createElement('button');b.textContent=label;b.onclick=()=>{if(dest==='more'||dest==='review'&&state!=='more') cancelTo=state==='pending'?'paused':state;show(dest)}
+  if(label.includes('删除')&&!label.startsWith('模拟已')) b.className='delete'
+  if(label.startsWith('模拟主')||label==='恢复同步') b.classList.add('primary')
+  $('actions').append(b)
+ }
+}
+$('scene').onchange=e=>{cancelTo='ok';show(e.target.value)}
+$('apple').onclick=()=>{cloud='iCloud';show(state)}
+$('drive').onclick=()=>{cloud='Google Drive';show(state)}
+$('reset').onclick=()=>show('ok')
+show('ok')
+</script></html>

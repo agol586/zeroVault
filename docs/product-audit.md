@@ -36,7 +36,7 @@
 | [云端导入][testSameNameCloudVaultsRequireIDAndImportOnlyTheSelectedHistory] | [同名箱和相同 ID 前缀][testCloudImportDistinguishesSameNameAndPrefixInBothLanguages]按完整 ID 区分。取消或换号后[忽略迟到的下载并允许重试][testImportRejectsLateRevisionAfterCancelOrAccountChangeAndCanRetry]。 |
 | [多设备改密][testConcurrentPasswordHeadsRequireChoiceAndMergeOnResolve] | 排除未改密分支。云端有多个候选时禁止按顺序选密码，冲突变化后拒绝旧确认。[按名称或 ID 导入][testImportKeepsConcurrentDrivePasswordsUntilExplicitResolution]保留冲突，解决后两端用选定密码重新解锁。 |
 | [个人同步](cloud-sync.md) | [同名异箱][testStaleBoxCannotReadOrPauseSameNameSync]不能读取或暂停对方的同步。[本机历史不完整][testIncompleteLocalHistoryCannotReachBackend]时零上传。[CloudKit 逆序回调][testCloudKitBatchesRespectHistoryDespiteReorderedCallbacks]仍按父修订优先组批。临时故障可[自动重试][testAutomaticSyncOnlyRetriesTransientFailures]，冲突、授权、配额和数据错误需处理。 |
-| 删除 iCloud 副本 | [确认页][testCloudCopyRemovalIsBoundToPausedVaultAndSession]绑定当前会话和已暂停的箱。密码错误、换号、锁箱和网络中断保留绑定。[本机缺失已确认修订][testConfirmedTipLossSurvivesPauseAndCannotBeForgottenByRemovingOrChangingBackend]时保留进度。[重新开启][testReenableAfterCloudRemovalPreservesAuthenticatedUnavailableItems]保留原始密文。 |
+| 删除云端副本 | [Drive 部分删除][testDriveRemovalRequiresConfirmationAndRecoversAfterPartialDeletion]后先只读核对，[404 中止][testDriveDeletionStopsOnAmbiguousNotFoundAndChecksWithoutAnotherDelete]后保留本机数据。 [确认页][testCloudCopyRemovalIsBoundToPausedVaultAndSession]绑定当前会话和已暂停的箱。密码错误、换号、锁箱和网络中断保留绑定。[本机缺失已确认修订][testConfirmedTipLossSurvivesPauseAndCannotBeForgottenByRemovingOrChangingBackend]时保留进度。[重新开启][testReenableAfterCloudRemovalPreservesAuthenticatedUnavailableItems]保留原始密文。 |
 | [设备绑定条目](../Core/Tests/VaultCoreTests/DeviceBoundStorageTests.swift) | [隐藏条目][testHiddenHistoryCanResumeAcrossSyncAndBackupMerge]支持分批同步和备份合并。[首次导入][testFirstImportRejectsKeyReplacementWithinOneBatch]和[历史恢复][testPrivateKeysAreImmutableAcrossEditsDeletionHistoryAndReplay]都拒绝替换私钥。 |
 | [Mac 共享箱](shared-vault/README.md) | 创建、加入、批准与移出设备、笔记发布、缓存重验和停止分享。回执丢失后可重试。切箱后旧批准与发布操作失效，自动刷新不延长空闲期限。 |
 
@@ -152,6 +152,8 @@ macOS 全量 XCTest 偶发 `contactsd.persistence` 连接报错。已在 Core �
 [testDamagedOrMissingTipCannotExposeAnEarlierCredential]: ../Core/Tests/VaultCoreTests/VaultStoreTests.swift#L303
 [testDetailAccessDropsLateVerificationAndAllowsFreshRetry]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L1897
 [testDetailExpirySurvivesWindowResize]: ../macOS/Tests/WorkspaceTests/SensitiveDetailTests.swift#L84
+[testDriveDeletionStopsOnAmbiguousNotFoundAndChecksWithoutAnotherDelete]: ../Core/Tests/VaultCoreTests/GoogleDriveSyncTests.swift#L476
+[testDriveRemovalRequiresConfirmationAndRecoversAfterPartialDeletion]: ../Core/Tests/VaultCoreTests/GoogleDriveSyncTests.swift#L508
 [testDuplicateDuringApprovalStopsDeliveryAndGrant]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L1756
 [testDuplicateKeyDuringMCPApprovalCannotIssueScope]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L1795
 [testEntryActionsExpireAfterRelockOrRevisionChangeAndFreshDeletionWorks]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L1828
@@ -161,8 +163,8 @@ macOS 全量 XCTest 偶发 `contactsd.persistence` 连接报错。已在 Core �
 [testFullDatabaseRollsBackMergeAndPreservesPreviousSnapshot]: ../Core/Tests/VaultCoreTests/VaultStoreTests.swift#L900
 [testGitSigningAcceptsECDSAKeysWithoutCopyingComments]: ../macOS/Tests/WorkspaceTests/SSHAgentSetupTests.swift#L43
 [testHiddenHistoryCanResumeAcrossSyncAndBackupMerge]: ../Core/Tests/VaultCoreTests/SyncBackendTests.swift#L273
-[testImportKeepsConcurrentDrivePasswordsUntilExplicitResolution]: ../Core/Tests/VaultCoreTests/GoogleDriveSyncTests.swift#L400
-[testImportRejectsLateRevisionAfterCancelOrAccountChangeAndCanRetry]: ../Core/Tests/VaultCoreTests/GoogleDriveSyncTests.swift#L893
+[testImportKeepsConcurrentDrivePasswordsUntilExplicitResolution]: ../Core/Tests/VaultCoreTests/GoogleDriveSyncTests.swift#L414
+[testImportRejectsLateRevisionAfterCancelOrAccountChangeAndCanRetry]: ../Core/Tests/VaultCoreTests/GoogleDriveSyncTests.swift#L1094
 [testIncompleteLocalHistoryCannotReachBackend]: ../Core/Tests/VaultCoreTests/SyncBackendTests.swift#L98
 [testInvalidScopeNamesCannotPromptForUnlock]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L1736
 [testKeepingDeletionRequiresTheSelectedCurrentConflictBranch]: ../Core/Tests/VaultCoreTests/VaultStoreTests.swift#L571
@@ -211,7 +213,7 @@ macOS 全量 XCTest 偶发 `contactsd.persistence` 连接报错。已在 Core �
 [testSSHScopeCannotFollowReimportOrReunlock]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L1840
 [testSameNameBackupReplacementReopensOnlyRestoredContents]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L749
 [testSameNameCloudReplacementRetiresDetachedSessionAndWorkspace]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L792
-[testSameNameCloudVaultsRequireIDAndImportOnlyTheSelectedHistory]: ../Core/Tests/VaultCoreTests/GoogleDriveSyncTests.swift#L928
+[testSameNameCloudVaultsRequireIDAndImportOnlyTheSelectedHistory]: ../Core/Tests/VaultCoreTests/GoogleDriveSyncTests.swift#L1129
 [testScopedSSHActivityLinksOnlyItsOwnSigningAttempts]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L1431
 [testScopedSignatureRequiresLivePairAfterUnrelatedEdit]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L1867
 [testSecretContentAndNotesStayOutOfSearch]: ../macOS/Tests/WorkspaceTests/LibraryTests.swift#L934

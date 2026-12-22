@@ -116,7 +116,7 @@ struct CloudVaultSummaryList: View {
                                 if case let .configured(summary) = status {
                                     if query.syncing.contains(box.id) {
                                         Text(L("正在同步")).foregroundStyle(.secondary).font(.caption)
-                                    } else if summary.remoteMissing || summary.removalPending {
+                                    } else if summary.remoteMissing || summary.removalPending || summary.removalIncomplete {
                                         Text(L("需检查")).foregroundStyle(VaultPalette.warning).font(.caption)
                                     } else if !summary.enabled {
                                         Text(L("已暂停")).foregroundStyle(.secondary).font(.caption)
@@ -272,7 +272,7 @@ struct VaultSyncSettings: View {
     @State private var problem: String?
     @State private var passwordReview: SyncPasswordConflict?
     @State private var removal: VaultWorkspace.CloudCopyTarget?
-    @State private var removed = false
+    @State private var removed: SyncBackendKind?
 
     private var syncFailed: Bool {
         if case .error = model.syncState { return true }
@@ -329,9 +329,15 @@ struct VaultSyncSettings: View {
                         Text(error).foregroundStyle(VaultPalette.danger)
                         Button(L("重新检查")) { Task { await loadSettings(session) } }
                     } else if model.vaultSyncSummary?.removalPending == true {
-                        Text(L("删除结果未知。本箱同步已暂停，请在原 iCloud 账号下核对副本。"))
                         if let target = model.cloudCopyTarget {
-                            Button(L("核对 iCloud 副本…")) { removal = target }
+                            Text(L("删除结果未知。本箱同步已暂停，请在原 %@ 账号下核对副本。", target.paused.backend.displayName))
+                            Button(L("核对 %@ 副本…", target.paused.backend.displayName)) { removal = target }
+                        }
+                    } else if model.vaultSyncSummary?.removalIncomplete == true {
+                        Text(L("Google Drive 副本尚未删除完毕。清理剩余文件前无法恢复同步。"))
+                            .foregroundStyle(VaultPalette.warning)
+                        if let target = model.cloudCopyTarget {
+                            Button(L("继续删除 Google Drive 副本…"), role: .destructive) { removal = target }
                         }
                     } else if model.vaultSyncSummary?.remoteMissing == true || model.syncState == .remoteMissing {
                         recovery
@@ -349,8 +355,8 @@ struct VaultSyncSettings: View {
                     }
                     #endif
                 }.formStyle(.grouped).disabled(model.cloudBusy)
-                if removed, model.vaultSyncSummary == nil, model.syncState == .idle, problem == nil {
-                    Label(L("iCloud 副本已移除。本机保险箱已保留，同步未开启。"), systemImage: "checkmark.circle")
+                if let removed, model.vaultSyncSummary == nil, model.syncState == .idle, problem == nil {
+                    Label(L("%@ 副本已移除。本机保险箱已保留，同步未开启。", removed.displayName), systemImage: "checkmark.circle")
                         .font(.callout)
                 } else if model.vaultSyncSettingsError == nil, let status = problem ?? (model.hasDamagedRevisions ? nil : model.syncStatusText) {
                     if problem != nil || syncFailed || model.syncState.formatIssue != nil {
@@ -375,17 +381,22 @@ struct VaultSyncSettings: View {
         .task {
             if let session = model.session { await loadSettings(session) }
         }
-        .onChange(of: backend) { _, _ in problem = nil; removed = false }
-        .onChange(of: model.session) { _, _ in removal = nil; removed = false }
+        .onChange(of: backend) { _, _ in problem = nil; removed = nil }
+        .onChange(of: model.session) { _, _ in removal = nil; removed = nil }
         .onChange(of: model.hasDamagedRevisions) { _, damaged in
-            if damaged { removal = nil; passwordReview = nil; removed = false }
+            if damaged { removal = nil; passwordReview = nil; removed = nil }
         }
-        .onChange(of: model.iCloudAccountGeneration) { _, _ in removal = nil; removed = false }
+        .onChange(of: model.iCloudAccountGeneration) { _, _ in
+            if removal?.paused.backend == .cloudKit || removed == .cloudKit { removal = nil; removed = nil }
+        }
+        .onChange(of: model.googleDriveAccountGeneration) { _, _ in
+            if removal?.paused.backend == .googleDrive || removed == .googleDrive { removal = nil; removed = nil }
+        }
         .sheet(item: $removal) { target in
             let form = CloudCopyRemovalSheet(model: model, target: target) {
                 problem = nil
-                removed = model.vaultSyncSummary == nil
-                if !removed { problem = L("iCloud 副本仍在。本箱同步保持暂停。") }
+                removed = model.vaultSyncSummary == nil ? target.paused.backend : nil
+                if removed == nil { problem = L("%@ 副本仍在。本箱同步保持暂停。", target.paused.backend.displayName) }
                 removal = nil
             }.modifier(SheetPrivacy())
             #if os(macOS)
@@ -458,17 +469,16 @@ struct VaultSyncSettings: View {
         }
         if model.vaultSyncBackend == backend, model.cloudSyncEnabled == true {
             Button(L("暂停本箱同步")) { pauseSync(session) }
-            if backend == .cloudKit {
-                Text(L("要删除 iCloud 副本，请先暂停本箱同步。")).font(.footnote).foregroundStyle(.secondary)
-            }
-        } else if backend == .cloudKit, model.cloud != nil, let target = model.cloudCopyTarget {
+            Text(L("要删除 %@ 副本，请先暂停本箱同步。", backend.displayName)).font(.footnote).foregroundStyle(.secondary)
+        } else if let target = model.cloudCopyTarget, target.paused.backend == backend,
+                  (backend == .cloudKit ? model.cloud != nil : model.googleDrive != nil) {
             Section {
                 #if os(macOS)
                 DisclosureGroup(L("高级操作")) {
-                    Button(L("删除 iCloud 副本…"), role: .destructive) { removal = target }
+                    Button(L("删除 %@ 副本…", target.paused.backend.displayName), role: .destructive) { removal = target }
                 }
                 #else
-                Button(L("删除 iCloud 副本…"), role: .destructive) { removal = target }
+                Button(L("删除 %@ 副本…", target.paused.backend.displayName), role: .destructive) { removal = target }
                 #endif
             }
         }
@@ -531,11 +541,17 @@ struct CloudCopyRemovalSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Label(target.paused.removalPending ? L("核对 iCloud 副本") : L("删除 iCloud 副本？"), systemImage: "icloud.slash").font(.headline)
-            Text(verbatim: target.session.box.name).font(.title3.bold()).textSelection(.enabled)
-            VaultIdentifier(L("保险箱 ID"), target.session.box.id)
-            LabeledContent(L("账号"), value: "iCloud · " + target.paused.accountLabel)
-            Text(target.paused.removalPending ? L("仅查询原账号的副本状态，不会再次删除。") : L("仅保留本机保险箱。云端条目和历史将永久删除，未下载的改动会丢失。请先暂停其他设备的同步并核对备份。"))
+            Label(target.paused.removalPending ? L("核对 %@ 副本", target.paused.backend.displayName) : L("删除 %@ 副本？", target.paused.backend.displayName), systemImage: "icloud.slash").font(.headline)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: target.session.box.name).font(.title3.bold()).textSelection(.enabled)
+                #if os(macOS)
+                VaultIDRow(id: target.session.box.id)
+                #else
+                VaultIdentifier(L("保险箱 ID"), target.session.box.id)
+                #endif
+            }
+            LabeledContent(L("账号"), value: target.paused.backend.displayName + " · " + target.paused.accountLabel)
+            Text(target.paused.removalPending ? L("仅查询原账号的副本状态，不会再次删除。") : L("仅保留本机保险箱。%@ 条目和历史将永久删除，未下载的改动会丢失。请先暂停其他设备的同步并核对备份。", target.paused.backend.displayName))
                 .fixedSize(horizontal: false, vertical: true)
             if model.unreadableRevisions > 0 {
                 Label(L("本机有无法读取的记录。请先确认其他设备或备份中有完整副本。"), systemImage: "exclamationmark.triangle")
@@ -551,7 +567,7 @@ struct CloudCopyRemovalSheet: View {
                 if submitting { ProgressView().controlSize(.small) }
                 Spacer()
                 Button(L("取消")) { dismiss() }.keyboardShortcut(.cancelAction).disabled(submitting)
-                Button(target.paused.removalPending ? L("核对 iCloud 副本") : L("删除 iCloud 副本"), role: target.paused.removalPending ? nil : .destructive, action: submit)
+                Button(target.paused.removalPending ? L("核对 %@ 副本", target.paused.backend.displayName) : L("删除 %@ 副本", target.paused.backend.displayName), role: target.paused.removalPending ? nil : .destructive, action: submit)
                     .disabled(submitting || password.isEmpty || model.cloudBusy || !model.matchesCloudCopy(target))
             }
         }

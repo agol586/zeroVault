@@ -458,60 +458,12 @@ extension VaultStore {
                                  validateAccount: SyncAccountValidation,
                                  exists: @Sendable (CKRecordZone.ID) async throws -> Bool = { _ in throw VaultSyncError.interrupted },
                                  delete: @Sendable (CKRecordZone.ID) async throws -> Void) async throws {
-        let box = session.box
-        let db = try Database(url(box.name))
-        let (header, binding) = try syncBinding(box, in: db)
-        guard paused.canRemoveCloudCopy, var state = binding, paused.removalPending == (state.removalPending == true),
-              !state.enabled, state.remoteMissing != true, (state.backend ?? .cloudKit) == .cloudKit,
-              state.generation == paused.generation else { throw VaultError.changed }
-        guard state.account == account else { throw VaultSyncError.account }
-        let currentKey = try key(session)
-        guard try masterKey(header.master, for: box, password: password) == currentKey else { throw VaultError.authentication }
-        // Do not delete a possible recovery source while local history is incomplete.
-        _ = try history(db, box, currentKey)
-        guard removingCloudCopies.insert(box.id).inserted else { throw VaultError.changed }
-        defer { removingCloudCopies.remove(box.id) }
-        try Task.checkCancellation()
-        try validateAccount()
-        let guardedCommit = SyncAccountValidation { publish in
-            try validateAccount {
-                guard !session.isExpired else { throw VaultError.locked }
-                try publish()
-            }
-        }
-        let zone = CKRecordZone.ID(zoneName: CloudKitBackend.prefix + box.id.uuidString)
-        let stillExists: Bool
-        if paused.removalPending {
-            // A retry is a read only. A surviving zone requires a new explicit confirmation.
-            stillExists = try await exists(zone)
-        } else {
-            // Persist intent before the network call, including the first upload with no checkpoint.
-            try db.transaction(account: guardedCommit) {
-                guard try syncBinding(box, in: db).state?.matchesProgress(state) == true else { throw VaultError.changed }
-                state.removalPending = true
-                try db.setCloudState(JSONEncoder().encode(state))
-            }
-            _ = try key(session)
-            try validateAccount()
-            try await delete(zone)
-            stillExists = false
-        }
-
-        // Never discard progress for another account or a newly enabled binding.
-        _ = try key(session)
-        try db.transaction(account: guardedCommit) {
-            guard try syncBinding(box, in: db).state?.matchesProgress(state) == true else { throw VaultError.changed }
-            _ = try history(db, box, currentKey)
-            if stillExists {
-                guard var current = try syncBinding(box, in: db).state else { throw VaultError.changed }
-                current.removalPending = nil
-                current.generation = UUID()
-                try db.setCloudState(JSONEncoder().encode(current))
-            } else {
-                try db.clearCloudState()
-            }
-            _ = try key(session)
-        }
+        try await removePersonalCopy(session, paused: paused, password: password, account: account,
+                                     backend: .cloudKit, validateAccount: validateAccount, exists: { id in
+            try await exists(CKRecordZone.ID(zoneName: CloudKitBackend.prefix + id.uuidString))
+        }, delete: { id in
+            try await delete(CKRecordZone.ID(zoneName: CloudKitBackend.prefix + id.uuidString))
+        })
     }
 
     func validateSync(_ session: Session, state: SyncState) throws {

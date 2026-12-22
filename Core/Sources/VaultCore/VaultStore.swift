@@ -197,7 +197,14 @@ public actor VaultStore {
 
     func catalogBox(at file: URL) throws -> Box {
         let db = try Database(file)
-        let clear = try Cipher.open(db.read("name"), key: directoryKey, domain: "catalog/1/" + file.lastPathComponent)
+        let domain = "catalog/1/" + file.lastPathComponent
+        let clear: Data
+        do {
+            clear = try Cipher.open(db.read("name"), key: directoryKey, domain: domain)
+        } catch VaultError.authentication {
+            guard let previous = try db.localBlob("previous_catalog") else { throw VaultError.authentication }
+            clear = try Cipher.open(previous, key: directoryKey, domain: domain)
+        }
         let box = try JSONDecoder().decode(Box.self, from: clear)
         guard url(box.name).lastPathComponent == file.lastPathComponent else { throw VaultError.invalid }
         return box
@@ -261,6 +268,108 @@ public actor VaultStore {
         }
         return file
     }
+    public enum LocalChangeError: LocalizedError {
+        case autoFill, sharing, cloudRemoval
+        public var errorDescription: String? {
+            switch self {
+            case .autoFill: return "请先完成待导入的通行密钥登记，并在保险箱设置中停用本箱的自动填充。"
+            case .sharing: return "本箱仍关联共享保险箱。请先处理共享关系，避免丢失管理权限。"
+            case .cloudRemoval: return "云端副本删除结果尚未确认，请先在保险箱同步中核对。"
+            }
+        }
+    }
+
+    private func verifyLocalChange(_ session: Session, password: String) throws -> SyncState? {
+        let box = session.box
+        let vek = try key(session)
+        guard try catalog().boxes.contains(box) else { throw VaultError.changed }
+        let db = try Database(url(box.name))
+        let (header, state) = try syncBinding(box, in: db)
+        guard try masterKey(header.master, for: box, password: password) == vek else { throw VaultError.authentication }
+        guard !removingCloudCopies.contains(box.id), state?.removalInProgress != true else { throw LocalChangeError.cloudRemoval }
+        guard try provider?.enrollment(for: box) == nil, try provider?.pending(box, vek: vek).isEmpty != false else {
+            throw LocalChangeError.autoFill
+        }
+        try Task.checkCancellation()
+        guard isCurrentSession(session) else { throw VaultError.locked }
+        return state
+    }
+
+    public func renameLocalVault(_ session: Session, to name: String, password: String) throws -> Box {
+        let old = session.box
+        var box = try Box(id: old.id, name: VaultName.display(name))
+        guard old.name != box.name else { throw VaultError.duplicate }
+        let state = try verifyLocalChange(session, password: password)
+        let pending = try pendingName(state, session: session)
+        let version = max(old.nameRevision ?? 0, pending?.nameRevision ?? 0)
+        guard version < UInt64.max else { throw VaultError.invalid }
+        box.nameRevision = version + 1
+        return try moveCatalog(session, to: box)
+    }
+
+    private func pendingName(_ state: SyncState?, session: Session) throws -> Box? {
+        guard let encoded = state?.pendingName else { return nil }
+        let remote = try CloudManifest.decode(encoded).verify(id: session.box.id, key: key(session))
+        return session.box.precedesName(of: remote) ? remote : nil
+    }
+
+    // A blocked move stays pending. A later sync can retry without rolling back entries.
+    public func applySyncedName(_ session: Session) throws -> Box? {
+        let box = session.box
+        let vek = try key(session)
+        let state = try syncState(box)
+        guard let remote = try pendingName(state, session: session) else { return nil }
+        guard !removingCloudCopies.contains(box.id), state?.removalInProgress != true else { throw LocalChangeError.cloudRemoval }
+        guard try provider?.enrollment(for: box) == nil, try provider?.pending(box, vek: vek).isEmpty != false else {
+            throw LocalChangeError.autoFill
+        }
+        return try moveCatalog(session, to: remote)
+    }
+
+    private func moveCatalog(_ session: Session, to box: Box) throws -> Box {
+        let old = session.box
+        guard try catalog().boxes.contains(old) else { throw VaultError.changed }
+        let source = url(old.name), destination = url(box.name)
+        if source != destination, FileManager.default.fileExists(atPath: destination.path) { throw VaultError.duplicate }
+        func sealed(_ value: Box, at file: URL) throws -> Data {
+            try Cipher.seal(JSONEncoder().encode(value), key: directoryKey, domain: "catalog/1/" + file.lastPathComponent)
+        }
+        // Commit both path-bound names before the exclusive move. A crash on either
+        // side leaves exactly one visible database with a matching catalog record.
+        do {
+            let db = try Database(source)
+            try db.transaction {
+                guard isCurrentSession(session) else { throw VaultError.locked }
+                try db.put("name", sealed(box, at: destination))
+                if source != destination {
+                    try db.setLocalBlob("previous_catalog", sealed(old, at: source))
+                }
+                try Task.checkCancellation()
+            }
+        }
+        if source != destination {
+            guard isCurrentSession(session) else { throw VaultError.locked }
+            guard renamex_np(source.path, destination.path, UInt32(RENAME_EXCL)) == 0 else {
+                throw errno == EEXIST ? VaultError.duplicate : VaultError.io
+            }
+        }
+        lock(old)
+        return box
+    }
+
+    public func removeLocalVault(_ session: Session, password: String, reviewed: LocalRemovalPreview) throws {
+        _ = try verifyLocalChange(session, password: password)
+        guard try localRemovalPreview(session) == reviewed else { throw VaultError.changed }
+        guard try sharedRegistrations(session).allSatisfy({ $0.retirement == .retired }),
+              try recoverableSharedOwnerIDs(session).isEmpty else {
+            throw LocalChangeError.sharing
+        }
+        try Task.checkCancellation()
+        guard isCurrentSession(session) else { throw VaultError.locked }
+        guard unlink(url(session.box.name).path) == 0 else { throw VaultError.io }
+        lock(session.box)
+    }
+
     public func create(name: String, password: String) throws -> Box {
         let box = try Box(id: UUID(), name: VaultName.display(name))
         try publish(box, password: password, key: SymmetricKey(size: .bits256), revisions: [])
@@ -574,9 +683,9 @@ public actor VaultStore {
     private func restoreRoute(for archive: PendingRestore) throws -> RestorePreview.Route {
         guard let sourceKey = archive.sourceKey else { return .independent }
         let boxes = try list()
-        guard let target = boxes.first(where: { VaultName.key($0.name) == VaultName.key(archive.box.name) })
-        else { return boxes.contains(where: { $0.id == archive.box.id }) ? .independent : .new }
-        guard target.id == archive.box.id else { return .independent }
+        guard let target = boxes.first(where: { $0.id == archive.box.id }) else {
+            return boxes.contains(where: { $0.conflictsInCatalog(with: archive.box) }) ? .independent : .new
+        }
         guard let (_, protectedKey) = activeSession(for: target) else { return .unlock(target) }
         let vek = protectedKey.temporaryKey()
         guard vek == sourceKey.temporaryKey() else { return .independent }

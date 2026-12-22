@@ -278,7 +278,8 @@ extension VaultWindow {
 
     @ViewBuilder var entryDetail: some View {
         if let session = model.session, let group = visibleGroups.first(where: { $0.item == model.itemID }) {
-            let singleVersion = group.versions.count == 1
+            let deleted = VaultWorkspace.isDeleted(group.versions)
+            let singleVersion = deleted || group.versions.count == 1
             VaultDetailSurface {
                 if !singleVersion {
                     VaultDetailSection(title: L("版本冲突")) {
@@ -286,7 +287,7 @@ extension VaultWindow {
                             .foregroundStyle(.secondary)
                     }
                 }
-                ForEach(group.versions) { revision in
+                ForEach(deleted ? Array(group.versions.prefix(1)) : group.versions) { revision in
                     let value = revision.value
                     VaultDetailSection {
                         #if os(macOS)
@@ -358,7 +359,24 @@ extension VaultWindow {
                                 .buttonStyle(.borderless)
                                 #endif
                             }
-                        } else if !singleVersion {
+                        } else if singleVersion {
+                            Text(L("删除的条目会保留在这里，方便随时从版本历史中恢复。"))
+                                .foregroundStyle(.secondary)
+                            HStack {
+                                if let previous = revision.parents.first,
+                                   group.versions.allSatisfy({ $0.parents == [previous] }) {
+                                    Button(L("恢复条目")) {
+                                        model.runEntryEdit(session: session) { store in
+                                            try await store.restoreVersion(previous, of: group.item, currentHeads: Set(group.versions.map(\.id)), session: session)
+                                        } onSuccess: {
+                                            showSavedItem(group.item)
+                                        }
+                                    }.buttonStyle(.borderedProminent).disabled(!model.canModifyEntries)
+                                }
+                                Button(L("查看历史并恢复…")) { model.showHistory(for: group.item, session: session) }
+                                    .disabled(model.busy)
+                            }
+                        } else {
                             Button(L("选择删除版本…")) { model.showHistory(for: group.item, session: session) }
                         }
                     }

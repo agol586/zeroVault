@@ -347,7 +347,18 @@ enum ICloudServiceState: Equatable {
     let sharedVaults = SharedVaultWorkspace()
     var sharedCloud: (any SharedCloudAccess)?
     @Published var showingSharedVaults = false {
-        didSet { if oldValue && !showingSharedVaults { sharedVaults.close() } }
+        didSet {
+            if oldValue && !showingSharedVaults {
+                sharedVaults.close()
+                if let deferred = deferredRename {
+                    deferredRename = nil
+                    Task { [weak self] in
+                        guard let self, self.session == deferred, !self.cloudBusy else { return }
+                        _ = await self.applyPendingNameIfSafe(deferred)
+                    }
+                }
+            }
+        }
     }
     #endif
     // A detail can be closed and reopened before SwiftUI processes a change.
@@ -391,7 +402,7 @@ enum ICloudServiceState: Equatable {
             if let itemID, previous != allGroups.first(where: { $0.item == itemID })?.versions {
                 detailID = UUID()
             }
-            groups = allGroups.filter { $0.versions.count > 1 || $0.versions.first?.value != nil }
+            groups = allGroups.filter { !Self.isDeleted($0.versions) }
             validateClipboard(previous: oldValue)
             availableTags = Entry.uniqueTags(heads.flatMap { $0.value?.tags ?? [] })
                 .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
@@ -2001,6 +2012,36 @@ enum ICloudServiceState: Equatable {
         }
     }
 
+    #if os(macOS)
+    enum LocalVaultChange { case rename(String), remove(VaultStore.LocalRemovalPreview) }
+
+    func changeLocalVault(_ target: Session, change: LocalVaultChange, password: String) async throws {
+        guard let store, session == target, selected == target.box, !busy, !cloudBusy,
+              !exporting, panel == nil, recordActivity() else { throw VaultError.changed }
+        let started = epoch
+        activity = .working
+        defer { if epoch == started { activity = nil } }
+        let replacement: Box?
+        switch change {
+        case .rename(let name):
+            replacement = try await store.renameLocalVault(target, to: name, password: password)
+        case .remove(let reviewed):
+            try await store.removeLocalVault(target, password: password, reviewed: reviewed)
+            replacement = nil
+        }
+        // Reflect a committed catalog change even if the window locked during the operation.
+        forgetSSH(target.box)
+        if session == target { lockCurrent() }
+        if let replacement {
+            recordCommittedBox(replacement)
+        } else {
+            boxes.removeAll { $0 == target.box }
+            pendingICloudUpdates.remove(target.box.id)
+            if selected == target.box { selected = nil }
+        }
+    }
+    #endif
+
     func createVault(for origin: VaultPresentation, name: String, password: String) {
         guard case .create = origin.panel else { return }
         let started = epoch
@@ -2313,26 +2354,33 @@ enum ICloudServiceState: Equatable {
 
     var cloudCopyTarget: CloudCopyTarget? {
         guard !hasDamagedRevisions, let session, let paused = vaultSyncSummary, paused.canRemoveCloudCopy else { return nil }
-        return CloudCopyTarget(session: session, accountGeneration: accountGeneration(for: .cloudKit), paused: paused)
+        return CloudCopyTarget(session: session, accountGeneration: accountGeneration(for: paused.backend), paused: paused)
     }
 
     func matchesCloudCopy(_ target: CloudCopyTarget) -> Bool {
         !hasDamagedRevisions && session == target.session && target.paused == vaultSyncSummary &&
-            accountGeneration(for: .cloudKit) == target.accountGeneration
+            accountGeneration(for: target.paused.backend) == target.accountGeneration
     }
 
     func removeCloudCopy(_ target: CloudCopyTarget, password: String) async throws {
-        guard let cloud, removingCopy == nil, !cloudBusy, matchesCloudCopy(target), recordActivity() else { throw VaultError.changed }
+        guard removingCopy == nil, !cloudBusy, matchesCloudCopy(target), recordActivity() else { throw VaultError.changed }
         removingCopy = target
         defer { removingCopy = nil }
         do {
-            try await cloud.removePersonalCopy(target.session, paused: target.paused, password: password)
+            switch target.paused.backend {
+            case .cloudKit:
+                guard let cloud else { throw VaultError.changed }
+                try await cloud.removePersonalCopy(target.session, paused: target.paused, password: password)
+            case .googleDrive:
+                guard let googleDrive else { throw VaultError.changed }
+                try await googleDrive.removePersonalCopy(target.session, paused: target.paused, password: password)
+            }
         } catch {
             if session == target.session { await refreshCloudDomain(target.session) }
             throw error
         }
         guard removingCopy?.id == target.id, session == target.session,
-              accountGeneration(for: .cloudKit) == target.accountGeneration else { throw VaultError.changed }
+              accountGeneration(for: target.paused.backend) == target.accountGeneration else { throw VaultError.changed }
         syncState = .idle
         await refreshCloudDomain(target.session)
         guard session == target.session, removingCopy?.id == target.id, vaultSyncSettingsError == nil else { throw VaultError.changed }
@@ -2375,6 +2423,36 @@ enum ICloudServiceState: Equatable {
         case .googleDrive:
             guard let googleDrive else { throw VaultSyncError.configuration }
             try await googleDrive.synchronize(active, enable: enable, passwordChoice: choice)
+        }
+    }
+
+    #if os(macOS)
+    private var deferredRename: Session?
+    #endif
+
+    private func applyPendingNameIfSafe(_ active: Session) async -> Bool {
+        guard let store, unlockedSessions[active.box.id] == active, !active.isExpired else { return false }
+        if session == active {
+            #if os(macOS)
+            if showingSharedVaults {
+                deferredRename = active
+                return false
+            }
+            #endif
+            guard panel == nil, historyTarget == nil, !exporting, !busy else { return false }
+        }
+        do {
+            guard let replacement = try await store.applySyncedName(active) else { return false }
+            #if os(macOS)
+            forgetSSH(active.box)
+            #endif
+            lockSession(active)
+            recordCommittedBox(replacement)
+            notify(L("「%@」已更名为「%@」，请重新解锁。", active.box.name, replacement.name), severity: .success)
+            return true
+        } catch {
+            if !active.isExpired { notify(L("条目已同步，保险箱改名待处理。%@", L(error)), severity: .warning) }
+            return false
         }
     }
 
@@ -2444,6 +2522,8 @@ enum ICloudServiceState: Equatable {
                     registerCloudNotifications()
                 }
             }
+            if await applyPendingNameIfSafe(active) { return }
+            guard valid() else { return }
             let status: VaultSyncState = syncQueue.contains { $0.session == active } ? .idle : .synced(vaultName: active.box.name)
             if session != active {
                 let index = await store.refreshCredentialIndex(active)
@@ -2631,6 +2711,11 @@ enum ICloudServiceState: Equatable {
         lockCurrent()
         return true
     }
+    static func isDeleted(_ versions: [Revision]) -> Bool {
+        !versions.isEmpty && versions.allSatisfy { $0.value == nil }
+    }
+
+    var deletedCount: Int { allGroups.count - groups.count }
     private(set) var groups: [(item: UUID, versions: [Revision])] = []
     private(set) var availableTags: [String] = []
     private(set) var allGroups: [(item: UUID, versions: [Revision])] = []

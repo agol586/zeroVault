@@ -177,8 +177,9 @@ extension VaultStore {
                 guard history.sharedAdministrationItems.isEmpty else { continue }
                 let tips = history.heads()
                 heads += tips
-                if tips.count == 1, let tip = tips.first, tip.value == nil {
-                    deletedTitles[tip.item] = history.deletedTitles()[tip.id]
+                if tips.allSatisfy({ $0.value == nil }) {
+                    let titles = history.deletedTitles()
+                    deletedTitles[item] = tips.lazy.compactMap { titles[$0.id] }.first
                 }
             }
             catch { damaged += revisions.count }

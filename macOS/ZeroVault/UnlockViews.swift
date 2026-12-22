@@ -175,7 +175,7 @@ final class MacUnlockForm {
 
 struct VaultSettingsSheet: View {
     enum Action {
-        case password, localUnlock, repair, enroll, disable, diagnostics, done
+        case password, localUnlock, repair, enroll, disable, diagnostics, rename, remove, done
         case register(DeviceEnvelopeAlgorithm), unregister
     }
 
@@ -213,9 +213,12 @@ struct VaultSettingsSheet: View {
             }
             .disabled(busy)
             Divider()
-            Button(L("完成")) { action(.done) }
-                .keyboardShortcut(.cancelAction)
-                .frame(maxWidth: .infinity, alignment: .trailing)
+            HStack {
+                Button(L("重命名…")) { action(.rename) }.disabled(busy)
+                Button(L("从本机移除…"), role: .destructive) { action(.remove) }.disabled(busy)
+                Spacer()
+                Button(L("完成")) { action(.done) }.keyboardShortcut(.cancelAction)
+            }
         }
         .padding(22)
         .frame(width: 560)
@@ -341,6 +344,186 @@ struct VaultSettingsSheet: View {
         }
         .padding(.vertical, 8)
         .accessibilityElement(children: .contain)
+    }
+}
+
+struct VaultManagementSheet: View {
+    enum Action { case rename, backup, sync, settings, remove }
+    @ObservedObject var model: VaultWorkspace
+    let session: Session
+    let action: (Action) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Text(L("管理保险箱")).font(.title2.bold())
+                Spacer()
+                Button(L("完成")) { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            HStack(spacing: 12) {
+                Image(systemName: "lock.open.fill").font(.title2).foregroundStyle(Color.accentColor)
+                    .frame(width: 44, height: 44).background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 11))
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(verbatim: session.box.name).font(.headline).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                    VaultIDRow(id: session.box.id)
+                }
+                Spacer()
+                Button(L("重命名…")) { action(.rename) }
+            }
+            GroupBox {
+                VStack(spacing: 10) {
+                    HStack { Text(L("全部条目")); Spacer(); Text(String(model.groups.count)).monospacedDigit() }
+                    HStack { Text(L("已删除")); Spacer(); Text(String(model.deletedCount)).monospacedDigit() }
+                    Divider()
+                    HStack {
+                        Text(L("云同步"))
+                        Spacer()
+                        if let summary = model.vaultSyncSummary {
+                            Text(summary.backend.displayName)
+                            if !summary.enabled { Text(L("已暂停")).foregroundStyle(.secondary) }
+                        } else {
+                            Text(model.vaultSyncSettingsError ?? L("未配置")).foregroundStyle(.secondary)
+                        }
+                    }
+                    if let date = model.vaultSyncSummary?.lastSyncedAt {
+                        Text(L("最后同步 %@", L10n.timestamp(date))).font(.caption).foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .trailing)
+                    }
+                }.padding(8)
+            }
+            VStack(spacing: 12) {
+                row("gearshape", L("保险箱设置"), .settings)
+                row("square.and.arrow.up", L("导出加密备份…"), .backup)
+                row("icloud", L("管理云同步…"), .sync)
+            }
+            Divider()
+            Button(L("从本机移除…"), role: .destructive) { action(.remove) }
+                .foregroundStyle(VaultPalette.danger)
+            Text(L("仅移除此 Mac 上的保险箱。云端副本和其他设备不受影响。"))
+                .font(.callout).foregroundStyle(.secondary)
+        }
+        .disabled(model.busy || model.cloudBusy || model.session != session)
+        .padding(22).frame(width: 490)
+        .task { await model.refreshCloudDomain(session) }
+    }
+
+    private func row(_ icon: String, _ text: String, _ choice: Action) -> some View {
+        Button { action(choice) } label: {
+            HStack {
+                Image(systemName: icon).foregroundStyle(Color.accentColor).frame(width: 20)
+                Text(text)
+                Spacer()
+                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+            }.contentShape(Rectangle())
+        }.buttonStyle(.plain)
+    }
+}
+
+struct LocalVaultChangeSheet: View {
+    @ObservedObject var model: VaultWorkspace
+    let session: Session
+    let removing: Bool
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+    @State private var password = ""
+    @State private var confirming = false
+    @State var review: VaultStore.LocalRemovalPreview? = nil
+
+    static func warning(for risk: VaultStore.LocalRemovalPreview.Risk) -> String? {
+        switch risk {
+        case .noConfirmedCopy: return L("没有已确认的云端副本。这可能是最后一份数据，请先导出并验证备份。")
+        case .missing: return L("云端副本已丢失。这可能是最后一份数据，请先导出并验证备份。")
+        case .deleting: return L("云端删除尚未完成。这可能是最后一份数据，请先核对云端删除结果。")
+        case .unconfirmedChanges: return L("部分更改可能只保存在此 Mac 上。移除前请先同步或验证备份。")
+        case .synced: return nil
+        }
+    }
+    @State private var problem: String?
+    @State private var submitting = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(removing ? L("从本机移除保险箱") : L("重命名保险箱")).font(.title2.bold())
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: session.box.name).font(.headline).textSelection(.enabled)
+                VaultIDRow(id: session.box.id)
+            }
+            if removing {
+                Text(L("将永久删除本机的全部条目、已删除条目和版本历史。未同步的内容会丢失。云端副本、其他设备和已导出的备份不受影响。"))
+                if let review, let warning = Self.warning(for: review.risk) {
+                    Label(warning, systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(VaultPalette.warning).fixedSize(horizontal: false, vertical: true)
+                }
+                if let unconfirmed = review?.unconfirmed, unconfirmed > 0 {
+                    Label(L("有 %d 个版本尚未确认上传。", unconfirmed), systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(VaultPalette.warning)
+                }
+                if review?.risk == .synced { Text(L("建议先导出并验证加密备份。")).foregroundStyle(.secondary) }
+            } else {
+                Text(L("保险箱 ID 保持不变。改名后请重新解锁，名称将在下次同步时更新到其他设备。请更新引用旧箱名的项目配置。"))
+                TextField(L("新保险箱名称"), text: $name)
+            }
+            SecureField(L("当前保险箱主密码"), text: $password).vaultPlainTextInput()
+            if model.cloudBusy { Text(L("请等待本箱同步操作结束。")).foregroundStyle(.secondary) }
+            if let problem { Text(problem).foregroundStyle(VaultPalette.danger) }
+            HStack {
+                if submitting { ProgressView().controlSize(.small) }
+                Spacer()
+                Button(L("取消")) { dismiss() }.keyboardShortcut(.cancelAction)
+                if removing {
+                    Button(L("从本机移除…"), role: .destructive) { confirming = true }
+                        .disabled(password.isEmpty || review == nil || review?.risk == .deleting || model.busy || model.cloudBusy)
+                } else {
+                    let proposed = try? VaultName.display(name)
+                    Button(L("重命名"), action: submit).keyboardShortcut(.defaultAction)
+                        .disabled(password.isEmpty || model.busy || model.cloudBusy || proposed == nil || proposed == session.box.name)
+                }
+            }
+        }
+        .padding(22).frame(width: 480)
+        .disabled(submitting)
+        .interactiveDismissDisabled(submitting)
+        .onAppear { name = session.box.name }
+        .task(id: session) {
+            guard removing, let store = model.store else { return }
+            do { review = try await store.localRemovalPreview(session) }
+            catch { problem = L(error) }
+        }
+        .confirmationDialog(L("确定从本机移除「%@」？", session.box.name), isPresented: $confirming) {
+            Button(L("从本机移除"), role: .destructive, action: submit)
+            Button(L("取消"), role: .cancel) {}
+        } message: {
+            Text([review.flatMap { Self.warning(for: $0.risk) }, L("整个保险箱不会进入「已删除」。此操作无法撤销。")]
+                .compactMap { $0 }.joined(separator: "\n"))
+        }
+    }
+
+    private func submit() {
+        guard !submitting, !password.isEmpty, !model.busy, !model.cloudBusy else { return }
+        submitting = true
+        problem = nil
+        let submitted = password
+        password = ""
+        Task {
+            defer { submitting = false }
+            do {
+                let change: VaultWorkspace.LocalVaultChange
+                if removing {
+                    guard let review, review.risk != .deleting else { throw VaultError.changed }
+                    change = .remove(review)
+                } else { change = .rename(name) }
+                try await model.changeLocalVault(session, change: change, password: submitted)
+                dismiss()
+            } catch VaultError.changed where removing {
+                review = nil
+                problem = L("保险箱内容或同步状态已变化，请重新核对后再移除。")
+                if let store = model.store {
+                    do { review = try await store.localRemovalPreview(session) }
+                    catch { problem = L(error) }
+                }
+            } catch { problem = L(error) }
+        }
     }
 }
 

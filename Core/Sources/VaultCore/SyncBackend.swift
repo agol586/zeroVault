@@ -353,7 +353,7 @@ actor SyncCoordinator {
         for head in heads {
             try Task.checkCancellation()
             do {
-                let box = try await store.openCloudBox(id: id, name: name, password: password, manifest: head)
+                let box = try await store.openCloudBox(id: id, name: name, password: password, manifest: head, heads: heads)
                 return Match(box: box, selected: head, heads: heads)
             } catch VaultError.authentication { continue }
         }

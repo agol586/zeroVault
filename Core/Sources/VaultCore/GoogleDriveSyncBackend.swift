@@ -104,7 +104,7 @@ actor GoogleDriveSyncBackend: SyncBackend {
 
     /// Sends with a bearer token, refreshing the active connection once on 401.
     private func send(_ make: () -> URLRequest, allow: Set<Int> = [], candidate: Candidate? = nil,
-                      limit: Int = CloudRevisionBuffer.recordLimit) async throws -> (Data, HTTPURLResponse) {
+                      validate: () throws -> Void = {}, limit: Int = CloudRevisionBuffer.recordLimit) async throws -> (Data, HTTPURLResponse) {
         let generation = candidate?.generation ?? generation
         var rejected: String?
         while true {
@@ -113,6 +113,7 @@ actor GoogleDriveSyncBackend: SyncBackend {
             if let candidate { accessToken = candidate.bearer }
             else { accessToken = try await bearer(generation: generation, rejected: rejected) }
             try withGeneration(generation) { _ in }
+            try validate()
             request.setValue("Bearer " + accessToken, forHTTPHeaderField: "Authorization")
             let data: Data, response: HTTPURLResponse
             do { (data, response) = try await transport.send(request, limit: limit) }
@@ -303,16 +304,40 @@ actor GoogleDriveSyncBackend: SyncBackend {
         return (id, path)
     }
 
-    private func list(_ query: String) async throws -> [Remote] {
+    private func list(_ query: String, forRemoval: UUID? = nil) async throws -> [Remote] {
+        var pages = Set<String>()
+        let fields = forRemoval == nil ? "nextPageToken,incompleteSearch,files(id,name,size)" :
+            "nextPageToken,incompleteSearch,files(id,name,size,mimeType,appProperties)"
         var result: [Remote] = []
         var page: String?
         repeat {
-            var params = ["q": query, "pageSize": "1000", "fields": "nextPageToken,files(id,name,size)", "spaces": "appDataFolder"]
+            var params = ["q": query, "pageSize": "1000", "fields": fields, "spaces": "appDataFolder"]
             if let page { params["pageToken"] = page }
             let (data, _) = try await get("files", params)
             let body = try json(data)
-            for file in body["files"] as? [[String: Any]] ?? [] { result.append(try remote(file)) }
+            guard let files = body["files"] as? [[String: Any]], body["incompleteSearch"] as? Bool != true else {
+                throw VaultSyncError.record
+            }
+            for file in files {
+                let object = try remote(file)
+                if let vault = forRemoval {
+                    guard let props = file["appProperties"] as? [String: String], props["zv"] == vault.uuidString,
+                          let mime = file["mimeType"] as? String, !mime.isEmpty, !mime.hasPrefix("application/vnd.google-apps."),
+                          !object.id.isEmpty, object.id != "appDataFolder",
+                          object.id.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) ||
+                              (97...122).contains($0) || $0 == 45 || $0 == 95 }),
+                          let (_, path) = parse(object, vault: vault), name(vault, path) == object.name else { throw VaultSyncError.record }
+                    switch (props["kind"], path) {
+                    case ("manifest", .manifest), ("rev", .revision(0, _)): break
+                    default: throw VaultSyncError.unsupported
+                    }
+                }
+                result.append(object)
+            }
             page = body["nextPageToken"] as? String
+            if body["nextPageToken"] != nil {
+                guard let page, !page.isEmpty, pages.insert(page).inserted else { throw VaultSyncError.record }
+            }
             guard result.count <= 4 * CloudRevisionBuffer.countLimit else { throw VaultSyncError.sizeLimit }
         } while page != nil
         return result
@@ -385,6 +410,38 @@ actor GoogleDriveSyncBackend: SyncBackend {
         var query = "appProperties has { key='kind' and value='\(kind)' } and trashed = false"
         if let vault { query += " and appProperties has { key='zv' and value='\(vault.uuidString)' }" }
         return try await list(query)
+    }
+
+    private func removalInventory(_ vault: UUID, account: String, deleting: Bool = false) async throws -> [Remote] {
+        guard try await probeNamespace().id == account else { throw VaultSyncError.account }
+        let files = try await list("appProperties has { key='zv' and value='\(vault.uuidString)' } and trashed = false",
+                                   forRemoval: deleting ? vault : nil)
+        guard try await probeNamespace().id == account else { throw VaultSyncError.account }
+        return files
+    }
+
+    func personalCopyExists(_ vault: UUID, account: String) async throws -> Bool {
+        try await !removalInventory(vault, account: account).isEmpty
+    }
+
+    func deletePersonalFiles(_ vault: UUID, account: String, session: Session) async throws {
+        let files = try await removalInventory(vault, account: account, deleting: true)
+        // Remove discovery records first. Never follow new writes beyond the confirmed inventory.
+        let prefix = Self.prefix + vault.uuidString + "/manifests/"
+        let manifests = files.filter { $0.name.hasPrefix(prefix) }
+        let revisions = files.filter { !$0.name.hasPrefix(prefix) }
+        for file in manifests + revisions {
+            let url = URL(string: api + "files/")!.appendingPathComponent(file.id)
+            _ = try await send({
+                var request = URLRequest(url: url)
+                request.httpMethod = "DELETE"
+                return request
+            }, validate: {
+                try Task.checkCancellation()
+                guard !session.isExpired else { throw VaultError.locked }
+            })
+        }
+        guard try await !personalCopyExists(vault, account: account) else { throw VaultSyncError.interrupted }
     }
 
     // MARK: Manifests
@@ -620,6 +677,16 @@ public actor GoogleDriveVaultSync {
         }
     }
     #endif
+
+    public func removePersonalCopy(_ session: Session, paused: VaultSyncSummary, password: String) async throws {
+        try await backend.withAccount { [backend, store] in
+            let account = try await backend.probeNamespace().id
+            try await store.removePersonalCopy(session, paused: paused, password: password, account: account,
+                                               backend: .googleDrive, validateAccount: backend.accountValidator(),
+                                               exists: { try await backend.personalCopyExists($0, account: account) },
+                                               delete: { try await backend.deletePersonalFiles($0, account: account, session: session) })
+        }
+    }
 
     public func synchronize(_ session: Session, enable: Bool = false, passwordChoice: PasswordChoice = .automatic) async throws {
         try await backend.withAccount { [backend, coordinator, store] in

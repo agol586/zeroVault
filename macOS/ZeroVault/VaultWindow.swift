@@ -23,7 +23,7 @@ struct BackupSelection {
 enum SecurityTool: String, Identifiable {
     case command, generator, audit, repairLocalAuthorization
     #if os(macOS)
-    case localUnlock, vaultSettings
+    case localUnlock, vaultSettings, manageVault, renameVault, removeVault
     #endif
     var id: String { rawValue }
 }
@@ -201,16 +201,12 @@ struct VaultWindow: View {
         if !hasActiveFilters { return model.groups }
         let query = self.query.trimmingCharacters(in: .whitespacesAndNewlines)
         let groups = model.allGroups.compactMap { group -> (item: UUID, versions: [Revision])? in
-            let deleted = group.versions.count == 1 && group.versions.first?.value == nil
+            let deleted = VaultWorkspace.isDeleted(group.versions)
             if deletedOnly {
                 guard deleted, query.isEmpty || model.deletedTitles[group.item]?.localizedCaseInsensitiveContains(query) == true else { return nil }
                 return group
             }
             guard !deleted, !conflictsOnly || group.versions.count > 1 else { return nil }
-            if group.versions.allSatisfy({ $0.value == nil }) {
-                guard collection == nil, tagGroup == .all, domainFilter == nil, !favoritesOnly, query.isEmpty else { return nil }
-                return group
-            }
             let versions = Self.matchingVersions(group.versions) { revision, entry in
                 if let collection, !collection.contains(entry) { return false }
                 return tagGroup.includes(entry) && (domainFilter == nil || domain(for: entry) == domainFilter) && (!favoritesOnly || entry.isFavorite) &&
@@ -247,7 +243,7 @@ struct VaultWindow: View {
         libraryColumn = .detail
     }
 
-    private func showSavedItem(_ item: UUID) {
+    func showSavedItem(_ item: UUID) {
         if !visibleGroups.contains(where: { $0.item == item }) {
             resetFilters()
             deletedOnly = !model.groups.contains { $0.item == item }
@@ -289,9 +285,9 @@ struct VaultWindow: View {
             group.versions.contains { $0.value.map { self.domain(for: $0) == domain } == true }
         }
         #if os(macOS)
-        let selected = destination == .vault && domainFilter == domain
+        let selected = destination == .vault && !deletedOnly && domainFilter == domain
         #else
-        let selected = domainFilter == domain
+        let selected = !deletedOnly && domainFilter == domain
         #endif
         let title = domain == .enclave ? L("硬件隔区") : domain.localizedTitle
         return Button {
@@ -470,6 +466,8 @@ struct VaultWindow: View {
                                   enrolledAlgorithmID: credentialEnvelopeID, algorithms: model.hasDamagedRevisions ? [] : autoFillAlgorithms,
                                   autoFillIssue: model.autoFillIssue) { action in
             switch action {
+            case .rename: proceed { openTool(.renameVault) }
+            case .remove: proceed { openTool(.removeVault) }
             case .password: proceed { model.panel = .password }
             case .localUnlock: proceed { openTool(.localUnlock) }
             case .repair: proceed { openTool(.repairLocalAuthorization) }
@@ -998,6 +996,27 @@ struct VaultWindow: View {
         case .generator:
             VaultSecretGenerator(model: model).modifier(SheetPrivacy())
         #if os(macOS)
+        case .manageVault:
+            if let session = model.session {
+                VaultManagementSheet(model: model, session: session) { action in
+                    nextToolAction = {
+                        guard model.session == session, !session.isExpired else { return }
+                        switch action {
+                        case .rename: openTool(.renameVault)
+                        case .remove: openTool(.removeVault)
+                        case .backup: model.panel = .backup
+                        case .sync: showingCloud = true
+                        case .settings: openTool(.vaultSettings)
+                        }
+                    }
+                    securityTool = nil
+                }.id(session).modifier(SheetPrivacy())
+            }
+        case .renameVault, .removeVault:
+            if let session = model.session {
+                LocalVaultChangeSheet(model: model, session: session, removing: tool == .removeVault)
+                    .id(session).modifier(SheetPrivacy())
+            }
         case .vaultSettings:
             if let session = model.session { vaultSettings(session).modifier(SheetPrivacy()) }
         case .localUnlock:
