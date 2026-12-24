@@ -20,9 +20,9 @@ fi
 
 provider="$app/Contents/PlugIns/ZeroVaultCredentials.appex"
 helper="$app/Contents/Helpers/zv"
-python3 -B "$(dirname "$0")/verify-bundled-cli.py" "$app" --universal
+python3 -B "$(dirname "$0")/verify-bundled-cli.py" "$app"
 if [ "$team" = --unsigned ]; then
-    echo "Universal binaries and embedded CLI verified. Host and extension signatures and entitlements NOT checked."
+    echo "arm64 binaries and embedded CLI verified. Host and extension signatures and entitlements NOT checked."
     exit 0
 fi
 /usr/bin/codesign --verify --all-architectures --deep --strict "$app"
@@ -34,14 +34,12 @@ fi
 developer_id="anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"$team\""
 for component in "$app" "$provider" "$helper"; do
     /usr/bin/codesign --verify --all-architectures --strict "-R=$developer_id" "$component"
-    for arch in arm64 x86_64; do
-        signature=$(/usr/bin/codesign -dv --verbose=4 --arch "$arch" "$component" 2>&1)
-        if ! printf '%s\n' "$signature" | grep -Eq '^CodeDirectory .*flags=.*runtime' ||
-           ! printf '%s\n' "$signature" | grep -q '^Timestamp='; then
-            echo "Missing hardened runtime or secure timestamp: $component ($arch)" >&2
-            exit 1
-        fi
-    done
+    signature=$(/usr/bin/codesign -dv --verbose=4 "$component" 2>&1)
+    if ! printf '%s\n' "$signature" | grep -Eq '^CodeDirectory .*flags=.*runtime' ||
+       ! printf '%s\n' "$signature" | grep -q '^Timestamp='; then
+        echo "Missing hardened runtime or secure timestamp: $component" >&2
+        exit 1
+    fi
 done
 python3 -B "$(dirname "$0")/verify_signing.py" "$app" "$team" --production
 if [ "$phase" = distribution ]; then

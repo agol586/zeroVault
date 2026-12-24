@@ -399,6 +399,7 @@
 			isa = XCBuildConfiguration;
 			baseConfigurationReference = F40000000000000000000005 /* Signing/Defaults.xcconfig */;
 			buildSettings = {
+				"ARCHS[sdk=macosx*]" = arm64;
 				CLANG_ENABLE_MODULES = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
 				MACOSX_DEPLOYMENT_TARGET = 15.0;
@@ -414,6 +415,7 @@
 			isa = XCBuildConfiguration;
 			baseConfigurationReference = F40000000000000000000005 /* Signing/Defaults.xcconfig */;
 			buildSettings = {
+				"ARCHS[sdk=macosx*]" = arm64;
 				CLANG_ENABLE_MODULES = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
 				MACOSX_DEPLOYMENT_TARGET = 15.0;

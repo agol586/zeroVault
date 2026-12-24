@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Check the identity embedded by embed-zv.sh in each macOS host slice."""
+"""Check the arm64 macOS binaries and the identity embedded by embed-zv.sh."""
 import argparse
 from pathlib import Path
 import plistlib
 import re
 import subprocess
-import tempfile
 
 from verify_signing import components
 
@@ -14,17 +13,17 @@ def architectures(binary):
     return set(subprocess.check_output(["/usr/bin/lipo", "-archs", binary], text=True).split())
 
 
-def cdhash(helper, arch):
+def cdhash(helper):
     signature = subprocess.check_output(
-        ["/usr/bin/codesign", "-d", "--verbose=4", "--arch", arch, helper],
+        ["/usr/bin/codesign", "-d", "--verbose=4", helper],
         stderr=subprocess.STDOUT)
     digest = re.search(rb"^CDHash=([0-9a-f]{40})$", signature, re.MULTILINE)
     if not digest:
-        raise ValueError(f"Missing {arch} CLI CDHash")
+        raise ValueError("Missing CLI CDHash")
     return digest[1]
 
 
-def verify(app, acceptance=False, universal=False):
+def verify(app, acceptance=False):
     contents = app / "Contents"
     helper = contents / "Helpers/zv"
     application, provider = components(app, Path("Contents"))
@@ -33,42 +32,26 @@ def verify(app, acceptance=False, universal=False):
     debug = host.with_name(host.name + ".debug.dylib")
     linked = subprocess.check_output(["/usr/bin/otool", "-L", host], text=True)
     image = debug if f"@rpath/{debug.name} (" in linked else host
-    archs = architectures(host)
-    if not archs:
-        raise ValueError("Missing host architecture")
-    required = {"arm64", "x86_64"} if universal else archs
-    for binary in (host, provider.executable):
-        missing = required - (archs if binary == host else architectures(binary))
-        if missing:
-            raise ValueError(f"{binary.name}: missing architectures {sorted(missing)}")
-    if (image != host and architectures(image) != archs) or architectures(helper) != archs:
-        raise ValueError("Host and bundled CLI architectures differ")
+    for binary in dict.fromkeys((host, image, provider.executable, helper)):
+        archs = architectures(binary)
+        if archs != {"arm64"}:
+            raise ValueError(f"{binary.name}: expected only arm64, found {sorted(archs)}")
 
-    subprocess.run(["/usr/bin/codesign", "--verify", "--strict", "--all-architectures", helper], check=True)
-    hashes = {arch: cdhash(helper, arch) for arch in sorted(archs)}
-    with tempfile.TemporaryDirectory() as folder:
-        for arch in sorted(archs):
-            code = image
-            if len(archs) > 1:
-                code = Path(folder) / "host"
-                subprocess.run(["/usr/bin/lipo", image, "-thin", arch, "-output", code], check=True)
-            data = code.read_bytes()
-            if (b"mock-delivery-marker" in data) != acceptance:
-                raise ValueError(f"Unexpected Access test entry point in {arch} host")
-            # The host and the invoking terminal may run different slices.
-            for target, digest in hashes.items():
-                if digest not in data:
-                    raise ValueError(f"{arch} host does not contain the {target} CLI CDHash")
-    print(f"PASS {app.name} bundled CLI identity ({', '.join(sorted(archs))})")
+    subprocess.run(["/usr/bin/codesign", "--verify", "--strict", helper], check=True)
+    data = image.read_bytes()
+    if (b"mock-delivery-marker" in data) != acceptance:
+        raise ValueError("Unexpected Access test entry point in host")
+    if cdhash(helper) not in data:
+        raise ValueError("Host does not contain the bundled CLI CDHash")
+    print(f"PASS {app.name} bundled CLI identity (arm64)")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("app", type=Path)
     parser.add_argument("--acceptance", action="store_true", help="Expect the signed Access test host")
-    parser.add_argument("--universal", action="store_true", help="Require both Mac architectures on every component")
     args = parser.parse_args()
     try:
-        verify(args.app, args.acceptance, args.universal)
+        verify(args.app, args.acceptance)
     except (OSError, KeyError, ValueError, plistlib.InvalidFileException, subprocess.CalledProcessError) as error:
         parser.exit(1, f"Bundled CLI check failed: {error}\n")

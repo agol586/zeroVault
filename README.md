@@ -20,7 +20,7 @@ ZeroVault 是本地加密保险箱，当前处于 Alpha 阶段。Mac 解锁后�
 
 ## 开始使用
 
-支持 macOS 15、iOS 18 和 iPadOS 18 及以上版本。构建 Mac 版需要 Go 1.27 或更高版本（使用标准库 `encoding/json/v2`）。首次打开 Xcode 工程或直接运行 SwiftPM 前，在仓库根目录执行 `python3 -B scripts/prepare-dependencies.py`。脚本下载固定版本的 Argon2、Trezor Crypto 和 libcrux，校验后存放在 `~/Library/Caches/ZeroVault`。仓库仅保留版本、文件清单、许可证和本地修正，生成的依赖链接由 Git 忽略。Mac 版首次构建前还需执行 `(cd CLI && go mod download)` 缓存锁定的 TOML 解析库。Xcode 构建保持离线，回归脚本会自动准备依赖。
+Mac 版需要搭载 Apple 芯片并运行 macOS 15 或更新版本。支持 iOS 18 和 iPadOS 18 及以上版本。构建 Mac 版需要 Go 1.27 或更高版本（使用标准库 `encoding/json/v2`）。首次打开 Xcode 工程或直接运行 SwiftPM 前，在仓库根目录执行 `python3 -B scripts/prepare-dependencies.py`。脚本下载固定版本的 Argon2、Trezor Crypto 和 libcrux，校验后存放在 `~/Library/Caches/ZeroVault`。仓库仅保留版本、文件清单、许可证和本地修正，生成的依赖链接由 Git 忽略。Mac 版首次构建前还需执行 `(cd CLI && go mod download)` 缓存锁定的 TOML 解析库。Xcode 构建保持离线，回归脚本会自动准备依赖。
 
 1. 在 Xcode 打开工程，选 `ZeroVault` scheme 和目标设备，按 `⌘R`。[ZeroVault.xcodeproj](macOS/ZeroVault.xcodeproj)
 2. 创建保险箱并设置主密码。解锁后点「新建条目」，用「登录凭据」保存账号和密码，用「私密文本」保存 API Key、Token、恢复码或多行文本。

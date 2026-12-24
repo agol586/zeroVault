@@ -46,8 +46,11 @@ def tag_state(tag):
                                        f"{commit}:macOS/ZeroVault.xcodeproj/project.pbxproj"])
     objects = json.loads(subprocess.check_output(
         ["plutil", "-convert", "json", "-o", "-", "--", "-"], input=project))["objects"]
-    settings = [o["buildSettings"] for o in objects.values()
-                if o.get("name") == "Release" and "MARKETING_VERSION" in o.get("buildSettings", {})]
+    release_settings = [o["buildSettings"] for o in objects.values()
+                        if o.get("name") == "Release" and "buildSettings" in o]
+    require(any(s.get("ARCHS[sdk=macosx*]") == "arm64" for s in release_settings),
+            "The release tag must configure macOS for arm64 only")
+    settings = [s for s in release_settings if "MARKETING_VERSION" in s]
     require(len(settings) == 2 and all("v" + s["MARKETING_VERSION"] == tag for s in settings),
             "Host and extension Release versions must match the tag")
     numbers = {str(s["CURRENT_PROJECT_VERSION"]) for s in settings}
@@ -149,12 +152,12 @@ def sign(work, state, drive):
         run(SCRIPTS / "verify-macos-release.sh", app, "--local")
         return path
 
-    # Xcode re-signs embedded tools on export. Pin the exported helper in both host slices.
+    # Xcode re-signs embedded tools on export. Pin the exported helper in the host.
     first = export(work, archive("First"), "signing-pass")
     check_version(first, state)
     run(sys.executable, "-B", SCRIPTS / "verify_signing.py", first, TEAM, "--production")
     helper = first / "Contents/Helpers/zv"
-    # The replacement is confined to the temporary git archive, including for older tags.
+    # The replacement is confined to the temporary git archive.
     hook = source / "scripts/embed-zv.sh"
     command = shlex.join(["/bin/sh", str(SCRIPTS / "embed-zv.sh"), "--signed-cli", str(helper)])
     hook.write_text("#!/bin/sh\nexec " + command + "\n")
@@ -164,7 +167,7 @@ def sign(work, state, drive):
 
 
 def filename(state):
-    return f"ZeroVault-{state['tag']}-macOS-universal.zip"
+    return f"ZeroVault-{state['tag']}-macOS-arm64.zip"
 
 
 def digest(path):
@@ -263,7 +266,7 @@ def publish(work, state, notes, replace):
     text = notes.read_text().strip()
     require(text, "Provide release notes")
     body = work / "published.md"
-    body.write_text(text + f"\n\n## macOS 下载与验证\n\n`{name}` 支持 Apple 芯片和 Intel Mac。"
+    body.write_text(text + f"\n\n## macOS 下载与验证\n\n`{name}` 适用于搭载 Apple 芯片的 Mac。"
                     f"已使用 Developer ID 签名并通过 Apple 公证。\n\nSHA-256：`{checksum}`\n")
     if not replace:
         tags = output("gh", "api", f"repos/{REPO}/releases", "--paginate", "--jq", ".[].tag_name")

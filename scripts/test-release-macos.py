@@ -18,7 +18,7 @@ class ReleaseTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.work = Path(directory.name)
         self.state = dict(tag="v1.2", commit="mock", build="8")
-        self.name = release.filename(self.state)
+        self.name = "ZeroVault-v1.2-macOS-arm64.zip"
         self.zip = self.work / self.name
         self.zip.write_bytes(b"mock signed zip")
         self.checksum = release.digest(self.zip)
@@ -157,6 +157,7 @@ class ReleaseTests(unittest.TestCase):
     def test_new_release_checked_before_publication(self):
         self.publish(False)
         self.assertEqual(self.events, ["draft", "upload", "download", "public", "download"])
+        self.assertIn("适用于搭载 Apple 芯片的 Mac", (self.work / "published.md").read_text())
 
     def test_replace_keeps_download_name_and_deletes_old_last(self):
         self.publish(True)

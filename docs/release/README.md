@@ -6,7 +6,7 @@
 
 ## 发布 macOS 新版本
 
-在仓库根目录运行 [release_macos.py](../../scripts/release_macos.py)。`build` 会向 Apple 提交公证，只有 `publish` 会写入 GitHub。脚本不修改工作区版本号、不提交代码、不创建或推送标签。
+使用搭载 Apple 芯片的 Mac，在仓库根目录运行 [release_macos.py](../../scripts/release_macos.py)。`build` 会向 Apple 提交公证，只有 `publish` 会写入 GitHub。脚本不修改工作区版本号、不提交代码、不创建或推送标签。
 
 ### 准备发布机
 
@@ -17,26 +17,26 @@
 
 ### 构建与公证
 
-以 v0.6 为例，在 [Xcode 工程](../../macOS/ZeroVault.xcodeproj/project.pbxproj) 中同步更新主应用和扩展的 Debug、Release 配置，设 `MARKETING_VERSION = 0.6`，递增 `CURRENT_PROJECT_VERSION`（例如 6）。运行 `./scripts/test.sh`，检查并提交本次发布的修改，再执行以下命令。已有标签时跳过第一行。
+以 v0.9 为例，在 [Xcode 工程](../../macOS/ZeroVault.xcodeproj/project.pbxproj) 中同步更新主应用和扩展的 Debug、Release 配置，设 `MARKETING_VERSION = 0.9`，递增 `CURRENT_PROJECT_VERSION`（例如 12）。运行 `./scripts/test.sh`，检查并提交本次发布的修改，再执行以下命令。已有标签时跳过第一行。
 
 ```sh
-git tag -a v0.6 -m 'ZeroVault v0.6'
-./scripts/release_macos.py check v0.6
-./scripts/release_macos.py build v0.6
+git tag -a v0.9 -m 'ZeroVault v0.9'
+./scripts/release_macos.py check v0.9
+./scripts/release_macos.py build v0.9
 ```
 
-`check` 离线核对本地标签、两个 Release 版本号和构建号。只构建受信任的标签。脚本在 `build/release-v0.6-*` 中展开标签提交，生成独立签名配置，不带入工作区的个人配置。保留输出中 `Release directory` 的完整路径，后续命令用它设置 `work`。
+`check` 离线核对本地标签的 macOS arm64 设置，以及主应用和扩展的 Release 版本号与构建号。只构建受信任的标签。脚本在 `build/release-v0.9-*` 中展开标签提交，生成独立签名配置。保留输出中 `Release directory` 的完整路径，后续命令用它设置 `work`。
 
-第一次归档取得 Developer ID 签名的 `zv`，第二次归档把它的两个架构的 CDHash 写入宿主。脚本检查生产权限、内嵌 CLI 身份和资源，通过 mock 套接字验证 CLI、SSH 与 MCP 后才提交公证。Xcode 取回带票据的应用后，脚本打包、重新解压并执行完整分发检查。只发布通过验证的 `ZeroVault-v0.6-macOS-universal.zip`，校验值见同目录的 `SHA256.txt`。
+第一次归档取得 Developer ID 签名的 `zv`，第二次归档把它的 CDHash 写入宿主。脚本检查生产权限、内嵌 CLI 身份和资源，通过 mock 套接字验证 CLI、SSH 与 MCP 后才提交公证。Xcode 取回带票据的应用后，脚本打包、重新解压并执行完整分发检查。只发布通过验证的 `ZeroVault-v0.9-macOS-arm64.zip`，校验值见同目录的 `SHA256.txt`。
 
 ### 发布到 GitHub
 
 把下面的路径换成实际目录，在 Markdown 文件中写好本次变更与 Alpha 版升级前导出并验证加密备份的提醒。脚本会追加文件名、签名说明和 SHA-256。
 
 ```sh
-work='build/release-v0.6-实际后缀'
-git push origin main refs/tags/v0.6
-./scripts/release_macos.py publish "$work" --notes "$HOME/ZeroVault-v0.6.md"
+work='build/release-v0.9-实际后缀'
+git push origin main refs/tags/v0.9
+./scripts/release_macos.py publish "$work" --notes "$HOME/ZeroVault-v0.9.md"
 ```
 
 发布前会复验 ZIP 并检查远端标签指向同一提交。新版本先创建草稿，上传后核对 GitHub 摘要与实际下载内容，再公开并再次下载验证。已有同名发布或草稿时停止，先检查已有附件与说明。
@@ -47,7 +47,7 @@ git push origin main refs/tags/v0.6
 
 - 查看工作目录中对应阶段的日志。归档看 `First.log`、`Release.log`，签名看 `signing-pass.log`、`signed.log`，公证看 `upload.log`、`receipt.log`。日志和归档仅留在本机。
 - 已提交公证后若等待超时，保留原目录，运行 `./scripts/release_macos.py finish "$work"`。默认最多轮询 1200 秒，追加 `--timeout 0` 只尝试一次。此命令不会重新上传。若 Apple 拒绝，先检查原因，修复后重新构建。
-- 对可信 ZIP 执行 `./scripts/release_macos.py verify v0.6 "$work/ZeroVault-v0.6-macOS-universal.zip"`，将输出的 SHA-256 与发布页对照。验证会运行包内 CLI。核验已安装应用可执行 `./scripts/verify-macos-release.sh /Applications/ZeroVault.app Y9L4G2WAGN`。
+- 对可信 ZIP 执行 `./scripts/release_macos.py verify v0.9 "$work/ZeroVault-v0.9-macOS-arm64.zip"`，将输出的 SHA-256 与发布页对照。验证会运行包内 CLI。核验已安装应用可执行 `./scripts/verify-macos-release.sh /Applications/ZeroVault.app Y9L4G2WAGN`。
 
 ## 复现本机验收
 
@@ -55,7 +55,7 @@ git push origin main refs/tags/v0.6
 
 - 两个平台均核对宿主与扩展的版本、标识、容器和中英文资源。只允许打包 ZeroVault 凭据扩展，检查 AutoFill 入口和密码、通行密钥、验证码声明。
 - 宿主和扩展按 `CFBundleExecutable` 定位入口。它们和 Mac 内嵌的 `zv` 都须是包内可执行文件，路径不能经过符号链接。
-- Mac 另检查[内嵌 CLI 身份](../../scripts/verify-bundled-cli.py)，通过 mock 套接字验证默认路径、MCP 握手、参数拒绝与恢复。Release 还核对宿主、扩展和 CLI 是否均含 arm64 与 x86_64。
+- Mac 另检查[内嵌 CLI 身份](../../scripts/verify-bundled-cli.py)，通过 mock 套接字验证默认路径、MCP 握手、参数拒绝与恢复。macOS 宿主、扩展和 CLI 均须仅包含 arm64。
 
 单独核对 Mac 归档时，先按[项目入口](../../README.md)准备依赖，再在仓库根目录执行以下命令。
 
@@ -74,9 +74,9 @@ app=build/local/ZeroVault.xcarchive/Products/Applications/ZeroVault.app
 
 | Mac 产物 | 运行 `./scripts/verify-macos-release.sh /path/to/ZeroVault.app` 时追加 | 验收范围 |
 | --- | --- | --- |
-| 本机签名归档 | `--local` | 双架构、内嵌 CLI、嵌套签名和下方沙盒权限。此模式不核对分发团队或公证。 |
-| Developer ID 导出并公证后，从分发包解压的应用 | `TEAM_ID` | 另查三个组件的团队与证书、主应用和扩展的描述文件、共享组、AutoFill、生产 CloudKit 和推送环境，逐架构核对强化运行时与安全时间戳，验证公证票据、系统分发策略与 Gatekeeper。 |
+| 本机签名归档 | `--local` | arm64 架构、内嵌 CLI、嵌套签名和下方沙盒权限。此模式不核对分发团队或公证。 |
+| Developer ID 导出并公证后，从分发包解压的应用 | `TEAM_ID` | 另查三个组件的团队与证书、主应用和扩展的描述文件、共享组、AutoFill、生产 CloudKit 和推送环境，核对强化运行时与安全时间戳，验证公证票据、系统分发策略与 Gatekeeper。 |
 
-逐架构检查主应用和扩展是否启用沙盒、关闭调试。主应用须允许网络连接与监听、读写用户选定的文件。扩展不得继承这些权限或云与推送权限。
+检查主应用和扩展是否启用沙盒、关闭调试。主应用须允许网络连接与监听、读写用户选定的文件。扩展不得继承这些权限或云与推送权限。
 
 单独重签 `zv` 可能改变 CDHash，导致宿主拒绝 CLI 和 MCP 请求。若不匹配，用最终签名身份重新构建内嵌 CLI 和宿主。[Apple 公证问题排查](https://developer.apple.com/documentation/security/resolving-common-notarization-issues)
