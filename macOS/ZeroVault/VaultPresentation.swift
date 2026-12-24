@@ -150,13 +150,12 @@ extension Entry.Kind {
         case .secret: ("lock.doc", VaultPalette.teal)
         case .seed: ("wallet.bifold", VaultPalette.wallet)
         case .hardware: ("key.horizontal", VaultPalette.brass)
-        case .totp: ("timer", VaultPalette.verification)
         case .passkey: ("person.badge.key", VaultPalette.passkey)
         }
         return EntryTypeAppearance(title: localizedLabel, symbol: symbol, color: color)
     }
 
-    static let creatable: [Self] = [.secret, .login, .ssh, .environment, .totp, .seed]
+    static let creatable: [Self] = [.secret, .login, .ssh, .environment, .seed]
 
     var creationKind: Self { self == .sshPublic ? .ssh : self }
 
@@ -177,12 +176,11 @@ extension Entry {
         case .ssh: isDeviceBound ? 0 : 1
         case .sshPublic: 2
         case .login: 3
-        case .totp: 4
-        case .passkey: 5
-        case .seed: 6
-        case .hardware: 7
-        case .environment, .secret: 8
-        case .sharedNote: 9
+        case .passkey: 4
+        case .seed: 5
+        case .hardware: 6
+        case .environment, .secret: 7
+        case .sharedNote: 8
         }
     }
 

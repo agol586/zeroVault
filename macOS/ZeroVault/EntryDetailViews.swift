@@ -528,25 +528,6 @@ struct AssetSummary: View {
         switch entry.kind {
         case .hardware:
             protectedPanel(hardwareDetail)
-        case .totp:
-            if let service = entry.service, !service.isEmpty {
-                LabeledContent(L("关联服务"), value: service)
-            }
-            if !entry.username.isEmpty {
-                LabeledContent(L("账号"), value: entry.username)
-            }
-            if !singleVersion {
-                Label(L("请先解决版本冲突，再使用动态验证码。"), systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(.secondary)
-            } else if let session = model.session, let factor = PasswordAudit.timeCode(for: revision, in: model.heads) {
-                LoginTimeCodeCard(token: factor.token) { code, expiration in
-                    model.copyTimeCode(code, expiresAt: expiration, session: session, source: revision, factorID: factor.revisionID)
-                }
-                .id(factor.revisionID)
-            } else {
-                Label(L(AssetError.seed), systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(.secondary)
-            }
         case .sshPublic:
             if let key = try? SSHPublicIdentity(entry.secret) {
                 sshFields(algorithm: key.algorithm, fingerprint: key.fingerprint,

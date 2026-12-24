@@ -210,7 +210,7 @@ private final class PickerContainer: NSView {
             showChoices(L("选择要使用的凭据"), choices)
         }
     }
-    private func choices(_ services: [ASCredentialServiceIdentifier], kind: Entry.Kind,
+    private func choices(_ services: [ASCredentialServiceIdentifier], kind: ProviderIdentity.Kind,
                          parameters: ASPasskeyCredentialRequestParameters? = nil) {
         do {
             let store = try store(), hosts = domains(services)
@@ -281,8 +281,8 @@ private final class PickerContainer: NSView {
                 switch row.kind {
                 case .login: self.extensionContext.completeRequest(withSelectedCredential: ASPasswordCredential(user: entry.username, password: entry.secret), completionHandler: nil)
                 case .totp:
-                    if #available(macOS 15, iOS 18, *) {
-                        let code = try TimeCode(entry.secret).code(at: .now)
+                    if #available(macOS 15, iOS 18, *), let raw = entry.otp {
+                        let code = try TimeCode(raw).code(at: .now)
                         self.extensionContext.completeOneTimeCodeRequest(using: .init(code: code), completionHandler: nil)
                     } else { self.cancel(.failed) }
                 default: self.cancel(.failed)

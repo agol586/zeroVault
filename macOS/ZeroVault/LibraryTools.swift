@@ -336,7 +336,7 @@ final class PasswordReviewIndex {
             for row in group.versions {
                 guard let entry = row.value else { continue }
                 if conflict {
-                    if [.login, .totp, .passkey].contains(entry.kind) { conflicts = true }
+                    if [.login, .passkey].contains(entry.kind) { conflicts = true }
                 } else if entry.isDeviceBound { hardware += 1 }
                 else { software += 1 }
                 guard entry.kind == .login else { continue }

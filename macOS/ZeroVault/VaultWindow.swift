@@ -145,7 +145,6 @@ struct VaultWindow: View {
     @State var autoFillPassword = ""
     @State var securityTool: SecurityTool?
     @State var nextToolAction: (() -> Void)?
-    @State var mfaEditor: MFAEditorContext?
     @State var domainFilter: AssetDomainBadge.Domain?
     @State var showingCloud = false
     #if !os(macOS)
@@ -816,7 +815,6 @@ struct VaultWindow: View {
             pendingAutoFillAlgorithm = nil
             securityTool = nil
             nextToolAction = nil
-            mfaEditor = nil
             #if os(macOS)
             if model.servicePage == .agent { model.servicePage = nil }
             #endif
@@ -1067,14 +1065,10 @@ struct VaultWindow: View {
         }, addMFA: { revision in
             runAuditAction(embedded: embedded) {
                 guard let origin, origin == model.session, model.canModifyEntries, model.recordActivity(),
-                      let row = PasswordAudit.loginsWithoutSavedMFA(model.heads).first(where: { $0.id == revision }),
-                      let entry = row.value, let account = PasswordAudit.mfaAccount(for: entry) else { return }
-                let context = MFAEditorContext(item: UUID(), title: entry.title, domain: account.domain, username: account.username)
-                #if os(macOS)
-                desktopNavigation.select(.vault)
-                #endif
-                mfaEditor = context
-                model.panel = .edit(context.item, [])
+                      let group = model.groups.first(where: { $0.versions.contains(where: { $0.id == revision }) }),
+                      let row = group.versions.first(where: { $0.id == revision }) else { return }
+                openItem(group.item)
+                if group.versions.count == 1 { model.editEntry(EntryActionTarget(row, session: origin)) }
             }
         })
     }
@@ -1092,13 +1086,12 @@ struct VaultWindow: View {
         )
         return presentingTools
         .sheet(item: $model.presentation, onDismiss: {
-            mfaEditor = nil
             if model.document != nil { model.exporting = true }
         }) { presentation in
             VaultForm(presentation: presentation, model: model, biometricEnrollment: $biometricEnrollment, suggestedTag: {
                 if case .named(let name) = tagGroup { return name }
                 return nil
-            }(), mfaContext: mfaEditor, onSave: showSavedItem)
+            }(), onSave: showSavedItem)
         }
         .fileImporter(isPresented: opening, allowedContentTypes: [.vaultBackup, .data],
                       allowsMultipleSelection: false) { result in

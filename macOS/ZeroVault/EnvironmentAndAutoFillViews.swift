@@ -19,7 +19,7 @@ enum EntryAutoFillStatus: Equatable {
                          enrolledAlgorithmID: String?,
                          availableAlgorithms: [DeviceEnvelopeAlgorithm],
                          isPasskeyAvailableOnThisDevice: Bool = true) -> EntryAutoFillStatus? {
-        guard [.login, .totp, .passkey].contains(entry.kind) else { return nil }
+        guard [.login, .passkey].contains(entry.kind) else { return nil }
         if !environmentConfigured { return .unavailableBuild }
         if hasConflict { return .conflict }
         if entry.kind == .passkey && !isPasskeyAvailableOnThisDevice { return .unavailablePasskey }

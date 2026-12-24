@@ -50,22 +50,18 @@ final class LibraryTests: XCTestCase {
         }
     }
 
-    func testEditorUsesOnlyMatchingMFAPrefillAsInitialValues() throws {
-        let mfa = MFAEditorContext(item: UUID(), title: "Mock", domain: "mock.example", username: "alex")
-        let panel = VaultPanel.edit(mfa.item, [])
-        let entry = try XCTUnwrap(panel.initialEntry(suggestedTag: "Work", mfa: mfa))
-        XCTAssertEqual(entry.kind, .totp)
-        XCTAssertEqual(entry.title, "Mock · MFA")
-        XCTAssertEqual(entry.username, "alex")
-        XCTAssertEqual(entry.service, "mock.example")
+    func testEditorInitialEntryAppliesSuggestedTagOnlyForNewEntries() throws {
+        let item = UUID()
+        let panel = VaultPanel.edit(item, [])
+        let entry = try XCTUnwrap(panel.initialEntry(suggestedTag: "Work"))
+        XCTAssertEqual(entry.kind, .secret)
         XCTAssertEqual(entry.tags, ["Work"])
-        XCTAssertTrue(entry.secret.isEmpty)
-        let other = VaultPanel.edit(UUID(), []).initialEntry(suggestedTag: nil, mfa: mfa)
+        let other = VaultPanel.edit(UUID(), []).initialEntry(suggestedTag: nil)
         XCTAssertEqual(other, Entry(kind: .secret, title: "", secret: ""))
         let saved = Entry(kind: .login, title: "Saved", secret: "mock password")
-        let existing = VaultPanel.edit(mfa.item, [revision(saved, item: mfa.item)])
-        XCTAssertEqual(existing.initialEntry(suggestedTag: "Work", mfa: mfa), saved)
-        XCTAssertNil(VaultPanel.backup.initialEntry(suggestedTag: nil, mfa: mfa))
+        let existing = VaultPanel.edit(item, [revision(saved, item: item)])
+        XCTAssertEqual(existing.initialEntry(suggestedTag: "Work"), saved)
+        XCTAssertNil(VaultPanel.backup.initialEntry(suggestedTag: nil))
     }
 
     func testOpenSSHAgentSnippetScopesOneHostAndQuotesPaths() throws {
@@ -429,9 +425,9 @@ final class LibraryTests: XCTestCase {
         XCTAssertEqual(review.breachCandidates.map(\.id), [second.id])
         XCTAssertEqual(review.missingMFA.first?.label, review.breachCandidates.first?.label)
 
-        var factor = Entry(kind: .totp, title: "Mock", username: "alex", secret: "JBSWY3DPEHPK3PXP")
-        factor.service = entry.service
-        model.heads = [first, second, revision(factor)]
+        var withOTP = entry
+        withOTP.otp = "JBSWY3DPEHPK3PXP"
+        model.heads = [revision(withOTP), revision(withOTP, item: second.item)]
         XCTAssertFalse(review === model.passwordReview)
         XCTAssertFalse(model.passwordReview.hasConflicts)
         XCTAssertTrue(model.passwordReview.missingMFA.isEmpty)
@@ -812,7 +808,6 @@ final class LibraryTests: XCTestCase {
             model: model,
             biometricEnrollment: .constant(nil),
             suggestedTag: nil,
-            mfaContext: nil,
             onSave: { _ in }
         )
         let host = NSHostingController(rootView: form)
@@ -852,7 +847,6 @@ final class LibraryTests: XCTestCase {
             model: model,
             biometricEnrollment: .constant(nil),
             suggestedTag: nil,
-            mfaContext: nil,
             onSave: { _ in }
         )
         let host = NSHostingController(rootView: form.environment(\.scenePhase, .active))
@@ -926,17 +920,15 @@ final class LibraryTests: XCTestCase {
     }
 
     func testCreationOffersSecretAndLoginDirectlyAndGroupsSSHKeys() {
-        XCTAssertEqual(Entry.Kind.creatable, [.secret, .login, .ssh, .environment, .totp, .seed])
+        XCTAssertEqual(Entry.Kind.creatable, [.secret, .login, .ssh, .environment, .seed])
         XCTAssertEqual(Entry.Kind.sshPublic.creationKind, .ssh)
         XCTAssertEqual(Entry.Kind.allCases.filter(\.isCredential), [.secret, .login])
     }
 
-    func testSecretContentAndNotesStayOutOfSearch() throws {
+    func testSecretContentStaysOutOfSearch() throws {
         var secret = Entry(kind: .secret, title: "Mock", secret: "private-value")
-        try secret.setCredentialDetails(uri: "https://mock.example/path", note: "private-note")
-        for query in ["private-value", "private-note"] {
-            XCTAssertFalse(secret.matchesLibrarySearch(query, verifiedAddresses: nil))
-        }
+        try secret.setCredentialDetails(uri: "https://mock.example/path")
+        XCTAssertFalse(secret.matchesLibrarySearch("private-value", verifiedAddresses: nil))
     }
 
 }

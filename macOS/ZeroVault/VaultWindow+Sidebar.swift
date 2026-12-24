@@ -113,7 +113,7 @@ extension VaultWindow {
     private var workspaceSidebarSections: some View {
         let groups = model.groups
         let sections: [(String, [LibraryCollection])] = [
-            (L("身份"), [.kind(.login), .kind(.secret), .kind(.passkey), .kind(.totp)]),
+            (L("身份"), [.kind(.login), .kind(.secret), .kind(.passkey)]),
             (L("开发"), [.enclaveSSH, .softwareSSH, .kind(.environment)]),
             (L("数字资产"), [.kind(.seed)])
         ]

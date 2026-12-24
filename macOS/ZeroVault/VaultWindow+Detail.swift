@@ -336,7 +336,7 @@ extension VaultWindow {
                                              deviceEnabled: deviceEnabled, allowsSSHPrivateKeyPassword: allowsSSHPrivateKeyPassword, singleVersion: singleVersion)
                                     .id(model.detailID)
                             }
-                            if [.login, .totp, .passkey].contains(entry.kind) {
+                            if [.login, .passkey].contains(entry.kind) {
                                 if let issue = model.autoFillIssue, autoFillEnvironmentConfigured {
                                     Label(issue, systemImage: "exclamationmark.triangle")
                                         .font(.callout).foregroundStyle(VaultPalette.warning)
@@ -501,7 +501,9 @@ extension VaultWindow {
                 credentialValue(entry, revision: revision, singleVersion: singleVersion)
             }
         } else if entry.secret.isEmpty {
-            LabeledContent(L("登录密码"), value: L("未保存密码"))
+            if entry.otp == nil {
+                LabeledContent(L("登录密码"), value: L("未保存密码"))
+            }
         } else {
             LabeledContent {
                 credentialValue(entry, revision: revision, singleVersion: singleVersion)
@@ -521,11 +523,6 @@ extension VaultWindow {
                 model.copyTimeCode(code, expiresAt: expiration, session: session, source: revision, factorID: linked.revisionID)
             }
             .id(linked.revisionID)
-        }
-        if let note = entry.note {
-            LabeledContent(L("备注")) {
-                Text(verbatim: note).privacySensitive().fixedSize(horizontal: false, vertical: true)
-            }
         }
     }
 

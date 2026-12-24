@@ -3,24 +3,11 @@ import CryptoKit
 import LocalAuthentication
 import VaultCore
 
-struct MFAEditorContext {
-    let item: UUID
-    let title: String
-    let domain: String
-    let username: String
-}
-
 extension VaultPanel {
-    func initialEntry(suggestedTag: String?, mfa: MFAEditorContext?) -> Entry? {
-        guard case .edit(let item, let revisions) = self else { return nil }
+    func initialEntry(suggestedTag: String?) -> Entry? {
+        guard case .edit(_, let revisions) = self else { return nil }
         if let first = revisions.first { return first.value }
         var entry = Entry(kind: .secret, title: "", secret: "")
-        if let mfa, item == mfa.item {
-            entry.kind = .totp
-            entry.title = mfa.title + " · MFA"
-            entry.service = mfa.domain
-            entry.username = mfa.username
-        }
         if let suggestedTag { entry.tags = [suggestedTag] }
         return entry
     }
@@ -286,7 +273,6 @@ struct VaultForm: View {
     @Binding var biometricEnrollment: BiometricEnrollment?
     private var deviceEnabled: Bool { biometricEnrollment?.isAvailableOnThisDevice == true }
     let suggestedTag: String?
-    let mfaContext: MFAEditorContext?
     let onSave: (UUID) -> Void
     @State private var tagDraft = EntryTagDraft(selected: [])
     @State private var accessChange: EnvironmentAccessChange?
@@ -311,7 +297,7 @@ struct VaultForm: View {
     @State private var passwordClipboard = DraftClipboard()
     @State private var hardware = HardwareInventory()
     @State private var service = ""
-    @State private var note = ""
+    @State private var otp = ""
     @State private var certificate = ""
     @State private var sshComment: String?
     @State private var choosingSSHFile = false
@@ -503,7 +489,7 @@ struct VaultForm: View {
             wouldDiscard = !text.isEmpty || !certificate.isEmpty
         case .kind:
             wouldDiscard = walletDraftState.draft != nil || hardware != HardwareInventory() ||
-                [text, username, service, note, certificate, sshComment ?? "", current].contains { !$0.isEmpty }
+                [text, username, service, otp, certificate, sshComment ?? "", current].contains { !$0.isEmpty }
         }
         if wouldDiscard { pendingChange = change }
         else { applyChange(change) }
@@ -648,7 +634,7 @@ struct VaultForm: View {
         guard let base = initialEntry else { return false }
         return kind != base.kind || name != base.title || !savedSecret.utf8.elementsEqual(base.secret.utf8) ||
             editedTags != base.tags || username != base.username || service != (base.uri ?? base.service ?? "") ||
-            !note.utf8.elementsEqual((base.note ?? "").utf8) ||
+            !otp.utf8.elementsEqual((base.otp ?? "").utf8) ||
             certificate != (base.sshCertificate ?? "") || sshComment != base.sshComment ||
             hardware != (base.hardware ?? HardwareInventory()) ||
             (existingSeed != nil && !text.isEmpty)
@@ -732,8 +718,8 @@ struct VaultForm: View {
             if kind == .ssh, existingKey == nil {
                 return titled && (generatesHardwareSSH ? signingPolicy.isAvailable : !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
-            if kind == .login { return titled && !text.isEmpty }
-            if [.secret, .sharedNote, .environment, .totp, .sshPublic].contains(kind) {
+            if kind == .login { return titled && (!text.isEmpty || !otp.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) }
+            if [.secret, .sharedNote, .environment, .sshPublic].contains(kind) {
                 return titled && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             }
             if kind == .seed, model.usesSampleStore { return false }
@@ -797,7 +783,7 @@ struct VaultForm: View {
             let resolved = nameGuard.reconcile(oldValue: oldValue, newValue: newValue, nameFocused: focusedField == .name)
             if resolved != newValue { name = resolved }
         }
-        .onChange(of: [name, pass, confirm, current, username, text, tagDraft.input, service, note, certificate, sshComment ?? ""]) { _, _ in _ = model.recordActivity() }
+        .onChange(of: [name, pass, confirm, current, username, text, tagDraft.input, service, otp, certificate, sshComment ?? ""]) { _, _ in _ = model.recordActivity() }
         .onChange(of: tagDraft.selected) { _, _ in _ = model.recordActivity() }
         .onChange(of: hardware) { _, _ in _ = model.recordActivity() }
         .onAppear(perform: loadInitialState)
@@ -856,7 +842,7 @@ struct VaultForm: View {
 
     private func applyKind(_ choice: Entry.Kind) {
         passwordClipboard.invalidate(in: model)
-        text = ""; certificate = ""; sshComment = nil; hardware = HardwareInventory(); username = ""; service = ""; note = ""
+        text = ""; certificate = ""; sshComment = nil; hardware = HardwareInventory(); username = ""; service = ""; otp = ""
         if kind == .seed { walletDraftState.reset(); current = "" }
         if choice == .ssh {
             sshKeySource = .generate
@@ -893,21 +879,6 @@ struct VaultForm: View {
             if !kind.isCredential { Text(kind.localizedLabel) }
         }
         Section {
-            if kind.isCredential {
-                LabeledContent(L("备注（可选）")) {
-                    TextField(L("备注"), text: $note, axis: .vertical)
-                        .labelsHidden()
-                        .lineLimit(1...5)
-                        .multilineTextAlignment(.leading)
-                        .vaultPlainTextInput()
-                        .privacySensitive()
-                        .accessibilityIdentifier("entry.note")
-                        #if os(macOS)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: VaultFormField<EmptyView>.defaultControlWidth)
-                        #endif
-                }
-            }
             EntryTagEditor(draft: $tagDraft, available: model.availableTags)
         }
         if let saved = revisions.first?.value {
@@ -939,6 +910,10 @@ struct VaultForm: View {
             }), feedbackID: passwordClipboard.feedbackID) { value in
                 isCurrent && passwordClipboard.copy(value, in: model, session: presentation.session)
             }
+            if kind == .login {
+                VaultFormField(L("动态验证码（可选）"), text: $otp, prompt: L("输入 Base32 密钥或 otpauth://"),
+                               kind: .secret, revealable: true, revealLabel: L("密钥"), fieldIdentifier: "entry.otp")
+            }
             let remaining = passwordClipboard.remaining(in: model)
             if remaining > 0 {
                 Text(L("剪贴板将在 %d 秒后清除", remaining)).font(.footnote)
@@ -953,20 +928,6 @@ struct VaultForm: View {
                 .focused($focusedField, equals: .recovery)
             VaultFormField(L("已绑定服务"), text: $hardware.services, prompt: L("输入已绑定服务"))
         case .passkey: Text(L("通行密钥由系统注册。私钥字段受保护。"))
-        case .totp:
-            VaultFormField(L("服务域名（可选）"), text: $service, prompt: L("例如 github.com"))
-            VaultFormField(L("账号"), text: $username, prompt: L("输入账号"))
-            VaultFormField(L("Base32 密钥或 otpauth 地址"), text: $text, prompt: L("输入 Base32 密钥或 otpauth://"),
-                           kind: .secret, revealable: true, revealLabel: L("密钥"))
-                .focused($focusedField, equals: .secret)
-            if isNewEntry, initialEntry?.kind == .totp {
-                Text(L("在服务的安全设置中启用验证器，再输入服务提供的密钥。"))
-                    .font(.footnote).foregroundStyle(.secondary)
-                if let domain = initialEntry?.service, !domain.isEmpty, domain == service,
-                   let site = URL(string: "https://" + domain) {
-                    Link(L("打开 %@", domain), destination: site)
-                }
-            }
         case .environment:
             SensitiveTextEditor(.environment, text: $text, isNew: isNewEntry)
             Text(L("获批后，zv run 启动的进程可以读取所选变量的明文。"))
@@ -1181,14 +1142,14 @@ struct VaultForm: View {
            let algorithm = DeviceEnvelopeAlgorithm(rawValue: enrollment.algorithmIdentifier) {
             biometricAlgorithm = algorithm
         }
-        if let value = panel.initialEntry(suggestedTag: suggestedTag, mfa: mfaContext) {
+        if let value = panel.initialEntry(suggestedTag: suggestedTag) {
             initialEntry = value
             tagDraft = EntryTagDraft(selected: value.tags)
             kind = value.kind
             certificate = value.sshCertificate ?? ""
             hardware = value.hardware ?? HardwareInventory()
             service = value.uri ?? value.service ?? ""
-            note = value.note ?? ""
+            otp = value.otp ?? ""
             name = value.title
             username = value.username
             text = value.hasPrivateKey || value.kind == .seed ? "" : value.secret
@@ -1262,19 +1223,22 @@ struct VaultForm: View {
             }
             do {
                 var secret = savedSecret
+                let trimmedOTP = otp.trimmingCharacters(in: .whitespacesAndNewlines)
                 switch kind {
-                case .totp: _ = try TimeCode(text)
+                case .login:
+                    if !trimmedOTP.isEmpty { _ = try TimeCode(trimmedOTP) }
                 case .sshPublic: _ = try SSHPublicIdentity(text)
                 case .ssh: _ = try SSHIdentity(savedSecret).certificateBlob(certificate)
                 case .seed: secret = try Mnemonic.validate(text).joined(separator: " ")
                 case .environment: _ = try EnvironmentSet.summary(text)
                 default: break
                 }
-                var entry = Entry(kind: kind, title: name, username: [.login, .totp, .passkey].contains(kind) ? username : "", secret: kind == .hardware ? "" : secret)
+                var entry = Entry(kind: kind, title: name, username: [.login, .passkey].contains(kind) ? username : "", secret: kind == .hardware ? "" : secret)
                 entry.tags = editedTags
                 if kind.isCredential {
-                    try entry.setCredentialDetails(uri: service, note: note)
-                } else if [.totp, .passkey].contains(kind), !service.isEmpty {
+                    try entry.setCredentialDetails(uri: service)
+                    if kind == .login, !trimmedOTP.isEmpty { entry.otp = trimmedOTP }
+                } else if kind == .passkey, !service.isEmpty {
                     entry.service = try CredentialDomain.normalize(service)
                 }
                 if case .edit(_, let versions) = panel { entry.isFavorite = versions.first?.value?.isFavorite == true }

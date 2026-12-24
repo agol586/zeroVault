@@ -1797,7 +1797,7 @@ final class WorkspaceIntegrationTests: XCTestCase {
         let item = UUID()
         model.panel = .edit(item, [])
         let form = VaultForm(presentation: try XCTUnwrap(model.presentation), model: model,
-                             biometricEnrollment: .constant(nil), suggestedTag: nil, mfaContext: nil, onSave: { _ in })
+                             biometricEnrollment: .constant(nil), suggestedTag: nil, onSave: { _ in })
         XCTAssertTrue(form.isCurrent)
         model.runEntryEdit(session: session) { _ in XCTFail("The old draft must not be written") }
         model.panel = .edit(item, [])

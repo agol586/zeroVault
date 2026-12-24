@@ -223,59 +223,54 @@ final class MenuTests: XCTestCase {
         let model = try await unlockedMenuModel(clipboard: board)
         defer { model.lock() }
         let session = try XCTUnwrap(model.session)
-        func row(_ kind: Entry.Kind, _ value: String) -> Revision {
-            var entry = Entry(kind: kind, title: "Mock", username: "alex", secret: value)
-            entry.service = "mock.example"
-            return Revision(id: UUID(), item: UUID(), parents: [], value: entry)
-        }
         let seed = "JBSWY3DPEHPK3PXP"
-        let login = row(.login, "mock")
-        let factor = row(.totp, seed)
-        model.heads = [login, factor]
+        var entry = Entry(kind: .login, title: "Mock", username: "alex", secret: "mock")
+        entry.service = "mock.example"
+        entry.otp = seed
+        let login = Revision(id: UUID(), item: UUID(), parents: [], value: entry)
+        model.heads = [login]
         let token = try TimeCode(seed)
         let next = token.expiration(at: .now.addingTimeInterval(Double(token.period)))
         XCTAssertTrue(board.setString("existing", forType: .string))
-        for source in [factor, login] {
-            XCTAssertFalse(model.copyTimeCode(token.code(at: next), expiresAt: token.expiration(at: next),
-                                               session: session, source: source, factorID: factor.id))
-            XCTAssertFalse(model.copyTimeCode("invalid", expiresAt: token.expiration(at: .now),
-                                               session: session, source: source, factorID: factor.id))
-            XCTAssertEqual(board.string(forType: .string), "existing")
-            XCTAssertNil(model.clipboardChange)
-        }
+        XCTAssertFalse(model.copyTimeCode(token.code(at: next), expiresAt: token.expiration(at: next),
+                                           session: session, source: login, factorID: login.id))
+        XCTAssertFalse(model.copyTimeCode("invalid", expiresAt: token.expiration(at: .now),
+                                           session: session, source: login, factorID: login.id))
+        XCTAssertEqual(board.string(forType: .string), "existing")
+        XCTAssertNil(model.clipboardChange)
     }
 
     func testOpenMenuCannotCopyAReplacedAuthenticator() async throws {
         let model = try await unlockedMenuModel()
         defer { model.lock() }
         let item = UUID()
-        func row(_ kind: Entry.Kind, item: UUID, secret: String) -> Revision {
-            var entry = Entry(kind: kind, title: "Mock", username: "alex", secret: secret)
+        func loginRow(item: UUID, otp: String) -> Revision {
+            var entry = Entry(kind: .login, title: "Mock", username: "alex", secret: "mock")
             entry.service = "mock.example"
+            entry.otp = otp
             return Revision(id: UUID(), item: item, parents: [], value: entry)
         }
-        let login = row(.login, item: UUID(), secret: "mock")
-        let original = row(.totp, item: item, secret: "JBSWY3DPEHPK3PXP")
-        let replacement = row(.totp, item: item, secret: "otpauth://totp/mock?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=8")
-        model.heads = [login, original]
-        let actions = menu(VaultWindow(model: model).entryContextMenu(group: (login.item, [login])))
+        let original = loginRow(item: item, otp: "JBSWY3DPEHPK3PXP")
+        let replacement = loginRow(item: item, otp: "otpauth://totp/mock?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=8")
+        model.heads = [original]
+        let actions = menu(VaultWindow(model: model).entryContextMenu(group: (item, [original])))
         let index = try XCTUnwrap(actions.items.firstIndex { $0.title == L("复制动态验证码") })
         let session = try XCTUnwrap(model.session)
         let overwritten = Revision(id: original.id, item: item, parents: [], value: replacement.value)
-        model.heads = [login, overwritten]
+        model.heads = [overwritten]
         actions.performActionForItem(at: index)
         XCTAssertEqual(model.clipboardSeconds, 0)
-        model.heads = [login, replacement]
+        model.heads = [replacement]
         XCTAssertFalse(model.copyTimeCode("000000", expiresAt: Date().addingTimeInterval(30), session: session,
-                                          source: login, factorID: original.id))
+                                          source: replacement, factorID: original.id))
         XCTAssertFalse(model.copyTimeCode("000000", expiresAt: Date().addingTimeInterval(30), session: session,
                                           source: original, factorID: original.id))
         actions.performActionForItem(at: index)
         XCTAssertEqual(model.clipboardSeconds, 0)
-        model.heads = [login, original]
+        model.heads = [original]
         actions.performActionForItem(at: index)
         XCTAssertGreaterThan(model.clipboardSeconds, 0)
-        model.heads = [login, original, replacement]
+        model.heads = [original, replacement]
         XCTAssertEqual(model.clipboardSeconds, 0)
     }
 
@@ -639,14 +634,13 @@ extension MenuTests {
             for kind in [Entry.Kind.secret, .login] {
                 var entry = Entry(kind: kind, title: "Mock project", username: kind == .login ? "mock-user" : "",
                                   secret: kind == .login ? "mock-password" : "mock-secret\nmock-second")
-                try entry.setCredentialDetails(uri: "https://mock.example/teams/development/project/portal",
-                                               note: "Mock project\nDevelopment only")
+                try entry.setCredentialDetails(uri: "https://mock.example/teams/development/project/portal")
                 let row = Revision(id: UUID(), item: UUID(), parents: [], value: entry)
                 model.heads = [row]
                 model.itemID = row.item
                 model.panel = .edit(row.item, [row])
                 let form = VaultForm(presentation: try XCTUnwrap(model.presentation), model: model,
-                                     biometricEnrollment: .constant(nil), suggestedTag: nil, mfaContext: nil, onSave: { _ in })
+                                     biometricEnrollment: .constant(nil), suggestedTag: nil, onSave: { _ in })
                 let controller = NSHostingController(rootView: form.environment(\.scenePhase, .active))
                 let window = NSWindow(contentViewController: controller)
                 window.setContentSize(NSSize(width: 490, height: 570))
@@ -656,7 +650,7 @@ extension MenuTests {
                 let inputs = views.compactMap { $0 as? NSTextField }
                 XCTAssertTrue(inputs.contains { $0.stringValue == entry.title })
                 XCTAssertTrue(inputs.contains { $0.stringValue == entry.uri })
-                XCTAssertEqual(inputs.filter { $0 is NSSecureTextField }.count, kind == .login ? 1 : 0)
+                XCTAssertEqual(inputs.filter { $0 is NSSecureTextField }.count, kind == .login ? 2 : 0)
                 XCTAssertFalse(inputs.contains { !($0 is NSSecureTextField) && $0.stringValue.contains(entry.secret) })
                 XCTAssertFalse(views.compactMap { $0 as? NSTextView }.contains { $0.string.contains(entry.secret) })
                 model.panel = nil
