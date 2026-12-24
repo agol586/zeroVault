@@ -304,7 +304,7 @@ struct VaultForm: View {
     @State private var sshFileTarget = SSHFileTarget.privateKey
     @State private var sshImport: SSHFileImport?
     @State private var sshKeySource = SSHKeySource.generate
-    @State private var sshAlgorithm = SSHAlgorithm.ed25519
+    @State private var sshAlgorithm = SSHAlgorithm.ecdsa
     @State private var hardwareSSH = false
     @State private var hardwareSSHAlgorithm = HardwareSSHAlgorithm.p256
     @State private var signingPolicy = VaultStore.defaultHardwareSSHPolicy
@@ -845,6 +845,7 @@ struct VaultForm: View {
         if choice == .ssh {
             sshKeySource = .generate
             signingPolicy = VaultStore.defaultHardwareSSHPolicy
+            sshAlgorithm = .ecdsa
             hardwareSSHAlgorithm = .p256
             hardwareSSH = VaultStore.localAuthenticationAvailable
         }
