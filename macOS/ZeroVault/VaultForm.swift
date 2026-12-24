@@ -421,32 +421,28 @@ struct VaultForm: View {
                 }
             }
         case .importKey:
-            VStack(alignment: .leading, spacing: 8) {
-                VaultFormField(L("私钥"), text: $text, prompt: L("粘贴私钥"), kind: .secret, fieldIdentifier: "ssh.import.privateKey")
-                    .focused($focusedField, equals: .secret)
-                HStack {
-                    Spacer()
-                    Button(L("从文件导入私钥…")) { sshFileTarget = .privateKey; choosingSSHFile = true }
-                        .buttonStyle(.bordered)
+            VaultFormField(L("私钥"), text: $text, prompt: L("粘贴私钥"), kind: .secret, fieldIdentifier: "ssh.import.privateKey") {
+                VaultIconAction(L("从文件导入私钥…"), systemImage: "square.and.arrow.down") {
+                    sshFileTarget = .privateKey
+                    choosingSSHFile = true
                 }
             }
+            .focused($focusedField, equals: .secret)
         }
     }
 
     @ViewBuilder private var sshCertificateFields: some View {
         DisclosureGroup(L("OpenSSH 用户证书（可选）")) {
-            VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 6) {
                 TextField(L("粘贴证书内容"), text: $certificate, prompt: Text(L("粘贴证书内容")), axis: .vertical)
                     .labelsHidden()
                     .lineLimit(2...4)
                     .multilineTextAlignment(.leading)
                     .vaultPlainTextInput()
                     .textFieldStyle(.roundedBorder)
-                HStack {
-                    Spacer()
-                    Button(L("从文件导入配套证书…")) { sshFileTarget = .certificate; choosingSSHFile = true }
-                        .buttonStyle(.bordered)
-                        .disabled(savedSecret.isEmpty)
+                VaultIconAction(L("从文件导入配套证书…"), systemImage: "square.and.arrow.down") {
+                    sshFileTarget = .certificate
+                    choosingSSHFile = true
                 }
             }
         }
@@ -933,13 +929,17 @@ struct VaultForm: View {
                 .font(.footnote).foregroundStyle(.secondary)
         case .seed: walletEditor
         case .sshPublic:
-            TextField(L("OpenSSH 公钥或用户证书"), text: $text, prompt: Text(L("OpenSSH 公钥或用户证书")), axis: .vertical)
-                .labelsHidden()
-                .multilineTextAlignment(.leading)
-                .lineLimit(2...6)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            Button(L("从文件导入…")) { sshFileTarget = .publicKey; choosingSSHFile = true }
-                .buttonStyle(.bordered)
+            HStack(alignment: .top, spacing: 6) {
+                TextField(L("OpenSSH 公钥或用户证书"), text: $text, prompt: Text(L("OpenSSH 公钥或用户证书")), axis: .vertical)
+                    .labelsHidden()
+                    .multilineTextAlignment(.leading)
+                    .lineLimit(2...6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                VaultIconAction(L("从文件导入…"), systemImage: "square.and.arrow.down") {
+                    sshFileTarget = .publicKey
+                    choosingSSHFile = true
+                }
+            }
         case .ssh:
             if let existingKey {
                 LabeledContent(L("私钥"), value: L("只读"))
