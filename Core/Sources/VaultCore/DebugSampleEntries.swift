@@ -58,14 +58,23 @@ private func debugSampleEntries() throws -> [Entry] {
         Entry(kind: .secret, title: "发布检查清单 · Release checklist", secret: "# 准备\n\n- 核对配置\n- 运行测试\n\n## 验收\n\n" + longNote),
         Entry(kind: .sharedNote, title: "交接便签", secret: "同名条目，用于核对选择、搜索与编辑。"),
         Entry(kind: .sharedNote, title: "跨地区上线交接与恢复演练记录 · Zürich / 東京 / São Paulo", secret: "联系人：测试团队 🧪"),
-        account(.login, "工程账号", user: "dev", secret: LoginPasswordGenerator.generate(includingSymbols: true)),
-        account(.login, "有两个验证器的账号", user: "ops", secret: "demo-reused"),
+        {
+            var login = account(.login, "工程账号", user: "dev", secret: LoginPasswordGenerator.generate(includingSymbols: true))
+            login.otp = base32
+            return login
+        }(),
+        {
+            var login = account(.login, "运维账号", user: "ops", secret: "demo-reused")
+            login.otp = "otpauth://totp/Ops-A?secret=\(base32)&algorithm=SHA256&digits=8&period=60"
+            return login
+        }(),
         account(.login, "备用账号", user: "backup", secret: "demo-reused"),
         Entry(kind: .login, title: "本地设备登录", secret: "demo-local"),
-        account(.totp, "工程账号验证码", user: "dev", secret: base32),
-        account(.totp, "运维验证器 A", user: "ops", secret: "otpauth://totp/Ops-A?secret=\(base32)&algorithm=SHA256&digits=8&period=60"),
-        account(.totp, "运维验证器 B", user: "ops", secret: "otpauth://totp/Ops-B?secret=MZXW6YTBOI&algorithm=SHA512"),
-        Entry(kind: .totp, title: "独立验证器", secret: "MFRGGZDFMZTWQ2LK"),
+        {
+            var login = Entry(kind: .login, title: "独立验证器", secret: "")
+            login.otp = "MFRGGZDFMZTWQ2LK"
+            return login
+        }(),
         Entry(kind: .environment, title: "单变量环境", secret: "APP_MODE=demo"),
         Entry(kind: .environment, title: "集成测试环境", secret: "# Synthetic fixture\nAPI_URL=https://\(domain)/v1\nREGION=本地测试\nOPTIONAL=\nFILTER=name=value"),
         Entry(kind: .secret, title: "只读 API Token", secret: "demo_read_\(batch)"),
@@ -73,7 +82,7 @@ private func debugSampleEntries() throws -> [Entry] {
     ]
 
     var credential = Entry(kind: .secret, title: "开发服务", secret: "mock_first\nmock_second")
-    try credential.setCredentialDetails(uri: "https://\(domain)/v1", note: "仅用于本机演示")
+    try credential.setCredentialDetails(uri: "https://\(domain)/v1")
     entries.append(credential)
 
     var inventory = HardwareInventory()

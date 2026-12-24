@@ -4,33 +4,26 @@ import Darwin
 @testable import VaultCore
 
 final class DeveloperTests: XCTestCase {
-    func testMFAMatchesAnExactSavedAccount() throws {
-        func row(kind: Entry.Kind, user: String, host: String, secret: String) -> Revision {
-            var entry = Entry(kind: kind, title: user, username: user, secret: secret)
+    func testMFAMatchesEmbeddedOTPAndPasskeys() throws {
+        func loginRow(user: String, host: String, secret: String, otp: String? = nil) -> Revision {
+            var entry = Entry(kind: .login, title: user, username: user, secret: secret)
             entry.service = host
+            entry.otp = otp
             return Revision(id: UUID(), item: UUID(), parents: [], value: entry)
         }
-        let login = row(kind: .login, user: "alex", host: "example.test", secret: "synthetic")
-        let other = row(kind: .login, user: "blair", host: "example.test", secret: "synthetic")
-        let factor = row(kind: .totp, user: "alex", host: "example.test", secret: "JBSWY3DPEHPK3PXP")
-        let bad = row(kind: .totp, user: "blair", host: "example.test", secret: "!")
-        XCTAssertEqual(PasswordAudit.loginsWithoutSavedMFA([login, other, factor, bad]), [other])
-        let heads = [login, other, factor, bad]
-        XCTAssertEqual(PasswordAudit.timeCode(for: login, in: heads)?.revisionID, factor.id)
-        XCTAssertEqual(PasswordAudit.timeCode(for: factor, in: heads)?.revisionID, factor.id)
-        XCTAssertNil(PasswordAudit.timeCode(for: bad, in: heads))
-        let replaced = Revision(id: factor.id, item: factor.item, parents: [], value: bad.value)
-        XCTAssertNil(PasswordAudit.timeCode(for: replaced, in: heads))
-        XCTAssertNil(PasswordAudit.timeCode(for: other, in: heads))
-        let composed = row(kind: .login, user: "caf\u{e9}", host: "example.test", secret: "mock")
-        let decomposed = row(kind: .totp, user: "cafe\u{301}", host: "example.test", secret: "JBSWY3DPEHPK3PXP")
-        XCTAssertNil(PasswordAudit.timeCode(for: composed, in: [composed, decomposed]))
-        XCTAssertEqual(PasswordAudit.loginsWithoutSavedMFA([composed, decomposed]), [composed])
-        let duplicate = Revision(id: UUID(), item: UUID(), parents: [], value: factor.value)
-        XCTAssertNil(PasswordAudit.timeCode(for: login, in: heads + [duplicate]))
-        let conflict = Revision(id: UUID(), item: factor.item, parents: [], value: factor.value)
-        XCTAssertNil(PasswordAudit.timeCode(for: login, in: heads + [conflict]))
-        XCTAssertNil(PasswordAudit.timeCode(for: factor, in: heads + [conflict]))
+        let withOTP = loginRow(user: "alex", host: "example.test", secret: "synthetic", otp: "JBSWY3DPEHPK3PXP")
+        let badOTP = loginRow(user: "blair", host: "example.test", secret: "synthetic", otp: "!")
+        let noOTP = loginRow(user: "casey", host: "example.test", secret: "synthetic")
+        let heads = [withOTP, badOTP, noOTP]
+        XCTAssertEqual(PasswordAudit.loginsWithoutSavedMFA(heads), [badOTP, noOTP])
+        XCTAssertEqual(PasswordAudit.timeCode(for: withOTP, in: heads)?.revisionID, withOTP.id)
+        XCTAssertNil(PasswordAudit.timeCode(for: badOTP, in: heads))
+        XCTAssertNil(PasswordAudit.timeCode(for: noOTP, in: heads))
+        let conflict = Revision(id: UUID(), item: withOTP.item, parents: [], value: withOTP.value)
+        XCTAssertNil(PasswordAudit.timeCode(for: withOTP, in: heads + [conflict]))
+
+        let otpOnly = loginRow(user: "mfa", host: "example.test", secret: "", otp: "JBSWY3DPEHPK3PXP")
+        XCTAssertTrue(PasswordAudit.findings([otpOnly]).isEmpty)
     }
 
     func testMFASetupRequiresTheSameAccountAsTheAudit() throws {

@@ -70,14 +70,13 @@ public struct Box: Identifiable, Codable, Hashable, Sendable {
 
 public struct Entry: Codable, Equatable, Sendable {
     public enum Kind: String, Codable, Sendable, CaseIterable {
-        case secret, login, totp, passkey, ssh, sshPublic, environment, seed, hardware, sharedNote
+        case secret, login, passkey, ssh, sshPublic, environment, seed, hardware, sharedNote
         public var isCredential: Bool { self == .secret || self == .login }
 
         public var label: String {
             switch self {
             case .sharedNote: "共享笔记草稿"
             case .login: "登录凭据"
-            case .totp: "动态验证码"
             case .hardware: "实体密钥"
             case .environment: "环境变量集"
             case .ssh: "SSH 私钥"
@@ -93,16 +92,15 @@ public struct Entry: Codable, Equatable, Sendable {
     public var username: String
     public var service: String?
     public private(set) var uri: String?
-    public private(set) var note: String?
+    public var otp: String?
 
     /// A reference URI never grants a capability. Only Login associates a host with AutoFill.
-    public mutating func setCredentialDetails(uri input: String, note: String) throws {
+    public mutating func setCredentialDetails(uri input: String) throws {
         guard kind.isCredential else { throw VaultError.invalid }
         let address = input.trimmingCharacters(in: .whitespacesAndNewlines)
         let domain = try kind.credentialDomain(for: address)
         service = domain
         uri = address.isEmpty ? nil : address
-        self.note = note.isEmpty ? nil : note
     }
 
     public var credentialAddress: String? { uri ?? (kind == .login ? service : nil) }
@@ -175,14 +173,14 @@ public struct Entry: Codable, Equatable, Sendable {
 
 extension Entry {
     private enum CodingKeys: String, CodingKey {
-        case kind, title, username, service, uri, note, labels, favorite, sshCertificate, sshComment, walletAddresses, walletRecoveryVerified, hardware, secret
+        case kind, title, username, service, uri, otp, labels, favorite, sshCertificate, sshComment, walletAddresses, walletRecoveryVerified, hardware, secret
     }
 
     private func validateStorage() throws {
         if let uri {
             guard kind.isCredential, try kind.credentialDomain(for: uri) == service else { throw VaultError.invalid }
         }
-        if note != nil && !kind.isCredential { throw VaultError.invalid }
+        if otp != nil && kind != .login { throw VaultError.invalid }
         if kind == .passkey { _ = try VaultPasskey(entry: self) }
         // Never expose an opaque device archive as editable recovery text.
         if kind == .hardware, let hardware, hardware.serial == "SEP",
@@ -197,7 +195,7 @@ extension Entry {
         username = try values.decode(String.self, forKey: .username)
         service = try values.decodeIfPresent(String.self, forKey: .service)
         uri = try values.decodeIfPresent(String.self, forKey: .uri)
-        note = try values.decodeIfPresent(String.self, forKey: .note)
+        otp = try values.decodeIfPresent(String.self, forKey: .otp)
         labels = try values.decodeIfPresent([String].self, forKey: .labels)
         favorite = try values.decodeIfPresent(Bool.self, forKey: .favorite)
         sshCertificate = try values.decodeIfPresent(String.self, forKey: .sshCertificate)
@@ -221,7 +219,7 @@ extension Entry {
         try values.encode(secret, forKey: .secret)
         try values.encodeIfPresent(service, forKey: .service)
         try values.encodeIfPresent(uri, forKey: .uri)
-        try values.encodeIfPresent(note, forKey: .note)
+        try values.encodeIfPresent(otp, forKey: .otp)
         try values.encodeIfPresent(hardware, forKey: .hardware)
         try values.encodeIfPresent(sshCertificate, forKey: .sshCertificate)
         try values.encodeIfPresent(sshComment, forKey: .sshComment)

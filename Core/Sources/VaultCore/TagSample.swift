@@ -47,12 +47,8 @@ extension VaultStore {
             var login = Entry(kind: .login, title: name, username: user + "@example.test", secret: "synthetic-" + user)
             login.service = domain
             login.isFavorite = user == "alex"
+            if user == "alex" { login.otp = "JBSWY3DPEHPK3PXP" }
             try await store.save(login, item: UUID(), parents: [], session: session)
-            if user == "alex" {
-                var factor = Entry(kind: .totp, title: "GitHub · MFA", username: login.username, secret: "JBSWY3DPEHPK3PXP")
-                factor.service = domain
-                try await store.save(factor, item: UUID(), parents: [], session: session)
-            }
         }
         var ssh = Entry(kind: .ssh, title: "Deploy Homelab Cluster (Ed25519)", secret: try SSHIdentity.generate(.ed25519))
         ssh.sshComment = "homelab.example.test"

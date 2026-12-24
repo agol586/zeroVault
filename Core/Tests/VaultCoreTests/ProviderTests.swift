@@ -96,13 +96,14 @@ final class ProviderTests: XCTestCase {
         let address = "https://Mock.example:8443/project"
         var secret = Entry(kind: .secret, title: "Mock text", secret: "  mock\n第二行\r\nmock\t \n")
         var login = Entry(kind: .login, title: "Mock login", username: "mock", secret: "mock password")
-        try secret.setCredentialDetails(uri: address, note: "mock\nnote")
-        try login.setCredentialDetails(uri: address, note: "mock login note")
+        login.otp = "JBSWY3DPEHPK3PXP"
+        try secret.setCredentialDetails(uri: address)
+        try login.setCredentialDetails(uri: address)
         XCTAssertNil(secret.service)
         XCTAssertEqual(login.service, "mock.example")
         XCTAssertEqual(login.autoFillPayload.service, "mock.example")
+        XCTAssertEqual(login.autoFillPayload.otp, "JBSWY3DPEHPK3PXP")
         XCTAssertNil(login.autoFillPayload.uri)
-        XCTAssertNil(login.autoFillPayload.note)
         for entry in [secret, login] {
             try await source.save(entry, item: UUID(), parents: [], session: original)
         }
@@ -119,24 +120,22 @@ final class ProviderTests: XCTestCase {
         let device = DeviceEnvelope(version: 1, boxID: box.id, protectedKey: Data(), peer: Data(), wrapped: Data())
         try await target.refreshPublishedCredentials(active, fresh: ProviderEnrollment(key: .init(size: .bits256), device: device))
         let ids = try provider.identities()
-        XCTAssertEqual(ids.map(\.kind), [.login])
-        XCTAssertEqual(ids.map(\.domain), ["mock.example"])
+        XCTAssertEqual(Set(ids.map(\.kind)), [.login, .totp])
+        XCTAssertEqual(Set(ids.map(\.domain)), ["mock.example"])
     }
 
     func testCredentialAddressValidationAndRemoval() throws {
         var login = Entry(kind: .login, title: "Mock", secret: "mock")
-        try login.setCredentialDetails(uri: " Mock.example ", note: "mock")
+        try login.setCredentialDetails(uri: " Mock.example ")
         for invalid in ["not a domain", "https://user:mock@mock.example", "https://", "app://mock"] {
-            XCTAssertThrowsError(try login.setCredentialDetails(uri: invalid, note: "changed"))
+            XCTAssertThrowsError(try login.setCredentialDetails(uri: invalid))
             XCTAssertEqual(login.service, "mock.example")
-            XCTAssertEqual(login.note, "mock")
         }
-        try login.setCredentialDetails(uri: "", note: "")
+        try login.setCredentialDetails(uri: "")
         XCTAssertNil(login.uri)
         XCTAssertNil(login.service)
-        XCTAssertNil(login.note)
         var secret = Entry(kind: .secret, title: "Mock", secret: "mock")
-        try secret.setCredentialDetails(uri: "app://mock/key", note: "")
+        try secret.setCredentialDetails(uri: "app://mock/key")
         XCTAssertEqual(secret.uri, "app://mock/key")
         XCTAssertNil(secret.service)
     }

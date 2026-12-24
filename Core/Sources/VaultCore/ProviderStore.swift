@@ -4,16 +4,20 @@ import LocalAuthentication
 import AuthenticationServices
 
 public struct ProviderIdentity: Codable, Equatable, Sendable, Identifiable {
+    public enum Kind: String, Codable, Hashable, Sendable {
+        case login, totp, passkey
+    }
+
     public let box: Box
     public let item: UUID
     public let revision: UUID
-    public let kind: Entry.Kind
+    public let kind: Kind
     public let domain: String
     public let user: String
     public let credentialID: Data?
     public let userHandle: Data?
     let passkeyAlgorithmIdentifier: Int?
-    public var id: String { box.id.uuidString + "/" + revision.uuidString }
+    public var id: String { box.id.uuidString + "/" + revision.uuidString + "/" + kind.rawValue }
 
     fileprivate var hasSupportedAlgorithm: Bool {
         guard kind == .passkey else { return true }
@@ -23,11 +27,12 @@ public struct ProviderIdentity: Codable, Equatable, Sendable, Identifiable {
 }
 
 extension Entry {
-    // The extension needs the login domain and credentials, never the URI, note or tags.
+    // The extension needs the login domain and credentials, never the URI or tags.
     var autoFillPayload: Entry {
         guard kind == .login else { return self }
         var login = Entry(kind: .login, title: title, username: username, secret: secret)
         login.service = service
+        login.otp = otp
         return login
     }
 }
@@ -148,22 +153,45 @@ public final class ProviderStore: Sendable {
         guard algorithm != nil || !supportsEnvelope(device) else { return nil }
         return (try hostKey(old, vek: vek), old.device)
     }
-    private func candidate(_ r: Revision, box: Box) throws -> (identity: ProviderIdentity, entry: Entry)? {
-        guard let entry = r.value, [.login,.totp,.passkey].contains(entry.kind), let service = entry.service else { return nil }
-        let passkey = try entry.kind == .passkey ? VaultPasskey(entry: entry) : nil
-        guard passkey?.isAvailableOnThisDevice != false else { return nil }
-        let identity = try ProviderIdentity(box: box, item: r.item, revision: r.id, kind: entry.kind,
-                                            domain: CredentialDomain.normalize(service), user: entry.username,
-                                            credentialID: passkey?.credentialID, userHandle: passkey?.userHandle,
-                                            passkeyAlgorithmIdentifier: passkey?.algorithmIdentifier)
-        return (identity, entry.autoFillPayload)
+    private func candidates(_ r: Revision, box: Box) throws -> [(identity: ProviderIdentity, entry: Entry)] {
+        guard let entry = r.value, let service = entry.service else { return [] }
+        let domain = try CredentialDomain.normalize(service)
+        switch entry.kind {
+        case .login:
+            let payload = entry.autoFillPayload
+            var results: [(identity: ProviderIdentity, entry: Entry)] = []
+            if !entry.secret.isEmpty {
+                let identity = ProviderIdentity(box: box, item: r.item, revision: r.id, kind: .login,
+                                                domain: domain, user: entry.username,
+                                                credentialID: nil, userHandle: nil, passkeyAlgorithmIdentifier: nil)
+                results.append((identity, payload))
+            }
+            if let otp = entry.otp, (try? TimeCode(otp)) != nil {
+                let identity = ProviderIdentity(box: box, item: r.item, revision: r.id, kind: .totp,
+                                                domain: domain, user: entry.username,
+                                                credentialID: nil, userHandle: nil, passkeyAlgorithmIdentifier: nil)
+                results.append((identity, payload))
+            }
+            return results
+        case .passkey:
+            let passkey = try VaultPasskey(entry: entry)
+            guard passkey.isAvailableOnThisDevice else { return [] }
+            let identity = ProviderIdentity(box: box, item: r.item, revision: r.id, kind: .passkey,
+                                            domain: domain, user: entry.username,
+                                            credentialID: passkey.credentialID, userHandle: passkey.userHandle,
+                                            passkeyAlgorithmIdentifier: passkey.algorithmIdentifier)
+            return [(identity, entry)]
+        default:
+            return []
+        }
     }
     private func decrypt(_ row: ProviderEntry, key: SymmetricKey) throws -> (entry: Entry, passkey: VaultPasskey?) {
         let identity = row.identity
         var clear = try Cipher.open(row.sealed, key: key, domain: "provider-entry/1/" + identity.id)
         defer { clear.resetBytes(in: 0..<clear.count) }
         let entry = try JSONDecoder().decode(Entry.self, from: clear)
-        guard entry.kind == identity.kind, entry.username.utf8.elementsEqual(identity.user.utf8),
+        let expectedKind: Entry.Kind = identity.kind == .passkey ? .passkey : .login
+        guard entry.kind == expectedKind, entry.username.utf8.elementsEqual(identity.user.utf8),
               let service = entry.service, try CredentialDomain.normalize(service) == identity.domain
         else { throw VaultError.authentication }
         let passkey = try entry.kind == .passkey ? VaultPasskey(entry: entry) : nil
@@ -261,7 +289,7 @@ public final class ProviderStore: Sendable {
                 }
             }
             let revision = try Revision(id: UUID(), item: UUID(), parents: [], value: passkey.entry(user: user))
-            guard let candidate = try candidate(revision, box: box) else { throw VaultError.invalid }
+            guard let candidate = try candidates(revision, box: box).first else { throw VaultError.invalid }
             current.entries.append(try ProviderEntry(identity: candidate.identity, entry: candidate.entry, key: key, pending: true))
             current.generation = UUID()
             try write(current, db: db)
@@ -293,11 +321,11 @@ public final class ProviderStore: Sendable {
             throw VaultError.changed
         }
         let groups = Dictionary(grouping: heads, by: \.item)
-        let candidates = try groups.values.compactMap { group in
-            group.count == 1 ? try candidate(group[0], box: box) : nil
+        let candidates = try groups.values.flatMap { group in
+            group.count == 1 ? try candidates(group[0], box: box) : []
         }
         if fresh == nil, let old, old.suspension == nil, !old.entries.contains(where: \.pending),
-           Set(candidates.map { $0.identity.revision }) == Set(old.entries.map { $0.identity.revision }) { return }
+           Set(candidates.map { $0.identity.id }) == Set(old.entries.map { $0.identity.id }) { return }
         let rows = try candidates.map {
             try ProviderEntry(identity: $0.identity, entry: $0.entry, key: key, pending: false)
         }
@@ -406,7 +434,6 @@ public final class ProviderStore: Sendable {
         case .passkey:
             guard let id = item.credentialID, let handle = item.userHandle else { return nil }
             return ASPasskeyCredentialIdentity(relyingPartyIdentifier: item.domain, userName: item.user, credentialID: id, userHandle: handle, recordIdentifier: item.id)
-        default: return nil
         }
     }
 }

@@ -30,39 +30,27 @@ public enum PasswordAudit {
         return (account.domain, String(decoding: account.username, as: UTF8.self))
     }
 
-    /// Both direct and account-linked codes require one unchanged source revision.
+    /// An embedded TOTP code requires one unchanged source revision.
     public static func timeCode(for source: Revision, in heads: [Revision]) -> (revisionID: UUID, token: TimeCode)? {
-        guard let entry = source.value, entry.kind == .login || entry.kind == .totp else { return nil }
+        guard let entry = source.value, entry.kind == .login, let raw = entry.otp,
+              let token = try? TimeCode(raw) else { return nil }
         let groups = Dictionary(grouping: heads, by: \.item)
         guard groups[source.item] == [source] else { return nil }
-        if entry.kind == .totp {
-            guard let token = try? TimeCode(entry.secret) else { return nil }
-            return (source.id, token)
-        }
-        guard let account = Account(entry) else { return nil }
-        var match: Revision?
-        for revisions in groups.values {
-            guard revisions.count == 1, let candidate = revisions.first, let token = candidate.value,
-                  token.kind == .totp, Account(token) == account else { continue }
-            guard match == nil else { return nil }
-            match = candidate
-        }
-        guard let match, let value = match.value, let token = try? TimeCode(value.secret) else { return nil }
-        return (match.id, token)
+        return (source.id, token)
     }
 
-    /// An exact account match keeps another user's authenticator on the same host from satisfying the check.
+    /// An exact account match keeps another user's passkey on the same host from satisfying the check.
     public static func loginsWithoutSavedMFA(_ heads: [Revision]) -> [Revision] {
         let usable = Dictionary(grouping: heads, by: \.item).values.compactMap { $0.count == 1 ? $0.first : nil }
-        let factors = Set(usable.compactMap { revision -> Account? in
-            guard let value = revision.value, value.kind == .totp || value.kind == .passkey else { return nil }
-            if value.kind == .totp, (try? TimeCode(value.secret)) == nil { return nil }
-            if value.kind == .passkey, (try? VaultPasskey(entry: value)) == nil { return nil }
+        let passkeys = Set(usable.compactMap { revision -> Account? in
+            guard let value = revision.value, value.kind == .passkey,
+                  (try? VaultPasskey(entry: value)) != nil else { return nil }
             return Account(value)
         })
         return usable.filter { revision in
             guard let entry = revision.value, entry.kind == .login else { return false }
-            return Account(entry).map { !factors.contains($0) } ?? true
+            if let raw = entry.otp, (try? TimeCode(raw)) != nil { return false }
+            return Account(entry).map { !passkeys.contains($0) } ?? true
         }.sorted { ($0.value?.title ?? "").localizedStandardCompare($1.value?.title ?? "") == .orderedAscending }
     }
 
@@ -97,6 +85,7 @@ public enum PasswordAudit {
     public static func findings(_ heads: [Revision]) -> [PasswordFinding] {
         let entries = heads.compactMap { r -> (Revision, Entry, Data)? in
             guard let e = r.value, e.kind == .login else { return nil }
+            if e.secret.isEmpty, let raw = e.otp, (try? TimeCode(raw)) != nil { return nil }
             return (r, e, Data(SHA256.hash(data: Data(e.secret.utf8))))
         }
         let groups = Dictionary(grouping: entries, by: { $0.2 }).mapValues { Set($0.map { $0.0.item }).count }

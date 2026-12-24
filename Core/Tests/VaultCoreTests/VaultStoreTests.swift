@@ -27,7 +27,8 @@ final class VaultStoreTests: XCTestCase {
             case .sshPublic: _ = try SSHPublicIdentity(entry.secret)
             case .passkey: _ = try VaultPasskey(entry: entry)
             case .environment: _ = try EnvironmentSet.parse(entry.secret)
-            case .totp: _ = try TimeCode(entry.secret)
+            case .login:
+                if let otp = entry.otp { _ = try TimeCode(otp) }
             case .seed:
                 _ = try Mnemonic.validate(entry.secret)
                 XCTAssertFalse(entry.hasWalletRecoveryVerification)
