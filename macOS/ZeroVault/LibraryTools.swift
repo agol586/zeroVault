@@ -231,36 +231,59 @@ struct CredentialValueField: View {
             .disabled(password.isEmpty)
     }
 
-    var body: some View {
-        if isLogin {
-            VaultFormField(L("密码"), text: $password, prompt: L("输入密码"), kind: .newPassword,
-                           revealable: true, revealLabel: L("密码"), fieldIdentifier: "entry.password") {
-                copyButton
-            }
-        } else {
-            SensitiveTextEditor(.secret, text: $password, isNew: isNew) { copyButton }
-        }
-        if isLogin, let assessment = PasswordStrengthAssessment.evaluate(password) {
-            let tint = contrast == .increased ? Color.primary : assessment.level.color
-            HStack(spacing: 8) {
-                HStack(spacing: 3) {
-                    ForEach(1...3, id: \.self) { step in
-                        Capsule()
-                            .fill(step <= assessment.level.rawValue ? tint : Color.secondary.opacity(0.2))
-                            .frame(width: 18, height: 4)
-                    }
-                }
-                .accessibilityHidden(true)
-                Text(assessment.level.label + " · " + assessment.summary)
-                    .font(.footnote)
-                    .foregroundStyle(assessment.level == .strong ? .secondary : tint)
-            }
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel(L("密码强度：%@，%@", assessment.level.label, assessment.summary))
-        }
-        Menu(isLogin ? L("生成随机密码") : L("生成随机值")) {
+    private var generateMenu: some View {
+        let title = isLogin ? L("生成随机密码") : L("生成随机值")
+        return Menu {
             Button(L("24 位字母、数字和符号")) { requestPassword(symbols: true) }
             Button(L("24 位字母和数字")) { requestPassword(symbols: false) }
+        } label: {
+            Image(systemName: "wand.and.stars")
+                .foregroundStyle(.secondary)
+                .frame(width: 24, height: 24)
+                .contentShape(Rectangle())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help(title)
+        .accessibilityLabel(title)
+    }
+
+    private var trailingActions: some View {
+        HStack(spacing: 4) {
+            generateMenu
+            copyButton
+        }
+    }
+
+    var body: some View {
+        Group {
+            if isLogin {
+                VaultFormField(L("密码"), text: $password, prompt: L("输入密码"), kind: .newPassword,
+                               revealable: true, revealLabel: L("密码"), fieldIdentifier: "entry.password") {
+                    trailingActions
+                }
+            } else {
+                SensitiveTextEditor(.secret, text: $password, isNew: isNew) { trailingActions }
+            }
+            if isLogin, let assessment = PasswordStrengthAssessment.evaluate(password) {
+                let tint = contrast == .increased ? Color.primary : assessment.level.color
+                HStack(spacing: 8) {
+                    HStack(spacing: 3) {
+                        ForEach(1...3, id: \.self) { step in
+                            Capsule()
+                                .fill(step <= assessment.level.rawValue ? tint : Color.secondary.opacity(0.2))
+                                .frame(width: 18, height: 4)
+                        }
+                    }
+                    .accessibilityHidden(true)
+                    Text(assessment.level.label + " · " + assessment.summary)
+                        .font(.footnote)
+                        .foregroundStyle(assessment.level == .strong ? .secondary : tint)
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel(L("密码强度：%@，%@", assessment.level.label, assessment.summary))
+            }
         }
         .confirmationDialog(isLogin ? L("替换编辑框中的密码？") : L("替换当前私密文本？"), isPresented: $replacing) {
             Button(L("生成并替换")) { password = LoginPasswordGenerator.generate(includingSymbols: includeSymbols) }
