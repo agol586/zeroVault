@@ -1173,8 +1173,7 @@ enum ICloudServiceState: Equatable {
     private func showSSHStatus(failure: String?) {
         guard let sshPanel else { return }
         let status = SSHSigningStatus(failure: failure) { [weak self] in self?.closeSSHPanel() }
-        let controller = NSHostingController(rootView: status
-            .disclosureGroupStyle(ClickableDisclosureGroupStyle()))
+        let controller = NSHostingController(rootView: status)
         sshPanel.contentViewController = controller
         sshPanel.setContentSize(controller.view.fittingSize)
     }

@@ -128,9 +128,9 @@ macOS 全量 XCTest 偶发 `contactsd.persistence` 连接报错。已在 Core �
 [testActivityWorkspaceRendersAndClearsOnLock]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L826
 [testAgentIsolatesInvalidKeysAndRefusesDuplicateDuringAuthentication]: ../Core/Tests/VaultCoreTests/LocalUnlockTests.swift#L1199
 [testAgentScopeFiltersIdentitiesAndSignatures]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L1521
-[testAgentStartsWithDamagedKeyAndRefreshesAfterRemoval]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L2928
+[testAgentStartsWithDamagedKeyAndRefreshesAfterRemoval]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L2913
 [testApprovalPreviewsEscapeFormattingWithoutChangingDeliveryOrAudit]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L1494
-[testAutomaticSyncOnlyRetriesTransientFailures]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L2957
+[testAutomaticSyncOnlyRetriesTransientFailures]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L2942
 [testBlockedAfterApprovalIsNotPresentedAsUserDenial]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L469
 [testBulkRevocationRejectsStaleScope]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L1100
 [testCLIProjectCopiesOnlyNamesAndRechecksHeads]: ../macOS/Tests/WorkspaceTests/MenuTests.swift#L663
@@ -145,7 +145,7 @@ macOS 全量 XCTest 偶发 `contactsd.persistence` 连接报错。已在 Core �
 [testCloudKitBatchesRespectHistoryDespiteReorderedCallbacks]: ../Core/Tests/VaultCoreTests/SyncBackendTests.swift#L945
 [testCloudRebuildClearsOnlyTheReplacedWorkspace]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L775
 [testConcurrentPasswordHeadsRequireChoiceAndMergeOnResolve]: ../Core/Tests/VaultCoreTests/SyncBackendTests.swift#L737
-[testConcurrentSSHRequestsReuseInboxAndClearOnDisconnectAndSwitch]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L2432
+[testConcurrentSSHRequestsReuseInboxAndClearOnDisconnectAndSwitch]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L2417
 [testConfirmedTipLossSurvivesPauseAndCannotBeForgottenByRemovingOrChangingBackend]: ../Core/Tests/VaultCoreTests/SyncBackendTests.swift#L277
 [testConnectionRevokeButtonPresentsConfirmation]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L1128
 [testConnectionSetupSectionsWithLocalAgentOnAndOff]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L1115
@@ -190,7 +190,7 @@ macOS 全量 XCTest 偶发 `contactsd.persistence` 连接报错。已在 Core �
 [testMigrationRecoveryInFlightRename]: ../Core/Tests/VaultCoreTests/GoogleDriveSyncTests.swift#L913
 [testMigrationRecoveryPartialDeletionAfterRestart]: ../Core/Tests/VaultCoreTests/GoogleDriveSyncTests.swift#L970
 [testMigrationRecoveryRetryAfterRotation]: ../Core/Tests/VaultCoreTests/GoogleDriveSyncTests.swift#L944
-[testNarrowAccessRevokesOnlyTargetMCPCommandAndKeepsBothConnections]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L2368
+[testNarrowAccessRevokesOnlyTargetMCPCommandAndKeepsBothConnections]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L2353
 [testNestedActivityLinksRestoreEachScopeWithoutReplayingDecisions]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L327
 [testOfflineInventoryRejectsLossDamageAndSubstitutionUntilRestored]: ../Core/Tests/VaultCoreTests/VaultStoreTests.swift#L334
 [testOneShotDeliveryAndBoundedStatus]: ../Core/Tests/VaultCoreTests/SignedCommandRunnerTests.swift#L23
@@ -212,7 +212,7 @@ macOS 全量 XCTest 偶发 `contactsd.persistence` 连接报错。已在 Core �
 [testSSHApprovalTitleAndCertificatePrivacy]: ../Core/Tests/VaultCoreTests/DeveloperTests.swift#L169
 [testSSHCapabilitiesAndScopeAgreeOnInvalidAndRepeatedPublicKeys]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L1816
 [testSSHFileImportReadsMatchingOpenSSHFiles]: ../macOS/Tests/WorkspaceTests/LibraryTests.swift#L954
-[testSSHFileImportRejectsLateResultsAfterRetryReopenAndLock]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L2736
+[testSSHFileImportRejectsLateResultsAfterRetryReopenAndLock]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L2721
 [testSSHHistoryRetainsLatestCompletedRequestsOnceEach]: ../Core/Tests/VaultCoreTests/LocalUnlockTests.swift#L922
 [testSSHPrivateKeyCopyDropsBackgroundApprovalAndAllowsRetry]: ../macOS/Tests/WorkspaceTests/SensitiveDetailTests.swift#L10
 [testSSHScopeCannotFollowReimportOrReunlock]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L1840

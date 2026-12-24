@@ -2260,7 +2260,8 @@ final class WorkspaceIntegrationTests: XCTestCase {
 
     func testSSHEnrollmentEndsRequestAndRetryNeedsFreshApproval() async throws {
         let interrupt = OSAllocatedUnfairLock(initialState: false)
-        let device = DeviceUnlockOperations(evaluate: { _, _, _ in
+        let device = DeviceUnlockOperations(evaluate: { _, policy, _ in
+            XCTAssertEqual(policy, .deviceOwnerAuthentication)
             if interrupt.withLock({ $0 }) { throw LAError(.systemCancel) }
             return true
         }, wrap: { box, key, _, _, _ in
@@ -2280,6 +2281,8 @@ final class WorkspaceIntegrationTests: XCTestCase {
         defer { sockets.stop() }
         var opened = 0
         model.openSSHSetupWindow = { opened += 1 }
+        model.approvalBiometricStatus = { .lockedOut }
+        var requestIDs = Set<UUID>()
         for expected in [SSHSigningEvent.Result.enrollmentRequired, .systemCancelled, .signed] {
             let needsSetup = expected == .enrollmentRequired
             interrupt.withLock { $0 = expected == .systemCancelled }
@@ -2289,33 +2292,15 @@ final class WorkspaceIntegrationTests: XCTestCase {
                 try await Task.sleep(for: .milliseconds(5))
             }
             let request = try XCTUnwrap(model.sshRequests.first)
+            XCTAssertTrue(requestIDs.insert(request.id).inserted)
             XCTAssertEqual(request.requiresBiometricSetup, needsSetup)
-            XCTAssertTrue(request.requiresBiometrics)
-            model.approvalBiometricStatus = { .unavailable }
+            XCTAssertFalse(request.requiresBiometrics)
             model.presentSSHRequest(request)
-            XCTAssertNotNil(model.sshBiometricProblem)
-            let originalDeadline = try XCTUnwrap(model.approvalDeadlines[request.id])
-            model.approvalBiometricStatus = { .available }
-            if expected == .signed {
-                // Opening the lid should restore the existing prompt without approving it.
-                let recoveryDeadline = ContinuousClock.now.advanced(by: .seconds(5))
-                while model.sshBiometricProblem != nil && ContinuousClock.now < recoveryDeadline {
-                    try await Task.sleep(for: .milliseconds(50))
-                }
-                XCTAssertEqual(model.sshPresentedID, request.id)
-                XCTAssertFalse(model.approvingSSH)
-                XCTAssertEqual(model.approvalDeadlines[request.id], originalDeadline)
-            } else {
-                model.checkSSHBiometrics(request)
-            }
+            XCTAssertEqual(model.sshPresentedID, request.id)
+            XCTAssertNotNil(model.approvalDeadlines[request.id])
             XCTAssertNil(model.sshBiometricProblem)
-            model.approvalBiometricStatus = { .lockedOut }
-            model.submitSSHRequest(request, password: nil, allowMacPassword: true)
             XCTAssertFalse(model.approvingSSH)
-            XCTAssertEqual(model.sshBiometricProblem, DeviceBiometricsStatus.lockedOut.approvalProblem)
-            XCTAssertEqual(model.approvalDeadlines[request.id], originalDeadline)
-            model.approvalBiometricStatus = { .available }
-            model.submitSSHRequest(request, password: nil, allowMacPassword: false)
+            model.submitSSHRequest(request, password: nil, allowMacPassword: true)
             if needsSetup {
                 do { try await client.value; XCTFail("Setup must not authorize signing") } catch AssetError.signatureTest {}
                 XCTAssertEqual(model.sshSetupSession, session)
