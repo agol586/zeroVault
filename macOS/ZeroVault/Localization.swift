@@ -149,7 +149,7 @@ func L(_ error: Error) -> String {
             return L("请先在系统设置中录入 Touch ID 或 Face ID。")
         case .biometryNotAvailable:
             #if os(macOS)
-            return VaultWorkspace.deviceOwnerAuthUnavailable
+            return L("macOS 暂时无法验证设备所有者。请确认 Mac 登录密码可用后重试。")
             #else
             return L("当前设备无法使用 Touch ID 或 Face ID。")
             #endif
