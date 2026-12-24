@@ -3098,10 +3098,34 @@ enum ICloudServiceState: Equatable {
         return true
     }
 
+    private var pendingProviderImportTask: Task<Void, Never>?
+
+    private func importPendingProviderEntries() {
+        guard let store, pendingProviderImportTask == nil, !unlockedSessions.isEmpty else { return }
+        let sessions = Array(unlockedSessions.values)
+        pendingProviderImportTask = Task { [weak self] in
+            guard let self else { return }
+            defer { self.pendingProviderImportTask = nil }
+            for active in sessions {
+                guard self.store === store, self.unlockedSessions[active.box.id] == active,
+                      (try? await store.hasPendingProviderEntries(active)) == true else { continue }
+                if self.session == active {
+                    guard let contents = try? await store.contents(active),
+                          self.store === store, self.session == active else { continue }
+                    self.show(contents, session: active, preservingToast: true)
+                } else {
+                    _ = await store.refreshCredentialIndex(active)
+                }
+                await self.synchronize(active, queueIfBusy: true)
+            }
+        }
+    }
+
     func tick() {
         for value in backgroundSessions.values where value.isExpired { lockSession(value) }
         if !lockIfExpired(), session?.isExpired == true { lockCurrent() }
         if let store { Task { await store.expireIdleSessions() } }
+        importPendingProviderEntries()
     }
 
     func lockIfExpired(at now: ContinuousClock.Instant = .now) -> Bool {

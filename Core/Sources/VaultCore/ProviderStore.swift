@@ -316,6 +316,9 @@ public final class ProviderStore: Sendable {
         guard raw.count == 32 else { throw VaultError.invalid }
         return SymmetricKey(data: raw)
     }
+    func hasPending(_ box: Box) throws -> Bool {
+        try load(box, db: Database(file))?.entries.contains(where: \.pending) == true
+    }
     func pending(_ box: Box, vek: SymmetricKey) throws -> [Revision] {
         guard let snapshot = try load(box, db: Database(file)) else { return [] }
         let key = try hostKey(snapshot, vek: vek)
@@ -409,6 +412,11 @@ public final class ProviderStore: Sendable {
 }
 
 extension VaultStore {
+    public func hasPendingProviderEntries(_ session: Session) throws -> Bool {
+        guard let provider, isCurrentSession(session) else { return false }
+        return try provider.hasPending(session.box)
+    }
+
     public func refreshSystemIdentities() async throws {
         try await provider?.updateSystemIdentities()
     }
