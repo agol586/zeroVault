@@ -110,7 +110,8 @@ final class CLIApprovalPresenter {
         let window = ApprovalPanel(contentRect: NSRect(x: 0, y: 0, width: 460, height: 360),
                              styleMask: [.titled], backing: .buffered, defer: false)
         window.title = prompt.isMCP ? L("MCP 请求") : L("zv 请求")
-        window.contentViewController = NSHostingController(rootView: CLIPromptView(model: model, prompt: prompt))
+        window.contentViewController = NSHostingController(rootView: CLIPromptView(model: model, prompt: prompt)
+            .disclosureGroupStyle(ClickableDisclosureGroupStyle()))
         if let view = window.contentView { window.setContentSize(view.fittingSize) }
         window.isReleasedWhenClosed = false
         window.hidesOnDeactivate = false
@@ -154,7 +155,8 @@ final class ApprovalInboxPresenter {
         window.isReleasedWhenClosed = false
         window.hidesOnDeactivate = false
         window.title = L("ZeroVault · 待审批")
-        let controller = NSHostingController(rootView: ApprovalInbox(model: model, expanded: expanded))
+        let controller = NSHostingController(rootView: ApprovalInbox(model: model, expanded: expanded)
+            .disclosureGroupStyle(ClickableDisclosureGroupStyle()))
         controller.sizingOptions = [.preferredContentSize, .minSize, .maxSize]
         window.contentViewController = controller
         window.setContentSize(controller.view.fittingSize)

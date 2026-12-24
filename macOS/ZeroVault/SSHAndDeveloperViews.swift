@@ -643,6 +643,8 @@ private struct SetupValue: View {
                 .frame(width: 20).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
                 Text(title).fontWeight(.medium)
+                    .contentShape(Rectangle())
+                    .onTapGesture { if expandable { expanded.toggle() } }
                 Text(verbatim: value)
                     .font(.system(.callout, design: .monospaced)).foregroundStyle(.secondary)
                     .lineLimit(expanded ? nil : 1).truncationMode(.middle)

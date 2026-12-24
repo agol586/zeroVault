@@ -296,6 +296,7 @@ struct ZeroVaultApp: App {
         let appName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "ZeroVault"
         Window(appName, id: "vault") {
             VaultWindow(model: workspace)
+                .disclosureGroupStyle(ClickableDisclosureGroupStyle())
                 .frame(minWidth: 720, minHeight: 450)
         }
             .defaultSize(width: 1400, height: 806)

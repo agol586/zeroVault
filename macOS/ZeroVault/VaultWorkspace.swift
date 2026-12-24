@@ -1049,7 +1049,8 @@ enum ICloudServiceState: Equatable {
         let window = ApprovalPanel(contentRect: NSRect(x: 0, y: 0, width: 440, height: 344),
                              styleMask: [.titled], backing: .buffered, defer: false)
         window.title = L("SSH 签名请求")
-        let controller = NSHostingController(rootView: SSHApprovalView(model: self, request: request))
+        let controller = NSHostingController(rootView: SSHApprovalView(model: self, request: request)
+            .disclosureGroupStyle(ClickableDisclosureGroupStyle()))
         window.contentViewController = controller
         window.setContentSize(controller.view.fittingSize)
         window.isReleasedWhenClosed = false
@@ -1172,7 +1173,8 @@ enum ICloudServiceState: Equatable {
     private func showSSHStatus(failure: String?) {
         guard let sshPanel else { return }
         let status = SSHSigningStatus(failure: failure) { [weak self] in self?.closeSSHPanel() }
-        let controller = NSHostingController(rootView: status)
+        let controller = NSHostingController(rootView: status
+            .disclosureGroupStyle(ClickableDisclosureGroupStyle()))
         sshPanel.contentViewController = controller
         sshPanel.setContentSize(controller.view.fittingSize)
     }
