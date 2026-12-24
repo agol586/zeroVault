@@ -721,6 +721,7 @@ struct ActivityWorkspace<Sidebar: View>: View {
                     ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .background(VaultPalette.library)
         }
         .navigationSplitViewStyle(.balanced)
@@ -887,6 +888,7 @@ struct ActivityWorkspace<Sidebar: View>: View {
                 Button(L("清除筛选")) { clearFilters() }
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 

@@ -31,8 +31,8 @@ final class ApprovalPanel: NSPanel {
     @MainActor
     private static func makeHostingController<Content: View>(for rootView: Content) -> (NSHostingController<Content>, CGSize) {
         let controller = NSHostingController(rootView: rootView)
-        // Only track preferredContentSize; .minSize/.maxSize can re-enter window resizing during constraint passes.
-        controller.sizingOptions = .preferredContentSize
+        // Disable automatic window resizing; macOS 27's windowDidLayout/updateAnimatedWindowSize re-enters CoreAutoLayout.
+        controller.sizingOptions = []
         return (controller, controller.sizeThatFits(in: maxContentSize))
     }
 

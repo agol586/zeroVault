@@ -498,6 +498,24 @@ final class WorkspaceIntegrationTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: file), original)
     }
 
+    func testCreateVaultKeepsNewSessionAndWarnsWhenDeviceAuthenticationFails() async throws {
+        let failing = DeviceUnlockOperations(evaluate: { _, _, _ in throw VaultError.authentication })
+        let (model, store, source) = try await fixture(deviceUnlock: failing)
+        defer { model.lock() }
+        model.panel = .create
+        model.createVault(for: try XCTUnwrap(model.presentation), name: "Mock Enroll Fallback", password: password,
+                          enableDeviceAuthentication: true)
+        try await waitForOperation(model)
+        let created = try XCTUnwrap(model.session)
+        XCTAssertNotEqual(created, source)
+        XCTAssertEqual(created.box.name, "Mock Enroll Fallback")
+        XCTAssertNil(model.panel)
+        XCTAssertEqual(model.toast?.severity, .warning)
+        XCTAssertEqual(model.toast?.text, L("保险箱已创建，但未能启用本机验证。可在保险箱设置中稍后启用。"))
+        let enrollment = try await store.biometricEnrollment(created.box)
+        XCTAssertNil(enrollment)
+    }
+
     func testUnverifiedInventoryKeepsSourceReadOnlyAndAllowsIndependentRecovery() async throws {
         let (model, store, source) = try await fixture()
         defer { model.lock() }

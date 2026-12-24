@@ -342,6 +342,9 @@ struct VaultForm: View {
     @State private var useMasterForBackup = false
     @State private var discarding = false
     @State private var loaded = false
+    #if os(macOS)
+    @State private var enableDeviceAuthentication = VaultStore.localAuthenticationAvailable
+    #endif
     private var duplicateName: Bool {
         model.boxes.contains { VaultName.key($0.name) == VaultName.key(name) }
     }
@@ -822,6 +825,16 @@ struct VaultForm: View {
                 .focused($focusedField, equals: .name)
             Text(duplicateName ? L("这个名称已被使用。") : L("箱名创建后固定，用于备份和恢复。")).font(.footnote)
         }
+        #if os(macOS)
+        if VaultStore.localAuthenticationAvailable {
+            Section(L("本机验证")) {
+                Toggle(L("同时启用本机验证（Touch ID 或 Mac 登录密码）"), isOn: $enableDeviceAuthentication)
+                    .disabled(model.busy)
+                Text(L("用于快捷解锁、查看敏感内容以及授权 SSH、CLI 和 MCP 请求。"))
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+        }
+        #endif
     }
 
     @ViewBuilder private var biometricsSection: some View {
@@ -1185,7 +1198,13 @@ struct VaultForm: View {
         let password = pass
         switch panel {
         case .create:
-            model.createVault(for: presentation, name: name, password: password)
+            #if os(macOS)
+            let enroll = VaultStore.localAuthenticationAvailable && enableDeviceAuthentication
+            #else
+            let enroll = false
+            #endif
+            model.createVault(for: presentation, name: name, password: password,
+                              enableDeviceAuthentication: enroll)
         case .edit(let item, let revisions):
             let comment = SSHIdentity.normalizedComment(sshComment)
             if kind == .ssh, sshComment != nil, comment == nil {

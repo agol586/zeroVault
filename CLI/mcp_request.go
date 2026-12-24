@@ -49,6 +49,9 @@ func (s *mcpServer) projectRequest(path, vault, op, key string, sets ...string) 
 	if err != nil {
 		return request{}, errors.New("无法读取项目 .zv.toml，请检查配置和目录权限")
 	}
+	if cfg.Path == "" {
+		return request{}, errors.New("未找到项目 .zv.toml。请先运行 zv init 或在项目根目录创建 .zv.toml，声明 vault、ssh_key 或 [mcp.credentials]。")
+	}
 	if err := cfg.checkMCPScope(); err != nil {
 		return request{}, err
 	}

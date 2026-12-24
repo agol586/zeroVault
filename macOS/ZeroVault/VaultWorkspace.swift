@@ -2175,23 +2175,38 @@ enum ICloudServiceState: Equatable {
     }
     #endif
 
-    func createVault(for origin: VaultPresentation, name: String, password: String) {
+    func createVault(for origin: VaultPresentation, name: String, password: String,
+                     enableDeviceAuthentication: Bool = false) {
         guard case .create = origin.panel else { return }
         let started = epoch
         run(for: origin) { store in
             let session = try await store.createAndUnlock(name: name, password: password, replacing: self.keepsVaultsUnlocked ? nil : origin.session)
             self.recordCommittedBox(session.box)
-            guard self.epoch == started, self.presentation?.id == origin.id else {
+            @MainActor func stillCurrent() -> Bool { self.epoch == started && self.presentation?.id == origin.id }
+            @MainActor func abandon() async {
                 // Publication revoked the previous session even if the form was dismissed.
                 if self.epoch == started, self.session == origin.session, !self.keepsVaultsUnlocked { self.clearSessionPresentation() }
                 await store.endSession(session)
-                return {}
             }
+            guard stillCurrent() else { await abandon(); return {} }
+            var enrollmentFailed = false
+            if enableDeviceAuthentication {
+                do {
+                    try await store.enableBiometrics(session, password: password, algorithm: .p256)
+                } catch {
+                    enrollmentFailed = true
+                }
+            }
+            guard stillCurrent() else { await abandon(); return {} }
             return {
                 self.clearSessionPresentation(clearAll: !self.keepsVaultsUnlocked, retainingSession: self.keepsVaultsUnlocked)
                 if let old = origin.session { self.retainBackgroundSession(old) }
                 self.selected = session.box
                 self.session = session
+                if enrollmentFailed {
+                    self.notify(L("保险箱已创建，但未能启用本机验证。可在保险箱设置中稍后启用。"),
+                                severity: .warning, autoDismissAfter: .seconds(8))
+                }
             }
         }
     }

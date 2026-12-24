@@ -128,4 +128,22 @@ final class SSHAgentSetupTests: XCTestCase {
         XCTAssertEqual(SSHAgentSetup.suggestedPublicKeyFilename(title: "../\t${"), "id_zerovault.pub")
         XCTAssertLessThan(SSHAgentSetup.suggestedPublicKeyFilename(title: String(repeating: "测", count: 300)).utf8.count, 256)
     }
+
+    func testDeveloperSetupSnippetsEncodeJSONAndQuotePaths() throws {
+        let devPath = "/Applications/ZeroVault Dev's.app/Contents/Helpers/zv"
+        let jsonText = try XCTUnwrap(DeveloperSetupSnippets.mcpJSON(executablePath: devPath))
+        let decoded = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(jsonText.utf8)) as? [String: Any])
+        let servers = try XCTUnwrap(decoded["mcpServers"] as? [String: Any])
+        let zv = try XCTUnwrap(servers["zerovault"] as? [String: Any])
+        XCTAssertEqual(zv["command"] as? String, devPath)
+        XCTAssertEqual(zv["args"] as? [String], ["mcp"])
+
+        let quoted = "'/Applications/ZeroVault Dev'\\''s.app/Contents/Helpers/zv'"
+        XCTAssertEqual(DeveloperSetupSnippets.claudeCodeCommand(executablePath: devPath), "claude mcp add zerovault -- \(quoted) mcp")
+        XCTAssertEqual(DeveloperSetupSnippets.codexCommand(executablePath: devPath), "codex mcp add zerovault -- \(quoted) mcp")
+        XCTAssertEqual(DeveloperSetupSnippets.installCLICommand(executablePath: devPath), "mkdir -p ~/.local/bin && ln -sf \(quoted) ~/.local/bin/zv")
+
+        XCTAssertTrue(DeveloperSetupSnippets.isInApplicationsFolder(URL(fileURLWithPath: "/Applications/ZeroVault.app")))
+        XCTAssertFalse(DeveloperSetupSnippets.isInApplicationsFolder(URL(fileURLWithPath: "/tmp/ZeroVault.app")))
+    }
 }
