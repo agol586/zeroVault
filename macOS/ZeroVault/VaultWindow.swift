@@ -171,6 +171,9 @@ struct VaultWindow: View {
     @State var deletedOnly = false
     @State var collection: LibraryCollection?
     @State var tagGroup = TagGroup.all
+    #if os(macOS)
+    @State var sidebarTypesExpanded = true
+    #endif
     @FocusState var passwordFocused: Bool
     @State var libraryColumn = NavigationSplitViewColumn.content
     @State var lockedColumn = NavigationSplitViewColumn.detail

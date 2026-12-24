@@ -85,40 +85,66 @@ extension VaultWindow {
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
+    private func workspaceTab(_ title: String, count: Int? = nil, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 3) {
+                Text(title)
+                    .font(.caption.weight(selected ? .semibold : .medium))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                if let count, count > 0 {
+                    Text(count.formatted())
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(selected ? Color.white.opacity(0.22) : VaultPalette.accent.opacity(0.16), in: Capsule())
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 5)
+            .padding(.horizontal, 4)
+            .foregroundStyle(selected ? Color.white : Color.secondary)
+            .background(selected ? VaultPalette.accent : Color.clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
     private var workspaceNavigation: some View {
-        VStack(spacing: 2) {
-            sidebarFilter(L("保险箱"), symbol: "lock.square.stack", color: VaultPalette.steel,
-                          selected: destination == .vault) {
+        HStack(spacing: 2) {
+            workspaceTab(L("保险箱"), selected: destination == .vault) {
                 desktopNavigation.select(.vault)
             }
             .keyboardShortcut("1", modifiers: .command)
             .accessibilityIdentifier("sidebar.vault")
-            sidebarFilter(L("访问管理"), symbol: "person.badge.key", color: VaultPalette.teal,
-                          count: model.pendingApprovalCount == 0 ? nil : model.pendingApprovalCount,
-                          selected: destination.isAccess) {
+            workspaceTab(L("访问"), count: model.pendingApprovalCount == 0 ? nil : model.pendingApprovalCount,
+                         selected: destination.isAccess) {
                 desktopNavigation.select(.access(nil))
             }
             .keyboardShortcut("2", modifiers: .command)
             .accessibilityIdentifier("sidebar.access")
-            sidebarFilter(L("活动记录"), symbol: "list.bullet.rectangle", color: VaultPalette.verification,
-                          selected: destination == .activity) {
+            workspaceTab(L("活动"), selected: destination == .activity) {
                 desktopNavigation.select(.activity)
             }
             .keyboardShortcut("3", modifiers: .command)
             .accessibilityIdentifier("sidebar.activity")
         }
-        .padding(.horizontal, 10).padding(.bottom, 8)
+        .padding(2)
+        .background(.quaternary.opacity(0.65), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .padding(.horizontal, 12).padding(.bottom, 8)
     }
 
     private var workspaceSidebarSections: some View {
         let groups = model.groups
-        let sections: [(String, [LibraryCollection])] = [
-            (L("身份"), [.kind(.login), .kind(.secret), .kind(.passkey)]),
-            (L("开发"), [.enclaveSSH, .softwareSSH, .kind(.environment)]),
-            (L("数字资产"), [.kind(.seed)])
-        ]
+        let extraKinds: [Entry.Kind] = [.sharedNote, .sshPublic, .hardware]
+        let presentExtras = extraKinds.filter { kind in model.heads.contains { $0.value?.kind == kind } }
+        let collections: [LibraryCollection] = [
+            .kind(.login), .kind(.secret), .kind(.passkey),
+            .kind(.ssh), .kind(.environment), .kind(.seed)
+        ] + presentExtras.map { .kind($0) }
         return Group {
-            sidebarGroup(L("常用")) {
+            VStack(alignment: .leading, spacing: 2) {
                 sidebarFilter(L("全部"), symbol: "square.stack", color: VaultPalette.steel, count: groups.count,
                               selected: destination == .vault && collection == nil && tagGroup == .all && domainFilter == nil
                                 && !favoritesOnly && !recents.isBrowsing && !conflictsOnly && !deletedOnly) {
@@ -146,14 +172,19 @@ extension VaultWindow {
                     libraryColumn = .content
                 }.accessibilityIdentifier("library.deleted")
             }
-            sidebarFilter(L("共享保险箱"), symbol: "person.2", color: VaultPalette.steel, selected: false) {
-                model.showingSharedVaults = true
-            }.accessibilityIdentifier("sharing.open")
-            ForEach(sections, id: \.0) { title, collections in
-                sidebarGroup(title) {
+            DisclosureGroup(isExpanded: $sidebarTypesExpanded) {
+                VStack(alignment: .leading, spacing: 2) {
                     ForEach(collections, id: \.self) { item in collectionButton(item) }
                 }
+                .padding(.top, 2)
+            } label: {
+                Text(L("类型"))
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .accessibilityAddTraits(.isHeader)
             }
+            .disclosureGroupStyle(ClickableDisclosureGroupStyle())
+            .padding(.horizontal, 4)
         }
     }
 
@@ -166,18 +197,6 @@ extension VaultWindow {
             collection = item
             libraryColumn = .content
         }
-    }
-
-    private var workspaceSidebarHeader: some View {
-        HStack(spacing: 6) {
-            VaultMark(size: 24)
-            Text("ZeroVault").font(.headline).fixedSize()
-            Spacer(minLength: 0)
-            if model.session != nil {
-                VaultIconAction(L("命令面板"), systemImage: "command", color: VaultPalette.steel) { openTool(.command) }
-            }
-        }
-        .padding(.horizontal, 12).padding(.vertical, 8)
     }
 
     private var syncSymbol: String {
@@ -412,24 +431,54 @@ extension VaultWindow {
         .disabled(model.busy || model.panel != nil || model.exporting)
     }
 
+    private func compactVaultSyncButton(_ session: Session) -> some View {
+        let helpText: String = {
+            if case .synced(let date) = model.vaultSyncPresentation {
+                return "\(L("已同步")) · \(L10n.timestamp(date))"
+            }
+            let reason = model.syncReason(for: session.box, summary: model.vaultSyncSummary)
+            return [model.vaultSyncPresentation.title, reason ?? model.syncDisplayName].joined(separator: " · ")
+        }()
+        return Group {
+            if model.cloudBusy {
+                ProgressView()
+                    .controlSize(.small)
+                    .frame(width: 24, height: 24)
+                    .accessibilityLabel(L("正在同步"))
+            } else {
+                VaultIconAction(helpText, systemImage: syncSymbol, color: syncColor) {
+                    model.dismissedSyncAlert = nil
+                    showingCloud = true
+                }
+            }
+        }
+        .accessibilityIdentifier("sidebar.vaultSync")
+        .disabled(model.busy)
+    }
+
     var desktopSidebar: some View {
         VStack(spacing: 0) {
-            workspaceSidebarHeader
-            TimelineView(.periodic(from: .now, by: 5)) { _ in
-                sidebarBoxMenu
+            HStack(spacing: 4) {
+                TimelineView(.periodic(from: .now, by: 5)) { _ in
+                    sidebarBoxMenu
+                }
+                .layoutPriority(1)
+                if let session = model.session {
+                    compactVaultSyncButton(session)
+                    VaultIconAction(L("命令面板"), systemImage: "command", color: VaultPalette.steel) { openTool(.command) }
+                }
             }
-            .padding(.horizontal, 12).padding(.bottom, 6)
-            if let session = model.session {
-                vaultSyncRow(session)
+            .padding(.horizontal, 10).padding(.top, 10).padding(.bottom, 8)
+            if model.session != nil {
                 workspaceNavigation
                 Divider()
             } else if let box = model.selected, model.pendingICloudUpdates.contains(box.id) {
                 connectionLabel(VaultSyncPresentation.pending.title, status: L("保险箱已锁定"),
                                 symbol: "icloud.and.arrow.down", color: VaultPalette.steel)
-                    .padding(.horizontal, 18).padding(.bottom, 8)
+                    .padding(.horizontal, 14).padding(.bottom, 8)
             }
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 15) {
+                LazyVStack(alignment: .leading, spacing: 12) {
                     if model.directoryNeedsAttention { directoryDiagnostics }
                     if model.session != nil {
                         workspaceSidebarSections
@@ -439,21 +488,14 @@ extension VaultWindow {
                             sidebarFilter(L("安全健康度"), symbol: "checkmark.shield", color: VaultPalette.teal,
                                           selected: destination == .audit) { openTool(.audit) }
                         }
-                        sidebarGroup(L("安全域")) {
-                            domainButton(.enclave)
-                            domainButton(model.cloudDomainEnabled ? .cloud : .local)
-                        }
-                        let extraKinds: [Entry.Kind] = [.sharedNote, .sshPublic, .hardware]
-                        let present = extraKinds.filter { kind in model.heads.contains { $0.value?.kind == kind } }
-                        if !present.isEmpty {
-                            sidebarGroup(L("其他条目")) {
-                                ForEach(present, id: \.self) { collectionButton(.kind($0)) }
+                        if !model.availableTags.isEmpty {
+                            sidebarGroup(L("标签")) {
+                                ForEach(model.availableTags, id: \.self) { tagGroupButton($0, .named($0)) }
                             }
                         }
-                        if !model.heads.isEmpty { sidebarGroup(L("标签")) { sidebarTags } }
                     }
                 }
-                .padding(.horizontal, 10).padding(.vertical, 10)
+                .padding(.horizontal, 10).padding(.vertical, 8)
             }
             .scrollBounceBehavior(.basedOnSize)
             .accessibilityIdentifier("library.sidebar")
@@ -477,36 +519,6 @@ extension VaultWindow {
         case .needsAttention, .offline: VaultPalette.warning
         case .unavailable, .checking, .signedOut: VaultPalette.steel
         }
-    }
-
-    private func vaultSyncRow(_ session: Session) -> some View {
-        HStack(spacing: 4) {
-            Button {
-                model.dismissedSyncAlert = nil
-                showingCloud = true
-            } label: {
-                if case .synced(let date) = model.vaultSyncPresentation {
-                    connectionLabel(L("已同步"), status: L10n.timestamp(date), symbol: syncSymbol, color: syncColor)
-                } else {
-                    let reason = model.syncReason(for: session.box, summary: model.vaultSyncSummary)
-                    connectionLabel(model.vaultSyncPresentation.title, status: reason ?? model.syncDisplayName,
-                                    symbol: syncSymbol, color: syncColor)
-                }
-            }
-            .accessibilityIdentifier("sidebar.vaultSync")
-            if model.cloudDomainEnabled, model.vaultSyncPresentation != .attention {
-                if model.cloudBusy {
-                    ProgressView().controlSize(.small).accessibilityLabel(L("正在同步"))
-                } else if model.vaultSyncSummary?.enabled == true {
-                    VaultIconAction(L("立即同步"), systemImage: "arrow.triangle.2.circlepath") {
-                        Task { await model.synchronize(session, manual: true) }
-                    }
-                }
-            }
-        }
-        .buttonStyle(.plain)
-        .padding(.horizontal, 18).padding(.bottom, 8)
-        .disabled(model.busy)
     }
 
     @ViewBuilder var serviceActions: some View {
