@@ -974,12 +974,18 @@ extension LibraryTests {
         let certificateURL = folder.appendingPathComponent("mock-key-cert.pub")
         let secret = try await SSHFileTarget.privateKey.read(privateURL, pairedWith: "")
         let line = try await SSHFileTarget.publicKey.read(publicURL, pairedWith: "")
+        let standaloneCert = try await SSHFileTarget.certificate.read(certificateURL, pairedWith: "")
         let cert = try await SSHFileTarget.certificate.read(certificateURL, pairedWith: secret)
+        XCTAssertEqual(standaloneCert, cert)
         let identity = try SSHIdentity(secret)
         XCTAssertEqual(try SSHPublicIdentity(line).fingerprint, identity.fingerprint)
         XCTAssertEqual(try SSHPublicIdentity(cert).fingerprint, identity.fingerprint)
         let paired = try await SSHFileTarget.privateKey.read(privateURL, pairedWith: cert)
         XCTAssertTrue(paired == secret)
+        do {
+            _ = try await SSHFileTarget.certificate.read(publicURL, pairedWith: "")
+            XCTFail("Accepted a public key as a standalone certificate")
+        } catch AssetError.key {}
         do {
             _ = try await SSHFileTarget.certificate.read(certificateURL, pairedWith: SSHIdentity.generate(.ed25519))
             XCTFail("Accepted a certificate for another key")
@@ -1030,5 +1036,19 @@ extension LibraryTests {
         XCTAssertEqual(draft, "A=mock\nB=mock")
         XCTAssertFalse(saved)
         XCTAssertTrue(window.firstResponder === editor)
+    }
+
+    func testEntryAutoFillStatusFlagsLegacyEnvelopeReenrollment() {
+        var entry = Entry(kind: .login, title: "Mock Login", secret: "mock-secret")
+        entry.service = "mock.example"
+        let status = EntryAutoFillStatus.evaluate(
+            entry: entry,
+            hasConflict: false,
+            environmentConfigured: true,
+            enrolledAlgorithmID: DeviceEnvelopeAlgorithm.p256.rawValue,
+            autoFillNeedsReenrollment: true,
+            availableAlgorithms: [.p256]
+        )
+        XCTAssertEqual(status, .enrolledNeedsReenrollment(DeviceEnvelopeAlgorithm.p256.displayName))
     }
 }

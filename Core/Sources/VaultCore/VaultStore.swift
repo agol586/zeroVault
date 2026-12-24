@@ -566,7 +566,16 @@ public actor VaultStore {
             try await deviceUnlock.authenticate(context, policy: policy, reason: reason)
             try Task.checkCancellation()
             guard isCurrentContext(context, for: box) else { throw VaultError.locked }
-            return try await deviceUnlock.unwrap(device, box, context, allowMacPassword ? .macUnlock : .biometricUnlock)
+            do {
+                return try await deviceUnlock.unwrap(device, box, context, allowMacPassword ? .macUnlock : .biometricUnlock)
+            } catch {
+                #if os(macOS)
+                if policy == .deviceOwnerAuthentication && device.allowsDevicePassword != true {
+                    throw VaultError.deviceReenrollmentRequired
+                }
+                #endif
+                throw error
+            }
         } onCancel: { context.invalidate() }
         try Task.checkCancellation()
         guard isCurrentContext(context, for: box) else { throw VaultError.locked }

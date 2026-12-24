@@ -233,7 +233,7 @@ struct VaultSettingsSheet: View {
             guard !Task.isCancelled else { return }
             systemEnabled = enabled
         }
-        .confirmationDialog(L("停用「%@」的生物识别？", box.name), isPresented: $confirmingDisable, titleVisibility: .visible) {
+        .confirmationDialog(L("停用「%@」的本机验证？", box.name), isPresented: $confirmingDisable, titleVisibility: .visible) {
             Button(L("停用"), role: .destructive) { action(.disable) }
             Button(L("取消"), role: .cancel) {}
         }
@@ -261,11 +261,11 @@ struct VaultSettingsSheet: View {
                     row("touchid", L("本机验证"), biometricStatus) {
                         if localAuthAvailable {
                             Button(enrollment == nil ? L("启用…") : L("重新设置…")) { action(.enroll) }
-                                .accessibilityLabel(enrollment == nil ? L("启用本箱生物识别…") : L("重新设置本箱生物识别…"))
+                                .accessibilityLabel(enrollment == nil ? L("启用本箱本机验证…") : L("重新设置本箱本机验证…"))
                         }
                         if enrollment != nil {
                             Button(L("停用…"), role: .destructive) { confirmingDisable = true }
-                                .accessibilityLabel(L("关闭本箱生物识别"))
+                                .accessibilityLabel(L("关闭本箱本机验证"))
                         }
                     }
                     Divider()

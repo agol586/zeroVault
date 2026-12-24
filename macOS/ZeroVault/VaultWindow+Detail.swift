@@ -352,6 +352,7 @@ extension VaultWindow {
                                         hasConflict: !singleVersion,
                                         environmentConfigured: autoFillEnvironmentConfigured,
                                         enrolledAlgorithmID: credentialEnvelopeID,
+                                        autoFillNeedsReenrollment: credentialNeedsReenrollment,
                                         availableAlgorithms: autoFillAlgorithms,
                                         busy: !model.canModifyEntries,
                                         onEditDomain: { model.editEntry(EntryActionTarget(revision, session: session, among: group.versions)) },

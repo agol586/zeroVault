@@ -254,7 +254,12 @@ enum SSHFileTarget: Sendable {
         case .publicKey:
             return try SSHPublicIdentity(contents).authorizedKey
         case .certificate:
-            guard try SSHIdentity(other).certificateBlob(contents) != nil else { throw AssetError.key }
+            if other.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let cert = try SSHPublicIdentity(contents)
+                guard cert.isCertificate else { throw AssetError.key }
+            } else {
+                guard try SSHIdentity(other).certificateBlob(contents) != nil else { throw AssetError.key }
+            }
             return contents.trimmingCharacters(in: .whitespacesAndNewlines)
         case .privateKey:
             _ = try SSHIdentity(contents).certificateBlob(other)
@@ -542,27 +547,31 @@ struct VaultForm: View {
                     Text(L("导入助记词")).tag(false)
                 }.pickerStyle(.segmented).disabled(model.busy)
                 if generateWallet {
-                    if let problem = VaultWorkspace.mnemonicBiometricsGuidance(for: VaultStore.localAuthenticationStatus) {
+                    if let problem = VaultWorkspace.mnemonicLocalAuthGuidance(for: VaultStore.localAuthenticationStatus) {
                         Label(problem, systemImage: "lock")
                             .accessibilityIdentifier("wallet.recoveryUnavailable")
                     } else if !deviceEnabled {
-                        #if os(macOS)
-                        DisclosureGroup(L("先为本箱启用本机验证")) {
+                        let setupTitle: String = {
+                            #if os(macOS)
+                            L("先为本箱启用本机验证")
+                            #else
+                            L("先为本箱启用生物识别")
+                            #endif
+                        }()
+                        let setupAction: String = {
+                            #if os(macOS)
+                            L("启用本机验证…")
+                            #else
+                            L("启用生物识别…")
+                            #endif
+                        }()
+                        DisclosureGroup(setupTitle) {
                             biometricAlgorithmPicker
                             VaultFormField(L("当前主密码"), text: $current, prompt: L("输入当前主密码"), kind: .password)
                                 .focused($focusedField, equals: .current)
-                            Button(L("启用本机验证…")) { enableBiometrics(closePanel: false) }
+                            Button(setupAction) { enableBiometrics(closePanel: false) }
                                 .disabled(current.isEmpty || model.busy)
                         }.accessibilityIdentifier("wallet.recoverySetup")
-                        #else
-                        DisclosureGroup(L("先为本箱启用生物识别")) {
-                            biometricAlgorithmPicker
-                            VaultFormField(L("当前主密码"), text: $current, prompt: L("输入当前主密码"), kind: .password)
-                                .focused($focusedField, equals: .current)
-                            Button(L("启用生物识别…")) { enableBiometrics(closePanel: false) }
-                                .disabled(current.isEmpty || model.busy)
-                        }.accessibilityIdentifier("wallet.recoverySetup")
-                        #endif
                     } else {
                         Picker(L("助记词长度"), selection: Binding(get: { walletWordCount }, set: { count in
                             if count != walletWordCount { requestChange(.wallet(count)) }
@@ -1105,7 +1114,7 @@ struct VaultForm: View {
         switch sshFileTarget {
         case .publicKey: return kind == .sshPublic
         case .privateKey: return kind == .ssh && existingKey == nil && sshKeySource == .importKey
-        case .certificate: return kind == .ssh && (existingKey != nil || !generatesHardwareSSH) && !savedSecret.isEmpty
+        case .certificate: return kind == .ssh && (existingKey != nil || !generatesHardwareSSH)
         }
     }
 

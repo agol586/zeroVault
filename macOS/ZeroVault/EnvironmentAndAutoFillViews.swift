@@ -11,12 +11,14 @@ enum EntryAutoFillStatus: Equatable {
     case missingDomain
     case boxNotEnrolled(hasSupportedAlgorithm: Bool)
     case enrolledAlgorithmUnavailable(String)
+    case enrolledNeedsReenrollment(String)
     case enrolled(algorithmName: String, domain: String)
 
     static func evaluate(entry: Entry,
                          hasConflict: Bool,
                          environmentConfigured: Bool,
                          enrolledAlgorithmID: String?,
+                         autoFillNeedsReenrollment: Bool = false,
                          availableAlgorithms: [DeviceEnvelopeAlgorithm],
                          isPasskeyAvailableOnThisDevice: Bool = true) -> EntryAutoFillStatus? {
         guard [.login, .passkey].contains(entry.kind) else { return nil }
@@ -36,6 +38,11 @@ enum EntryAutoFillStatus: Equatable {
         guard availableAlgorithms.contains(where: { $0.rawValue == enrolledAlgorithmID }) else {
             return .enrolledAlgorithmUnavailable(algorithmName)
         }
+        #if os(macOS)
+        if autoFillNeedsReenrollment {
+            return .enrolledNeedsReenrollment(algorithmName)
+        }
+        #endif
         return .enrolled(algorithmName: algorithmName, domain: domain)
     }
 
@@ -48,6 +55,7 @@ enum EntryAutoFillStatus: Equatable {
         case .boxNotEnrolled(true): return L("本箱尚未启用系统自动填充")
         case .boxNotEnrolled(false): return L("当前设备不支持系统填充设备信封")
         case .enrolledAlgorithmUnavailable(let name): return L("本箱系统填充算法（%@）本机不可用", name)
+        case .enrolledNeedsReenrollment(let name): return L("本箱系统填充需要重新登记（%@）", name)
         case .enrolled(let algorithmName, _): return L("本箱已登记自动填充（%@）", algorithmName)
         }
     }
@@ -68,6 +76,8 @@ enum EntryAutoFillStatus: Equatable {
             return L("当前设备无法创建 Secure Enclave 设备信封，因此无法开启本箱系统填充。")
         case .enrolledAlgorithmUnavailable:
             return L("请在本机使用可用算法重新登记本箱系统填充。")
+        case .enrolledNeedsReenrollment:
+            return L("请重新登记本箱系统填充，以启用 Mac 登录密码验证。")
         case .enrolled(_, let domain):
             return L("已关联域名 %@。自动填充需要在系统设置中启用 ZeroVault。", domain)
         }
@@ -76,7 +86,7 @@ enum EntryAutoFillStatus: Equatable {
     var symbol: String {
         switch self {
         case .unavailableBuild, .unavailablePasskey, .boxNotEnrolled(false): return "lock.slash"
-        case .conflict, .enrolledAlgorithmUnavailable: return "exclamationmark.triangle"
+        case .conflict, .enrolledAlgorithmUnavailable, .enrolledNeedsReenrollment: return "exclamationmark.triangle"
         case .missingDomain: return "globe"
         case .boxNotEnrolled(true): return "key.viewfinder"
         case .enrolled: return "checkmark.shield"
@@ -86,7 +96,7 @@ enum EntryAutoFillStatus: Equatable {
     var isMuted: Bool {
         switch self {
         case .unavailableBuild, .unavailablePasskey, .boxNotEnrolled(false), .missingDomain: return true
-        case .conflict, .boxNotEnrolled(true), .enrolledAlgorithmUnavailable, .enrolled: return false
+        case .conflict, .boxNotEnrolled(true), .enrolledAlgorithmUnavailable, .enrolledNeedsReenrollment, .enrolled: return false
         }
     }
 }
@@ -110,6 +120,7 @@ struct EntryAutoFillBanner: View {
             hasConflict: hasConflict,
             environmentConfigured: environmentConfigured,
             enrolledAlgorithmID: enrolledAlgorithmID,
+            autoFillNeedsReenrollment: autoFillNeedsReenrollment,
             availableAlgorithms: availableAlgorithms,
             isPasskeyAvailableOnThisDevice: passkeyAvailable
         )
@@ -127,7 +138,8 @@ struct EntryAutoFillBanner: View {
                 .disabled(busy)
         case .boxNotEnrolled(true):
             enrollControl(title: L("启用本箱系统填充…"))
-        case .enrolledAlgorithmUnavailable where !availableAlgorithms.isEmpty:
+        case .enrolledAlgorithmUnavailable where !availableAlgorithms.isEmpty,
+             .enrolledNeedsReenrollment where !availableAlgorithms.isEmpty:
             enrollControl(title: L("重新登记系统填充…"))
         default:
             EmptyView()
@@ -153,7 +165,7 @@ struct EntryAutoFillBanner: View {
         if let status {
             let tint: Color? = switch status {
             case .enrolled: VaultPalette.teal
-            case .conflict, .enrolledAlgorithmUnavailable: .orange
+            case .conflict, .enrolledAlgorithmUnavailable, .enrolledNeedsReenrollment: .orange
             default: nil
             }
             let explanation = VStack(alignment: .leading, spacing: 4) {

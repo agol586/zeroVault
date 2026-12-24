@@ -394,7 +394,7 @@ struct AssetSummary: View {
         if !model.usesSampleStore {
             if deviceEnabled {
                 reveal.buttonStyle(.borderedProminent).tint(VaultPalette.accent)
-            } else if let guidance = VaultWorkspace.mnemonicBiometricsGuidance(for: VaultStore.localAuthenticationStatus) {
+            } else if let guidance = VaultWorkspace.mnemonicLocalAuthGuidance(for: VaultStore.localAuthenticationStatus) {
                 Label(guidance, systemImage: "lock").foregroundStyle(.secondary)
             } else {
                 #if os(macOS)

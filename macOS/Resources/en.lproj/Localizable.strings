@@ -1609,3 +1609,8 @@
 "停止删除" = "Stop Deletion";
 "停止删除并恢复原同步设置？" = "Stop deletion and restore the previous sync settings?";
 "将保留云端现有对象。已删除的对象不会自动还原。如需再次删除，请先同步，再重新核对并确认。" = "Existing cloud objects will be kept. Deleted objects will not be restored automatically. To delete again, sync first, then review and confirm a new deletion.";
+"本箱系统填充需要重新登记（%@）" = "AutoFill for This Vault Needs Re-enrollment (%@)";
+"请重新登记本箱系统填充，以启用 Mac 登录密码验证。" = "Re-enroll AutoFill for this vault to enable Mac login password authentication.";
+"重新设置本箱本机验证…" = "Reset Device Authentication for This Vault…";
+"关闭本箱本机验证" = "Disable Device Authentication for This Vault";
+"停用「%@」的本机验证？" = "Disable device authentication for “%@”?";

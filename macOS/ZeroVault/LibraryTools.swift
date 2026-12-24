@@ -3,10 +3,12 @@ import UniformTypeIdentifiers
 import VaultCore
 
 struct ClickableDisclosureGroupStyle: DisclosureGroupStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     func makeBody(configuration: Configuration) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Button {
-                withAnimation(.easeInOut(duration: 0.16)) {
+                withAnimation(VaultMotion.snappy(reduceMotion: reduceMotion)) {
                     configuration.isExpanded.toggle()
                 }
             } label: {

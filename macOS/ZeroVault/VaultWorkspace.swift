@@ -1937,21 +1937,13 @@ enum ICloudServiceState: Equatable {
     }
 
     #if os(macOS)
-    nonisolated static var deviceOwnerAuthUnavailable: String { L("macOS 暂时无法验证设备所有者。请确认 Mac 登录密码可用后重试。") }
+    nonisolated static var deviceOwnerAuthUnavailable: String {
+        DeviceBiometricsStatus.unavailable.unavailableGuidance ?? ""
+    }
     #endif
 
-    static func mnemonicBiometricsGuidance(for status: DeviceBiometricsStatus) -> String? {
-        switch status {
-        case .available: nil
-        case .notEnrolled: L("请先在系统设置中录入 Touch ID 或 Face ID。")
-        case .lockedOut: L("请先在系统中解除生物识别锁定，再重试。")
-        case .unavailable:
-            #if os(macOS)
-            deviceOwnerAuthUnavailable
-            #else
-            L("当前设备无法使用 Touch ID 或 Face ID。")
-            #endif
-        }
+    static func mnemonicLocalAuthGuidance(for status: DeviceBiometricsStatus) -> String? {
+        status.unavailableGuidance
     }
 
     func runMnemonicReveal(for origin: VaultPresentation? = nil,

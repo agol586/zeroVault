@@ -526,6 +526,15 @@ struct VaultWindow: View {
                 Button(L("修复本机解锁设置…")) { openTool(.repairLocalAuthorization) }
             } else if let session = model.session, VaultStore.localAuthenticationAvailable {
                 if enrolled {
+                    #if os(macOS)
+                    Button(L("重新设置本箱本机验证…")) { model.panel = .biometrics }
+                    Button(L("关闭本箱本机验证")) {
+                        model.run { core in
+                            try await core.disableBiometrics(session)
+                            return { biometricEnrollment = nil }
+                        }
+                    }
+                    #else
                     Button(L("重新设置本箱生物识别…")) { model.panel = .biometrics }
                     Button(L("关闭本箱生物识别")) {
                         model.run { core in
@@ -533,8 +542,13 @@ struct VaultWindow: View {
                             return { biometricEnrollment = nil }
                         }
                     }
+                    #endif
                 } else {
+                    #if os(macOS)
+                    Button(L("启用本箱本机验证…")) { model.panel = .biometrics }
+                    #else
                     Button(L("启用本箱生物识别…")) { model.panel = .biometrics }
+                    #endif
                 }
             }
             Button(L("修改主密码…")) { model.panel = .password }.disabled(model.session == nil)
@@ -1187,7 +1201,8 @@ struct VaultWindow: View {
             cloudSheet(.accounts)
         case .support:
             SystemEnvironmentSheet(model: model, environmentConfigured: autoFillEnvironmentConfigured,
-                enrolledAlgorithmID: credentialEnvelopeID, availableAlgorithms: autoFillAlgorithms,
+                enrolledAlgorithmID: credentialEnvelopeID, autoFillNeedsReenrollment: credentialNeedsReenrollment,
+                availableAlgorithms: autoFillAlgorithms,
                 onEnrollAutoFill: { _ in }, onDisableAutoFill: {}, diagnosticsOnly: true)
         case .settings:
             VStack(alignment: .leading, spacing: 16) {

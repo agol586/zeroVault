@@ -307,18 +307,7 @@ private final class PickerContainer: NSView {
     }
 
     private func showPasskeyRegistrationFailure(_ status: DeviceBiometricsStatus) {
-        let detail: String
-        switch status {
-        case .available: detail = L("请关闭此窗口，然后在网站重新发起通行密钥注册。")
-        case .notEnrolled: detail = L("请先在系统设置中录入 Touch ID 或 Face ID。")
-        case .lockedOut: detail = L("请先在系统中解除生物识别锁定，再重试。")
-        case .unavailable:
-            #if os(macOS)
-            detail = L("macOS 暂时无法验证设备所有者。请确认 Mac 登录密码可用后重试。")
-            #else
-            detail = L("当前设备无法使用 Touch ID 或 Face ID。")
-            #endif
-        }
+        let detail = status.unavailableGuidance ?? L("请关闭此窗口，然后在网站重新发起通行密钥注册。")
         invalidateRequest()
         show(L("无法保存通行密钥"), [], detail: detail, dismissingWith: .failed)
     }

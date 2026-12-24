@@ -144,15 +144,11 @@ func L(_ error: Error) -> String {
         case .authenticationFailed:
             return L("身份验证未通过，请重试。")
         case .biometryLockout:
-            return L("请先在系统中解除生物识别锁定，再重试。")
+            return DeviceBiometricsStatus.lockedOut.unavailableGuidance ?? L("身份验证未通过，请重试。")
         case .biometryNotEnrolled:
-            return L("请先在系统设置中录入 Touch ID 或 Face ID。")
+            return DeviceBiometricsStatus.notEnrolled.unavailableGuidance ?? L("身份验证未通过，请重试。")
         case .biometryNotAvailable:
-            #if os(macOS)
-            return L("macOS 暂时无法验证设备所有者。请确认 Mac 登录密码可用后重试。")
-            #else
-            return L("当前设备无法使用 Touch ID 或 Face ID。")
-            #endif
+            return DeviceBiometricsStatus.unavailable.unavailableGuidance ?? L("身份验证未通过，请重试。")
         default: break
         }
     }
@@ -161,6 +157,22 @@ func L(_ error: Error) -> String {
     }
     guard let description = (error as? LocalizedError)?.errorDescription else { return error.localizedDescription }
     return L(description)
+}
+
+extension DeviceBiometricsStatus {
+    var unavailableGuidance: String? {
+        switch self {
+        case .available: nil
+        case .notEnrolled: L("请先在系统设置中录入 Touch ID 或 Face ID。")
+        case .lockedOut: L("请先在系统中解除生物识别锁定，再重试。")
+        case .unavailable:
+            #if os(macOS)
+            L("macOS 暂时无法验证设备所有者。请确认 Mac 登录密码可用后重试。")
+            #else
+            L("当前设备无法使用 Touch ID 或 Face ID。")
+            #endif
+        }
+    }
 }
 
 extension Entry.Kind {
