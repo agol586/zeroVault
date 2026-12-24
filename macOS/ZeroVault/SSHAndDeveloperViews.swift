@@ -68,7 +68,7 @@ struct SSHSignatureAction: View {
             }
         } label: {
             if setupRequired {
-                Label(L("启用生物识别以签名…"), systemImage: "touchid")
+                Label(L("启用本机验证以签名…"), systemImage: "lock.shield")
             } else {
                 Label(model.sockets == nil ? L("启动代理并验证 SSH 签名") : L("验证本机 SSH 签名"), systemImage: "terminal")
             }
@@ -76,8 +76,8 @@ struct SSHSignatureAction: View {
         .buttonStyle(.borderedProminent)
         .tint(VaultPalette.accent)
         .accessibilityIdentifier("ssh.sign")
-        .disabled(model.busy || !key.isAvailableOnThisDevice || (setupRequired && !VaultStore.biometricsAvailable))
-        .help(setupRequired ? L("软件密钥签名需要先为此保险箱启用生物识别。") :
+        .disabled(model.busy || !key.isAvailableOnThisDevice || (setupRequired && !VaultStore.localAuthenticationAvailable))
+        .help(setupRequired ? L("软件密钥签名需要先为此保险箱启用本机验证。") :
               key.isAvailableOnThisDevice ? L("使用 ssh-add -T 进行本机签名验证") : L("此硬件密钥需要在创建它的设备上使用"))
     }
 }
@@ -141,9 +141,9 @@ struct CLIOutputMode: View {
 }
 
 enum ApprovalUnlockShortcut: Equatable {
-    case none, macPassword, touchID, unavailable(String)
+    case none, macPassword, deviceOwner, touchID, unavailable(String)
 
-    var canUnlock: Bool { self == .macPassword || self == .touchID }
+    var canUnlock: Bool { self == .macPassword || self == .deviceOwner || self == .touchID }
 }
 
 extension VaultWorkspace {
@@ -161,6 +161,12 @@ extension VaultWorkspace {
         }
         guard let enrollment = try? await store.biometricEnrollment(box),
               enrollment.isAvailableOnThisDevice else { return }
+        if enrollment.allowsDevicePassword {
+            update(VaultStore.localAuthenticationAvailable
+                   ? .deviceOwner
+                   : .unavailable(VaultWorkspace.deviceOwnerAuthUnavailable))
+            return
+        }
         // Device availability can change while the panel stays open. Read vault policy only once.
         var previous = ApprovalUnlockShortcut.none
         while current() {
@@ -258,7 +264,7 @@ struct CLIPromptView: View {
                 Spacer()
                 if model.cliUnlockID == prompt.id { ProgressView().controlSize(.small).accessibilityLabel(L("正在解锁")) }
                 if shortcut.canUnlock {
-                    Button(shortcut == .macPassword ? L("用 Mac 验证解锁") : L("用 Touch ID 解锁")) { submit(password: nil) }
+                    Button(shortcut == .macPassword || shortcut == .deviceOwner ? L("用 Mac 验证解锁") : L("用 Touch ID 解锁")) { submit(password: nil) }
                         .disabled(model.busy)
                 }
                 Button(L("解锁")) { submit(password: password) }
@@ -358,11 +364,11 @@ struct SSHApprovalView: View {
 
     private var setup: Bool { request.requiresBiometricSetup }
     private var primaryTitle: String {
-        if setup { return unlocked ? L("启用本箱生物识别…") : L("解锁并设置生物识别…") }
+        if setup { return unlocked ? L("启用本箱本机验证…") : L("解锁并设置本机验证…") }
         return unlocked ? L("允许本次") : L("解锁保险箱")
     }
     private var approvalProblem: String? {
-        if setup, model.selected != request.box { return L("请切换到「%@」设置生物识别，再重新运行命令。", request.box.name) }
+        if setup, model.selected != request.box { return L("请切换到「%@」设置本机验证，再重新运行命令。", request.box.name) }
         if setup, model.panel != nil { return L("请先关闭保险箱中打开的表单。") }
         return model.sshBiometricProblem
     }
@@ -371,7 +377,7 @@ struct SSHApprovalView: View {
         let problem = approvalProblem
         let needsPassword = !unlocked && problem == nil
         VStack(alignment: .leading, spacing: 12) {
-            ApprovalHeading(title: !unlocked ? L("解锁保险箱") : setup ? L("SSH 签名需要生物识别") : L("允许本次 SSH 签名？"),
+            ApprovalHeading(title: !unlocked ? L("解锁保险箱") : setup ? L("SSH 签名需要本机验证") : L("允许本次 SSH 签名？"),
                             subtitle: unlocked ? request.approvalPurpose : "SSH · " + request.box.name, symbol: setup ? "touchid" : "signature",
                             deadline: model.approvalDeadlines[request.id])
             ScrollView {
@@ -414,7 +420,7 @@ struct SSHApprovalView: View {
                     .foregroundStyle(VaultPalette.warning)
                     .fixedSize(horizontal: false, vertical: true)
             } else if setup {
-                Text(L("请先在这台 Mac 上为本箱设置生物识别。打开设置会结束本次请求，启用后请重新运行命令。"))
+                Text(L("请先在这台 Mac 上为本箱设置本机验证。打开设置会结束本次请求，启用后请重新运行命令。"))
                     .fixedSize(horizontal: false, vertical: true)
             }
             if needsPassword {
@@ -429,7 +435,8 @@ struct SSHApprovalView: View {
                 Spacer()
                 if model.approvingSSH { ProgressView().controlSize(.small).accessibilityLabel(L("正在解锁")) }
                 if !unlocked && shortcut.canUnlock && !setup && problem == nil {
-                    Button(shortcut == .macPassword ? L("使用 Mac 登录密码解锁") : L("使用 Touch ID 解锁")) { submit(password: nil) }
+                    Button(shortcut == .macPassword ? L("使用 Mac 登录密码解锁")
+                           : (shortcut == .deviceOwner ? L("用 Mac 验证解锁") : L("使用 Touch ID 解锁"))) { submit(password: nil) }
                         .disabled(model.busy)
                 }
                 if model.sshBiometricProblem != nil {
@@ -863,7 +870,7 @@ struct DeveloperSettings: View {
         }
         Text(L("将上方目录加入 PATH 后，在终端运行 zv doctor 检查连接。只有自定义连接路径时才需设置 ZV_SOCKET。"))
             .font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
-        Label(L("首次授权读取变量需要生物识别。之后的命令只有在授权范围内才能复用权限。"), systemImage: "touchid")
+        Label(L("首次授权读取变量需要本机验证。之后的命令只有在授权范围内才能复用权限。"), systemImage: "lock.shield")
             .font(.callout).foregroundStyle(VaultPalette.teal)
     }
 

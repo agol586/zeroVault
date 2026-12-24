@@ -6,31 +6,33 @@ import VaultCore
 struct UnlockGate {
     enum Page: Equatable { case loading, shortcut, password }
     var checkedBoxID: UUID?
-    var biometricsAvailable = false
+    var localAuthAvailable = false
+    var biometricsAvailable = true
     var allowsMacPassword = false
     var needsMasterConfirmation = false
     var usingPassword = false
 
     func shortcut(deviceEnabled: Bool, biometric: @autoclosure () -> (title: String, symbol: String)) -> (title: String, symbol: String)? {
-        if allowsMacPassword { return (biometricsAvailable ? L("Touch ID 或 Mac 登录密码") : L("Mac 登录密码"), "macbook") }
-        return deviceEnabled && biometricsAvailable ? biometric() : nil
+        if allowsMacPassword { return (localAuthAvailable && biometricsAvailable ? L("Touch ID 或 Mac 登录密码") : L("Mac 登录密码"), "macbook") }
+        return deviceEnabled && localAuthAvailable ? biometric() : nil
     }
 
     func page(for id: UUID, deviceEnabled: Bool) -> Page {
         guard checkedBoxID == id else { return .loading }
-        return !usingPassword && !needsMasterConfirmation && (allowsMacPassword || deviceEnabled && biometricsAvailable)
+        return !usingPassword && !needsMasterConfirmation && (allowsMacPassword || deviceEnabled && localAuthAvailable)
             ? .shortcut : .password
     }
 
-    mutating func activate(hasTypedPassword: Bool, biometricsAvailable: Bool) {
+    mutating func activate(hasTypedPassword: Bool, localAuthAvailable: Bool, biometricsAvailable: Bool = true) {
         if hasTypedPassword { usingPassword = true }
+        self.localAuthAvailable = localAuthAvailable
         self.biometricsAvailable = biometricsAvailable
     }
 
-    mutating func handle(_ error: Error, biometricsAvailable: Bool) -> String? {
+    mutating func handle(_ error: Error, localAuthAvailable: Bool) -> String? {
         if error as? VaultError == .masterConfirmationRequired { needsMasterConfirmation = true }
-        else if !biometricsAvailable && !allowsMacPassword {
-            self.biometricsAvailable = false
+        else if !localAuthAvailable && !allowsMacPassword {
+            self.localAuthAvailable = false
             usingPassword = true
         } else if (error as? LAError)?.code != .userCancel {
             usingPassword = true
@@ -184,9 +186,10 @@ struct VaultSettingsSheet: View {
     let busy: Bool
     let needsRepair: Bool
     let enrollment: BiometricEnrollment?
-    let biometricsAvailable: Bool
+    let localAuthAvailable: Bool
     let autoFillConfigured: Bool
     let enrolledAlgorithmID: String?
+    var autoFillNeedsReenrollment = false
     let algorithms: [DeviceEnvelopeAlgorithm]
     let autoFillIssue: String?
     let action: (Action) -> Void
@@ -255,8 +258,8 @@ struct VaultSettingsSheet: View {
                         Button(L("修复…")) { action(.repair) }
                     }
                 } else {
-                    row("touchid", L("生物识别"), biometricStatus) {
-                        if biometricsAvailable {
+                    row("touchid", L("本机验证"), biometricStatus) {
+                        if localAuthAvailable {
                             Button(enrollment == nil ? L("启用…") : L("重新设置…")) { action(.enroll) }
                                 .accessibilityLabel(enrollment == nil ? L("启用本箱生物识别…") : L("重新设置本箱生物识别…"))
                         }
@@ -266,7 +269,7 @@ struct VaultSettingsSheet: View {
                         }
                     }
                     Divider()
-                    row("macbook", L("Mac 登录密码"), L("解锁权限、SSH 私钥访问与主密码确认周期")) {
+                    row("macbook", L("主密码确认周期"), L("定期再次要求验证保险箱主密码")) {
                         Button(L("设置…")) { action(.localUnlock) }.accessibilityLabel(L("本机解锁设置…"))
                     }
                 }
@@ -304,6 +307,11 @@ struct VaultSettingsSheet: View {
             guard let algorithm = algorithms.first(where: { $0.rawValue == id }) else {
                 return L("本箱系统填充算法（%@）本机不可用", id)
             }
+            #if os(macOS)
+            if autoFillNeedsReenrollment {
+                return L("已登记（%@，需重新登记以支持 Mac 登录密码）", algorithm.displayName)
+            }
+            #endif
             return L("已登记（%@）", algorithm.displayName)
         }
         if autoFillConfigured && algorithms.isEmpty { return L("本机不可用") }
@@ -311,8 +319,12 @@ struct VaultSettingsSheet: View {
     }
 
     private var biometricStatus: String {
-        guard biometricsAvailable, enrollment?.isAvailableOnThisDevice != false else { return L("本机不可用") }
-        return enrollment == nil ? L("未启用") : L("已启用")
+        guard localAuthAvailable, enrollment?.isAvailableOnThisDevice != false else { return L("本机不可用") }
+        guard let enrollment else { return L("未启用") }
+        #if os(macOS)
+        if !enrollment.allowsDevicePassword { return L("已启用（需重新设置以支持 Mac 登录密码）") }
+        #endif
+        return L("已启用")
     }
 
     private var systemStatus: String {
@@ -537,13 +549,15 @@ struct MacUnlockSettings: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text(L("「%@」的本机解锁", session.box.name)).font(.title2.bold())
-            Toggle(L("允许用 Mac 登录密码解锁"), isOn: $form.allowsPassword)
-            Text(L("知道这台 Mac 登录密码的人也能打开这个保险箱。此设置只适用于这台 Mac。"))
-                .font(.callout).foregroundStyle(.secondary)
-            Toggle(L("允许用 Mac 登录密码查看或复制软件 SSH 私钥"), isOn: $form.allowsSSHPrivateKeyPassword)
-            if form.allowsPassword { algorithmPicker(L("解锁算法"), selection: $form.loginAlgorithm) }
-            if form.allowsSSHPrivateKeyPassword { algorithmPicker(L("私钥授权算法"), selection: $form.sshAlgorithm) }
+            Text(L("「%@」的主密码确认周期", session.box.name)).font(.title2.bold())
+            if form.allowsPassword {
+                Toggle(L("允许用 Mac 登录密码解锁"), isOn: $form.allowsPassword)
+                algorithmPicker(L("解锁算法"), selection: $form.loginAlgorithm)
+            }
+            if form.allowsSSHPrivateKeyPassword {
+                Toggle(L("允许用 Mac 登录密码查看或复制软件 SSH 私钥"), isOn: $form.allowsSSHPrivateKeyPassword)
+                algorithmPicker(L("私钥授权算法"), selection: $form.sshAlgorithm)
+            }
             Picker(L("再次要求保险箱主密码"), selection: $form.interval) {
                 Text(L("每 14 天")).tag(MasterConfirmationInterval.twoWeeks)
                 Text(L("每 30 天")).tag(MasterConfirmationInterval.thirtyDays)

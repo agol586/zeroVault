@@ -90,6 +90,29 @@ final class ProviderPickerTests: XCTestCase {
         await fulfillment(of: [stopped], timeout: 3)
     }
 
+    func testPasskeyRegistrationExplainsUnavailableDeviceAuthentication() throws {
+        _ = NSApplication.shared
+        let controller = CredentialProviderController()
+        L10n.setOverride(.en)
+        defer {
+            controller.viewWillDisappear()
+            L10n.setOverride(nil)
+        }
+        controller.showChoices("Choose a Mock Vault", [
+            ProviderChoice(title: "Mock Vault") {
+                controller.performPasskeyRegistration(reason: "Register a mock passkey", authenticationStatus: { .unavailable },
+                                                      operation: { _ in XCTFail("Registration started without device authentication") },
+                                                      completion: { _ in XCTFail("Registration completed without device authentication") })
+            }
+        ])
+        let selection = try XCTUnwrap(controller.view.subviews.first as? NSHostingView<ProviderPicker>)
+        selection.rootView.choices[0].action()
+        let failure = try XCTUnwrap(controller.view.subviews.first as? NSHostingView<ProviderPicker>).rootView
+        XCTAssertFalse(failure.authenticating)
+        XCTAssertEqual(failure.title, "Couldn’t Save Passkey")
+        XCTAssertTrue(try XCTUnwrap(failure.detail).contains("Mac login password"))
+    }
+
     func testReplacingOrClosingPickerDiscardsOldActions() async throws {
         _ = NSApplication.shared
         let controller = CredentialProviderController()

@@ -1073,7 +1073,11 @@ struct ActivityDetail: View {
         case .signature(let event):
             field(L("调用进程"), event.process)
             field(L("密钥算法"), event.keyAlgorithm)
+            #if os(macOS)
+            field(L("签名策略"), event.enclavePolicy.map { "SEP · " + $0.localizedLabel } ?? L("软件密钥 · 本机验证"))
+            #else
             field(L("签名策略"), event.enclavePolicy.map { "SEP · " + $0.localizedLabel } ?? L("软件密钥 · 生物识别"))
+            #endif
             field(L("SSH 证书"), event.usedCertificate ? L("已使用") : L("未使用"))
             field(L("公钥指纹"), event.fingerprint)
             field(L("请求"), event.requestReference)

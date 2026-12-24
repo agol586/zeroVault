@@ -62,11 +62,18 @@ extension VaultWindow {
     }()
 
     static var biometricLabel: (title: String, symbol: String) {
+        #if os(macOS)
+        switch biometricType {
+        case .touchID: return (L("Touch ID 或 Mac 登录密码"), "touchid")
+        default: return (L("Mac 登录密码"), "macbook")
+        }
+        #else
         switch biometricType {
         case .touchID: return ("Touch ID", "touchid")
         case .faceID: return ("Face ID", "faceid")
         default: return (L("生物识别"), "person.badge.key")
         }
+        #endif
     }
 
     func lockedVault(_ box: Box) -> some View {
@@ -89,9 +96,14 @@ extension VaultWindow {
             } else {
                 if unlockGate.needsMasterConfirmation {
                     Text(L("本次需要确认保险箱主密码。")).font(.callout).foregroundStyle(.secondary)
-                } else if deviceEnabled && !unlockGate.biometricsAvailable && !unlockGate.allowsMacPassword {
+                } else if deviceEnabled && !unlockGate.localAuthAvailable && !unlockGate.allowsMacPassword {
+                    #if os(macOS)
+                    Text(L("当前无法验证本机身份，请输入保险箱主密码。"))
+                        .font(.callout).foregroundStyle(.secondary)
+                    #else
                     Text(L("当前无法使用生物识别，请输入保险箱主密码。"))
                         .font(.callout).foregroundStyle(.secondary)
+                    #endif
                 }
                 SecureField(L("主密码"), text: $password).vaultPlainTextInput()
                     .textFieldStyle(.roundedBorder).focused($passwordFocused)
@@ -128,7 +140,8 @@ extension VaultWindow {
         }.disabled(model.busy).navigationTitle(L("解锁保险箱"))
         .onChange(of: phase, initial: true) { _, phase in
             if phase == .active {
-                unlockGate.activate(hasTypedPassword: !password.isEmpty, biometricsAvailable: VaultStore.biometricsAvailable)
+                unlockGate.activate(hasTypedPassword: !password.isEmpty, localAuthAvailable: VaultStore.localAuthenticationAvailable,
+                                    biometricsAvailable: VaultStore.biometricsAvailable)
             } else {
                 #if os(macOS)
                 passwordFocused = false

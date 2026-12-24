@@ -321,7 +321,7 @@ struct VaultForm: View {
     @State private var sshAlgorithm = SSHAlgorithm.ed25519
     @State private var hardwareSSH = false
     @State private var hardwareSSHAlgorithm = HardwareSSHAlgorithm.p256
-    @State private var signingPolicy = SSHSigningPolicy.biometrics
+    @State private var signingPolicy = VaultStore.defaultHardwareSSHPolicy
     @State private var biometricAlgorithm = DeviceEnvelopeAlgorithm.p256
     @State private var generateWallet = true
     @State private var walletWordCount = 24
@@ -403,31 +403,16 @@ struct VaultForm: View {
                 } else {
                     Label(L("保存时在 Secure Enclave 生成 P-256 密钥"), systemImage: "cpu")
                 }
-                #if os(macOS)
-                Picker(L("签名策略"), selection: $signingPolicy) {
-                    Text(SSHSigningPolicy.biometrics.localizedLabel).tag(SSHSigningPolicy.biometrics)
-                    Text(SSHSigningPolicy.deviceOwner.localizedLabel).tag(SSHSigningPolicy.deviceOwner)
-                }
-                #else
                 LabeledContent(L("签名策略"), value: signingPolicy.localizedLabel)
-                #endif
                 if !SecureEnclave.isAvailable {
                     Text(L("当前设备或运行环境无法使用 Secure Enclave，暂时无法创建硬件密钥。"))
                 } else if !policyAvailable {
                     #if os(macOS)
-                    Text(signingPolicy == .biometrics
-                         ? L("Touch ID 当前不可用。打开盖子，或选择「%@」。", SSHSigningPolicy.deviceOwner.localizedLabel)
-                         : L("macOS 当前无法验证设备所有者，暂时无法创建密钥。"))
+                    Text(L("macOS 当前无法验证设备所有者，暂时无法创建密钥。"))
                     #else
                     Text(L("当前无法使用生物识别，暂时无法创建硬件密钥。"))
                     #endif
                 }
-                #if os(macOS)
-                if policyAvailable {
-                    Text(L("签名策略在创建密钥时确定。合盖使用时可选「%@」。", SSHSigningPolicy.deviceOwner.localizedLabel))
-                        .font(.footnote).foregroundStyle(.secondary)
-                }
-                #endif
             } else {
                 LabeledContent(L("生成算法")) {
                     HStack(spacing: 12) {
@@ -489,10 +474,14 @@ struct VaultForm: View {
         } set: { sshComment = $0 }
     }
 
-    private var walletBiometricsReady: Bool { !model.usesSampleStore && VaultStore.biometricsAvailable && deviceEnabled }
+    private var walletBiometricsReady: Bool { !model.usesSampleStore && VaultStore.localAuthenticationAvailable && deviceEnabled }
 
     private var biometricAlgorithmPicker: some View {
+        #if os(macOS)
+        EnvelopeAlgorithmPicker(title: L("本机验证算法"), selection: $biometricAlgorithm).disabled(model.busy)
+        #else
         EnvelopeAlgorithmPicker(title: L("生物识别解锁算法"), selection: $biometricAlgorithm).disabled(model.busy)
+        #endif
     }
 
     private func enableBiometrics(closePanel: Bool) {
@@ -573,10 +562,19 @@ struct VaultForm: View {
                     Text(L("导入助记词")).tag(false)
                 }.pickerStyle(.segmented).disabled(model.busy)
                 if generateWallet {
-                    if let problem = VaultWorkspace.mnemonicBiometricsGuidance(for: VaultStore.biometricStatus) {
+                    if let problem = VaultWorkspace.mnemonicBiometricsGuidance(for: VaultStore.localAuthenticationStatus) {
                         Label(problem, systemImage: "lock")
                             .accessibilityIdentifier("wallet.recoveryUnavailable")
                     } else if !deviceEnabled {
+                        #if os(macOS)
+                        DisclosureGroup(L("先为本箱启用本机验证")) {
+                            biometricAlgorithmPicker
+                            VaultFormField(L("当前主密码"), text: $current, prompt: L("输入当前主密码"), kind: .password)
+                                .focused($focusedField, equals: .current)
+                            Button(L("启用本机验证…")) { enableBiometrics(closePanel: false) }
+                                .disabled(current.isEmpty || model.busy)
+                        }.accessibilityIdentifier("wallet.recoverySetup")
+                        #else
                         DisclosureGroup(L("先为本箱启用生物识别")) {
                             biometricAlgorithmPicker
                             VaultFormField(L("当前主密码"), text: $current, prompt: L("输入当前主密码"), kind: .password)
@@ -584,6 +582,7 @@ struct VaultForm: View {
                             Button(L("启用生物识别…")) { enableBiometrics(closePanel: false) }
                                 .disabled(current.isEmpty || model.busy)
                         }.accessibilityIdentifier("wallet.recoverySetup")
+                        #endif
                     } else {
                         Picker(L("助记词长度"), selection: Binding(get: { walletWordCount }, set: { count in
                             if count != walletWordCount { requestChange(.wallet(count)) }
@@ -615,7 +614,11 @@ struct VaultForm: View {
                         }
                         HStack(spacing: 2) {
                             Text(L("保存后可复制主网收款地址")).font(.footnote).foregroundStyle(.secondary)
+                            #if os(macOS)
+                            VaultInfoTip(L("验证本机身份并保存后可复制主网收款地址。BIP-39 附加口令为空。"))
+                            #else
                             VaultInfoTip(L("验证生物识别并保存后可复制主网收款地址。BIP-39 附加口令为空。"))
+                            #endif
                         }
                     }
                 } else {
@@ -662,7 +665,11 @@ struct VaultForm: View {
         case .create: L("新建保险箱")
         case .edit(_, let versions): versions.isEmpty ? L("新建条目") : L("编辑%@", kind.localizedLabel)
         case .password: L("修改主密码")
+        #if os(macOS)
+        case .biometrics: L("启用本箱本机验证")
+        #else
         case .biometrics: L("启用本箱生物识别")
+        #endif
         case .backup: L("导出加密备份")
         case .restore: preview == nil ? L("打开加密备份") : L("核对恢复目标")
         }
@@ -853,9 +860,9 @@ struct VaultForm: View {
         if kind == .seed { walletDraftState.reset(); current = "" }
         if choice == .ssh {
             sshKeySource = .generate
-            signingPolicy = .biometrics
+            signingPolicy = VaultStore.defaultHardwareSSHPolicy
             hardwareSSHAlgorithm = .p256
-            hardwareSSH = VaultStore.biometricsAvailable
+            hardwareSSH = VaultStore.localAuthenticationAvailable
         }
         kind = choice
     }
@@ -1000,7 +1007,11 @@ struct VaultForm: View {
                 VaultFormField(L("当前主密码"), text: $current, prompt: L("输入当前主密码"), kind: .password)
                     .focused($focusedField, equals: .current)
             } else {
+                #if os(macOS)
+                Label(L("选择保存位置前将请求本机身份验证"), systemImage: "lock.shield")
+                #else
                 Label(L("选择保存位置前将请求生物识别"), systemImage: "touchid")
+                #endif
             }
         }
     }

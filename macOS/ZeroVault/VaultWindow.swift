@@ -134,6 +134,7 @@ struct VaultWindow: View {
     @AppStorage(AppLanguage.storageKey) var languageRaw = AppLanguage.system.rawValue
     var activeLanguage: AppLanguage { AppLanguage(rawValue: languageRaw) ?? .system }
     @State var credentialEnvelopeID: String?
+    @State var credentialNeedsReenrollment = false
     @State var confirmingAutoFill = false
     #if DEBUG && ZV_MULTI_VAULT_ACCEPTANCE
     @State private var confirmingRollback = false
@@ -369,6 +370,7 @@ struct VaultWindow: View {
             return {
                 guard model.session == session else { return }
                 credentialEnvelopeID = enabled ? algorithm?.rawValue : nil
+                credentialNeedsReenrollment = false
                 model.recordAutoFillChange(published: updated)
                 if !updated { model.notify(L("本箱设置已保存，系统填充建议将在下次解锁时重试更新。"), severity: .warning) }
             }
@@ -461,9 +463,11 @@ struct VaultWindow: View {
         })
         return VaultSettingsSheet(box: session.box, minutes: minutes, busy: model.busy,
                                   needsRepair: authorizationReset != nil, enrollment: biometricEnrollment,
-                                  biometricsAvailable: VaultStore.biometricsAvailable,
+                                  localAuthAvailable: VaultStore.localAuthenticationAvailable,
                                   autoFillConfigured: autoFillEnvironmentConfigured,
-                                  enrolledAlgorithmID: credentialEnvelopeID, algorithms: model.hasDamagedRevisions ? [] : autoFillAlgorithms,
+                                  enrolledAlgorithmID: credentialEnvelopeID,
+                                  autoFillNeedsReenrollment: credentialNeedsReenrollment,
+                                  algorithms: model.hasDamagedRevisions ? [] : autoFillAlgorithms,
                                   autoFillIssue: model.autoFillIssue) { action in
             switch action {
             case .rename: proceed { openTool(.renameVault) }
@@ -521,7 +525,7 @@ struct VaultWindow: View {
             Button(L("从云端添加保险箱…")) { showingCloudImport = true }.disabled(!model.ready)
             if model.session != nil, needsRepair {
                 Button(L("修复本机解锁设置…")) { openTool(.repairLocalAuthorization) }
-            } else if let session = model.session, VaultStore.biometricsAvailable {
+            } else if let session = model.session, VaultStore.localAuthenticationAvailable {
                 if enrolled {
                     Button(L("重新设置本箱生物识别…")) { model.panel = .biometrics }
                     Button(L("关闭本箱生物识别")) {
@@ -750,10 +754,13 @@ struct VaultWindow: View {
             pendingAutoFillAlgorithm = nil
             autoFillPassword = ""
             credentialEnvelopeID = nil
+            credentialNeedsReenrollment = false
             guard let active = model.session else { return }
             let enrolled = try? await model.store?.credentialEnvelopeIdentifier(active)
+            let needsReenrollment = (try? await model.store?.credentialEnvelopeNeedsDeviceReauthorization(active)) ?? false
             guard !Task.isCancelled else { return }
             credentialEnvelopeID = enrolled
+            credentialNeedsReenrollment = needsReenrollment
             await model.refreshCloudDomain(active)
             await model.synchronize(active, queueIfBusy: true)
         }
@@ -915,6 +922,7 @@ struct VaultWindow: View {
                 model: model,
                 environmentConfigured: autoFillEnvironmentConfigured,
                 enrolledAlgorithmID: credentialEnvelopeID,
+                autoFillNeedsReenrollment: credentialNeedsReenrollment,
                 availableAlgorithms: autoFillAlgorithms,
                 onEnrollAutoFill: { algorithm in
                     pendingAutoFillAlgorithm = algorithm

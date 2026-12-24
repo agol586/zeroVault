@@ -1935,7 +1935,7 @@ enum ICloudServiceState: Equatable {
     }
 
     #if os(macOS)
-    static var mnemonicTouchIDUnavailable: String { L("查看助记词需要 Touch ID。请打开 Mac 上盖或使用已配对的 Touch ID 键盘，然后重试。") }
+    nonisolated static var deviceOwnerAuthUnavailable: String { L("macOS 暂时无法验证设备所有者。请确认 Mac 登录密码可用后重试。") }
     #endif
 
     static func mnemonicBiometricsGuidance(for status: DeviceBiometricsStatus) -> String? {
@@ -1945,7 +1945,7 @@ enum ICloudServiceState: Equatable {
         case .lockedOut: L("请先在系统中解除生物识别锁定，再重试。")
         case .unavailable:
             #if os(macOS)
-            mnemonicTouchIDUnavailable
+            deviceOwnerAuthUnavailable
             #else
             L("当前设备无法使用 Touch ID 或 Face ID。")
             #endif
@@ -1953,20 +1953,20 @@ enum ICloudServiceState: Equatable {
     }
 
     func runMnemonicReveal(for origin: VaultPresentation? = nil,
-                           biometricStatus: @escaping () -> DeviceBiometricsStatus = { VaultStore.biometricStatus },
+                           authStatus: @escaping () -> DeviceBiometricsStatus = { VaultStore.localAuthenticationStatus },
                            _ operation: @escaping (VaultStore) async throws -> (@MainActor () -> Void)) {
         #if os(macOS)
         run(for: origin) { core in
-            guard biometricStatus() != .unavailable else {
-                return { self.error = Self.mnemonicTouchIDUnavailable }
+            guard authStatus() != .unavailable else {
+                return { self.error = Self.deviceOwnerAuthUnavailable }
             }
             do { return try await operation(core) }
             catch {
                 let code = (error as? LAError)?.code
-                guard code == .biometryNotAvailable || (code == .systemCancel && biometricStatus() == .unavailable) else {
+                guard code == .biometryNotAvailable || (code == .systemCancel && authStatus() == .unavailable) else {
                     throw error
                 }
-                return { self.error = Self.mnemonicTouchIDUnavailable }
+                return { self.error = Self.deviceOwnerAuthUnavailable }
             }
         }
         #else
@@ -2453,7 +2453,7 @@ enum ICloudServiceState: Equatable {
     }
 
     func unlockDevice(_ origin: UnlockSelection, gate: UnlockGate,
-                      biometricsAvailable: @escaping () -> Bool = { VaultStore.biometricsAvailable },
+                      localAuthAvailable: @escaping () -> Bool = { VaultStore.localAuthenticationAvailable },
                       updateGate: @escaping (UnlockGate) -> Void) {
         guard let box = unlockTarget(origin), gate.checkedBoxID == box.id, !gate.needsMasterConfirmation else { return }
         run(activity: .unlocking) { core in
@@ -2463,7 +2463,7 @@ enum ICloudServiceState: Equatable {
                 session = try await core.unlockDevice(box, allowMacPassword: gate.allowsMacPassword)
             } catch {
                 var updated = gate
-                let notice = updated.handle(error, biometricsAvailable: biometricsAvailable())
+                let notice = updated.handle(error, localAuthAvailable: localAuthAvailable())
                 return {
                     guard self.unlockTarget(origin) == box else { return }
                     updateGate(updated)

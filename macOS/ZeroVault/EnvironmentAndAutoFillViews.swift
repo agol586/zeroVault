@@ -96,6 +96,7 @@ struct EntryAutoFillBanner: View {
     let hasConflict: Bool
     let environmentConfigured: Bool
     let enrolledAlgorithmID: String?
+    var autoFillNeedsReenrollment = false
     let availableAlgorithms: [DeviceEnvelopeAlgorithm]
     let busy: Bool
     let onEditDomain: () -> Void
@@ -221,6 +222,8 @@ struct SystemEnvironmentReport: Equatable {
         secureEnclaveAvailable: Bool,
         hardwareSSHP384Available: Bool = false,
         biometricsAvailable: Bool,
+        autoFillAuthenticationAvailable: Bool? = nil,
+        autoFillNeedsReenrollment: Bool = false,
         availableEnvelopeAlgorithms: [DeviceEnvelopeAlgorithm],
         es256PasskeyAvailable: Bool,
         mldsa65PasskeyAvailable: Bool
@@ -258,8 +261,17 @@ struct SystemEnvironmentReport: Equatable {
             guard let algorithm = availableEnvelopeAlgorithms.first(where: { $0.rawValue == enrolledAutoFillAlgorithmID }) else {
                 return (false, L("请在本机使用可用算法重新登记本箱系统填充。"))
             }
-            guard biometricsAvailable else {
+            #if os(macOS)
+            if autoFillNeedsReenrollment {
+                return (false, L("请在 ZeroVault 的保险箱设置中重新登记系统填充，以启用 Mac 登录密码验证。"))
+            }
+            #endif
+            guard autoFillAuthenticationAvailable ?? biometricsAvailable else {
+                #if os(macOS)
+                return (false, VaultWorkspace.deviceOwnerAuthUnavailable)
+                #else
                 return (false, L("此保险箱已授权。自动填充需要生物识别，请在 Touch ID 或 Face ID 可用时重新检测。"))
+                #endif
             }
             return (true, L("系统设置已开启，当前箱已登记（%@）。", algorithm.displayName))
         }()
@@ -392,6 +404,7 @@ struct SystemEnvironmentSheet: View {
     @ObservedObject var model: VaultWorkspace
     let environmentConfigured: Bool
     let enrolledAlgorithmID: String?
+    var autoFillNeedsReenrollment = false
     let availableAlgorithms: [DeviceEnvelopeAlgorithm]
     let onEnrollAutoFill: (DeviceEnvelopeAlgorithm) -> Void
     let onDisableAutoFill: () -> Void
@@ -422,6 +435,8 @@ struct SystemEnvironmentSheet: View {
             secureEnclaveAvailable: SecureEnclave.isAvailable,
             hardwareSSHP384Available: HardwareSSHAlgorithm.p384.isAvailable,
             biometricsAvailable: biometricsAvailable,
+            autoFillAuthenticationAvailable: VaultStore.localAuthenticationAvailable,
+            autoFillNeedsReenrollment: autoFillNeedsReenrollment,
             availableEnvelopeAlgorithms: availableAlgorithms,
             es256PasskeyAvailable: PasskeyAlgorithm.preferred(from: [PasskeyAlgorithm.es256.rawValue], hardwareBound: false) != nil,
             mldsa65PasskeyAvailable: PasskeyAlgorithm.preferred(from: [PasskeyAlgorithm.mldsa65.rawValue], hardwareBound: false) != nil

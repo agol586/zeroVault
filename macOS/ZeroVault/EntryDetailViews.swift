@@ -180,7 +180,7 @@ struct AssetSummary: View {
         if revealed != nil { return L("结束查看") }
         guard entry.kind == .seed else { return L("验证并查看…") }
         #if os(macOS)
-        return L("使用 Touch ID 查看助记词…")
+        return L("验证身份查看助记词…")
         #else
         return L("%@ 解锁助记词", VaultWindow.biometricLabel.title)
         #endif
@@ -308,8 +308,8 @@ struct AssetSummary: View {
     private func accessSSHPrivateKey(copy: Bool) {
         guard canAccessSSHPrivateKey, singleVersion, let session = model.session else { return }
         #if os(macOS)
-        if !allowsSSHPrivateKeyPassword && !VaultStore.biometricsAvailable {
-            model.error = L("当前无法使用 Touch ID。请在「保险箱操作 → 本机解锁设置」中允许用 Mac 登录密码访问软件 SSH 私钥，再重试。")
+        if !VaultStore.localAuthenticationAvailable {
+            model.error = VaultWorkspace.deviceOwnerAuthUnavailable
             return
         }
         #endif
@@ -337,17 +337,15 @@ struct AssetSummary: View {
                 }
                 .disabled(model.busy)
 
-                #if os(macOS)
-                if !allowsSSHPrivateKeyPassword {
-                    Text(L("合盖查看请在「保险箱操作 → 本机解锁设置」中允许用 Mac 登录密码访问软件 SSH 私钥。"))
-                        .font(.footnote).foregroundStyle(.secondary)
-                }
-                #endif
                 if let privateKeyPreview, let window = access.window {
                     HoldToRevealSecret(secret: privateKeyPreview, window: window, title: L("按住查看私钥"), hiddenLabel: L("私钥已隐藏"))
                 }
-            } else if VaultStore.biometricsAvailable {
+            } else if VaultStore.localAuthenticationAvailable {
+                #if os(macOS)
+                Button(L("启用本机验证以访问私钥…")) { model.panel = .biometrics }
+                #else
                 Button(L("启用生物识别以访问私钥…")) { model.panel = .biometrics }
+                #endif
             } else {
                 #if os(macOS)
                 Text(L("请在「保险箱操作 → 本机解锁设置」中允许用 Mac 登录密码访问软件 SSH 私钥。"))
@@ -370,8 +368,13 @@ struct AssetSummary: View {
         let heading = VStack(alignment: .leading, spacing: 4) {
             Label(title, systemImage: "eye.slash.fill")
                 .font(.headline).foregroundStyle(VaultPalette.steel)
+            #if os(macOS)
+            Text(model.usesSampleStore ? L("示例助记词已遮蔽") : L("通过本机身份验证后，按住查看，松开隐藏。"))
+                .font(.footnote).foregroundStyle(.secondary)
+            #else
             Text(model.usesSampleStore ? L("示例助记词已遮蔽") : L("通过生物识别后，按住查看，松开隐藏。"))
                 .font(.footnote).foregroundStyle(.secondary)
+            #endif
         }
         return VStack(alignment: .leading, spacing: 14) {
             ViewThatFits(in: .horizontal) {
@@ -391,10 +394,14 @@ struct AssetSummary: View {
         if !model.usesSampleStore {
             if deviceEnabled {
                 reveal.buttonStyle(.borderedProminent).tint(VaultPalette.accent)
-            } else if let guidance = VaultWorkspace.mnemonicBiometricsGuidance(for: VaultStore.biometricStatus) {
+            } else if let guidance = VaultWorkspace.mnemonicBiometricsGuidance(for: VaultStore.localAuthenticationStatus) {
                 Label(guidance, systemImage: "lock").foregroundStyle(.secondary)
             } else {
+                #if os(macOS)
+                Button(L("启用本机验证…")) { model.panel = .biometrics }
+                #else
                 Button(L("启用生物识别…")) { model.panel = .biometrics }
+                #endif
             }
         }
     }
@@ -615,15 +622,20 @@ struct AssetSummary: View {
             } else if entry.hasWalletRecoveryVerification {
                 ProgressView(L("正在核验收款地址…"))
             } else if entry.walletAddresses != nil {
-                if VaultStore.biometricsAvailable, deviceEnabled, let session = model.session {
+                if VaultStore.localAuthenticationAvailable, deviceEnabled, let session = model.session {
                     Button(L("验证助记词访问后显示收款地址…")) {
                         model.runEntryEdit(session: session) { store in
                             try await store.verifyWalletRecovery(revision, session: session)
                         }
                     }.disabled(model.busy)
                 } else {
+                    #if os(macOS)
+                    Text(L("验证助记词访问后才能使用收款地址。可通过加密备份在支持本机验证的设备上恢复并验证。"))
+                        .foregroundStyle(.secondary)
+                    #else
                     Text(L("验证助记词访问后才能使用收款地址。可通过加密备份在支持生物识别的设备上恢复并验证。"))
                         .foregroundStyle(.secondary)
+                    #endif
                 }
             }
             protectedPanel(mnemonicPanel)

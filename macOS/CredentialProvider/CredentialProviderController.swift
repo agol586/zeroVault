@@ -102,11 +102,12 @@ private final class PickerContainer: NSView {
             }
         }, detail: detail)
     }
-    private func show(_ title: String, _ choices: [ProviderChoice], detail: String? = nil, authenticating: Bool = false) {
+    private func show(_ title: String, _ choices: [ProviderChoice], detail: String? = nil, authenticating: Bool = false,
+                      dismissingWith code: ASExtensionError.Code = .userCanceled) {
         let token = generation
         let picker = ProviderPicker(title: title, detail: detail, choices: choices, authenticating: authenticating) { [weak self] in
             guard let self, generation == token else { return }
-            cancel(.userCanceled)
+            cancel(code)
         }
         #if os(macOS)
         view.subviews.forEach { $0.removeFromSuperview() }
@@ -154,7 +155,9 @@ private final class PickerContainer: NSView {
         guard let store = try ProviderStore.configured() else { throw VaultError.keychain }
         return store
     }
-    func perform<T: Sendable>(reason: String, operation: @escaping @Sendable (LAContext) throws -> T,
+    func perform<T: Sendable>(reason: String,
+                               operation: @escaping @Sendable (LAContext) async throws -> T,
+                               onFailure: ((Error) -> Void)? = nil,
                                completion: @escaping (T) -> Void) {
         invalidateRequest()
         let context = LAContext(), token = generation
@@ -162,7 +165,7 @@ private final class PickerContainer: NSView {
         show(reason, [], authenticating: true)
         let worker = Task.detached {
             try Task.checkCancellation()
-            return try operation(context)
+            return try await operation(context)
         }
         cancelOperation = {
             worker.cancel()
@@ -177,7 +180,9 @@ private final class PickerContainer: NSView {
             case .success(let value):
                 completion(value)
             case .failure(let error):
-                cancel((error as? LAError)?.code == .userCancel ? .userCanceled : .failed)
+                if (error as? LAError)?.code == .userCancel { cancel(.userCanceled) }
+                else if let onFailure { onFailure(error) }
+                else { cancel(.failed) }
             }
         }
     }
@@ -285,42 +290,91 @@ private final class PickerContainer: NSView {
             } catch { self.cancel(.failed) }
         }
     }
+    func performPasskeyRegistration<T: Sendable>(reason: String,
+                                                authenticationStatus: @escaping () -> DeviceBiometricsStatus = {
+                                                    VaultStore.localAuthenticationStatus
+                                                },
+                                                operation: @escaping @Sendable (LAContext) async throws -> T,
+                                                completion: @escaping (T) -> Void) {
+        let status = authenticationStatus()
+        guard status == .available else {
+            showPasskeyRegistrationFailure(status)
+            return
+        }
+        perform(reason: reason, operation: operation, onFailure: { [weak self] _ in
+            self?.showPasskeyRegistrationFailure(authenticationStatus())
+        }, completion: completion)
+    }
+
+    private func showPasskeyRegistrationFailure(_ status: DeviceBiometricsStatus) {
+        let detail: String
+        switch status {
+        case .available: detail = L("请关闭此窗口，然后在网站重新发起通行密钥注册。")
+        case .notEnrolled: detail = L("请先在系统设置中录入 Touch ID 或 Face ID。")
+        case .lockedOut: detail = L("请先在系统中解除生物识别锁定，再重试。")
+        case .unavailable:
+            #if os(macOS)
+            detail = L("macOS 暂时无法验证设备所有者。请确认 Mac 登录密码可用后重试。")
+            #else
+            detail = L("当前设备无法使用 Touch ID 或 Face ID。")
+            #endif
+        }
+        invalidateRequest()
+        show(L("无法保存通行密钥"), [], detail: detail, dismissingWith: .failed)
+    }
+
     override func prepareInterface(forPasskeyRegistration registrationRequest: any ASCredentialRequest) {
         guard let request = registrationRequest as? ASPasskeyCredentialRequest,
               let identity = request.credentialIdentity as? ASPasskeyCredentialIdentity,
               request.clientDataHash.count == 32 else { cancel(.failed); return }
         let offered = request.supportedAlgorithms.map(\.rawValue)
-        let options = [false, true].compactMap { hardwareBound in
-            PasskeyAlgorithm.preferred(from: offered, hardwareBound: hardwareBound).map { (hardwareBound, $0) }
+        guard let algorithm = PasskeyAlgorithm.preferred(from: offered, hardwareBound: false) else {
+            cancel(.failed)
+            return
         }
-        guard !options.isEmpty else { cancel(.failed); return }
         do {
-            let store = try store(), boxes = try store.boxes()
+            let store = try store()
+            let availability = try store.passkeyRegistrationAvailability()
+            guard availability.hasAnyBox else { showAutoFillSetup(); return }
+            let boxes = availability.boxes
+            let needsReauthorization = availability.needsDeviceReauthorization
+            guard !boxes.isEmpty else {
+                if needsReauthorization {
+                    invalidateRequest()
+                    show(L("无法保存通行密钥"), [],
+                         detail: L("请在 ZeroVault 的保险箱设置中重新登记系统填充，以启用 Mac 登录密码验证。"),
+                         dismissingWith: .failed)
+                } else { showAutoFillSetup() }
+                return
+            }
+            let detail = needsReauthorization
+                ? L("部分已登记系统填充的保险箱需要在 ZeroVault 设置中重新登记，以启用 Mac 登录密码验证。")
+                : nil
             var excluded = Set<Data>()
             if #available(macOS 15, iOS 18, *) { excluded = Set((request.excludedCredentials ?? []).map(\.credentialID)) }
             let excludedIDs = excluded, rp = identity.relyingPartyIdentifier, user = identity.userName, handle = identity.userHandle
-            guard !boxes.isEmpty else { showAutoFillSetup(); return }
-            showChoices(L("为 %@ 选择保险箱", rp), boxes.flatMap { box in
-                options.map { hardwareBound, algorithm in
-                    let kindLabel = hardwareBound ? L("SEP 本机通行密钥") : L("软件通行密钥")
-                    return ProviderChoice(title: L("%@ · %@ · %@", box.name, kindLabel, algorithm.displayName)) { [weak self] in
-                        guard let self else { return }
-                        self.perform(reason: L("为 %@ 的 %@ 创建通行密钥", rp, user), operation: { context in
-                            try store.registrationResponse(box: box, rp: rp, user: user, handle: handle, excluding: excludedIDs,
-                                                           context: context, hardwareBound: hardwareBound, algorithm: algorithm)
-                        }) { response in
-                            let credential = ASPasskeyRegistrationCredential(relyingParty: rp, clientDataHash: request.clientDataHash,
-                                                                             credentialID: response.credentialID, attestationObject: response.attestation)
-                            let generation = self.generation
-                            Task {
-                                try? await store.updateSystemIdentities()
-                                guard self.generation == generation else { return }
-                                self.extensionContext.completeRegistrationRequest(using: credential, completionHandler: nil)
-                            }
+            showChoices(L("为 %@ 选择保险箱", rp), boxes.map { box in
+                ProviderChoice(title: L("%@ · %@ · %@", box.name, L("软件通行密钥"), algorithm.displayName)) { [weak self] in
+                    guard let self else { return }
+                    self.performPasskeyRegistration(reason: L("为 %@ 的 %@ 创建通行密钥", rp, user), operation: { context in
+                        #if os(macOS)
+                        guard try await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: context.localizedReason)
+                        else { throw VaultError.authentication }
+                        #endif
+                        return try store.registrationResponse(box: box, rp: rp, user: user, handle: handle, excluding: excludedIDs,
+                                                              context: context, hardwareBound: false, algorithm: algorithm)
+                    }) { response in
+                        let credential = ASPasskeyRegistrationCredential(relyingParty: rp, clientDataHash: request.clientDataHash,
+                                                                         credentialID: response.credentialID, attestationObject: response.attestation)
+                        let generation = self.generation
+                        Task {
+                            try? await store.updateSystemIdentities()
+                            guard self.generation == generation else { return }
+                            self.extensionContext.completeRegistrationRequest(using: credential, completionHandler: nil)
                         }
                     }
                 }
-            })
+            }, detail: detail)
         } catch { cancel(.failed) }
     }
 }
