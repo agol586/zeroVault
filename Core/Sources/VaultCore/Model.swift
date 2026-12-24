@@ -21,7 +21,11 @@ public enum VaultError: LocalizedError, Equatable {
         case .weakPassword: return VaultPasswordPolicy.requirements
         case .authentication: return "口令有误或数据未通过认证。"
         case .immutablePrivateKey: return "已有条目的私钥不能替换。请为新密钥创建独立条目。"
+        #if os(macOS)
+        case .deviceRequired: return "请先为此箱启用本机验证。"
+        #else
         case .deviceRequired: return "请先为此箱启用设备生物识别。"
+        #endif
         case .memory: return "无法分配受保护的密钥内存，请锁定其他保险箱后重试。"
         case .keychain: return "无法访问本机保险箱目录密钥，请检查系统钥匙串。"
         }

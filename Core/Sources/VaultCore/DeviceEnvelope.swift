@@ -13,6 +13,13 @@ public enum DeviceBiometricsStatus: Equatable, Sendable {
 public struct BiometricEnrollment: Sendable {
     public let algorithmIdentifier: String
     public let isAvailableOnThisDevice: Bool
+    public let allowsDevicePassword: Bool
+
+    public init(algorithmIdentifier: String, isAvailableOnThisDevice: Bool, allowsDevicePassword: Bool = false) {
+        self.algorithmIdentifier = algorithmIdentifier
+        self.isAvailableOnThisDevice = isAvailableOnThisDevice
+        self.allowsDevicePassword = allowsDevicePassword
+    }
 }
 
 struct DeviceEnvelope: Codable, Equatable {
@@ -24,6 +31,7 @@ struct DeviceEnvelope: Codable, Equatable {
     let peer: Data
     let wrapped: Data
     let algorithmIdentifier: String
+    let allowsDevicePassword: Bool?
     var algorithm: DeviceEnvelopeAlgorithm? { DeviceEnvelopeAlgorithm(rawValue: algorithmIdentifier) }
     var isAvailable: Bool {
         guard version == 1, let algorithm else { return false }
@@ -31,18 +39,19 @@ struct DeviceEnvelope: Codable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case version, boxID, protectedKey, peer, wrapped
+        case version, boxID, protectedKey, peer, wrapped, allowsDevicePassword
         case algorithmIdentifier = "algorithm"
     }
 
     init(version: Int, boxID: UUID, protectedKey: Data, peer: Data, wrapped: Data,
-         algorithm: DeviceEnvelopeAlgorithm = .p256) {
+         algorithm: DeviceEnvelopeAlgorithm = .p256, allowsDevicePassword: Bool? = nil) {
         self.version = version
         self.boxID = boxID
         self.protectedKey = protectedKey
         self.peer = peer
         self.wrapped = wrapped
         algorithmIdentifier = algorithm.rawValue
+        self.allowsDevicePassword = allowsDevicePassword
     }
 
     static var biometricStatus: DeviceBiometricsStatus {
@@ -54,6 +63,21 @@ struct DeviceEnvelope: Codable, Equatable {
         case .biometryLockout: return .lockedOut
         default: return .unavailable
         }
+    }
+    static var localAuthenticationPolicy: LAPolicy {
+        #if os(macOS)
+        return .deviceOwnerAuthentication
+        #else
+        return .deviceOwnerAuthenticationWithBiometrics
+        #endif
+    }
+    static var localAuthenticationStatus: DeviceBiometricsStatus {
+        #if os(macOS)
+        guard defaultAlgorithm.keyEstablishment.isAvailable else { return .unavailable }
+        return LAContext().canEvaluatePolicy(.deviceOwnerAuthentication, error: nil) ? .available : .unavailable
+        #else
+        return biometricStatus
+        #endif
     }
     static var available: Bool { biometricStatus == .available }
     static func make(box: Box, keyMaterial: SymmetricKey, context: LAContext,
@@ -69,7 +93,8 @@ struct DeviceEnvelope: Codable, Equatable {
         let sealed = try Cipher.seal(keyMaterial.withUnsafeBytes { Data($0) }, key: encapsulation.wrappingKey,
                                      domain: binding.authenticationDomain)
         return DeviceEnvelope(version: 1, boxID: box.id, protectedKey: encapsulation.protectedKey,
-                              peer: encapsulation.encapsulation, wrapped: sealed, algorithm: algorithm)
+                              peer: encapsulation.encapsulation, wrapped: sealed, algorithm: algorithm,
+                              allowsDevicePassword: purpose.access == .userPresence ? true : nil)
     }
     func unwrap(for box: Box, context: LAContext, purpose: DeviceEnvelopePurpose,
                 using backend: (any DeviceEnvelopeKeyEstablishment)? = nil) throws -> SymmetricKey {
@@ -312,7 +337,7 @@ extension VaultStore {
     public func enableBiometrics(_ session: Session, password: String, algorithm: DeviceEnvelopeAlgorithm = .p256) async throws {
         try await updateUnlockSettings(session, password: password) { previous, vek, _, context in
             var record = previous ?? DeviceAuthorization()
-            try await deviceUnlock.authenticate(context, policy: .deviceOwnerAuthenticationWithBiometrics,
+            try await deviceUnlock.authenticate(context, policy: DeviceEnvelope.localAuthenticationPolicy,
                                                 reason: context.localizedReason)
             try Task.checkCancellation()
             record.envelope = try await verifiedEnvelope(session.box, material: vek, context: context, purpose: .biometricUnlock, algorithm: algorithm)

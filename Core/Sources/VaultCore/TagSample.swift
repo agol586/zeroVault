@@ -64,7 +64,7 @@ extension VaultStore {
             try await store.save(entry, item: UUID(), parents: [], session: session)
         }
 
-        if VaultStore.biometricsAvailable {
+        if VaultStore.localAuthenticationAvailable {
             let item = UUID(), title = "MacBook Pro M4 — Production Bastion"
             if let key = try? await store.generateHardwareSSHKey(session, title: title) {
                 try await store.save(Entry(kind: .ssh, title: title, secret: key), item: item, parents: [], session: session)

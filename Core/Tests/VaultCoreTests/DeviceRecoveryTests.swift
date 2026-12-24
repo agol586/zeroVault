@@ -21,7 +21,7 @@ private struct RecoveryDevice {
 
     var operations: DeviceUnlockOperations {
         DeviceUnlockOperations(evaluate: { _, policy, _ in
-            XCTAssertEqual(policy, .deviceOwnerAuthenticationWithBiometrics)
+            XCTAssertTrue(policy == DeviceEnvelope.localAuthenticationPolicy || policy == .deviceOwnerAuthenticationWithBiometrics)
             return true
         }, wrap: { box, material, _, purpose, algorithm in
             let binding = DeviceEnvelopeBinding(boxID: box.id, algorithm: algorithm, purpose: purpose)

@@ -56,10 +56,62 @@ private final class FakeBackend: SyncBackend, @unchecked Sendable {
 }
 
 final class SyncBackendTests: XCTestCase {
-    private func device() throws -> VaultStore {
+    private func device(provider: ProviderStore? = nil) throws -> VaultStore {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
-        return try VaultStore(directory: root, directoryKey: SymmetricKey(size: .bits256))
+        return try VaultStore(directory: root, directoryKey: SymmetricKey(size: .bits256), provider: provider)
+    }
+
+    func testSoftwarePasskeyRegistersOfflineAndSyncsToAnotherDevice() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let provider = try ProviderStore(file: root.appendingPathComponent("provider"), catalogKey: .init(size: .bits256),
+                                         supportsEnvelope: { _ in true })
+        let source = try device(provider: provider)
+        let backend = FakeBackend()
+        let sync = SyncCoordinator(backend: backend, store: source)
+        let session = try await source.createAndUnlock(name: "Mock Vault", password: pw)
+        let box = session.box, rp = "mock.example", handle = Data([1])
+        let projection = SymmetricKey(size: .bits256)
+        let legacyEnvelope = DeviceEnvelope(version: 1, boxID: box.id, protectedKey: Data(), peer: Data(), wrapped: Data())
+        try await source.refreshPublishedCredentials(session, fresh: ProviderEnrollment(key: projection, device: legacyEnvelope))
+        #if os(macOS)
+        let legacyAvailability = try provider.passkeyRegistrationAvailability()
+        XCTAssertTrue(legacyAvailability.boxes.isEmpty)
+        XCTAssertTrue(legacyAvailability.needsDeviceReauthorization)
+        #endif
+
+        let envelope = DeviceEnvelope(version: 1, boxID: box.id, protectedKey: Data(), peer: Data(), wrapped: Data(),
+                                      allowsDevicePassword: true)
+        try await source.refreshPublishedCredentials(session, fresh: ProviderEnrollment(key: projection, device: envelope, replacing: legacyEnvelope))
+        let availability = try provider.passkeyRegistrationAvailability()
+        XCTAssertEqual(availability.boxes, [box])
+        XCTAssertFalse(availability.needsDeviceReauthorization)
+
+        // Registration succeeds immediately for a local-only vault without enabling cloud sync.
+        let reply = try provider.register(box: box, rp: rp, user: "mock", handle: handle, excluding: [], algorithm: .es256,
+                                          response: { ($0.credentialID, try $0.attestation()) }, unlock: { _ in projection })
+        let rpHash = Data(SHA256.hash(data: Data(rp.utf8)))
+        let start = try XCTUnwrap(reply.1.range(of: rpHash)?.lowerBound)
+        XCTAssertEqual(reply.1[start + 32], 0x5d)
+        let identity = try XCTUnwrap(provider.identities().first { $0.credentialID == reply.0 })
+        let assertion = try provider.assertion(identity, unlock: { _ in projection }) { key in
+            try key.assertion(rp: rp, clientDataHash: Data(repeating: 0, count: 32), context: nil)
+        }
+        XCTAssertEqual(assertion.authData[32], 0x1d)
+
+        // Host imports the pending passkey and can later sync and restore it on another device.
+        try await source.refreshPublishedCredentials(session)
+        try await sync.synchronize(session, enable: true, passwordChoice: .automatic)
+        XCTAssertNotNil(backend.revisions[identity.revision])
+        let restored = try device()
+        let inbound = SyncCoordinator(backend: backend, store: restored)
+        let recovered = try await inbound.download(vaultID: box.id, password: pw)
+        let recoveredSession = try await restored.unlock(recovered, password: pw)
+        let heads = try await restored.heads(recoveredSession)
+        let entry = try XCTUnwrap(heads.first { $0.id == identity.revision }?.value)
+        XCTAssertEqual(try VaultPasskey(entry: entry).credentialID, reply.0)
     }
 
     func testObjectPathsRoundTripAndRejectMalformedNames() throws {

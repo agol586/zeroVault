@@ -25,7 +25,12 @@ enum DeviceEnvelopePurpose: String {
 
     var access: SecAccessControlCreateFlags {
         switch self {
-        case .biometricUnlock, .autoFill: return .biometryCurrentSet
+        case .biometricUnlock, .autoFill:
+            #if os(macOS)
+            return .userPresence
+            #else
+            return .biometryCurrentSet
+            #endif
         case .macUnlock, .sshPrivateKey: return .userPresence
         }
     }

@@ -181,9 +181,15 @@ public struct SSHAgentIdentity: Sendable, Equatable {
 extension VaultStore {
     public static let sshAuditLimit = 100
 
+    #if os(macOS)
+    public static let defaultHardwareSSHPolicy: SSHSigningPolicy = .deviceOwner
+    #else
+    public static let defaultHardwareSSHPolicy: SSHSigningPolicy = .biometrics
+    #endif
+
     public func generateHardwareSSHKey(_ session: Session, title: String,
                                        algorithm: HardwareSSHAlgorithm = .p256,
-                                       policy: SSHSigningPolicy = .biometrics) async throws -> String {
+                                       policy: SSHSigningPolicy = defaultHardwareSSHPolicy) async throws -> String {
         try await withSensitiveContext(session, reason: authenticationReason("生成 SEP 密钥「%@」", title)) { context in
             try algorithm.format.generate(deviceName: self.signingDeviceName, policy: policy, context: context)
         }
@@ -304,7 +310,7 @@ extension VaultStore {
                                           requestID: String(Data(SHA256.hash(data: packet)).base64EncodedString().prefix(12)))
             request.keyTitle = revealComments ? sshApprovalLabel(target.title) : nil
             request.usedCertificate = target.certificate
-            request.requiresBiometrics = target.policy != .deviceOwner
+            request.requiresBiometrics = target.policy == .biometrics
             var trace = AccessTrace(started: now())
             if let selection {
                 guard selection.box == box.id, selection.item == target.item,

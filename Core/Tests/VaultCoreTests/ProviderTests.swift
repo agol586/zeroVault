@@ -68,10 +68,10 @@ final class ProviderTests: XCTestCase {
         let signature = try P256.Signing.ECDSASignature(derRepresentation: result.signature)
         XCTAssertTrue(publicKey.isValidSignature(signature, for: result.authData + hash))
         XCTAssertFalse(publicKey.isValidSignature(signature, for: result.authData + Data(repeating: 0, count: 32)))
-        XCTAssertEqual(result.authData, Data(SHA256.hash(data: Data(rp.utf8))) + Data([13,0,0,0,0]))
+        XCTAssertEqual(result.authData, Data(SHA256.hash(data: Data(rp.utf8))) + Data([0x1d,0,0,0,0]))
         let attestation = try key.attestation()
         let start = try XCTUnwrap(attestation.range(of: Data(SHA256.hash(data: Data(rp.utf8))))?.lowerBound)
-        XCTAssertEqual(attestation[start+32], 0x4d)
+        XCTAssertEqual(attestation[start+32], 0x5d)
         XCTAssertEqual(attestation[start+53..<start+55], Data([0,32]))
         XCTAssertEqual(attestation[start+55..<start+87], key.credentialID)
         let point = publicKey.x963Representation

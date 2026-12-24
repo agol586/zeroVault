@@ -121,6 +121,16 @@ public final class ProviderStore: Sendable {
         return rows.sorted { $0.box.name < $1.box.name }
     }
     public func boxes() throws -> [Box] { try availableBoxes(in: Database(file)).map(\.box) }
+    public func passkeyRegistrationAvailability() throws -> (boxes: [Box], hasAnyBox: Bool, needsDeviceReauthorization: Bool) {
+        let available = try availableBoxes(in: Database(file))
+        #if os(macOS)
+        let eligible = available.filter { $0.device?.allowsDevicePassword == true }.map(\.box)
+        let needsReauth = available.contains { $0.device?.allowsDevicePassword != true }
+        return (eligible, !available.isEmpty, needsReauth)
+        #else
+        return (available.map(\.box), !available.isEmpty, false)
+        #endif
+    }
     public func identities() throws -> [ProviderIdentity] {
         try identities(in: Database(file))
     }
@@ -406,6 +416,15 @@ extension VaultStore {
     public func credentialEnvelopeIdentifier(_ session: Session) throws -> String? {
         _ = try key(session)
         return try provider?.enrollment(for: session.box)?.algorithmIdentifier
+    }
+    public func credentialEnvelopeNeedsDeviceReauthorization(_ session: Session) throws -> Bool {
+        _ = try key(session)
+        #if os(macOS)
+        guard let device = try provider?.enrollment(for: session.box) else { return false }
+        return device.allowsDevicePassword != true
+        #else
+        return false
+        #endif
     }
     public func credentialsEnabled(_ session: Session) throws -> Bool {
         _ = try key(session)

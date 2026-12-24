@@ -467,11 +467,14 @@ public actor VaultStore {
     }
     public nonisolated static var biometricsAvailable: Bool { DeviceEnvelope.available }
     public nonisolated static var biometricStatus: DeviceBiometricsStatus { DeviceEnvelope.biometricStatus }
+    public nonisolated static var localAuthenticationStatus: DeviceBiometricsStatus { DeviceEnvelope.localAuthenticationStatus }
+    public nonisolated static var localAuthenticationAvailable: Bool { localAuthenticationStatus == .available }
     public func hasDeviceEnvelope(_ box: Box) -> Bool { (try? readDeviceEnvelope(box)) != nil }
     public func biometricEnrollment(_ box: Box) throws -> BiometricEnrollment? {
         try readDeviceEnvelope(box).map { device in
             BiometricEnrollment(algorithmIdentifier: device.algorithmIdentifier,
-                                isAvailableOnThisDevice: deviceUnlock.supportsEnvelope(device, .biometricUnlock))
+                                isAvailableOnThisDevice: deviceUnlock.supportsEnvelope(device, .biometricUnlock),
+                                allowsDevicePassword: device.allowsDevicePassword == true)
         }
     }
 
@@ -479,7 +482,7 @@ public actor VaultStore {
         let vek = try key(session)
         guard let device = try readDeviceEnvelope(session.box) else { throw VaultError.deviceRequired }
         try await authorize(device, expected: vek, session: session, purpose: .biometricUnlock, reason: reason,
-                            policy: promptForBiometrics ? .deviceOwnerAuthenticationWithBiometrics : nil)
+                            policy: promptForBiometrics ? DeviceEnvelope.localAuthenticationPolicy : nil)
         guard try readDeviceEnvelope(session.box) == device else { throw VaultError.changed }
     }
 
@@ -540,7 +543,7 @@ public actor VaultStore {
         let file = try VaultFileIdentity(url(box.name))
         let policy: LAPolicy
         #if os(macOS)
-        policy = allowMacPassword ? .deviceOwnerAuthentication : .deviceOwnerAuthenticationWithBiometrics
+        policy = allowMacPassword ? .deviceOwnerAuthentication : DeviceEnvelope.localAuthenticationPolicy
         #else
         policy = .deviceOwnerAuthenticationWithBiometrics
         #endif
@@ -552,7 +555,7 @@ public actor VaultStore {
             try await deviceUnlock.authenticate(context, policy: policy, reason: reason)
             try Task.checkCancellation()
             guard isCurrentContext(context, for: box) else { throw VaultError.locked }
-            return try await deviceUnlock.unwrap(device, box, context, policy == .deviceOwnerAuthentication ? .macUnlock : .biometricUnlock)
+            return try await deviceUnlock.unwrap(device, box, context, allowMacPassword ? .macUnlock : .biometricUnlock)
         } onCancel: { context.invalidate() }
         try Task.checkCancellation()
         guard isCurrentContext(context, for: box) else { throw VaultError.locked }

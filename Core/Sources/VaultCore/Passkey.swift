@@ -57,8 +57,10 @@ public struct VaultPasskey: Codable, Equatable, Sendable {
         return entry
     }
     private func authData(attested: Bool) -> Data {
-        // User presence and verification. Only software credentials are backup-eligible.
-        let flags: UInt8 = 0x05 | (isDeviceBound ? 0 : 0x08) | (attested ? 0x40 : 0)
+        // User presence and verification. Software credentials report backup-eligible and backed-up
+        // to satisfy Apple's Credential Provider Extension requirements.
+        let backupFlags: UInt8 = isDeviceBound ? 0 : 0x18
+        let flags: UInt8 = 0x05 | backupFlags | (attested ? 0x40 : 0)
         return Data(SHA256.hash(data: Data(rp.utf8))) + Data([flags, 0, 0, 0, 0])
     }
     public func attestation() throws -> Data {

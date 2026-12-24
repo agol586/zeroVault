@@ -171,7 +171,7 @@ final class LocalUnlockIntegrationTests: XCTestCase {
         _ = try await target.unlockDevice(box, allowMacPassword: true)
         await target.lock(box)
 
-        let biometricStore = try store(at: url, access: .biometryCurrentSet)
+        let biometricStore = try store(at: url, access: DeviceEnvelopePurpose.biometricUnlock.access)
         let biometricSession = try await biometricStore.unlock(box, password: password)
         try await biometricStore.enableBiometrics(biometricSession, password: password)
         let biometricEnvelope = try await biometricStore.readDeviceEnvelope(box)
@@ -182,7 +182,7 @@ final class LocalUnlockIntegrationTests: XCTestCase {
 
     func testFailedMLKEMReplacementRetainsP256AndRevocationWinsDuringSelfCheck() async throws {
         let url = directory()
-        let original = try store(at: url, access: .biometryCurrentSet)
+        let original = try store(at: url, access: DeviceEnvelopePurpose.biometricUnlock.access)
         let session = try await fixture(original)
         try await original.enableBiometrics(session, password: password)
         let previous = try await original.readDeviceEnvelope(session.box)
@@ -198,7 +198,7 @@ final class LocalUnlockIntegrationTests: XCTestCase {
         XCTAssertEqual(retained, previous)
         _ = try await original.biometricUnlock(session.box)
 
-        let replacing = try store(at: url, access: .biometryCurrentSet, supportedAlgorithms: [.mlkem768],
+        let replacing = try store(at: url, access: DeviceEnvelopePurpose.biometricUnlock.access, supportedAlgorithms: [.mlkem768],
                                   beforeUnwrap: { [password] _ in
             let authorized = try await original.unlock(session.box, password: password)
             try await original.disableBiometrics(authorized)
@@ -211,7 +211,7 @@ final class LocalUnlockIntegrationTests: XCTestCase {
 
     func testLockAndFailedWriteDuringUpgradeKeepThePreviousEnrollment() async throws {
         let url = directory()
-        let settings = try store(at: url, access: .biometryCurrentSet, supportedAlgorithms: [.p256, .mlkem768])
+        let settings = try store(at: url, access: DeviceEnvelopePurpose.biometricUnlock.access, supportedAlgorithms: [.p256, .mlkem768])
         let first = try await fixture(settings)
         let box = first.box
         try await settings.enableBiometrics(first, password: password)
@@ -236,7 +236,7 @@ final class LocalUnlockIntegrationTests: XCTestCase {
         let url = directory()
         let software = try SoftwareMLKEMDevice(key: .generate())
         let ops = DeviceUnlockOperations(evaluate: { _, policy, _ in
-            XCTAssertEqual(policy, .deviceOwnerAuthenticationWithBiometrics)
+            XCTAssertEqual(policy, DeviceEnvelope.localAuthenticationPolicy)
             return true
         }, wrap: { box, key, context, purpose, algorithm in
             try DeviceEnvelope.make(box: box, keyMaterial: key, context: context, purpose: purpose, algorithm: algorithm, using: software)
@@ -256,7 +256,7 @@ final class LocalUnlockIntegrationTests: XCTestCase {
         try await reopened.save(login, item: id, parents: [], session: source)
         try await reopened.enableSync(source, account: "fixture")
         let outbound = try await reopened.offer(source, account: "fixture")
-        let b = try store(at: directory(), access: .biometryCurrentSet)
+        let b = try store(at: directory(), access: DeviceEnvelopePurpose.biometricUnlock.access)
         let imported = try await b.importCloudBox(id: box.id, name: box.name, password: password, manifest: outbound.manifest,
                                                   delta: SyncDelta(records: outbound.pending), account: "fixture")
         let db = try Database(await b.url(imported.name))
@@ -316,7 +316,7 @@ final class LocalUnlockIntegrationTests: XCTestCase {
     }
 
     func testOldBackupMergeKeepsCurrentEnrollmentAndNeverRevivesRevokedBiometrics() async throws {
-        let target = try store(at: directory(), access: .biometryCurrentSet, supportedAlgorithms: [.p256, .mlkem768])
+        let target = try store(at: directory(), access: DeviceEnvelopePurpose.biometricUnlock.access, supportedAlgorithms: [.p256, .mlkem768])
         let first = try await fixture(target)
         let box = first.box
         let archivePassword = "Synthetic independent archive password"
@@ -324,7 +324,7 @@ final class LocalUnlockIntegrationTests: XCTestCase {
 
         // A second replica supplies actual missing revisions for both merges.
         let baseline = try await target.export(first, password: archivePassword, authorization: .biometrics)
-        let replica = try store(at: directory(), access: .biometryCurrentSet)
+        let replica = try store(at: directory(), access: DeviceEnvelopePurpose.biometricUnlock.access)
         let preview = try await replica.inspect(baseline, password: archivePassword)
         let replicaBox = try await replica.restore(preview, newPassword: password)
         let remote = try await replica.unlock(replicaBox, password: password)
@@ -370,7 +370,7 @@ final class LocalUnlockIntegrationTests: XCTestCase {
 
     func testMnemonicRevealRequiresBiometricsBeforeUnwrapping() async throws {
         let unwraps = OSAllocatedUnfairLock(initialState: 0)
-        let target = try store(at: directory(), access: .biometryCurrentSet, beforeUnwrap: { [prompt] context in
+        let target = try store(at: directory(), access: DeviceEnvelopePurpose.biometricUnlock.access, beforeUnwrap: { [prompt] context in
             let approvedContext = await prompt.successfulContext
             XCTAssertEqual(ObjectIdentifier(context), approvedContext)
             unwraps.withLock { $0 += 1 }
@@ -400,7 +400,7 @@ final class LocalUnlockIntegrationTests: XCTestCase {
         try await target.authorizeWalletDraft(session)
         try await target.authorizeWalletDraft(session, title: " Synthetic wallet ")
         let policies = await prompt.policies
-        XCTAssertEqual(policies, Array(repeating: .deviceOwnerAuthenticationWithBiometrics, count: 6))
+        XCTAssertEqual(policies, Array(repeating: DeviceEnvelope.localAuthenticationPolicy, count: 6))
         let reasons = await prompt.reasons
         XCTAssertEqual(Array(reasons.suffix(2)), ["查看「Fixture / 钱包草稿」的助记词", "查看「Fixture / Synthetic wallet」的助记词"])
         XCTAssertEqual(unwraps.withLock { $0 }, 4)
@@ -517,7 +517,7 @@ final class LocalUnlockIntegrationTests: XCTestCase {
         let reopenedKey = try await store.key(biometricSession)
         XCTAssertTrue(reopenedKey == key)
         let policies = await prompt.policies
-        XCTAssertEqual(policies, [.deviceOwnerAuthentication, .deviceOwnerAuthentication, .deviceOwnerAuthenticationWithBiometrics])
+        XCTAssertEqual(policies, [.deviceOwnerAuthentication, .deviceOwnerAuthentication, DeviceEnvelope.localAuthenticationPolicy])
     }
 
     func testBackupDoesNotTransferMacUnlockAndDamagedSettingsAllowMasterRecovery() async throws {
@@ -622,7 +622,7 @@ final class LocalUnlockIntegrationTests: XCTestCase {
         let other = try store(at: url)
         let session = try await fixture(other)
         let replacement = "A replacement synthetic vault password"
-        let settings = try store(at: url, access: .biometryCurrentSet, beforeWrap: { [password] in
+        let settings = try store(at: url, access: DeviceEnvelopePurpose.biometricUnlock.access, beforeWrap: { [password] in
             try await other.changePassword(session, current: password, new: replacement)
         })
         let enrolling = try await settings.unlock(session.box, password: password)
@@ -634,7 +634,7 @@ final class LocalUnlockIntegrationTests: XCTestCase {
 
     func testCancellingBiometricSetupLeavesEnrollmentAvailableForRetry() async throws {
         let url = directory()
-        let settings = try store(at: url, access: .biometryCurrentSet, beforeWrap: {
+        let settings = try store(at: url, access: DeviceEnvelopePurpose.biometricUnlock.access, beforeWrap: {
             withUnsafeCurrentTask { $0?.cancel() }
         })
         let session = try await fixture(settings)
@@ -645,7 +645,7 @@ final class LocalUnlockIntegrationTests: XCTestCase {
         } catch is CancellationError {}
         let previous = try await settings.readDeviceEnvelope(session.box)
         XCTAssertNil(previous)
-        let reopened = try store(at: url, access: .biometryCurrentSet)
+        let reopened = try store(at: url, access: DeviceEnvelopePurpose.biometricUnlock.access)
         let fresh = try await reopened.unlock(session.box, password: password)
         try await reopened.enableBiometrics(fresh, password: password)
         await reopened.lockAll()
@@ -654,7 +654,7 @@ final class LocalUnlockIntegrationTests: XCTestCase {
 
     func testBiometricBackupChecksForRevocationBeforeReturningArchive() async throws {
         let url = directory()
-        let settings = try store(at: url, access: .biometryCurrentSet)
+        let settings = try store(at: url, access: DeviceEnvelopePurpose.biometricUnlock.access)
         let session = try await fixture(settings)
         try await settings.enableBiometrics(session, password: password)
         let exporting = try store(at: url, beforeUnwrap: { _ in
@@ -668,7 +668,7 @@ final class LocalUnlockIntegrationTests: XCTestCase {
     }
 
     func testDuplicateSSHBlobDoesNotChangeOwnerOnLockOrBroadenScope() async throws {
-        let vault = try store(at: directory(), access: .biometryCurrentSet)
+        let vault = try store(at: directory(), access: DeviceEnvelopePurpose.biometricUnlock.access)
         let a = try await fixture(vault, name: "Mock A")
         let b = try await fixture(vault, name: "Mock B")
         let item = UUID()
@@ -700,7 +700,7 @@ final class LocalUnlockIntegrationTests: XCTestCase {
         guard let bin = ProcessInfo.processInfo.environment["ZV_OPENSSH_DIR"] else {
             throw XCTSkip("Set ZV_OPENSSH_DIR to the OpenSSH 10.6p1 build")
         }
-        let vault = try store(at: directory(), access: .biometryCurrentSet)
+        let vault = try store(at: directory(), access: DeviceEnvelopePurpose.biometricUnlock.access)
         let a = try await fixture(vault, name: "Mock A")
         let b = try await fixture(vault, name: "Mock B")
         let sessions = [a.box.id: a, b.box.id: b]
@@ -752,7 +752,7 @@ final class LocalUnlockIntegrationTests: XCTestCase {
         guard let bin = ProcessInfo.processInfo.environment["ZV_OPENSSH_DIR"] else {
             throw XCTSkip("Set ZV_OPENSSH_DIR to the OpenSSH 10.6p1 build")
         }
-        let vault = try store(at: directory(), access: .biometryCurrentSet)
+        let vault = try store(at: directory(), access: DeviceEnvelopePurpose.biometricUnlock.access)
         let session = try await fixture(vault)
         try await vault.enableBiometrics(session, password: password)
         let item = UUID()
@@ -796,7 +796,7 @@ final class LocalUnlockIntegrationTests: XCTestCase {
     }
 
     func testCompositeAgentRefusesCancelledChangedAndLockedRequests() async throws {
-        let vault = try store(at: directory(), access: .biometryCurrentSet)
+        let vault = try store(at: directory(), access: DeviceEnvelopePurpose.biometricUnlock.access)
         let session = try await fixture(vault)
         let item = UUID()
         let entry = try Entry(kind: .ssh, title: "Composite fixture", secret: SSHIdentity.generate(.mldsa44Ed25519))
@@ -833,7 +833,7 @@ final class LocalUnlockIntegrationTests: XCTestCase {
 
     func testLockedSSHRequestUsesFreshApprovalAndPersistsEncryptedOutcomes() async throws {
         let root = directory()
-        let vault = try store(at: root, access: .biometryCurrentSet)
+        let vault = try store(at: root, access: DeviceEnvelopePurpose.biometricUnlock.access)
         let initial = try await fixture(vault)
         let item = UUID()
         let peer = "synthetic.ssh.approval"
@@ -965,7 +965,7 @@ final class LocalUnlockIntegrationTests: XCTestCase {
 
     func testDamagedSSHAuditIsArchivedAtomicallyAndSigningResumesWithFreshHistory() async throws {
         let url = directory()
-        let vault = try store(at: url, access: .biometryCurrentSet)
+        let vault = try store(at: url, access: DeviceEnvelopePurpose.biometricUnlock.access)
         let first = try await fixture(vault)
         let box = first.box
         let secret = try SSHIdentity.generate(.ed25519)
@@ -1197,7 +1197,7 @@ final class LocalUnlockIntegrationTests: XCTestCase {
 
 extension LocalUnlockIntegrationTests {
     func testAgentIsolatesInvalidKeysAndRefusesDuplicateDuringAuthentication() async throws {
-        let vault = try store(at: directory(), access: .biometryCurrentSet)
+        let vault = try store(at: directory(), access: DeviceEnvelopePurpose.biometricUnlock.access)
         let session = try await fixture(vault)
         let item = UUID()
         let entry = Entry(kind: .ssh, title: "mock", secret: try SSHIdentity.generate(.ed25519))
