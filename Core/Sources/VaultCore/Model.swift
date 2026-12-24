@@ -2,11 +2,13 @@ import Foundation
 
 public enum VaultError: LocalizedError, Equatable {
     case masterConfirmationRequired
+    case deviceReenrollmentRequired
     case unsupportedAlgorithm
     case name, duplicate, copyName, backupSizeLimit, locked, invalid, version, changed, io, password, weakPassword, authentication, keychain, memory, deviceRequired, immutablePrivateKey
     public var errorDescription: String? {
         switch self {
         case .masterConfirmationRequired: return "请重新输入保险箱主密码以继续使用本机解锁。"
+        case .deviceReenrollmentRequired: return "请在保险箱设置中重新设置本机验证，以启用 Mac 登录密码回退。"
         case .unsupportedAlgorithm: return "此设备不支持该记录使用的算法。"
         case .name: return "请输入有效箱名，避免斜杠和控制字符。"
         case .duplicate: return "这个保险箱名称已被使用。"

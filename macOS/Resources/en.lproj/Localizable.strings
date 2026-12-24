@@ -412,6 +412,9 @@
 "验证本机身份并保存后可复制主网收款地址。BIP-39 附加口令为空。" = "Verify your identity and save to copy mainnet receiving addresses. The BIP-39 passphrase is empty.";
 "验证助记词访问后才能使用收款地址。可通过加密备份在支持本机验证的设备上恢复并验证。" = "Verify access to the recovery phrase before using receiving addresses. You can restore from an encrypted backup on a device that supports local authentication.";
 "请先为此箱启用本机验证。" = "Enable device authentication for this vault first.";
+"请在保险箱设置中重新设置本机验证，以启用 Mac 登录密码回退。" = "Re-enroll Device Authentication in Vault Settings to enable Mac login password fallback.";
+"已取消身份验证。" = "Authentication was cancelled.";
+"身份验证未通过，请重试。" = "Authentication failed. Please try again.";
 "请关闭此窗口，然后在网站重新发起通行密钥注册。" = "Close this window and try creating the passkey again on the website.";
 "待处理问题" = "Issues to Review";
 "快捷操作" = "Quick Actions";

@@ -1,5 +1,6 @@
 import CloudKit
 import Foundation
+import LocalAuthentication
 import SwiftUI
 import VaultCore
 
@@ -135,6 +136,25 @@ func L(_ error: Error) -> String {
     }
     if (error as? CocoaError)?.code == .fileWriteOutOfSpace || (error as? POSIXError)?.code == .ENOSPC {
         return L("存储空间不足。请释放空间后重试。")
+    }
+    if let auth = error as? LAError {
+        switch auth.code {
+        case .userCancel, .appCancel, .systemCancel:
+            return L("已取消身份验证。")
+        case .authenticationFailed:
+            return L("身份验证未通过，请重试。")
+        case .biometryLockout:
+            return L("请先在系统中解除生物识别锁定，再重试。")
+        case .biometryNotEnrolled:
+            return L("请先在系统设置中录入 Touch ID 或 Face ID。")
+        case .biometryNotAvailable:
+            #if os(macOS)
+            return VaultWorkspace.deviceOwnerAuthUnavailable
+            #else
+            return L("当前设备无法使用 Touch ID 或 Face ID。")
+            #endif
+        default: break
+        }
     }
     if error as? VaultError == .weakPassword {
         return L("请使用至少 %d 个字符，避开常见口令、简单重复和连续序列。", VaultPasswordPolicy.minimumLength)

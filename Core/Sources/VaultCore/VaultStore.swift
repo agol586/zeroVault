@@ -502,7 +502,18 @@ public actor VaultStore {
                            purpose: DeviceEnvelopePurpose, reason: String, policy: LAPolicy?) async throws {
         try await withSensitiveContext(session, reason: reason) { [deviceUnlock] context in
             if let policy { try await deviceUnlock.authenticate(context, policy: policy, reason: reason) }
-            guard try await deviceUnlock.unwrap(device, session.box, context, purpose) == expected else { throw VaultError.authentication }
+            let unwrapped: SymmetricKey
+            do {
+                unwrapped = try await deviceUnlock.unwrap(device, session.box, context, purpose)
+            } catch {
+                #if os(macOS)
+                if policy == .deviceOwnerAuthentication && device.allowsDevicePassword != true {
+                    throw VaultError.deviceReenrollmentRequired
+                }
+                #endif
+                throw error
+            }
+            guard unwrapped == expected else { throw VaultError.authentication }
         }
     }
 
