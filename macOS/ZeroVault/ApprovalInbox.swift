@@ -319,7 +319,7 @@ extension SSHSigningEvent.Result {
         case .biometryLocked: L("Touch ID 已锁定")
         case .biometryNotEnrolled: L("尚未录入 Touch ID")
         case .authenticationFailed: L("身份验证失败")
-        case .enrollmentRequired: L("本箱未启用生物识别")
+        case .enrollmentRequired: L("本箱未启用本机验证")
         case .changed: L("授权或条目已变更")
         case .failed: L("签名失败")
         }

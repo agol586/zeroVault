@@ -1942,10 +1942,6 @@ enum ICloudServiceState: Equatable {
     }
     #endif
 
-    static func mnemonicLocalAuthGuidance(for status: DeviceBiometricsStatus) -> String? {
-        status.unavailableGuidance
-    }
-
     func runMnemonicReveal(for origin: VaultPresentation? = nil,
                            authStatus: @escaping () -> DeviceBiometricsStatus = { VaultStore.localAuthenticationStatus },
                            _ operation: @escaping (VaultStore) async throws -> (@MainActor () -> Void)) {

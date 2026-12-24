@@ -348,7 +348,7 @@ struct AssetSummary: View {
                 #endif
             } else {
                 #if os(macOS)
-                Text(L("请在「保险箱操作 → 本机解锁设置」中允许用 Mac 登录密码访问软件 SSH 私钥。"))
+                Label(VaultWorkspace.deviceOwnerAuthUnavailable, systemImage: "lock").foregroundStyle(.secondary)
                 #else
                 Label(L("查看和复制私钥需要支持生物识别的设备"), systemImage: "lock").foregroundStyle(.secondary)
                 #endif
@@ -394,7 +394,7 @@ struct AssetSummary: View {
         if !model.usesSampleStore {
             if deviceEnabled {
                 reveal.buttonStyle(.borderedProminent).tint(VaultPalette.accent)
-            } else if let guidance = VaultWorkspace.mnemonicLocalAuthGuidance(for: VaultStore.localAuthenticationStatus) {
+            } else if let guidance = VaultStore.localAuthenticationStatus.unavailableGuidance {
                 Label(guidance, systemImage: "lock").foregroundStyle(.secondary)
             } else {
                 #if os(macOS)

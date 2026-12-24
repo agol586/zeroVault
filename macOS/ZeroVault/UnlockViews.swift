@@ -63,7 +63,7 @@ struct LocalAuthorizationRepairView: View {
 
     private var effect: String {
         #if os(macOS)
-        L("此设备的授权记录未通过验证。重置会关闭本箱的生物识别、Mac 登录密码解锁和软件 SSH 私钥快捷查看。")
+        L("此设备的授权记录未通过验证。重置会关闭本箱的本机验证解锁和软件 SSH 私钥快捷查看。")
         #else
         L("此设备的授权记录未通过验证。重置会关闭本箱在此设备上的生物识别解锁。")
         #endif

@@ -498,21 +498,26 @@ public actor VaultStore {
         try await approveSensitiveUse(session, reason: reason, promptForBiometrics: true)
     }
 
+    private func unwrapDeviceEnvelope(_ device: DeviceEnvelope, box: Box, context: LAContext,
+                                      purpose: DeviceEnvelopePurpose, policy: LAPolicy?) async throws -> SymmetricKey {
+        do {
+            return try await deviceUnlock.unwrap(device, box, context, purpose)
+        } catch {
+            #if os(macOS)
+            if policy == .deviceOwnerAuthentication && device.allowsDevicePassword != true &&
+                !(error is CancellationError) && !(error is VaultError) {
+                throw VaultError.deviceReenrollmentRequired
+            }
+            #endif
+            throw error
+        }
+    }
+
     private func authorize(_ device: DeviceEnvelope, expected: SymmetricKey, session: Session,
                            purpose: DeviceEnvelopePurpose, reason: String, policy: LAPolicy?) async throws {
-        try await withSensitiveContext(session, reason: reason) { [deviceUnlock] context in
-            if let policy { try await deviceUnlock.authenticate(context, policy: policy, reason: reason) }
-            let unwrapped: SymmetricKey
-            do {
-                unwrapped = try await deviceUnlock.unwrap(device, session.box, context, purpose)
-            } catch {
-                #if os(macOS)
-                if policy == .deviceOwnerAuthentication && device.allowsDevicePassword != true {
-                    throw VaultError.deviceReenrollmentRequired
-                }
-                #endif
-                throw error
-            }
+        try await withSensitiveContext(session, reason: reason) { context in
+            if let policy { try await self.deviceUnlock.authenticate(context, policy: policy, reason: reason) }
+            let unwrapped = try await self.unwrapDeviceEnvelope(device, box: session.box, context: context, purpose: purpose, policy: policy)
             guard unwrapped == expected else { throw VaultError.authentication }
         }
     }
@@ -566,16 +571,8 @@ public actor VaultStore {
             try await deviceUnlock.authenticate(context, policy: policy, reason: reason)
             try Task.checkCancellation()
             guard isCurrentContext(context, for: box) else { throw VaultError.locked }
-            do {
-                return try await deviceUnlock.unwrap(device, box, context, allowMacPassword ? .macUnlock : .biometricUnlock)
-            } catch {
-                #if os(macOS)
-                if policy == .deviceOwnerAuthentication && device.allowsDevicePassword != true {
-                    throw VaultError.deviceReenrollmentRequired
-                }
-                #endif
-                throw error
-            }
+            return try await unwrapDeviceEnvelope(device, box: box, context: context,
+                                                  purpose: allowMacPassword ? .macUnlock : .biometricUnlock, policy: policy)
         } onCancel: { context.invalidate() }
         try Task.checkCancellation()
         guard isCurrentContext(context, for: box) else { throw VaultError.locked }

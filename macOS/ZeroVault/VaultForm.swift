@@ -547,7 +547,7 @@ struct VaultForm: View {
                     Text(L("导入助记词")).tag(false)
                 }.pickerStyle(.segmented).disabled(model.busy)
                 if generateWallet {
-                    if let problem = VaultWorkspace.mnemonicLocalAuthGuidance(for: VaultStore.localAuthenticationStatus) {
+                    if let problem = VaultStore.localAuthenticationStatus.unavailableGuidance {
                         Label(problem, systemImage: "lock")
                             .accessibilityIdentifier("wallet.recoveryUnavailable")
                     } else if !deviceEnabled {

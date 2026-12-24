@@ -1701,8 +1701,8 @@ final class WorkspaceIntegrationTests: XCTestCase {
         let (model, _, _) = try await fixture()
         var status = DeviceBiometricsStatus.unavailable
         let guidance = "macOS 暂时无法验证设备所有者。请确认 Mac 登录密码可用后重试。"
-        XCTAssertEqual(VaultWorkspace.mnemonicLocalAuthGuidance(for: .unavailable), guidance)
-        XCTAssertNil(VaultWorkspace.mnemonicLocalAuthGuidance(for: .available))
+        XCTAssertEqual(DeviceBiometricsStatus.unavailable.unavailableGuidance, guidance)
+        XCTAssertNil(DeviceBiometricsStatus.available.unavailableGuidance)
 
         model.runMnemonicReveal(authStatus: { status }) { _ in
             XCTFail("Must not start authentication without Touch ID")

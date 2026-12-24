@@ -21,7 +21,7 @@ extension CLIAuditEvent.Result {
         case .biometryUnavailable: L("Touch ID 当前不可用")
         case .biometryLocked: L("Touch ID 已锁定")
         case .biometryNotEnrolled: L("尚未录入 Touch ID")
-        case .enrollmentRequired: L("本箱未启用生物识别")
+        case .enrollmentRequired: L("本箱未启用本机验证")
         case .authenticationFailed: L("身份验证失败")
         case .failed: L("请求失败")
         }
@@ -62,7 +62,7 @@ extension CLIAuditEvent {
         case .biometryUnavailable: return DeviceBiometricsStatus.unavailable.approvalProblem
         case .biometryLocked: return DeviceBiometricsStatus.lockedOut.approvalProblem
         case .biometryNotEnrolled: return DeviceBiometricsStatus.notEnrolled.approvalProblem
-        case .enrollmentRequired: return L("请先为此箱启用设备生物识别。")
+        case .enrollmentRequired: return L("请先为此箱启用本机验证。")
         case .released: break
         default: return nil
         }

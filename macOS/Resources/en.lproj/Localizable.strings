@@ -1614,3 +1614,6 @@
 "重新设置本箱本机验证…" = "Reset Device Authentication for This Vault…";
 "关闭本箱本机验证" = "Disable Device Authentication for This Vault";
 "停用「%@」的本机验证？" = "Disable device authentication for “%@”?";
+"本箱未启用本机验证" = "Device authentication is off for this vault";
+"请先为此箱启用本机验证。" = "Enable device authentication for this vault first.";
+"此设备的授权记录未通过验证。重置会关闭本箱的本机验证解锁和软件 SSH 私钥快捷查看。" = "ZeroVault couldn’t verify this Mac’s authorization record. Resetting it disables device authentication unlock and quick viewing of software SSH private keys for this vault.";

@@ -529,7 +529,7 @@ final class ActivityTests: XCTestCase {
                 }
             }
             let missing = access("zv", result: .init(error: VaultError.deviceRequired))
-            XCTAssertEqual(ActivityRecord.access(missing).result, L("本箱未启用生物识别"))
+            XCTAssertEqual(ActivityRecord.access(missing).result, L("本箱未启用本机验证"))
             XCTAssertNotNil(missing.resultExplanation)
         }
     }

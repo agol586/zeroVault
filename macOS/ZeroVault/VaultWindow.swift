@@ -527,22 +527,19 @@ struct VaultWindow: View {
             } else if let session = model.session, VaultStore.localAuthenticationAvailable {
                 if enrolled {
                     #if os(macOS)
-                    Button(L("重新设置本箱本机验证…")) { model.panel = .biometrics }
-                    Button(L("关闭本箱本机验证")) {
-                        model.run { core in
-                            try await core.disableBiometrics(session)
-                            return { biometricEnrollment = nil }
-                        }
-                    }
+                    let resetTitle = L("重新设置本箱本机验证…")
+                    let disableTitle = L("关闭本箱本机验证")
                     #else
-                    Button(L("重新设置本箱生物识别…")) { model.panel = .biometrics }
-                    Button(L("关闭本箱生物识别")) {
+                    let resetTitle = L("重新设置本箱生物识别…")
+                    let disableTitle = L("关闭本箱生物识别")
+                    #endif
+                    Button(resetTitle) { model.panel = .biometrics }
+                    Button(disableTitle) {
                         model.run { core in
                             try await core.disableBiometrics(session)
                             return { biometricEnrollment = nil }
                         }
                     }
-                    #endif
                 } else {
                     #if os(macOS)
                     Button(L("启用本箱本机验证…")) { model.panel = .biometrics }
