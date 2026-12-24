@@ -64,7 +64,17 @@
 
 ## V2 候选
 
-V1 验收后按反馈择一评估。候选方向包括更多客户端与厂商原生接入、浏览器隔离登录、专用任务模板。若支持 GitHub CI 持续跟踪，仅由本机调度，其他请求不能借用批准或获取结果。
+V1 验收后按反馈择一评估。候选方向包括浏览器扩展、更多客户端与厂商原生接入、浏览器隔离登录、专用任务模板。若支持 GitHub CI 持续跟踪，仅由本机调度，其他请求不能借用批准或获取结果。
+
+### 浏览器扩展（Safari Web Extension / Chromium）
+
+- **背景**：macOS 系统级 AutoFill 扩展（`ASCredentialProviderViewController`）目前仅向第三方开放密码填充、通行密钥与一次性验证码，`ASSavePasswordRequest`（保存/更新密码）与 `ASGeneratePasswordsRequest`（生成强密码）在 macOS SDK 仍为 `API_UNAVAILABLE`。
+- **规划能力**：
+  1. **登录/注册/改密自动保存**：检测网页表单提交，提示将新建或变更的账号密码保存到指定保险箱（写入前由用户确认目标箱与关联域名）。
+  2. **内联强密码生成**：在注册/改密密码框提供一键生成强密码、即时填充并在提交后保存。
+  3. **内联登录与 TOTP 填充**：在 Safari、Chrome、Edge 等浏览器中提供一致的账号密码与内置动态验证码填充体验。
+  4. **系统扩展补强（可选前置）**：在现有 `ZeroVaultCredentials` 扩展中按需接入 macOS 已开放的 `ProvidesTextToInsert`（任意输入框填充私密文本）与 `SupportsCredentialUpdate`。
+- **安全边界**：浏览器扩展不持有保险箱主密钥，不在浏览器持久化明文凭据；经配对后的本机受限通道（Safari App Extension / Native Messaging）与 ZeroVault 宿主通信，校验页面来源（origin），锁箱即断开会话并沿用审计与撤销机制。
 
 共享、云同步和钱包本轮不扩展。下文保留全项目回归和真机待办。分发另见[发布验收流程](release/README.md)。
 
