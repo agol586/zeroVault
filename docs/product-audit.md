@@ -195,8 +195,8 @@ macOS 全量 XCTest 偶发 `contactsd.persistence` 连接报错。已在 Core �
 [testOfflineInventoryRejectsLossDamageAndSubstitutionUntilRestored]: ../Core/Tests/VaultCoreTests/VaultStoreTests.swift#L334
 [testOneShotDeliveryAndBoundedStatus]: ../Core/Tests/VaultCoreTests/SignedCommandRunnerTests.swift#L23
 [testPaletteChoiceExpiresOnDeletionLockAndSessionReplacement]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L121
-[testPalettePrioritizesWorkspaceNamesInBothLanguages]: ../macOS/Tests/WorkspaceTests/LibraryTests.swift#L655
-[testPaletteWindowRoutesKeysAfterResultChanges]: ../macOS/Tests/WorkspaceTests/LibraryTests.swift#L670
+[testPalettePrioritizesWorkspaceNamesInBothLanguages]: ../macOS/Tests/WorkspaceTests/LibraryTests.swift#L681
+[testPaletteWindowRoutesKeysAfterResultChanges]: ../macOS/Tests/WorkspaceTests/LibraryTests.swift#L696
 [testPasskeyIndexMustIdentifyTheSealedCredentialBeforeSigning]: ../Core/Tests/VaultCoreTests/ProviderTests.swift#L601
 [testPasswordConfirmationUsesTheSameBytesAsUnlock]: ../Core/Tests/VaultCoreTests/VaultStoreTests.swift#L420
 [testPrivateKeysAreImmutableAcrossEditsDeletionHistoryAndReplay]: ../Core/Tests/VaultCoreTests/VaultStoreTests.swift#L178
@@ -211,7 +211,7 @@ macOS 全量 XCTest 偶发 `contactsd.persistence` 连接报错。已在 Core �
 [testRuleCanBeTracedAndRevokedAfterOriginalApprovalLeavesAudit]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L923
 [testSSHApprovalTitleAndCertificatePrivacy]: ../Core/Tests/VaultCoreTests/DeveloperTests.swift#L169
 [testSSHCapabilitiesAndScopeAgreeOnInvalidAndRepeatedPublicKeys]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L1816
-[testSSHFileImportReadsMatchingOpenSSHFiles]: ../macOS/Tests/WorkspaceTests/LibraryTests.swift#L954
+[testSSHFileImportReadsMatchingOpenSSHFiles]: ../macOS/Tests/WorkspaceTests/LibraryTests.swift#L980
 [testSSHFileImportRejectsLateResultsAfterRetryReopenAndLock]: ../macOS/Tests/WorkspaceTests/UnlockWindowTests.swift#L2721
 [testSSHHistoryRetainsLatestCompletedRequestsOnceEach]: ../Core/Tests/VaultCoreTests/LocalUnlockTests.swift#L922
 [testSSHPrivateKeyCopyDropsBackgroundApprovalAndAllowsRetry]: ../macOS/Tests/WorkspaceTests/SensitiveDetailTests.swift#L10
@@ -221,7 +221,7 @@ macOS 全量 XCTest 偶发 `contactsd.persistence` 连接报错。已在 Core �
 [testSameNameCloudVaultsRequireIDAndImportOnlyTheSelectedHistory]: ../Core/Tests/VaultCoreTests/GoogleDriveSyncTests.swift#L1587
 [testScopedSSHActivityLinksOnlyItsOwnSigningAttempts]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L1431
 [testScopedSignatureRequiresLivePairAfterUnrelatedEdit]: ../Core/Tests/VaultCoreTests/CLIAuthorizationTests.swift#L1867
-[testSecretContentStaysOutOfSearch]: ../macOS/Tests/WorkspaceTests/LibraryTests.swift#L928
+[testSecretContentStaysOutOfSearch]: ../macOS/Tests/WorkspaceTests/LibraryTests.swift#L954
 [testSecretEditorMasksSavedValuesAndHidesOnExit]: ../macOS/Tests/WorkspaceTests/LibraryTests.swift#L370
 [testSidebarLeavesLinkedPagesAndKeepsMainActivitySelection]: ../macOS/Tests/WorkspaceTests/ActivityTests.swift#L377
 [testStaleBoxCannotReadOrPauseSameNameSync]: ../Core/Tests/VaultCoreTests/SyncBackendTests.swift#L188

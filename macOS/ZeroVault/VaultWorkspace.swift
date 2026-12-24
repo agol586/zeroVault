@@ -797,7 +797,7 @@ enum ICloudServiceState: Equatable {
 
     @Published private(set) var sshSigningID: UUID?
     private var sshApprovalTask: Task<Void, Never>?
-    private var sshPanel: NSPanel?
+    private var sshPanel: ApprovalPanel?
     @Published var sshSetupSession: Session?
     var openSSHSetupWindow: (() -> Void)?
     @Published private(set) var cliPrompts: [CLIPrompt] = []
@@ -1046,15 +1046,12 @@ enum ICloudServiceState: Equatable {
         sshPresentedID = request.id
         checkSSHBiometrics(request)
         sshApprovalError = nil
-        let window = ApprovalPanel(contentRect: NSRect(x: 0, y: 0, width: 440, height: 344),
-                             styleMask: [.titled], backing: .buffered, defer: false)
-        window.title = L("SSH 签名请求")
-        let controller = NSHostingController(rootView: SSHApprovalView(model: self, request: request)
-            .disclosureGroupStyle(ClickableDisclosureGroupStyle()))
-        window.contentViewController = controller
-        window.setContentSize(controller.view.fittingSize)
-        window.isReleasedWhenClosed = false
-        window.hidesOnDeactivate = false
+        let window = ApprovalPanel.make(
+            rootView: SSHApprovalView(model: self, request: request)
+                .disclosureGroupStyle(ClickableDisclosureGroupStyle()),
+            styleMask: [.titled],
+            title: L("SSH 签名请求")
+        )
         window.center()
         sshPanel = window
         NSApp.activate(ignoringOtherApps: true)
@@ -1173,9 +1170,7 @@ enum ICloudServiceState: Equatable {
     private func showSSHStatus(failure: String?) {
         guard let sshPanel else { return }
         let status = SSHSigningStatus(failure: failure) { [weak self] in self?.closeSSHPanel() }
-        let controller = NSHostingController(rootView: status)
-        sshPanel.contentViewController = controller
-        sshPanel.setContentSize(controller.view.fittingSize)
+        sshPanel.replaceContent(with: status)
     }
 
     private func activeCLISession(socketID: UUID) async -> Session? {

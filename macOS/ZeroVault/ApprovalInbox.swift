@@ -3,7 +3,45 @@ import SwiftUI
 import VaultCore
 
 // Input here belongs to the referenced request, not necessarily the main window's vault.
-final class ApprovalPanel: NSPanel {}
+final class ApprovalPanel: NSPanel {
+    private static let maxContentSize = CGSize(width: 600, height: 800)
+
+    @MainActor
+    static func make<Content: View>(
+        rootView: Content,
+        styleMask: NSWindow.StyleMask,
+        title: String? = nil
+    ) -> ApprovalPanel {
+        let (controller, size) = makeHostingController(for: rootView)
+        let window = ApprovalPanel(contentRect: NSRect(origin: .zero, size: size),
+                                   styleMask: styleMask, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.hidesOnDeactivate = false
+        if let title { window.title = title }
+        window.apply(controller, size: size)
+        return window
+    }
+
+    @MainActor
+    func replaceContent<Content: View>(with rootView: Content) {
+        let (controller, size) = Self.makeHostingController(for: rootView)
+        apply(controller, size: size)
+    }
+
+    @MainActor
+    private static func makeHostingController<Content: View>(for rootView: Content) -> (NSHostingController<Content>, CGSize) {
+        let controller = NSHostingController(rootView: rootView)
+        // Only track preferredContentSize; .minSize/.maxSize can re-enter window resizing during constraint passes.
+        controller.sizingOptions = .preferredContentSize
+        return (controller, controller.sizeThatFits(in: maxContentSize))
+    }
+
+    @MainActor
+    private func apply<Content: View>(_ controller: NSHostingController<Content>, size: CGSize) {
+        contentViewController = controller
+        if size.width > 0, size.height > 0 { setContentSize(size) }
+    }
+}
 
 struct ApprovalCountdown: View {
     let deadline: ContinuousClock.Instant?
@@ -107,14 +145,12 @@ final class CLIApprovalPresenter {
 
     func show(model: VaultWorkspace, prompt: CLIPrompt) {
         if let panel { reveal(panel); return }
-        let window = ApprovalPanel(contentRect: NSRect(x: 0, y: 0, width: 460, height: 360),
-                             styleMask: [.titled], backing: .buffered, defer: false)
-        window.title = prompt.isMCP ? L("MCP 请求") : L("zv 请求")
-        window.contentViewController = NSHostingController(rootView: CLIPromptView(model: model, prompt: prompt)
-            .disclosureGroupStyle(ClickableDisclosureGroupStyle()))
-        if let view = window.contentView { window.setContentSize(view.fittingSize) }
-        window.isReleasedWhenClosed = false
-        window.hidesOnDeactivate = false
+        let window = ApprovalPanel.make(
+            rootView: CLIPromptView(model: model, prompt: prompt)
+                .disclosureGroupStyle(ClickableDisclosureGroupStyle()),
+            styleMask: [.titled],
+            title: prompt.isMCP ? L("MCP 请求") : L("zv 请求")
+        )
         window.center()
         panel = window
         reveal(window)
@@ -149,17 +185,12 @@ final class ApprovalInboxPresenter {
             return
         }
         hide()
-        let window = ApprovalPanel(contentRect: .zero,
-                             styleMask: expanded ? [.titled, .closable] : [.borderless, .nonactivatingPanel],
-                             backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        window.hidesOnDeactivate = false
-        window.title = L("ZeroVault · 待审批")
-        let controller = NSHostingController(rootView: ApprovalInbox(model: model, expanded: expanded)
-            .disclosureGroupStyle(ClickableDisclosureGroupStyle()))
-        controller.sizingOptions = [.preferredContentSize, .minSize, .maxSize]
-        window.contentViewController = controller
-        window.setContentSize(controller.view.fittingSize)
+        let window = ApprovalPanel.make(
+            rootView: ApprovalInbox(model: model, expanded: expanded)
+                .disclosureGroupStyle(ClickableDisclosureGroupStyle()),
+            styleMask: expanded ? [.titled, .closable] : [.borderless, .nonactivatingPanel],
+            title: L("ZeroVault · 待审批")
+        )
         panel = window
         if expanded {
             window.center()

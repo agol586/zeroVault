@@ -391,6 +391,19 @@ final class PasswordReviewIndex {
     }
 }
 
+struct BreachDirectorySelection: Equatable {
+    let id = UUID()
+    let target: BreachCheckTarget
+    let epoch: UUID
+
+    static func consume(_ id: UUID, pending: inout Self?, target: BreachCheckTarget?, epoch: UUID) -> BreachCheckTarget? {
+        guard let selection = pending, selection.id == id else { return nil }
+        pending = nil
+        guard selection.epoch == epoch, selection.target == target else { return nil }
+        return selection.target
+    }
+}
+
 struct PasswordReview: View {
     @ObservedObject var model: VaultWorkspace
     var embedded = false
@@ -400,7 +413,10 @@ struct PasswordReview: View {
     @State private var result: String?
     @State private var selected: BreachCheckTarget?
     @State private var pickingDirectory = false
-    @State private var directoryTarget: BreachCheckTarget?
+    @State private var directorySelection: BreachDirectorySelection?
+    #if os(macOS)
+    @State private var directoryPanel: NSOpenPanel?
+    #endif
 
     private var target: BreachCheckTarget? {
         guard let selected, selected.login(in: model) != nil else { return nil }
@@ -408,6 +424,57 @@ struct PasswordReview: View {
     }
     @State private var job: Task<Void, Never>?
     @State private var requestID = UUID()
+
+    private var pickingLocalDirectory: Bool {
+        #if os(macOS)
+        directoryPanel != nil
+        #else
+        pickingDirectory
+        #endif
+    }
+
+    private func cancelDirectoryPicker() {
+        directorySelection = nil
+        #if os(macOS)
+        guard let panel = directoryPanel else { return }
+        directoryPanel = nil
+        panel.cancel(nil)
+        #else
+        pickingDirectory = false
+        #endif
+    }
+
+    #if os(macOS)
+    private func openBreachDirectoryPicker() {
+        guard !model.lockIfExpired(), let origin = target, directoryPanel == nil else { return }
+        let selection = BreachDirectorySelection(target: origin, epoch: model.epoch)
+        directorySelection = selection
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = false
+        panel.prompt = L("选择")
+        directoryPanel = panel
+        let finish: (NSApplication.ModalResponse) -> Void = { response in
+            Task { @MainActor in
+                guard directoryPanel === panel else { return }
+                directoryPanel = nil
+                guard BreachDirectorySelection.consume(selection.id, pending: &directorySelection,
+                                                       target: target, epoch: model.epoch) != nil,
+                      response == .OK, let url = panel.url, !model.lockIfExpired() else {
+                    return
+                }
+                lookup(directory: url)
+            }
+        }
+        if let host = NSApp.keyWindow ?? NSApp.mainWindow {
+            panel.beginSheetModal(for: host, completionHandler: finish)
+        } else {
+            panel.begin(completionHandler: finish)
+        }
+    }
+    #endif
 
     private func cancelQuery() {
         requestID = UUID()
@@ -513,13 +580,18 @@ struct PasswordReview: View {
             .disabled(logins.isEmpty)
             .onChange(of: target) { _, current in
                 cancelQuery()
-                directoryTarget = nil
+                cancelDirectoryPicker()
                 if current == nil { selected = nil }
             }
             Button(L("选择本地 SHA-1 前缀目录…")) {
-                directoryTarget = target
+                #if os(macOS)
+                openBreachDirectoryPicker()
+                #else
+                guard let origin = target else { return }
+                directorySelection = BreachDirectorySelection(target: origin, epoch: model.epoch)
                 pickingDirectory = true
-            }.disabled(target == nil || job != nil)
+                #endif
+            }.disabled(target == nil || job != nil || pickingLocalDirectory)
             Button(L("向 Pwned Passwords 查询哈希前 5 位")) { lookup(directory: nil) }
                 .disabled(target == nil || job != nil)
             if job != nil {
@@ -586,13 +658,20 @@ struct PasswordReview: View {
             reviewSheet(heading: heading, findings: findings, missingMFA: missingMFA)
             #endif
         }
+        #if !os(macOS)
         .fileImporter(isPresented: $pickingDirectory, allowedContentTypes: [.folder]) { response in
-            guard let directoryTarget, directoryTarget == target else { return }
-            self.directoryTarget = nil
+            guard let selection = directorySelection,
+                  BreachDirectorySelection.consume(selection.id, pending: &directorySelection,
+                                                   target: target, epoch: model.epoch) != nil else { return }
             do { lookup(directory: try response.get()) }
             catch { if (error as NSError).code != NSUserCancelledError { result = L(error) } }
         }
-        .onDisappear { directoryTarget = nil; cancelQuery() }
+        #endif
+        .onChange(of: model.session) { _, _ in
+            cancelDirectoryPicker()
+            cancelQuery()
+        }
+        .onDisappear { cancelDirectoryPicker(); cancelQuery() }
     }
 
     private func reviewSheet(heading: VaultHeading, findings: [PasswordFinding], missingMFA: [PasswordReviewIndex.Login]) -> some View {

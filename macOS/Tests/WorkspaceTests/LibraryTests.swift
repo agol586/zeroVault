@@ -465,6 +465,32 @@ final class LibraryTests: XCTestCase {
         XCTAssertGreaterThan(narrow.fittingSize.height, wide.fittingSize.height)
     }
 
+    func testBreachDirectorySelectionRejectsTargetOrEpochChangesAndDuplicates() async throws {
+        let root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try VaultStore(directory: root, directoryKey: .init(size: .bits256))
+        let session = try await store.createAndUnlock(name: "Mock", password: "mock-breach-selection")
+        let first = BreachCheckTarget(session: session, revisionID: UUID())
+        let second = BreachCheckTarget(session: session, revisionID: UUID())
+        let epoch = UUID()
+
+        var pending: BreachDirectorySelection? = BreachDirectorySelection(target: first, epoch: epoch)
+        let id = try XCTUnwrap(pending?.id)
+        XCTAssertEqual(BreachDirectorySelection.consume(id, pending: &pending, target: first, epoch: epoch), first)
+        XCTAssertNil(pending)
+        XCTAssertNil(BreachDirectorySelection.consume(id, pending: &pending, target: first, epoch: epoch))
+
+        pending = BreachDirectorySelection(target: first, epoch: epoch)
+        let changedTargetID = try XCTUnwrap(pending?.id)
+        XCTAssertNil(BreachDirectorySelection.consume(changedTargetID, pending: &pending, target: second, epoch: epoch))
+        XCTAssertNil(pending)
+
+        pending = BreachDirectorySelection(target: first, epoch: epoch)
+        let lockedID = try XCTUnwrap(pending?.id)
+        XCTAssertNil(BreachDirectorySelection.consume(lockedID, pending: &pending, target: first, epoch: UUID()))
+        XCTAssertNil(pending)
+    }
+
     func testReviewRefreshesCachedFindingsAfterEditingAndLocking() {
         let model = makeWorkspace()
         let weak = revision(Entry(kind: .login, title: "Fixture", secret: "short"))
