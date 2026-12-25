@@ -10,7 +10,16 @@
 
 给宿主 App ID 关联 CloudKit 容器并启用推送。同一同步环境使用匹配的团队、容器和分发配置。发布前把使用的记录类型部署到生产环境。[Apple CloudKit 配置](https://developer.apple.com/documentation/cloudkit/enabling-cloudkit-in-your-app)
 
-记录类型以 [CloudKitSchema.ckdb](../macOS/Signing/CloudKitSchema.ckdb) 为准，导出自 Release 容器的 Development 环境。新容器或新环境在 CloudKit Console 进入目标容器的 Development，用 Import Schema 导入该文件，再用 Deploy Schema Changes 部署到 Production。Production 缺少记录类型时，首次同步会报 `Cannot create new type ... in production schema`。新增记录类型或字段时，同步更新该文件。`cloudkit.share` 由系统生成，不在文件中，需先在 Development 成功创建一次分享再部署。
+### CloudKit schema 流程
+
+记录类型以 [CloudKitSchema.ckdb](../macOS/Signing/CloudKitSchema.ckdb) 为准。Debug 和 Release 使用两个容器，两个容器的 schema 必须与该文件一致。
+
+1. 改 schema 时先改该文件。
+2. 在 CloudKit Console 分别进入两个容器的 Development，用 Import Schema 导入该文件。
+3. 在 Release 容器点 Deploy Schema Changes，部署到 Production。Production 只能由 Deploy 修改，不能直接导入。
+4. 发布前导出 Production 的 schema，与该文件对比。有差异时不发布。
+
+Production 缺少记录类型时，首次同步报 `Cannot create new type ... in production schema`。Production 一旦部署，记录类型和字段不能删除，新增前先确认确有需要。`cloudkit.share` 由系统生成，不在文件中，需先在 Development 成功创建一次分享再部署。
 
 在本机 `macOS/Signing/Cloud.local.xcconfig` 中启用系统填充和 CloudKit。两个目标使用同一团队，保留项目按构建配置选择的 Bundle ID。
 
