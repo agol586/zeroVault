@@ -28,7 +28,7 @@ type scopeText string
 func (v *scopeText) UnmarshalText(data []byte) error {
 	text := string(data)
 	if !validScopeText(text) {
-		return errors.New("请提供非空的 UTF-8 参数")
+		return errors.New("provide a non-empty UTF-8 value")
 	}
 	*v = scopeText(text)
 	return nil
@@ -39,7 +39,7 @@ func (v *scopeText) UnmarshalText(data []byte) error {
 func (req request) encode() ([]byte, error) {
 	payload, err := json.Marshal(req)
 	if err != nil {
-		return nil, errors.New("无法编码授权请求，请检查参数和项目配置是否为有效的 UTF-8")
+		return nil, errors.New("failed to encode authorization request; verify arguments and project config are valid UTF-8")
 	}
 	return payload, nil
 }

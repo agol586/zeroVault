@@ -76,7 +76,7 @@ func verifyServer(conn *net.UnixConn) error {
 		return err
 	}
 	if !matched {
-		return errors.New("ZeroVault 服务端签名不匹配，请使用应用内附带的 zv")
+		return errors.New("ZeroVault server signature mismatch; use the zv binary bundled with the app")
 	}
 	return nil
 }

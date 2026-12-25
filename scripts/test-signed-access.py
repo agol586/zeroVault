@@ -23,8 +23,8 @@ ZV = APP / "Contents/Helpers/zv"
 MCP_TOOLS = ["list_credentials", "run"]
 REFUSED = object()
 UNPAIRED = object()
-PAIRING_ERROR = ("配对未完成。请核对项目指定的保险箱，"
-                 "并确认本机代理已启动、MCP 未暂停。需要继续时请重新申请配对。")
+PAIRING_ERROR = ("pairing not completed; verify the project vault, "
+                 "ensure the local agent is running and MCP is not paused, then retry pairing")
 MARKERS = (b"mock-delivery-marker", b"mock-pipe-marker", b"mock-unused-marker")
 
 
@@ -140,13 +140,13 @@ def check_bundle(app, bundle):
         ssh.bind(str(directory / "agent.sock"))
         env = {"HOME": home}
         lines = subprocess.check_output([helper, "doctor"], env=env, text=True, timeout=10).splitlines()
-        check(lines[:3] == ["ZeroVault " + bundle, "ZeroVault CLI  检测到套接字", "ZeroVault SSH  检测到套接字"],
+        check(lines[:3] == ["ZeroVault " + bundle, "ZeroVault CLI  socket detected", "ZeroVault SSH  socket detected"],
               f"Unexpected bundled socket locations for {bundle}")
         check_argument_encoding(helper, home, env, cli)
         with mcp_client(home, env, helper) as call:
             params = {"name": "list_credentials", "arguments": {"cwd": "/", "Cwd": home}}
             result = call(2, "tools/call", params)
-            check(result.get("isError") and result["content"][0]["text"] == "参数无效",
+            check(result.get("isError") and result["content"][0]["text"] == "invalid arguments",
                   "Ambiguous arguments not rejected at the protocol boundary")
             check(call(3, "ping", {}) == {}, "MCP did not recover after an invalid call")
             check_tools(call)
@@ -279,7 +279,7 @@ def tool_payload(result, *, failed=False):
           "Unexpected MCP response format")
     # Codex turn events report failure on the item, direct MCP replies use isError.
     if failed or result.get("isError"):
-        check(content[0]["text"] == "未取得结果，请检查 ZeroVault 授权和远端状态，避免重复执行。更换项目后请重新连接。",
+        check(content[0]["text"] == "no result obtained; check ZeroVault authorization and remote state to avoid duplicate execution. Reconnect after changing projects.",
               "Unexpected MCP error or data in refusal")
         return REFUSED
     return json.loads(content[0]["text"])
@@ -474,7 +474,7 @@ def exercise(project, host, sockets, bootstrap, env):
         return result.stdout
 
     report = invoke(ZV, "doctor")
-    check("SSH_AUTH_SOCK 与 ZeroVault SSH 指向同一套接字".encode() in report and str(sockets).encode() not in report,
+    check("SSH_AUTH_SOCK points to the same socket as ZeroVault SSH".encode() in report and str(sockets).encode() not in report,
           "Doctor failed to identify the configured SSH socket privately")
     print("PASS signed doctor identifies ZeroVault SSH without disclosing paths")
 

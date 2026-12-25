@@ -173,11 +173,11 @@ func runMCP(in io.Reader, out io.Writer, b mcpBroker, clean bool) error {
 			switch {
 			case active != nil && active.id == id || queuedIndex(queue, id) >= 0 ||
 				slices.ContainsFunc(pending, func(r *rpcResponse) bool { return rpcID(r.ID) == id }):
-				response = &rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{-32600, "请求编号重复"}}
+				response = &rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{-32600, "duplicate request id"}}
 			case req.Method != "tools/call":
 				response = (&mcpServer{b: b}).handle(req)
 			case len(queue) >= maxWaitingTools:
-				response = &rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{-32000, "等待队列已满"}}
+				response = &rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{-32000, "request queue full"}}
 			default:
 				queue = append(queue, waitingTool{req, batchStarted})
 				batchStarted = true
@@ -185,7 +185,7 @@ func runMCP(in io.Reader, out io.Writer, b mcpBroker, clean bool) error {
 			}
 		}
 		if len(pending) >= maxPendingReplies {
-			return errors.New("MCP 客户端未及时读取响应")
+			return errors.New("MCP client stopped reading responses")
 		}
 		pending = append(pending, response)
 	}

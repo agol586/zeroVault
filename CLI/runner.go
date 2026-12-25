@@ -256,7 +256,7 @@ func launchExecutor(req request) ([]byte, error) {
 	}
 	data, err := req.encode()
 	if err != nil || len(data) > maxExecutionRequest {
-		return nil, errors.New("执行申请无效")
+		return nil, errors.New("invalid execution request")
 	}
 	defer clear(data)
 	parent := req.ctx
@@ -295,7 +295,7 @@ func launchExecutor(req request) ([]byte, error) {
 	output.Close()
 	waitErr := cmd.Wait()
 	if err != nil || waitErr != nil || ctx.Err() != nil {
-		return nil, errors.New("执行结果未知")
+		return nil, errors.New("execution result unknown")
 	}
 	return reply, nil
 }

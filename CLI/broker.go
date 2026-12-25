@@ -130,7 +130,7 @@ func hostEndpoint() (string, error) {
 	return filepath.Join(home, "Library", "Containers", hostBundleIdentifier, "Data", "zv", "cli.sock"), nil
 }
 
-// openSocket 连接并校验服务端，随后发送一帧请求。
+// openSocket connects, verifies the server signature, and sends one request frame.
 func openSocket(req request, deadline time.Duration) (net.Conn, error) {
 	payload, err := req.encode()
 	if err != nil {
@@ -142,7 +142,7 @@ func openSocket(req request, deadline time.Duration) (net.Conn, error) {
 		limit = maxExecutionRequest
 	}
 	if len(payload) > limit {
-		return nil, errors.New("命令过长")
+		return nil, errors.New("command is too long")
 	}
 	endpoint, err := hostEndpoint()
 	if err != nil {
@@ -150,7 +150,7 @@ func openSocket(req request, deadline time.Duration) (net.Conn, error) {
 	}
 	conn, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: endpoint, Net: "unix"})
 	if err != nil {
-		return nil, errors.New("无法连接 ZeroVault，请解锁目标箱并启用本机代理")
+		return nil, errors.New("unable to connect to ZeroVault; unlock the target vault and enable the local agent")
 	}
 	fail := func(err error) (net.Conn, error) { conn.Close(); return nil, err }
 	if err = verifyServer(conn); err != nil {
@@ -188,10 +188,10 @@ func readFrame(conn io.Reader) ([]byte, error) {
 func readLimitedFrame(conn io.Reader, limit uint32) ([]byte, error) {
 	var size uint32
 	if err := binary.Read(conn, binary.BigEndian, &size); err != nil {
-		return nil, errors.New("请求未获授权")
+		return nil, errors.New("request not authorized")
 	}
 	if size == 0 || size > limit {
-		return nil, errors.New("响应无效")
+		return nil, errors.New("invalid response")
 	}
 	data := make([]byte, size)
 	if _, err := io.ReadFull(conn, data); err != nil {
@@ -226,7 +226,7 @@ func (b *socketBroker) openCall(req request, timeout time.Duration) (net.Conn, f
 
 func (b *socketBroker) execute(req request) ([]byte, error) {
 	if req.Op != "execute" || req.Execution == nil || req.Source != "mcp" || req.Lease == "" || req.Lease != b.currentLease() {
-		return nil, errors.New("执行申请无效")
+		return nil, errors.New("invalid execution request")
 	}
 	return launchExecutor(req)
 }
@@ -249,7 +249,7 @@ func (b *socketBroker) describe(req request) (*capabilities, error) {
 	}
 	var caps capabilities
 	if decodeWire(data, &caps) != nil || !caps.valid(req.Source == "mcp") {
-		return nil, errors.New("请求未获授权")
+		return nil, errors.New("request not authorized")
 	}
 	return &caps, nil
 }
@@ -291,7 +291,7 @@ func (b *socketBroker) values(req request) (*cliDelivery, error) {
 // The host returns source names. File inputs can overlap ordinary ones or be
 // the only requested values. Only an omitted selection without pipes means all.
 func (req request) decodeValues(data []byte) (*cliDelivery, error) {
-	refused := errors.New("请求未获授权或返回的变量与申请不符")
+	refused := errors.New("request not authorized or returned variables do not match")
 	if req.Delivery == nil {
 		return nil, refused
 	}
@@ -343,10 +343,10 @@ func (b *socketBroker) scope(req request) (sshScope, error) {
 	if decodeWire(data, &response) != nil || !filepath.IsAbs(response.Socket) {
 		detach()
 		conn.Close()
-		return sshScope{}, errors.New("请求未获授权")
+		return sshScope{}, errors.New("request not authorized")
 	}
 	_ = conn.SetDeadline(time.Time{})
-	// 服务端在连接关闭时撤销该套接字。
+	// The server revokes this socket when the connection closes.
 	scope := sshScope{socket: response.Socket, release: func() { detach(); conn.Close() }}
 	if req.Source == "mcp" {
 		revoked := make(chan struct{})
@@ -424,7 +424,7 @@ func (b *socketBroker) lease(req request) string {
 	b.bound = request{Cwd: req.Cwd, Vault: req.Vault, Project: req.Project}
 	go func() {
 		var one [1]byte
-		_, _ = conn.Read(one[:]) // 服务端断开后下一次请求会重建租约
+		_, _ = conn.Read(one[:]) // Re-pair on the next request after the server disconnects.
 		b.mu.Lock()
 		if b.leaseC == conn {
 			b.leaseC, b.leaseID, b.bound = nil, "", request{}

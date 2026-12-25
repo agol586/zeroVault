@@ -160,7 +160,7 @@ func TestInitCheckExistingAndBeforeWriting(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
-	if err := runInit([]string{"--check", "--force"}, nil, &out, true, b); err != nil || !strings.Contains(out.String(), "校验通过") || len(b.requests) != 2 {
+	if err := runInit([]string{"--check", "--force"}, nil, &out, true, b); err != nil || !strings.Contains(out.String(), ".zv.toml is valid") || len(b.requests) != 2 {
 		t.Fatalf("standalone check: %q %v", out.String(), err)
 	}
 	if err := runInit(append(args, "--force", "--github-set", "dev"), nil, io.Discard, false, b); err == nil || !strings.Contains(err.Error(), "token_var") {
@@ -265,8 +265,8 @@ func TestInitCheckCredentialAndMapReferences(t *testing.T) {
 	b.caps.Sets = append(b.caps.Sets, auth)
 	for _, tc := range []struct{ declaration, missing string }{
 		{"[map]\nAPI_TOKEN='TARGET'\n[mcp.credentials]\ndev=['API_TOKEN']\nauth=['GH_TOKEN']", ""},
-		{"ssh_key=['*']\n[mcp.credentials]\ndev=['API_TOKEN']", "128 字节"},
-		{"ssh_key=[" + strings.Repeat("'mock',", 32) + "]\n[mcp.credentials]\ndev=['API_TOKEN']", "32 项"},
+		{"ssh_key=['*']\n[mcp.credentials]\ndev=['API_TOKEN']", "128 bytes"},
+		{"ssh_key=[" + strings.Repeat("'mock',", 32) + "]\n[mcp.credentials]\ndev=['API_TOKEN']", "exceed 32"},
 		{"[map]\nMISSING='TARGET'", "[map]"},
 		{"[mcp.credentials]\nMISSING=['API_TOKEN']", "[mcp.credentials]"},
 		{"[mcp.credentials]\ndev=['MISSING']", "[mcp.credentials]"},

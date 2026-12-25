@@ -28,7 +28,7 @@ func runCompletion(args []string, output io.Writer) error {
 	if err := flags.parse(args); err != nil {
 		return err
 	}
-	const usage = "用法：zv completion zsh|bash|fish"
+	const usage = "usage: zv completion zsh|bash|fish"
 	if flags.NArg() != 1 {
 		return errors.New(usage)
 	}

@@ -84,7 +84,7 @@ func TestGHRefusesTokenOutputBeforeBroker(t *testing.T) {
 		"auth status -tR org/repo", "auth status --show-token=true", "auth status --active -t=false",
 	} {
 		err := runGH(strings.Fields(args), io.Discard, io.Discard, ghTerminal, b)
-		if err == nil || !strings.Contains(err.Error(), "明文 Token") || len(b.requests) != 0 {
+		if err == nil || !strings.Contains(err.Error(), "plaintext tokens") || len(b.requests) != 0 {
 			t.Errorf("%q: %v (%d requests)", args, err, len(b.requests))
 		}
 	}
@@ -260,7 +260,7 @@ func TestGHRechecksProjectAndExecutable(t *testing.T) {
 		}}
 		var out bytes.Buffer
 		err := runGH([]string{"pr", "list"}, &out, io.Discard, ghTerminal, edit)
-		if err == nil || !strings.Contains(err.Error(), "变化") || out.Len() != 0 || b.released != 1 {
+		if err == nil || !strings.Contains(err.Error(), "changed") || out.Len() != 0 || b.released != 1 {
 			t.Fatalf("%s changed during approval: %v, releases %d", path, err, b.released)
 		}
 	}
@@ -272,7 +272,7 @@ func TestGHEnvironmentDefaultsAndTimeout(t *testing.T) {
 	t.Setenv("ZV_GITHUB_SET", "auth")
 	t.Setenv("ZV_GITHUB_TOKEN_VAR", "API_TOKEN")
 	err := runGH([]string{"--timeout", "100ms", "api", "user"}, io.Discard, io.Discard, ghTerminal, b)
-	if err == nil || !strings.Contains(err.Error(), "超时") {
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
 		t.Fatalf("timeout: %v", err)
 	}
 	r := b.requests[0]

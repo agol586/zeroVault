@@ -99,7 +99,7 @@ func TestProjectErrorsOmitUntrustedMappingNames(t *testing.T) {
 		"vars = ['A']\n[map]\nMOCK_MARKER = 'B'",
 	} {
 		_, err := parseProjectConfig(config)
-		if err == nil || strings.Contains(err.Error(), "MOCK_MARKER") || !strings.Contains(err.Error(), "第") {
+		if err == nil || strings.Contains(err.Error(), "MOCK_MARKER") || (!strings.Contains(err.Error(), "line ") && !strings.Contains(err.Error(), "item ")) {
 			t.Fatal("expected a position without the supplied name")
 		}
 	}
@@ -530,7 +530,7 @@ ssh_key='work'`
 	}
 	var out bytes.Buffer
 	inspectProject(&out)
-	if !strings.Contains(out.String(), "[github]  host=m…e set=已隐藏 token_var=M…N ssh_key=w…k") || strings.Contains(out.String(), "/mock") || strings.Contains(out.String(), "MOCK_TOKEN") {
+	if !strings.Contains(out.String(), "[github]  host=m...e set=hidden token_var=M...N ssh_key=w...k") || strings.Contains(out.String(), "/mock") || strings.Contains(out.String(), "MOCK_TOKEN") {
 		t.Fatalf("unexpected summary: %q", out.String())
 	}
 }

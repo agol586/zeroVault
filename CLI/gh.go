@@ -88,19 +88,19 @@ func (gh githubConfig) setName(explicit, project string) string {
 
 func runGH(args []string, stdout, stderr io.Writer, terminal func(io.Writer) bool, b broker) error {
 	flags := newCommandFlags("gh")
-	vault := flags.scope("vault", "目标保险箱")
-	set := flags.scope("set", "GitHub 变量集")
-	host := flags.scope("host", "GitHub 主机名")
-	token := flags.scope("token-var", "GitHub Token 变量名")
-	key := flags.scope("ssh-key", "SSH 密钥名")
-	noSSH := flags.Bool("no-ssh", false, "不申请限钥代理")
-	clean := flags.Bool("clean-env", false, "仅保留基础环境与授权变量")
-	redact := flags.Bool("redact", false, "强制脱敏输出")
+	vault := flags.scope("vault", "target vault")
+	set := flags.scope("set", "GitHub variable set")
+	host := flags.scope("host", "GitHub hostname")
+	token := flags.scope("token-var", "GitHub token variable name")
+	key := flags.scope("ssh-key", "SSH key name")
+	noSSH := flags.Bool("no-ssh", false, "do not request a scoped SSH agent")
+	clean := flags.Bool("clean-env", false, "keep only base environment and authorized variables")
+	redact := flags.Bool("redact", false, "force redaction of output")
 	var timeout time.Duration
-	flags.validated("timeout", "子进程运行时限", func(s string) error {
+	flags.validated("timeout", "child process time limit", func(s string) error {
 		d, err := time.ParseDuration(s)
 		if err != nil || d <= 0 {
-			return errors.New("--timeout 应为正时长，例如 30s 或 2m")
+			return errors.New("--timeout must be a positive duration such as 30s or 2m")
 		}
 		timeout = d
 		return nil
@@ -110,10 +110,10 @@ func runGH(args []string, stdout, stderr io.Writer, terminal func(io.Writer) boo
 		return err
 	}
 	if len(argv) == 0 {
-		return errors.New("用法：zv gh [选项] [--] <gh 子命令与参数>")
+		return errors.New("usage: zv gh [options] [--] <gh subcommand and args>")
 	}
 	if ghPrintsToken(argv) {
-		return errors.New("为防止凭据泄露，zv gh 禁止直接打印明文 Token。如需本机调试，请改用 zv run 显式授权运行")
+		return errors.New("zv gh refuses to print plaintext tokens; use zv run with explicit authorization for local debugging")
 	}
 
 	cwd, err := absoluteDir("")
@@ -130,18 +130,18 @@ func runGH(args []string, stdout, stderr io.Writer, terminal func(io.Writer) boo
 	}
 	gh.Host, err = normalizeGitHubHost(cmp.Or(*host, gh.Host, "github.com"))
 	if err != nil {
-		return errors.New("--host 应为 ASCII 主机名")
+		return errors.New("--host must be an ASCII hostname")
 	}
 	if cfg.GitHub != nil && cfg.GitHub.Host != gh.Host {
-		return errors.New("主机与 .zv.toml 的 [github] 声明不一致")
+		return errors.New("host does not match [github] in .zv.toml")
 	}
 	gh.Set = gh.setName(*set, cfg.Set)
 	gh.TokenVar = cmp.Or(*token, gh.TokenVar, os.Getenv("ZV_GITHUB_TOKEN_VAR"))
 	if !varName.MatchString(gh.TokenVar) {
-		return errors.New("请用 --token-var 或 [github].token_var 指定有效变量名")
+		return errors.New("specify a valid variable name with --token-var or [github].token_var")
 	}
 	if gh.Set == "" {
-		return errors.New("请用 --set 或 .zv.toml 指定 GitHub 变量集")
+		return errors.New("specify a GitHub variable set with --set or .zv.toml")
 	}
 	if *noSSH {
 		gh.SSHKey = ""
@@ -151,7 +151,7 @@ func runGH(args []string, stdout, stderr io.Writer, terminal func(io.Writer) boo
 			gh.SSHKey = cfg.SSHKeys[0]
 		}
 		if gh.SSHKey != "" && cfg.SSHKeys != nil && !slices.Contains(cfg.SSHKeys, gh.SSHKey) {
-			return errors.New("--ssh-key 不在 .zv.toml 声明的 ssh_key 中")
+			return errors.New("--ssh-key is not declared in ssh_key in .zv.toml")
 		}
 	}
 
@@ -167,18 +167,18 @@ func runGH(args []string, stdout, stderr io.Writer, terminal func(io.Writer) boo
 		Redact: *redact || !terminal(stdout) || !terminal(stderr),
 	}
 	if cfg.directory != directoryID(".") {
-		return errors.New("当前目录与项目路径不匹配")
+		return errors.New("current directory does not match the project path")
 	}
 	if err := cfg.verify(cwd); err != nil {
 		return err
 	}
 	prep, err := cfg.prepare(b, plan)
 	if err != nil {
-		return fmt.Errorf("zv gh 无法启动 GitHub CLI：%w", err)
+		return fmt.Errorf("zv gh failed to launch GitHub CLI: %w", err)
 	}
 	defer prep.release()
 	if prep.secrets[gh.TokenVar] == "" {
-		return errors.New("GitHub Token 为空，已停止执行")
+		return errors.New("GitHub token is empty; aborting")
 	}
 	opts := childOptions{Path: prep.path, Argv: prep.argv, Env: ghChildEnv(prep.env, gh, target),
 		Stdin: os.Stdin, Stdout: stdout, Stderr: stderr, Timeout: timeout}
@@ -186,7 +186,7 @@ func runGH(args []string, stdout, stderr io.Writer, terminal func(io.Writer) boo
 		opts.Redact = prep.secrets
 	}
 	if cfg.directory != directoryID(".") {
-		return errors.New("当前目录已变化，已停止执行")
+		return errors.New("current directory changed; aborting")
 	}
 	_, err = runChild(opts)
 	return err

@@ -50,13 +50,13 @@ func agentOptions() []string {
 // Keep the project key allowlist, approval and socket lifetime in the run path.
 func sshRunArgs(args []string) ([]string, error) {
 	flags := newCommandFlags("ssh")
-	vault := flags.scope("vault", "目标保险箱")
-	key := flags.scope("key", "SSH 密钥名")
+	vault := flags.scope("vault", "target vault")
+	key := flags.scope("key", "SSH key name")
 	if err := flags.parse(args); err != nil {
-		return nil, fmt.Errorf("%w。请将 SSH 选项放在 -- 后", err)
+		return nil, fmt.Errorf("%w; place SSH options after --", err)
 	}
 	if flags.NArg() == 0 {
-		return nil, errors.New("用法：zv ssh [--vault 箱名] [--key 密钥名] [--] [SSH 选项] 目标 [命令]")
+		return nil, errors.New("usage: zv ssh [--vault VAULT] [--key KEY] [--] [SSH options] TARGET [COMMAND]")
 	}
 	if *key == "" {
 		cwd, err := absoluteDir("")
@@ -69,11 +69,11 @@ func sshRunArgs(args []string) ([]string, error) {
 		}
 		switch len(cfg.SSHKeys) {
 		case 0:
-			return nil, errors.New("未找到项目 SSH 密钥，请用 --key 指定或在 .zv.toml 声明 ssh_key")
+			return nil, errors.New("no project SSH key found; pass --key or declare ssh_key in .zv.toml")
 		case 1:
 			*key = cfg.SSHKeys[0]
 		default:
-			return nil, errors.New(".zv.toml 声明了多把 SSH 密钥，请用 --key 指定其中一把")
+			return nil, errors.New(".zv.toml declares multiple SSH keys; select one with --key")
 		}
 	}
 	out := []string{"run", "--ssh-key", *key}
@@ -85,18 +85,18 @@ func sshRunArgs(args []string) ([]string, error) {
 
 func socketStatus(path string) (string, os.FileInfo) {
 	if path == "" {
-		return "未设置", nil
+		return "unset", nil
 	}
 	info, err := os.Stat(path)
 	switch {
 	case os.IsNotExist(err):
-		return "未找到", nil
+		return "not found", nil
 	case err != nil:
-		return "无法检查", nil
+		return "unreadable", nil
 	case info.Mode()&os.ModeSocket == 0:
-		return "路径不是套接字", nil
+		return "not a socket", nil
 	default:
-		return "检测到套接字", info
+		return "socket detected", info
 	}
 }
 
@@ -130,7 +130,7 @@ func doctor(w io.Writer) error {
 			continue
 		}
 		if cli != nil && os.SameFile(cli, socket) {
-			fmt.Fprintf(w, "ZV_SOCKET 与 %s 指向同一套接字，请检查 ZV_SOCKET 是否指向 cli.sock。\n", check.name)
+			fmt.Fprintf(w, "ZV_SOCKET points to the same socket as %s; verify ZV_SOCKET points to cli.sock.\n", check.name)
 		}
 		if selected != nil && os.SameFile(selected, socket) {
 			matches = append(matches, check.name)
@@ -139,42 +139,42 @@ func doctor(w io.Writer) error {
 	fmt.Fprintf(w, "SSH_AUTH_SOCK  %s\n", status)
 	launchd := strings.HasPrefix(sock, "/private/tmp/com.apple.launchd.") || strings.HasPrefix(sock, "/tmp/com.apple.launchd.")
 	if launchd {
-		fmt.Fprintln(w, "SSH_AUTH_SOCK 使用 macOS 系统 launchd 代理路径。")
+		fmt.Fprintln(w, "SSH_AUTH_SOCK uses the macOS launchd agent path.")
 	}
 	switch {
 	case len(matches) > 0:
-		fmt.Fprintf(w, "SSH_AUTH_SOCK 与 %s 指向同一套接字。\n", strings.Join(matches, "、"))
+		fmt.Fprintf(w, "SSH_AUTH_SOCK points to the same socket as %s.\n", strings.Join(matches, ", "))
 	case selected != nil:
 		// Also check the conventional CLI endpoint if the two variables were swapped.
 		_, sibling := socketStatus(filepath.Join(filepath.Dir(endpoint), "cli.sock"))
 		if os.SameFile(selected, cli) || os.SameFile(selected, sibling) {
-			fmt.Fprintln(w, "SSH_AUTH_SOCK 指向 CLI 端点。使用 ZeroVault 时请将 SSH_AUTH_SOCK 指向 agent.sock。")
+			fmt.Fprintln(w, "SSH_AUTH_SOCK points to the CLI endpoint; point SSH_AUTH_SOCK to agent.sock for ZeroVault SSH.")
 		} else if !launchd {
-			fmt.Fprintln(w, "SSH_AUTH_SOCK 未匹配上述代理路径。")
+			fmt.Fprintln(w, "SSH_AUTH_SOCK does not match any known agent path above.")
 		}
 	}
 	inspectProject(w)
 	inspectGitSigning(w, home)
-	fmt.Fprintln(w, "仅做只读检查，不连接代理，不执行 SSH Match。")
+	fmt.Fprintln(w, "Read-only check; does not connect to agents or evaluate SSH Match rules.")
 	path := filepath.Join(home, ".ssh", "config")
 	info, err := os.Stat(path)
 	if os.IsNotExist(err) {
 		return nil
 	}
 	if err != nil || !info.Mode().IsRegular() {
-		return errors.New("无法检查 ~/.ssh/config")
+		return errors.New("unable to inspect ~/.ssh/config")
 	}
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return errors.New("无法打开 ~/.ssh/config")
+		return errors.New("unable to open ~/.ssh/config")
 	}
 	defer f.Close()
 	opened, err := f.Stat()
 	if err != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
-		return errors.New("~/.ssh/config 已变化，请重试")
+		return errors.New("~/.ssh/config changed; retry")
 	}
 	if err := inspectSSHConfig(w, f); err != nil {
-		return errors.New("未能完整读取 ~/.ssh/config")
+		return errors.New("failed to read ~/.ssh/config completely")
 	}
 	return nil
 }
@@ -182,15 +182,15 @@ func doctor(w io.Writer) error {
 // Project names can themselves be paths. Keep only masked labels in shareable output.
 func maskedProjectName(name string) string {
 	if name == "" {
-		return "未设置"
+		return "unset"
 	}
 	runes := []rune(name)
 	if len(runes) < 3 || strings.ContainsAny(name, "/\\") || !validScopeName(name) {
-		return "已隐藏"
+		return "hidden"
 	}
-	masked := string(runes[0]) + "…" + string(runes[len(runes)-1])
+	masked := string(runes[0]) + "..." + string(runes[len(runes)-1])
 	if masked == name {
-		return "已隐藏"
+		return "hidden"
 	}
 	return masked
 }
@@ -198,32 +198,32 @@ func maskedProjectName(name string) string {
 func inspectProject(w io.Writer) {
 	cwd, err := absoluteDir("")
 	if err != nil {
-		fmt.Fprintln(w, ".zv.toml  无法检查工作目录")
+		fmt.Fprintln(w, ".zv.toml  unable to inspect working directory")
 		return
 	}
 	cfg, err := readProject(cwd)
 	if err != nil {
-		fmt.Fprintln(w, ".zv.toml  配置无效或无法读取")
+		fmt.Fprintln(w, ".zv.toml  invalid or unreadable")
 		return
 	}
 	if cfg.Path == "" {
-		fmt.Fprintln(w, ".zv.toml  未找到")
+		fmt.Fprintln(w, ".zv.toml  not found")
 		return
 	}
 	var names []string
 	for _, name := range cfg.SSHKeys {
 		names = append(names, maskedProjectName(name))
 	}
-	fmt.Fprintf(w, ".zv.toml  有效（名称已脱敏） vault=%s set=%s vars=%d ssh_key=%d %s\n",
-		maskedProjectName(cfg.vaultName("")), maskedProjectName(cfg.setName("")), len(cfg.Vars), len(names), strings.Join(names, "、"))
+	fmt.Fprintf(w, ".zv.toml  valid (names masked) vault=%s set=%s vars=%d ssh_key=%d %s\n",
+		maskedProjectName(cfg.vaultName("")), maskedProjectName(cfg.setName("")), len(cfg.Vars), len(names), strings.Join(names, ", "))
 	if cfg.Credentials != nil || len(cfg.SSHKeys) > 0 {
 		var count int
 		for _, variables := range cfg.Credentials {
 			count += len(variables)
 		}
-		fmt.Fprintf(w, "MCP 声明  环境变量集=%d 变量=%d SSH 密钥=%d\n", len(cfg.Credentials), count, len(cfg.SSHKeys))
+		fmt.Fprintf(w, "MCP declaration  sets=%d vars=%d ssh_keys=%d\n", len(cfg.Credentials), count, len(cfg.SSHKeys))
 		if err := cfg.checkMCPScope(); err != nil {
-			fmt.Fprintf(w, "MCP 无法配对  %s\n", err)
+			fmt.Fprintf(w, "MCP cannot pair  %s\n", err)
 		}
 	}
 	if gh := cfg.GitHub; gh != nil {
@@ -240,9 +240,9 @@ func gitFileStatus(home, path string) string {
 	const readAccess = 4 // R_OK
 	info, err := os.Stat(path)
 	if err != nil || !info.Mode().IsRegular() || syscall.Access(path, readAccess) != nil {
-		return "文件不可读"
+		return "file unreadable"
 	}
-	return "文件可读"
+	return "file readable"
 }
 
 func inspectGitSigning(w io.Writer, home string) {
@@ -252,7 +252,7 @@ func inspectGitSigning(w io.Writer, home string) {
 		out, err := exec.CommandContext(ctx, "git", "config", "--get", key).Output()
 		var exit *exec.ExitError
 		if err != nil && (!errors.As(err, &exit) || exit.ExitCode() != 1) {
-			fmt.Fprintf(w, "Git %s  无法检查\n", key)
+			fmt.Fprintf(w, "Git %s  unable to check\n", key)
 			continue
 		}
 		value := strings.TrimSuffix(string(out), "\n")
@@ -263,24 +263,24 @@ func inspectGitSigning(w io.Writer, home string) {
 func gitSigningStatus(home, key, value string) string {
 	if value == "" {
 		if key == "gpg.ssh.program" {
-			return "未设置，可能使用 Homebrew OpenSSH"
+			return "unset (may use Homebrew OpenSSH)"
 		}
-		return "未设置"
+		return "unset"
 	}
 	switch key {
 	case "gpg.format":
 		if value == "ssh" {
-			return "使用 SSH 签名"
+			return "SSH signing enabled"
 		}
-		return "未使用 SSH 签名"
+		return "SSH signing disabled"
 	case "gpg.ssh.program":
 		if value == systemSSHKeygen {
-			return "使用系统 ssh-keygen"
+			return "uses system ssh-keygen"
 		}
-		return "未使用系统 ssh-keygen"
+		return "does not use system ssh-keygen"
 	case "user.signingkey":
 		if strings.HasPrefix(value, "key::") || strings.HasPrefix(value, "ssh-") || strings.HasPrefix(value, "sk-ssh-") {
-			return "已设置内联公钥"
+			return "inline public key set"
 		}
 	}
 	return gitFileStatus(home, value)
@@ -320,17 +320,17 @@ func inspectSSHConfig(w io.Writer, r io.Reader) error {
 		case "identityagent":
 			wildcardAgent = wildcardAgent || wildcard
 			if strings.EqualFold(value, "none") {
-				fmt.Fprintf(w, "第 %d 行 IdentityAgent none 匹配时会禁用 SSH 代理。\n", n)
+				fmt.Fprintf(w, "line %d: IdentityAgent none disables the SSH agent when matched.\n", n)
 			} else if value != "SSH_AUTH_SOCK" && value != "$SSH_AUTH_SOCK" && value != "${SSH_AUTH_SOCK}" {
-				fmt.Fprintf(w, "第 %d 行 IdentityAgent 匹配时会覆盖 SSH_AUTH_SOCK。可用 zv ssh --key 密钥名 目标。\n", n)
+				fmt.Fprintf(w, "line %d: IdentityAgent overrides SSH_AUTH_SOCK when matched. Use zv ssh --key KEY TARGET.\n", n)
 			}
 		case "controlpath":
 			if !strings.EqualFold(value, "none") {
-				fmt.Fprintf(w, "第 %d 行 ControlPath 匹配时可能复用已有连接，无需再次签名。\n", n)
+				fmt.Fprintf(w, "line %d: ControlPath may reuse an existing connection without signing again.\n", n)
 			}
 		case "identityfile":
 			if !strings.EqualFold(value, "none") {
-				fmt.Fprintf(w, "第 %d 行 IdentityFile 匹配时还可能使用指定的身份文件。\n", n)
+				fmt.Fprintf(w, "line %d: IdentityFile may also offer the specified identity file when matched.\n", n)
 			}
 		case "identitiesonly":
 			if strings.EqualFold(value, "yes") {
@@ -339,13 +339,13 @@ func inspectSSHConfig(w io.Writer, r io.Reader) error {
 		}
 	}
 	if githubConflict {
-		fmt.Fprintln(w, "前置 Host * 的 IdentityAgent 可能覆盖 GitHub 配置，请将 GitHub 主机段移到 Host * 之前。")
+		fmt.Fprintln(w, "A preceding Host * IdentityAgent may override GitHub; move the GitHub Host block before Host *.")
 	}
 	if limited > 0 {
-		fmt.Fprintf(w, "有 %d 处 IdentitiesOnly yes，匹配时仅使用配置的身份。\n", limited)
+		fmt.Fprintf(w, "Found %d IdentitiesOnly yes directive(s); only configured identities are offered when matched.\n", limited)
 	}
 	if indirect {
-		fmt.Fprintln(w, "存在 Include 或 Match，未展开。实际配置取决于目标主机。")
+		fmt.Fprintln(w, "Include or Match directive present and not expanded; effective config depends on target host.")
 	}
 	return scan.Err()
 }

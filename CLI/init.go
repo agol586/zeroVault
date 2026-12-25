@@ -42,33 +42,33 @@ type initDeclaration struct {
 
 func runInit(args []string, input io.Reader, output io.Writer, tty bool, b nameBroker) error {
 	flags := newCommandFlags("init")
-	vault := flags.scope("vault", "保险箱")
-	set := flags.scope("set", "变量集")
-	key := flags.scope("ssh-key", "SSH 密钥")
+	vault := flags.scope("vault", "vault name")
+	set := flags.scope("set", "variable set name")
+	key := flags.scope("ssh-key", "SSH key name")
 	var vars []string
-	flags.validated("vars", "变量名，逗号分隔", func(value string) error {
+	flags.validated("vars", "comma-separated variable names", func(value string) error {
 		var err error
 		vars, err = parseVars(value)
 		return err
 	})
-	host := flags.scope("github-host", "GitHub 主机名")
-	ghSet := flags.scope("github-set", "GitHub 变量集")
+	host := flags.scope("github-host", "GitHub hostname")
+	ghSet := flags.scope("github-set", "GitHub variable set")
 	var token string
-	flags.validated("github-token-var", "GitHub Token 变量名", func(value string) error {
+	flags.validated("github-token-var", "GitHub token variable name", func(value string) error {
 		if !varName.MatchString(value) {
-			return errors.New("--github-token-var 必须是有效变量名")
+			return errors.New("--github-token-var must be a valid variable name")
 		}
 		token = value
 		return nil
 	})
-	ghKey := flags.scope("github-ssh-key", "GitHub SSH 密钥")
-	check := flags.Bool("check", false, "向宿主校验声明")
-	force := flags.Bool("force", false, "覆盖已有声明")
+	ghKey := flags.scope("github-ssh-key", "GitHub SSH key name")
+	check := flags.Bool("check", false, "validate declaration against host")
+	force := flags.Bool("force", false, "overwrite existing declaration")
 	if err := flags.parse(args); err != nil {
 		return err
 	}
 	if flags.NArg() != 0 {
-		return errors.New("zv init 不接受位置参数，请运行 zv init --help 查看用法")
+		return errors.New("zv init does not accept positional arguments; run zv init --help for usage")
 	}
 	decl := initDeclaration{Vault: *vault, Set: *set, Vars: vars, SSHKey: *key}
 	if *host != "" || *ghSet != "" || token != "" || *ghKey != "" {
@@ -76,7 +76,7 @@ func runInit(args []string, input io.Reader, output io.Writer, tty bool, b nameB
 	}
 	noFields := decl.Vault == "" && decl.Set == "" && decl.Vars == nil && decl.SSHKey == "" && decl.GitHub == nil
 	if noFields && !*check && !tty {
-		return errors.New("zv init 交互引导需要终端，请提供 --vault 等配置参数，或使用 --check 校验现有声明")
+		return errors.New("zv init interactive setup requires a terminal; pass flags such as --vault, or use --check to validate an existing declaration")
 	}
 	dir, err := os.Getwd()
 	if err != nil {
@@ -116,19 +116,19 @@ func runInit(args []string, input io.Reader, output io.Writer, tty bool, b nameB
 		}
 	}
 	if noFields {
-		answer, err := wizard.ask("预览 .zv.toml\n%s\n确认写入？[y/N] ", data)
+		answer, err := wizard.ask("Preview .zv.toml\n%s\nWrite file? [y/N] ", data)
 		if err != nil {
 			return err
 		}
 		if !confirmed(answer) {
-			_, err = fmt.Fprintln(output, "已取消，未写入 .zv.toml")
+			_, err = fmt.Fprintln(output, "Canceled; .zv.toml was not written")
 			return err
 		}
 	}
 	if err := writeProject(dir, data, *force); err != nil {
 		return err
 	}
-	_, err = fmt.Fprintln(output, "已写入 .zv.toml")
+	_, err = fmt.Fprintln(output, "Wrote .zv.toml")
 	return err
 }
 
@@ -142,21 +142,21 @@ func (decl initDeclaration) render() ([]byte, *projectConfig, error) {
 	}
 	data, err := toml.Marshal(decl)
 	if err != nil {
-		return nil, nil, errors.New("无法生成 .zv.toml")
+		return nil, nil, errors.New("failed to generate .zv.toml")
 	}
-	data = append([]byte("# ZeroVault · 只声明名称，请勿填写秘密值。\n"), data...)
+	data = append([]byte("# ZeroVault - declare names only, never secret values.\n"), data...)
 	cfg, err := parseProjectConfig(string(data))
 	return data, cfg, err
 }
 
 func describeInit(b nameBroker, cwd, vault string) (*capabilities, error) {
 	if !validScopeName(vault) {
-		return nil, errors.New("请指定有效的 vault 或设置 ZV_VAULT")
+		return nil, errors.New("specify a valid vault name or set ZV_VAULT")
 	}
 	// The vault is selected by the broker. Leave Set empty to include GitHub's set too.
 	caps, err := b.describe(request{Version: localProtocol, Source: "zv", Vault: vault, Cwd: cwd, Argv: []string{}})
 	if err != nil {
-		return nil, fmt.Errorf("无法核对 vault，请检查箱名和宿主状态：%w", err)
+		return nil, fmt.Errorf("failed to verify vault; check vault name and host status: %w", err)
 	}
 	return caps, nil
 }
@@ -167,7 +167,7 @@ func checkExistingProject(cwd string, b nameBroker, output io.Writer) error {
 		return err
 	}
 	if project.Path != filepath.Join(cwd, projectConfigName) {
-		return errors.New("当前目录没有 .zv.toml，无法校验")
+		return errors.New("no .zv.toml found in current directory")
 	}
 	caps, err := describeInit(b, cwd, project.vaultName(""))
 	if err != nil {
@@ -179,7 +179,7 @@ func checkExistingProject(cwd string, b nameBroker, output io.Writer) error {
 	if err := checkReferences(&project.projectConfig, caps); err != nil {
 		return err
 	}
-	_, err = fmt.Fprintln(output, ".zv.toml 校验通过，保险箱和所有声明的名称均可用")
+	_, err = fmt.Fprintln(output, ".zv.toml is valid; vault and all declared names are available")
 	return err
 }
 
@@ -188,13 +188,13 @@ func setVariables(caps *capabilities, name string) ([]string, error) {
 	for _, set := range caps.Sets {
 		if set.Name == name {
 			if vars != nil {
-				return nil, errors.New("变量集重名")
+				return nil, errors.New("duplicate variable set name")
 			}
 			vars = set.Variables
 		}
 	}
 	if vars == nil {
-		return nil, errors.New("请指定清单中的变量集")
+		return nil, errors.New("select a variable set from the list")
 	}
 	return vars, nil
 }
@@ -214,7 +214,7 @@ func checkReferences(cfg *projectConfig, caps *capabilities) error {
 	checkNames := func(field string, declared, available []string) {
 		for i, name := range declared {
 			if !listedOnce(available, name) {
-				failures = append(failures, fmt.Sprintf("%s 第 %d 项", field, i+1))
+				failures = append(failures, fmt.Sprintf("%s item %d", field, i+1))
 			}
 		}
 	}
@@ -228,14 +228,14 @@ func checkReferences(cfg *projectConfig, caps *capabilities) error {
 			if cfg.Vars == nil {
 				for i, pair := range cfg.Map {
 					if !listedOnce(vars, pair[0]) {
-						failures = append(failures, fmt.Sprintf("[map] 第 %d 项", i+1))
+						failures = append(failures, fmt.Sprintf("[map] item %d", i+1))
 					}
 				}
 			}
 		}
 	}
 	for i, set := range slices.Sorted(maps.Keys(cfg.Credentials)) {
-		field := fmt.Sprintf("[mcp.credentials] 第 %d 组", i+1)
+		field := fmt.Sprintf("[mcp.credentials] group %d", i+1)
 		vars, err := setVariables(caps, set)
 		if err != nil {
 			failures = append(failures, field)
@@ -249,12 +249,12 @@ func checkReferences(cfg *projectConfig, caps *capabilities) error {
 		}
 	}
 	for i, key := range cfg.SSHKeys {
-		checkKey(fmt.Sprintf("ssh_key 第 %d 项", i+1), key)
+		checkKey(fmt.Sprintf("ssh_key item %d", i+1), key)
 	}
 	if gh := cfg.GitHub; gh != nil {
 		vars, err := setVariables(caps, gh.setName("", cfg.Set))
 		if err != nil {
-			failures = append(failures, "[github].set（可回退到顶层 set 或 ZV_GITHUB_SET）")
+			failures = append(failures, "[github].set (falls back to top-level set or ZV_GITHUB_SET)")
 		} else if !listedOnce(vars, gh.TokenVar) {
 			failures = append(failures, "[github].token_var")
 		}
@@ -263,7 +263,7 @@ func checkReferences(cfg *projectConfig, caps *capabilities) error {
 		}
 	}
 	if len(failures) != 0 {
-		return fmt.Errorf(".zv.toml 校验失败，以下名称未找到或重名：%s", strings.Join(failures, "、"))
+		return fmt.Errorf(".zv.toml validation failed; missing or duplicate names: %s", strings.Join(failures, ", "))
 	}
 	return nil
 }
@@ -272,7 +272,7 @@ func checkInitTarget(cwd string, force bool) error {
 	parent, err := os.Lstat(cwd)
 	current, statErr := os.Stat(".")
 	if err != nil || statErr != nil || !parent.IsDir() || !os.SameFile(parent, current) {
-		return errors.New(".zv.toml 的父目录无效或已变化")
+		return errors.New("parent directory of .zv.toml is invalid or changed")
 	}
 	info, err := os.Lstat(projectConfigName)
 	switch {
@@ -281,9 +281,9 @@ func checkInitTarget(cwd string, force bool) error {
 	case err != nil:
 		return err
 	case !info.Mode().IsRegular():
-		return errors.New(".zv.toml 必须是普通文件，不能是符号链接")
+		return errors.New(".zv.toml must be a regular file, not a symlink")
 	case !force:
-		return errors.New(".zv.toml 已存在，覆盖请使用 --force")
+		return errors.New(".zv.toml already exists; pass --force to overwrite")
 	}
 	return nil
 }
@@ -315,7 +315,7 @@ func writeProject(cwd string, data []byte, force bool) error {
 	defer C.free(unsafe.Pointer(src))
 	defer C.free(unsafe.Pointer(dst))
 	if result, err := C.renamex_np(src, dst, C.RENAME_EXCL); result != 0 {
-		return fmt.Errorf("无法新建 .zv.toml：%w", err)
+		return fmt.Errorf("failed to create .zv.toml: %w", err)
 	}
 	return nil
 }
@@ -330,7 +330,7 @@ func (w initWizard) ask(format string, args ...any) (string, error) {
 		return "", err
 	}
 	if !w.in.Scan() {
-		return "", errors.New("输入中断，未写入 .zv.toml")
+		return "", errors.New("input interrupted; .zv.toml was not written")
 	}
 	return w.in.Text(), nil
 }
@@ -344,11 +344,11 @@ func (w initWizard) choose(label string, names []string) (string, error) {
 		return "", nil
 	}
 	for {
-		answer, err := w.ask("%s（%s，回车跳过）：", label, strings.Join(names, "、"))
+		answer, err := w.ask("%s (%s, Enter to skip): ", label, strings.Join(names, ", "))
 		if err != nil || answer == "" || slices.Contains(names, answer) {
 			return answer, err
 		}
-		label = "请从清单中选择名称"
+		label = "choose a name from the list"
 	}
 }
 
@@ -356,7 +356,7 @@ func (w initWizard) guide(decl *initDeclaration, cwd string, b nameBroker) (*cap
 	vault := os.Getenv("ZV_VAULT")
 	if vault == "" {
 		var err error
-		vault, err = w.ask("保险箱名称：")
+		vault, err = w.ask("Vault name: ")
 		if err != nil {
 			return nil, err
 		}
@@ -373,7 +373,7 @@ func (w initWizard) guide(decl *initDeclaration, cwd string, b nameBroker) (*cap
 	for _, key := range caps.SSHKeys {
 		keys = append(keys, key.Name)
 	}
-	if decl.Set, err = w.choose("变量集", sets); err != nil {
+	if decl.Set, err = w.choose("Variable set", sets); err != nil {
 		return nil, err
 	}
 	if decl.Set != "" {
@@ -381,7 +381,7 @@ func (w initWizard) guide(decl *initDeclaration, cwd string, b nameBroker) (*cap
 		if err != nil {
 			return nil, err
 		}
-		raw, err := w.ask("变量名（%s，用逗号分隔，回车选择整组）：", strings.Join(names, ", "))
+		raw, err := w.ask("Variable names (%s, comma-separated, Enter for whole set): ", strings.Join(names, ", "))
 		if err != nil {
 			return nil, err
 		}
@@ -391,34 +391,34 @@ func (w initWizard) guide(decl *initDeclaration, cwd string, b nameBroker) (*cap
 			}
 		}
 	}
-	if decl.SSHKey, err = w.choose("SSH 密钥", keys); err != nil {
+	if decl.SSHKey, err = w.choose("SSH key", keys); err != nil {
 		return nil, err
 	}
 	if len(sets) == 0 {
 		return caps, nil
 	}
-	answer, err := w.ask("配置 [github]？[y/N] ")
+	answer, err := w.ask("Configure [github]? [y/N] ")
 	if err != nil || !confirmed(answer) {
 		return caps, err
 	}
 	gh := &githubConfig{}
-	if gh.Host, err = w.ask("GitHub 主机名（默认 github.com）："); err != nil {
+	if gh.Host, err = w.ask("GitHub hostname (default github.com): "); err != nil {
 		return nil, err
 	}
-	if gh.Set, err = w.choose("GitHub 变量集（默认使用顶层 set 或 ZV_GITHUB_SET）", sets); err != nil {
+	if gh.Set, err = w.choose("GitHub variable set (defaults to top-level set or ZV_GITHUB_SET)", sets); err != nil {
 		return nil, err
 	}
 	names, err := setVariables(caps, gh.setName("", decl.Set))
 	if err != nil {
 		return nil, err
 	}
-	if gh.TokenVar, err = w.ask("GitHub Token 变量名（%s）：", strings.Join(names, ", ")); err != nil {
+	if gh.TokenVar, err = w.ask("GitHub token variable name (%s): ", strings.Join(names, ", ")); err != nil {
 		return nil, err
 	}
 	if decl.SSHKey != "" {
 		keys = []string{decl.SSHKey}
 	}
-	if gh.SSHKey, err = w.choose("GitHub SSH 密钥", keys); err != nil {
+	if gh.SSHKey, err = w.choose("GitHub SSH key", keys); err != nil {
 		return nil, err
 	}
 	decl.GitHub = gh

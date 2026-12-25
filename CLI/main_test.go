@@ -66,7 +66,7 @@ func TestInvalidArgumentsNeverEchoInput(t *testing.T) {
 		{[]string{"run", "--" + marker}, "run"},
 		{[]string{"doctor", "--" + marker}, "doctor"},
 		{[]string{"mcp", "--" + marker}, "mcp"},
-		{[]string{"run", "--vault", "mock", "--set", "mock", "--", "/missing/" + marker}, "命令"},
+		{[]string{"run", "--vault", "mock", "--set", "mock", "--", "/missing/" + marker}, "command"},
 	} {
 		var output bytes.Buffer
 		err := run(tc.args, &output)
@@ -355,7 +355,7 @@ func TestVarsFormatsOnlyExposeNames(t *testing.T) {
 	}
 	b.caps = &capabilities{}
 	var out bytes.Buffer
-	if err := runVars(nil, &out, b); err != nil || strings.Count(out.String(), "（无）") != 2 {
+	if err := runVars(nil, &out, b); err != nil || strings.Count(out.String(), "(none)") != 2 {
 		t.Fatalf("empty view: %q, %v", out.String(), err)
 	}
 }

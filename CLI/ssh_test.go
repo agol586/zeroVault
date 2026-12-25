@@ -176,13 +176,13 @@ func TestDoctorMatchesSocketAliasesWithoutDisclosingPaths(t *testing.T) {
 		}
 	}
 	for _, tc := range []struct{ socket, hint string }{
-		{other, "与 1Password (~/.1password) 指向同一套接字"},
-		{"/private/tmp/com.apple.launchd.mock/Listeners", "系统 launchd"},
-		{"/tmp/com.apple.launchd.mock/Listeners", "系统 launchd"},
-		{bitwarden, "与 Bitwarden、Bitwarden (~) 指向同一套接字"},
-		{ssh, "与 ZeroVault SSH 指向同一套接字"},
-		{cli, "请将 SSH_AUTH_SOCK 指向 agent.sock"},
-		{"", "SSH_AUTH_SOCK  未设置"},
+		{other, "points to the same socket as 1Password (~/.1password)"},
+		{"/private/tmp/com.apple.launchd.mock/Listeners", "launchd agent path"},
+		{"/tmp/com.apple.launchd.mock/Listeners", "launchd agent path"},
+		{bitwarden, "points to the same socket as Bitwarden, Bitwarden (~)"},
+		{ssh, "points to the same socket as ZeroVault SSH"},
+		{cli, "point SSH_AUTH_SOCK to agent.sock"},
+		{"", "SSH_AUTH_SOCK  unset"},
 	} {
 		t.Setenv("SSH_AUTH_SOCK", tc.socket)
 		var out bytes.Buffer
@@ -196,8 +196,8 @@ func TestDoctorMatchesSocketAliasesWithoutDisclosingPaths(t *testing.T) {
 	t.Setenv("ZV_SOCKET", ssh)
 	t.Setenv("SSH_AUTH_SOCK", cli)
 	var swapped bytes.Buffer
-	if err := doctor(&swapped); err != nil || !strings.Contains(swapped.String(), "请检查 ZV_SOCKET") ||
-		!strings.Contains(swapped.String(), "请将 SSH_AUTH_SOCK 指向 agent.sock") {
+	if err := doctor(&swapped); err != nil || !strings.Contains(swapped.String(), "verify ZV_SOCKET") ||
+		!strings.Contains(swapped.String(), "point SSH_AUTH_SOCK to agent.sock") {
 		t.Fatal("missed reversed socket configuration")
 	}
 }
@@ -208,12 +208,12 @@ func TestDoctorDistinguishesDisabledAgentAndConnectionReuse(t *testing.T) {
 	if err := inspectSSHConfig(&out, strings.NewReader(config)); err != nil {
 		t.Fatal(err)
 	}
-	for _, hint := range []string{"第 2 行 IdentityAgent none", "第 5 行 ControlPath", "第 7 行 IdentityFile"} {
+	for _, hint := range []string{"line 2: IdentityAgent none", "line 5: ControlPath", "line 7: IdentityFile"} {
 		if !strings.Contains(out.String(), hint) {
 			t.Errorf("missing %s", hint)
 		}
 	}
-	if strings.Contains(out.String(), "mock") || strings.Count(out.String(), "第 ") != 3 {
+	if strings.Contains(out.String(), "mock") || strings.Count(out.String(), "line ") != 3 {
 		t.Fatal("unexpected diagnostic or unfiltered input")
 	}
 }
@@ -249,7 +249,7 @@ func TestDoctorDoesNotExecuteOrPrintConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := out.String()
-	if !strings.Contains(text, "ZeroVault CLI  检测到套接字") || !strings.Contains(text, "第 3 行 IdentityAgent") || !strings.Contains(text, "IdentitiesOnly") || strings.Contains(text, "hidden-fixture") {
+	if !strings.Contains(text, "ZeroVault CLI  socket detected") || !strings.Contains(text, "line 3: IdentityAgent") || !strings.Contains(text, "IdentitiesOnly") || strings.Contains(text, "hidden-fixture") {
 		t.Fatal(text)
 	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
@@ -381,20 +381,20 @@ esac
 	t.Setenv("MOCK_PROGRAM", systemSSHKeygen)
 	for _, key := range []string{"key::mock", "ssh-ed25519 mock", "sk-ssh-ed25519@openssh.com mock"} {
 		t.Setenv("MOCK_KEY", key)
-		check(".zv.toml  有效", "vault=m…t set=m…t vars=1 ssh_key=2 m…y、已隐藏", "gpg.format  使用 SSH 签名",
-			"user.signingkey  已设置内联公钥", "gpg.ssh.program  使用系统 ssh-keygen", "gpg.ssh.allowedSignersFile  文件可读")
+		check(".zv.toml  valid", "vault=m...t set=m...t vars=1 ssh_key=2 m...y, hidden", "gpg.format  SSH signing enabled",
+			"user.signingkey  inline public key set", "gpg.ssh.program  uses system ssh-keygen", "gpg.ssh.allowedSignersFile  file readable")
 	}
 	t.Setenv("MOCK_KEY", "~/mock.pub")
 	t.Setenv("MOCK_PROGRAM", "")
-	check("user.signingkey  文件可读", "Homebrew OpenSSH")
+	check("user.signingkey  file readable", "Homebrew OpenSSH")
 	write(projectConfigName, "ssh_key=['mock']\n[mcp.credentials]\nmock=['MOCK_TOKEN','MOCK_OTHER']")
-	check("MCP 声明  环境变量集=1 变量=2 SSH 密钥=1")
+	check("MCP declaration  sets=1 vars=2 ssh_keys=1")
 	write(projectConfigName, "ssh_key=['*']\n[mcp.credentials]\nmock=['MOCK_TOKEN']")
-	check("MCP 无法配对", "128 字节")
+	check("MCP cannot pair", "128 bytes")
 	write(projectConfigName, "mock-invalid = [")
 	t.Setenv("MOCK_PROGRAM", "/tmp/mock")
 	t.Setenv("MOCK_KEY", "~/mock-missing.pub")
-	check(".zv.toml  配置无效", "user.signingkey  文件不可读", "gpg.ssh.program  未使用系统 ssh-keygen")
+	check(".zv.toml  invalid", "user.signingkey  file unreadable", "gpg.ssh.program  does not use system ssh-keygen")
 }
 
 func TestDoctorGitHubHostOrder(t *testing.T) {
@@ -406,8 +406,8 @@ func TestDoctorGitHubHostOrder(t *testing.T) {
 			if err := inspectSSHConfig(&out, strings.NewReader(config)); err != nil {
 				t.Fatal(err)
 			}
-			if strings.Contains(out.String(), "前置 Host *") != (config == wildcard+block) ||
-				strings.Contains(out.String(), "mock") || strings.Count(out.String(), "第 ") != 2 {
+			if strings.Contains(out.String(), "preceding Host *") != (config == wildcard+block) ||
+				strings.Contains(out.String(), "mock") || strings.Count(out.String(), "line ") != 2 {
 				t.Fatal("incorrect Host ordering or unsafe SSH diagnostic")
 			}
 		}

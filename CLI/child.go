@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-// fileInject 经匿名管道把一个值交给子进程：环境变量得到 /dev/fd/N，值从不落盘。
+// fileInject delivers a value to the child via an anonymous pipe: the env var gets /dev/fd/N and the value never hits disk.
 type fileInject struct {
 	Env   string
 	Value string
@@ -25,16 +25,16 @@ type childOptions struct {
 	Env    []string
 	Dir    string
 	Files  []fileInject
-	Redact map[string]string // 非 nil 时脱敏输出
-	Stdin  io.Reader         // nil 表示 /dev/null
+	Redact map[string]string // redacts output when non-nil
+	Stdin  io.Reader         // nil means /dev/null
 	Stdout io.Writer
 	Stderr io.Writer
-	// Timeout 大于 0 时到期强制结束子进程。
+	// Timeout forcefully stops the child when greater than 0.
 	Timeout time.Duration
 	Revoked <-chan struct{}
 }
 
-// runChild 启动子进程并等待结束，返回被脱敏的次数；非零退出码以 exitError 返回。
+// runChild launches the child and waits for exit, returning redaction count; non-zero exit codes return exitError.
 func runChild(o childOptions) (int, error) {
 	cmd := exec.Command(o.Path, o.Argv[1:]...)
 	cmd.Args[0] = o.Argv[0]
@@ -42,7 +42,7 @@ func runChild(o childOptions) (int, error) {
 	// A nil exec.Cmd.Env would silently inherit the parent environment.
 	cmd.Env = append([]string{}, o.Env...)
 	cmd.Stdin = o.Stdin
-	// 有超时（非交互）时使用独立进程组，可整组终止；交互运行保持前台进程组以便读取终端。
+	// Use a dedicated process group when a timeout is set; interactive runs stay in the foreground group for terminal I/O.
 	group := o.Timeout > 0
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: group}
 	cmd.WaitDelay = 2 * time.Second
@@ -81,7 +81,7 @@ func runChild(o childOptions) (int, error) {
 	select {
 	case <-o.Revoked:
 		closeAll(readers)
-		return 0, errors.New("授权已撤销")
+		return 0, errors.New("authorization revoked")
 	default:
 	}
 	err := cmd.Start()
@@ -90,7 +90,7 @@ func runChild(o childOptions) (int, error) {
 		return 0, err
 	}
 	for i, f := range o.Files {
-		// 管道容量有限：写入在子进程读取前阻塞，子进程退出后得到 EPIPE。
+		// Pipe capacity is bounded: writes block until read and fail with EPIPE after exit.
 		go func(w *os.File, value string) { _, _ = w.WriteString(value); w.Close() }(writers[i], f.Value)
 	}
 	waitErr := waitChild(cmd, o.Timeout, o.Revoked, kill)
@@ -122,7 +122,7 @@ func runChild(o childOptions) (int, error) {
 // including a child forked during cancellation. Stop at the first ESRCH.
 func finishChildGroup(pgid int) error {
 	if pgid <= 1 || pgid == syscall.Getpgrp() {
-		return errors.New("子进程组无效")
+		return errors.New("invalid child process group")
 	}
 	deadline := time.Now().Add(500 * time.Millisecond)
 	for {
@@ -134,7 +134,7 @@ func finishChildGroup(pgid int) error {
 			return err
 		}
 		if time.Now().After(deadline) {
-			return errors.New("子进程组未能及时退出")
+			return errors.New("child process group did not exit in time")
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -168,15 +168,15 @@ func waitChild(cmd *exec.Cmd, timeout time.Duration, revoked <-chan struct{}, ki
 		case <-revoked:
 			kill(syscall.SIGKILL)
 			<-done
-			return errors.New("授权已撤销")
+			return errors.New("authorization revoked")
 		case <-deadline:
 			kill(syscall.SIGKILL)
 			<-done
-			return errors.New("子进程运行超时")
+			return errors.New("child process timed out")
 		case err := <-done:
 			select {
 			case <-revoked:
-				return errors.New("授权已撤销")
+				return errors.New("authorization revoked")
 			default:
 				return err
 			}

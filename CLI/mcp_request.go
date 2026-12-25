@@ -22,13 +22,13 @@ func (cfg projectSnapshot) mcpScope(clean bool) *mcpProject {
 func (cfg projectConfig) checkMCPScope() error {
 	switch count := len(cfg.Credentials) + len(cfg.SSHKeys); {
 	case count == 0:
-		return errors.New("请在项目 .zv.toml 声明 [mcp.credentials] 或 ssh_key")
+		return errors.New("declare [mcp.credentials] or ssh_key in .zv.toml")
 	case count > 32:
-		return errors.New("MCP 环境变量集与 SSH 密钥合计不能超过 32 项")
+		return errors.New("combined MCP credential sets and SSH keys cannot exceed 32")
 	}
 	for _, key := range cfg.SSHKeys {
 		if key == "*" || len(key) > 128 {
-			return errors.New("MCP 的 SSH 密钥名不能为 * 或超过 128 字节")
+			return errors.New("MCP SSH key name cannot be '*' or exceed 128 bytes")
 		}
 	}
 	return nil
@@ -37,34 +37,34 @@ func (cfg projectConfig) checkMCPScope() error {
 func (s *mcpServer) projectRequest(path, vault, op, key string, sets ...string) (request, error) {
 	cwd, err := absoluteDir(path)
 	if err != nil || cwd == "/" {
-		return request{}, errors.New("请选择项目目录")
+		return request{}, errors.New("select a project directory")
 	}
 	cfg, err := readProject(cwd)
 	vault = cfg.vaultName(vault)
 	req := request{ctx: s.ctx, Version: localProtocol, Op: "lease", Source: "mcp", Vault: vault, Cwd: cwd, Argv: []string{},
 		Project: cfg.mcpScope(s.clean)}
 	if !s.b.acceptsProject(req, cfg) {
-		return request{}, errors.New("连接仅允许原项目和保险箱。更换目标或修改项目声明后，请重新连接并配对")
+		return request{}, errors.New("connection is bound to the original project and vault; reconnect and re-pair after changing targets or declarations")
 	}
 	if err != nil {
-		return request{}, errors.New("无法读取项目 .zv.toml，请检查配置和目录权限")
+		return request{}, errors.New("failed to read .zv.toml; check syntax and directory permissions")
 	}
 	if cfg.Path == "" {
-		return request{}, errors.New("未找到项目 .zv.toml。请先运行 zv init 或在项目根目录创建 .zv.toml，声明 vault、ssh_key 或 [mcp.credentials]。")
+		return request{}, errors.New("no .zv.toml found; run zv init or create .zv.toml declaring vault, ssh_key, or [mcp.credentials]")
 	}
 	if err := cfg.checkMCPScope(); err != nil {
 		return request{}, err
 	}
 	if key != "" && !slices.Contains(cfg.SSHKeys, key) {
-		return request{}, errors.New("项目未声明此 ssh_key，请核对 ssh_keys 中的名称")
+		return request{}, errors.New("ssh_key is not declared in this project; check ssh_keys")
 	}
 	if op == "execute" {
 		if _, ok := executionVariables(cfg.Credentials, sets, key != ""); !ok {
-			return request{}, errors.New("请核对 credentials 中的变量集名称，确保没有重复、变量名冲突或保留字段")
+			return request{}, errors.New("check set names in credentials for duplicates, variable conflicts, or reserved names")
 		}
 	}
 	if !cfg.permitsVault(vault) {
-		return request{}, errors.New("请核对 .zv.toml 的 vault 或启动环境的 ZV_VAULT，确保与当前连接一致")
+		return request{}, errors.New("check vault in .zv.toml or ZV_VAULT to match this connection")
 	}
 	// A backlog must not reopen pairing after denial, disconnection or revocation.
 	if s.queued {
@@ -73,16 +73,16 @@ func (s *mcpServer) projectRequest(path, vault, op, key string, sets ...string) 
 		req.Lease = s.b.lease(req)
 	}
 	if req.Lease == "" {
-		return request{}, errors.New("配对未完成。请核对项目指定的保险箱，并确认本机代理已启动、MCP 未暂停。需要继续时请重新申请配对。")
+		return request{}, errors.New("pairing not completed; verify the project vault, ensure the local agent is running and MCP is not paused, then retry pairing")
 	}
 	if !s.projectCurrent(req) {
-		return request{}, errors.New("项目声明或连接已变化，请检查配置后重新配对")
+		return request{}, errors.New("project declaration or connection changed; check config and re-pair")
 	}
 	req.Op = op
 	return req, nil
 }
 
-const refused = "未取得结果，请检查 ZeroVault 授权和远端状态，避免重复执行。更换项目后请重新连接。"
+const refused = "no result obtained; check ZeroVault authorization and remote state to avoid duplicate execution. Reconnect after changing projects."
 
 // Never open a replacement lease while checking an existing operation.
 func (s *mcpServer) projectCurrent(req request) bool {
@@ -117,7 +117,7 @@ func (s *mcpServer) listCredentials(arguments json.RawMessage) toolResult {
 		Vault scopeText `json:"vault"`
 	}
 	if len(arguments) != 0 && decodeWire(arguments, &args) != nil {
-		return textResult("参数无效", true)
+		return textResult("invalid arguments", true)
 	}
 	req, err := s.projectRequest(string(args.Cwd), string(args.Vault), "describe", "")
 	if err != nil {
@@ -170,25 +170,25 @@ func (s *mcpServer) runCommand(arguments json.RawMessage) toolResult {
 		Sets []string  `json:"credentials"`
 	}
 	if decodeWire(arguments, &args) != nil || len(args.Argv) == 0 || args.Argv[0] == "" || slices.ContainsFunc(args.Argv, func(arg string) bool { return strings.ContainsRune(arg, 0) }) {
-		return textResult("run 只接受 argv（程序和参数的字符串数组）、credentials（变量集名称数组）、ssh_key（单个密钥名）和 cwd（绝对路径）。请省略不用的字段。", true)
+		return textResult("run accepts only argv (string array), credentials (array of variable set names), ssh_key (single key name), and cwd (absolute path). Omit unused fields.", true)
 	}
 	useSet := args.Sets != nil
 	if useSet && len(args.Sets) == 0 || !useSet && args.Key == "" {
-		return textResult("请提供非空的 credentials 名称数组或单个 ssh_key，可同时提供。仅选密钥时省略 credentials。", true)
+		return textResult("provide a non-empty credentials array, a single ssh_key, or both. Omit credentials when selecting only an SSH key.", true)
 	}
 	if args.Key != "" && len(args.Argv) < 2 {
-		return textResult("指定 ssh_key 时，argv 中的 ssh 或 Git 程序后至少需要一个参数。", true)
+		return textResult("when ssh_key is set, argv must include at least one argument after the ssh or git executable.", true)
 	}
 	cwd, err := absoluteDir(string(args.Cwd))
 	if err != nil {
-		return textResult("cwd 必须是绝对路径", true)
+		return textResult("cwd must be an absolute path", true)
 	}
 	path, target, err := resolveCommand(args.Argv[0], cwd)
 	if err != nil || !utf8.ValidString(path) {
-		return textResult("无法定位可执行命令", true)
+		return textResult("unable to locate executable command", true)
 	}
 	if args.Key != "" && !isAllowedMCPSSHExecutable(path, target) {
-		return textResult("仅支持系统 ssh、系统 Git 或 Homebrew Git", true)
+		return textResult("only system ssh, system Git, or Homebrew Git is supported", true)
 	}
 	op := "ssh"
 	if useSet {

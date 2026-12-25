@@ -25,7 +25,7 @@ import (
 const projectConfigName = ".zv.toml"
 const projectConfigLimit = 64 * 1024
 
-// projectConfig 是仓库级零明文声明：只含名称，不含任何密钥值。
+// projectConfig is a repo-level declaration containing names only, never secret values.
 type projectConfig struct {
 	Path        string
 	Vault       string
@@ -49,7 +49,7 @@ var githubHostLabel = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za
 func normalizeGitHubHost(host string) (string, error) {
 	for label := range strings.SplitSeq(host, ".") {
 		if len(host) > 253 || !githubHostLabel.MatchString(label) {
-			return "", errors.New(".zv.toml 的 [github].host 应为 ASCII 主机名")
+			return "", errors.New(".zv.toml [github].host must be an ASCII hostname")
 		}
 	}
 	return strings.ToLower(host), nil
@@ -59,19 +59,19 @@ func parseMCPCredentials(value any) (map[string][]string, error) {
 	table, ok := value.(map[string]any)
 	sets, valid := table["credentials"].(map[string]any)
 	if !ok || !valid || len(table) != 1 || len(sets) > 32 {
-		return nil, errors.New(".zv.toml 的 [mcp] 只允许声明 credentials 表")
+		return nil, errors.New(".zv.toml [mcp] may declare only a credentials table")
 	}
 	credentials := make(map[string][]string, len(sets))
 	for name, raw := range sets {
 		names, ok := raw.([]any)
 		if !validScopeName(name) || name == "*" || len(name) > 128 || !ok || len(names) == 0 || len(names) > 256 {
-			return nil, errors.New(".zv.toml 的 [mcp.credentials] 应按环境变量集名称声明非空变量名数组")
+			return nil, errors.New(".zv.toml [mcp.credentials] must map each set name to a non-empty array of variable names")
 		}
 		seen := map[string]bool{}
 		for _, entry := range names {
 			variable, ok := entry.(string)
 			if !ok || len(variable) > 256 || !varName.MatchString(variable) || reservedDestination(variable) || seen[variable] {
-				return nil, errors.New(".zv.toml 的 [mcp.credentials] 含无效、保留或重复变量名")
+				return nil, errors.New(".zv.toml [mcp.credentials] contains an invalid, reserved, or duplicate variable name")
 			}
 			seen[variable] = true
 			credentials[name] = append(credentials[name], variable)
@@ -83,7 +83,7 @@ func parseMCPCredentials(value any) (map[string][]string, error) {
 func parseGitHubConfig(value any) (*githubConfig, error) {
 	table, ok := value.(map[string]any)
 	if !ok {
-		return nil, errors.New(".zv.toml 的 github 应为表")
+		return nil, errors.New(".zv.toml github must be a table")
 	}
 	gh := &githubConfig{Host: "github.com"}
 	for _, key := range slices.Sorted(maps.Keys(table)) {
@@ -100,7 +100,7 @@ func parseGitHubConfig(value any) (*githubConfig, error) {
 		case "set", "ssh_key":
 			name, ok := projectName(table[key])
 			if !ok {
-				return nil, fmt.Errorf(".zv.toml 的 [github].%s 名称无效", key)
+				return nil, fmt.Errorf(".zv.toml [github].%s has an invalid name", key)
 			}
 			if key == "set" {
 				gh.Set = name
@@ -108,11 +108,11 @@ func parseGitHubConfig(value any) (*githubConfig, error) {
 				gh.SSHKey = name
 			}
 		default:
-			return nil, errors.New(".zv.toml 的 [github] 含未知字段，只能声明名称")
+			return nil, errors.New(".zv.toml [github] contains unknown fields; only names may be declared")
 		}
 	}
 	if !varName.MatchString(gh.TokenVar) {
-		return nil, errors.New(".zv.toml 的 [github].token_var 必须是有效变量名")
+		return nil, errors.New(".zv.toml [github].token_var must be a valid variable name")
 	}
 	return gh, nil
 }
@@ -127,7 +127,7 @@ func absoluteDir(path string) (string, error) {
 		path = cwd
 	}
 	if !filepath.IsAbs(path) {
-		return "", errors.New("cwd 必须是绝对路径")
+		return "", errors.New("cwd must be an absolute path")
 	}
 	return filepath.EvalSymlinks(path)
 }
@@ -153,7 +153,7 @@ type projectSnapshot struct {
 func readProject(cwd string) (projectSnapshot, error) {
 	project := projectSnapshot{directory: directoryID(cwd)}
 	if project.directory == "" || !utf8.ValidString(cwd) {
-		return projectSnapshot{}, errors.New("工作目录不可用")
+		return projectSnapshot{}, errors.New("working directory is unavailable")
 	}
 	cfg, err := findProjectConfig(cwd)
 	if err != nil {
@@ -168,7 +168,7 @@ func readProject(cwd string) (projectSnapshot, error) {
 func (project projectSnapshot) verify(cwd string) error {
 	current, err := readProject(cwd)
 	if err != nil || !reflect.DeepEqual(current, project) {
-		return errors.New("工作目录或项目声明已变化，已停止交付。请检查配置后重试")
+		return errors.New("working directory or project declaration changed; delivery aborted. Check config and retry")
 	}
 	return nil
 }
@@ -177,19 +177,19 @@ func (project projectSnapshot) verify(cwd string) error {
 // matching, and never include untrusted names or decoder excerpts in errors.
 func parseProjectConfig(text string) (*projectConfig, error) {
 	if len(text) > projectConfigLimit {
-		return nil, errors.New(".zv.toml 过大")
+		return nil, errors.New(".zv.toml is too large")
 	}
 	if !utf8.ValidString(text) {
-		return nil, errors.New(".zv.toml 必须使用 UTF-8")
+		return nil, errors.New(".zv.toml must be valid UTF-8")
 	}
 	var fields map[string]any
 	if err := toml.Unmarshal([]byte(text), &fields); err != nil {
 		var syntax *toml.DecodeError
 		if errors.As(err, &syntax) {
 			row, col := syntax.Position()
-			return nil, fmt.Errorf(".zv.toml 第 %d 行第 %d 列语法错误", row, col)
+			return nil, fmt.Errorf(".zv.toml syntax error at line %d, column %d", row, col)
 		}
-		return nil, errors.New(".zv.toml 格式错误")
+		return nil, errors.New("invalid .zv.toml format")
 	}
 
 	cfg := &projectConfig{}
@@ -199,7 +199,7 @@ func parseProjectConfig(text string) (*projectConfig, error) {
 		case "vault", "set":
 			name, ok := projectName(value)
 			if !ok {
-				return nil, fmt.Errorf(".zv.toml 的 %s 名称无效", key)
+				return nil, fmt.Errorf(".zv.toml %s has an invalid name", key)
 			}
 			if key == "vault" {
 				cfg.Vault = name
@@ -216,7 +216,7 @@ func parseProjectConfig(text string) (*projectConfig, error) {
 			for i, item := range items {
 				name, ok := projectName(item)
 				if !ok || (key == "vars" && !varName.MatchString(name)) {
-					return nil, fmt.Errorf(".zv.toml 的 %s 第 %d 项无效", key, i+1)
+					return nil, fmt.Errorf(".zv.toml %s item %d is invalid", key, i+1)
 				}
 				names[i] = name
 			}
@@ -241,26 +241,26 @@ func parseProjectConfig(text string) (*projectConfig, error) {
 		case "map":
 			table, ok := value.(map[string]any)
 			if !ok {
-				return nil, errors.New(".zv.toml 的 map 应为变量名映射表")
+				return nil, errors.New(".zv.toml map must be a table of variable name mappings")
 			}
 			// Project snapshots must compare equal across independent reads.
 			for i, src := range slices.Sorted(maps.Keys(table)) {
 				dst, ok := table[src].(string)
 				if !ok || !varName.MatchString(src) || !varName.MatchString(dst) {
-					return nil, fmt.Errorf(".zv.toml 的 [map] 第 %d 项应为变量名映射", i+1)
+					return nil, fmt.Errorf(".zv.toml [map] item %d must map variable names", i+1)
 				}
 				cfg.Map = append(cfg.Map, [2]string{src, dst})
 			}
 		default:
-			return nil, errors.New(".zv.toml 含未知字段，只能声明名称")
+			return nil, errors.New(".zv.toml contains unknown fields; only names may be declared")
 		}
 	}
 	if gh := cfg.GitHub; gh != nil && gh.SSHKey != "" && cfg.SSHKeys != nil && !slices.Contains(cfg.SSHKeys, gh.SSHKey) {
-		return nil, errors.New(".zv.toml 的 [github].ssh_key 不在顶层 ssh_key 中")
+		return nil, errors.New(".zv.toml [github].ssh_key is not listed in top-level ssh_key")
 	}
 	for i, pair := range cfg.Map {
 		if cfg.Vars != nil && !slices.Contains(cfg.Vars, pair[0]) {
-			return nil, fmt.Errorf(".zv.toml 的 [map] 第 %d 项来源不在 vars 中", i+1)
+			return nil, fmt.Errorf(".zv.toml [map] item %d source is not listed in vars", i+1)
 		}
 	}
 	return cfg, nil
@@ -276,7 +276,7 @@ func validScopeName(name string) bool {
 	return len(name) <= 256 && validScopeText(name)
 }
 
-var errScope = errors.New("请检查保险箱、变量集和 SSH 密钥名称。名称须为非空单行文本，最多 256 字节，不能包含控制或格式字符")
+var errScope = errors.New("check vault, variable set, and SSH key names: non-empty single-line text up to 256 bytes with no control or format characters")
 
 // Validate the effective scope after flags, project settings and environment defaults.
 func validScope(vault, set, key string) bool {
@@ -289,7 +289,7 @@ func (cfg projectConfig) permitsVault(vault string) bool {
 
 // Command flags may narrow a declaration. GitHub has its own named credential.
 func (cfg projectConfig) checkPlan(p runPlan) error {
-	refused := errors.New("请指定目标保险箱，且不要超出 .zv.toml 声明的凭证范围")
+	refused := errors.New("specify a target vault and stay within the credential scope declared in .zv.toml")
 	if !cfg.permitsVault(p.Vault) || p.SSHKey != "" && cfg.SSHKeys != nil && !slices.Contains(cfg.SSHKeys, p.SSHKey) {
 		return refused
 	}
@@ -342,7 +342,7 @@ func projectName(value any) (string, bool) {
 	return name, ok && validScopeName(name)
 }
 
-// findProjectConfig 自 dir 向上查找 .zv.toml，止于主目录或根目录；未找到返回 nil。
+// findProjectConfig walks up from dir searching for .zv.toml, stopping at home or root.
 func findProjectConfig(dir string) (*projectConfig, error) {
 	home, _ := os.UserHomeDir()
 	homeInfo, _ := os.Stat(home)
@@ -350,7 +350,7 @@ func findProjectConfig(dir string) (*projectConfig, error) {
 		path := filepath.Join(dir, projectConfigName)
 		if info, err := os.Lstat(path); err == nil {
 			if !info.Mode().IsRegular() {
-				return nil, errors.New(path + " 必须是普通文件")
+				return nil, errors.New(path + " must be a regular file")
 			}
 			file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 			if err != nil {
@@ -359,7 +359,7 @@ func findProjectConfig(dir string) (*projectConfig, error) {
 			defer file.Close()
 			opened, err := file.Stat()
 			if err != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
-				return nil, errors.New(path + " 已变更，请重试")
+				return nil, errors.New(path + " changed; retry")
 			}
 			data, err := io.ReadAll(io.LimitReader(file, projectConfigLimit+1))
 			if err != nil {
@@ -367,7 +367,7 @@ func findProjectConfig(dir string) (*projectConfig, error) {
 			}
 			cfg, err := parseProjectConfig(string(data))
 			if err != nil {
-				return nil, fmt.Errorf("%s：%w", path, err)
+				return nil, fmt.Errorf("%s: %w", path, err)
 			}
 			cfg.Path = path
 			return cfg, nil
