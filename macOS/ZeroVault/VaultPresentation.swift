@@ -830,7 +830,8 @@ struct VaultCopyAction: View {
             if labelSymbol != nil {
                 Button(action: copy) {
                     Label {
-                        Text(title)
+                        Text(copied ? L("已复制") : title)
+                            .foregroundStyle(copied ? feedbackColor : Color.primary)
                     } icon: {
                         Image(systemName: symbol)
                             .foregroundStyle(copied ? feedbackColor : .secondary)

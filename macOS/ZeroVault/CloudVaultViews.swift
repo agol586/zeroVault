@@ -3,6 +3,15 @@ import AuthenticationServices
 import VaultCore
 
 #if os(macOS)
+private enum CloudSystemSettings {
+    static let appleIDURL = URL(string: "x-apple.systempreferences:com.apple.preferences.AppleIDPrefPane")!
+
+    @discardableResult
+    static func openAppleID() -> Bool {
+        NSWorkspace.shared.open(appleIDURL)
+    }
+}
+
 struct CloudSyncSheet: View {
     enum Page { case accounts, vault }
     @ObservedObject var model: VaultWorkspace
@@ -12,59 +21,62 @@ struct CloudSyncSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        VStack(spacing: 14) {
-            HStack {
-                VaultGlyph(symbol: "icloud", size: 36)
-                Text(L("云同步")).font(.title2.bold()).accessibilityAddTraits(.isHeader)
-                Spacer()
+        VStack(spacing: 0) {
+            HStack(alignment: .center, spacing: 12) {
+                VaultHeading(title: L("云同步"), subtitle: L("端到端加密 · 云端仅存密文"),
+                             symbol: "icloud", color: VaultPalette.steel)
+                    .lineLimit(1).truncationMode(.middle)
                 Picker(L("云同步"), selection: $page) {
                     Text(L("云账号")).tag(Page.accounts)
                     Text(L("当前箱同步")).tag(Page.vault)
                 }
-                .pickerStyle(.segmented).labelsHidden().frame(width: 290)
+                .pickerStyle(.segmented).labelsHidden().frame(width: 220)
                 .disabled(model.googleDriveAccountBusy || model.cloudBusy)
             }
-            if page == .vault, let box = model.session?.box ?? model.selected {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(verbatim: box.name).font(.headline).lineLimit(1).truncationMode(.middle)
-                        .help(box.name).textSelection(.enabled)
-                    if model.boxes.contains(where: { $0.id != box.id && VaultName.key($0.name) == VaultName.key(box.name) }) {
-                        CloudShortID(id: box.id)
-                    } else {
-                        DisclosureGroup(L("保险箱详情")) { CloudShortID(id: box.id) }
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
+            .padding(.horizontal, 22).padding(.top, 18).padding(.bottom, 12)
             switch page {
             case .accounts:
                 CloudAccounts(model: model, openVault: { box in
                     if model.session?.box.id == box.id { page = .vault }
                     else { model.select(box); dismiss() }
                 })
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             case .vault:
                 if let session = model.session, !session.isExpired {
                     VaultSyncSettings(model: model, exportBackup: exportBackup, restoreCopy: restoreCopy,
                                       showAccounts: { page = .accounts })
                         .id(session)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    ContentUnavailableView {
-                        Label(L("解锁以管理同步"), systemImage: "lock")
-                    } description: {
-                        Text(L("保险箱已锁定"))
-                    } actions: {
-                        Button(L("返回主窗口")) { dismiss() }
+                    VStack {
+                        Spacer(minLength: 0)
+                        ContentUnavailableView {
+                            Label(model.selected.map { L("解锁「%@」以管理同步", $0.name) } ?? L("解锁以管理同步"),
+                                  systemImage: "lock")
+                        } description: {
+                            Text(L("同步设置与密文校验需要本机解密会话。请先在主窗口解锁此保险箱。"))
+                        } actions: {
+                            Button(L("前往解锁")) { dismiss() }
+                                .buttonStyle(.borderedProminent)
+                        }
+                        Spacer(minLength: 0)
                     }
+                    .padding(22)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
             Divider()
-            HStack {
-                if model.cloudBusy { ProgressView().controlSize(.small) }
+            HStack(spacing: 10) {
+                if model.cloudBusy {
+                    ProgressView().controlSize(.small)
+                    Text(L("正在同步…")).font(.callout).foregroundStyle(.secondary)
+                }
                 Spacer()
                 Button(L("完成")) { dismiss() }.keyboardShortcut(.cancelAction).disabled(model.googleDriveAccountBusy)
             }
+            .padding(.horizontal, 22).padding(.vertical, 12)
         }
-        .padding(22)
+        .background(VaultPalette.detail)
         .serviceSheetSize(width: 700, height: 620)
         .scrollBounceBehavior(.basedOnSize)
         .interactiveDismissDisabled(model.googleDriveAccountBusy)
@@ -101,60 +113,99 @@ struct CloudVaultSummaryList: View {
     }
 
     @State var statuses: [UUID: Status] = [:]
+    var showsHeader = true
     var openVault: (Box) -> Void
+
+    private func hasDuplicateName(_ box: Box) -> Bool {
+        model.boxes.contains { $0.id != box.id && VaultName.key($0.name) == VaultName.key(box.name) }
+    }
+
+    private func badgeAppearance(_ presentation: VaultSyncPresentation) -> (symbol: String, color: Color) {
+        switch presentation {
+        case .synced: ("checkmark.circle.fill", VaultPalette.success)
+        case .syncing: ("arrow.triangle.2.circlepath", VaultPalette.info)
+        case .pending: ("clock", VaultPalette.steel)
+        case .paused: ("pause.circle", VaultPalette.warning)
+        case .attention: ("exclamationmark.triangle.fill", VaultPalette.danger)
+        case .off: ("icloud.slash", .secondary)
+        }
+    }
+
+    @ViewBuilder private var listContent: some View {
+        let query = Query(boxes: model.boxes, syncing: model.syncingBoxIDs, current: model.vaultSyncSummary)
+        if query.boxes.isEmpty {
+            Text(L("本机暂无保险箱。")).font(.callout).foregroundStyle(.secondary)
+                .padding(.vertical, 8)
+        } else {
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(Array(query.boxes.enumerated()), id: \.element.id) { index, box in
+                    if index > 0 { Divider() }
+                    let status = statuses[box.id]
+                    let current = box.id == model.selected?.id
+                    let unlocked = model.unlockedSessions[box.id]?.box == box
+                    let summary = current && model.cloudSyncEnabled != nil ? query.current : status?.summary
+                    HStack(alignment: .center, spacing: 12) {
+                        Image(systemName: unlocked ? "lock.open" : "lock")
+                            .font(.callout.weight(.medium))
+                            .foregroundStyle(unlocked ? VaultPalette.teal : VaultPalette.steel)
+                            .frame(width: 22)
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text(verbatim: box.name)
+                                    .font(.body.weight(current ? .semibold : .medium))
+                                    .lineLimit(1).truncationMode(.middle).help(box.name)
+                                    .accessibilityAddTraits(current ? .isSelected : [])
+                                if current {
+                                    VaultBadge(title: L("当前"), foreground: VaultPalette.accent, tint: VaultPalette.accent)
+                                }
+                            }
+                            let metadata: String = {
+                                guard let summary else { return L("仅本机 · 未开启同步") }
+                                if let count = summary.itemCount {
+                                    return summary.backend.displayName + " · " + L("%d 个条目", count)
+                                }
+                                return summary.backend.displayName
+                            }()
+                            Text(metadata).font(.caption).foregroundStyle(.secondary)
+                            if hasDuplicateName(box) {
+                                CloudShortID(id: box.id)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        if let status {
+                            let presentation = model.syncPresentation(for: box, summary: summary, unreadable: status.isUnreadable)
+                            let appearance = badgeAppearance(presentation)
+                            VStack(alignment: .trailing, spacing: 2) {
+                                VaultBadge(title: presentation.title, symbol: appearance.symbol,
+                                           foreground: appearance.color,
+                                           tint: presentation == .off ? nil : appearance.color)
+                                if let reason = model.syncReason(for: box, summary: summary) {
+                                    Text(reason).foregroundStyle(.secondary).font(.caption2)
+                                }
+                            }
+                            Button(current && model.session != nil ? L("管理同步") : L("前往")) { openVault(box) }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .fixedSize()
+                        } else {
+                            ProgressView().controlSize(.small)
+                        }
+                    }
+                    .padding(.vertical, 10)
+                }
+            }
+        }
+    }
 
     var body: some View {
         let query = Query(boxes: model.boxes, syncing: model.syncingBoxIDs, current: model.vaultSyncSummary)
-        Section(L("本机保险箱的同步状态")) {
-            if query.boxes.isEmpty {
-                Text(L("本机暂无保险箱。")).foregroundStyle(.secondary)
+        Group {
+            if showsHeader {
+                Section(L("本机保险箱的同步状态")) { listContent }
             } else {
-                Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
-                    GridRow {
-                        Text(L("保险箱名称"))
-                        Text(L("同步方式"))
-                        Text(L("本机条目数")).gridColumnAlignment(.trailing)
-                        Text(L("同步状态"))
-                    }.font(.callout).foregroundStyle(.secondary)
-                    ForEach(query.boxes) { box in
-                        let status = statuses[box.id]
-                        let current = box.id == model.selected?.id
-                        Divider().gridCellUnsizedAxes(.horizontal)
-                        GridRow {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(verbatim: box.name).lineLimit(1).truncationMode(.middle).help(box.name)
-                                    .fontWeight(current ? .semibold : .regular)
-                                    .background {
-                                        if current {
-                                            RoundedRectangle(cornerRadius: 4)
-                                                .fill(Color.accentColor.opacity(0.13))
-                                                .padding(.horizontal, -4).padding(.vertical, -1)
-                                        }
-                                    }
-                                    .accessibilityAddTraits(current ? .isSelected : [])
-                                CloudShortID(id: box.id)
-                            }.frame(maxWidth: .infinity, alignment: .leading)
-                            let summary = current && model.cloudSyncEnabled != nil ? query.current : status?.summary
-                            Text(summary?.backend.displayName ?? "—")
-                            Text(summary?.itemCount.map(String.init) ?? "—").monospacedDigit()
-                            VStack(alignment: .leading, spacing: 2) {
-                                if let status {
-                                    let presentation = model.syncPresentation(for: box, summary: summary, unreadable: status.isUnreadable)
-                                    Text(presentation.title)
-                                    if let reason = model.syncReason(for: box, summary: summary) {
-                                        Text(reason).foregroundStyle(.secondary).font(.caption)
-                                    }
-                                    Button(current && model.session != nil ? L("查看同步详情") : L("前往保险箱")) { openVault(box) }
-                                        .buttonStyle(.link)
-                                } else {
-                                    ProgressView().controlSize(.small)
-                                }
-                            }
-                        }
-                    }
-                }.padding(.vertical, 4)
+                listContent
             }
-
         }
         .task(id: query) {
             guard let store = model.store else { return }
@@ -174,6 +225,9 @@ struct CloudAccounts: View {
     @ObservedObject var model: VaultWorkspace
     @Environment(\.dismiss) private var dismiss
     @State private var problem: String?
+    #if os(macOS)
+    @State private var systemSettingsOpenFailed = false
+    #endif
     private struct ImportTarget: Identifiable {
         let id: SyncBackendKind
     }
@@ -182,9 +236,28 @@ struct CloudAccounts: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            #if !os(macOS)
+            #if os(macOS)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text(L("云服务账号")).font(.headline).accessibilityAddTraits(.isHeader)
+                    iCloudCard
+                    googleDriveCard
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(L("本机保险箱的同步状态")).font(.headline).accessibilityAddTraits(.isHeader)
+                        VStack(alignment: .leading, spacing: 0) {
+                            CloudVaultSummaryList(model: model, showsHeader: false, openVault: { box in
+                                if let openVault { openVault(box) }
+                                else { model.select(box); dismiss() }
+                            })
+                        }
+                        .padding(.horizontal, 14).padding(.vertical, 4)
+                        .vaultInsetPanel()
+                    }
+                }
+                .padding(.horizontal, 22).padding(.bottom, 16)
+            }
+            #else
             VaultHeading(title: L("云账号"), subtitle: "", symbol: "icloud")
-            #endif
             Form {
                 Section("iCloud") {
                     switch model.iCloudServiceState {
@@ -194,11 +267,9 @@ struct CloudAccounts: View {
                         ProgressView(L("正在检查 iCloud 账号…"))
                     case .connected(let summary):
                         LabeledContent(model.iCloudServiceStatus, value: summary)
-                        #if !os(macOS)
                         ForEach(model.boxes.filter { model.pendingICloudUpdates.contains($0.id) && model.unlockedSessions[$0.id] == nil }, id: \.id) { box in
                             LabeledContent(box.name, value: L("有更新，解锁后同步"))
                         }
-                        #endif
                         Button(L("从云端添加保险箱…")) { importTarget = ImportTarget(id: .cloudKit) }
                     case .signedOut:
                         Text(L(VaultSyncError.signedOut))
@@ -235,14 +306,7 @@ struct CloudAccounts: View {
                     if let problem { Text(problem).font(.callout).foregroundStyle(VaultPalette.danger) }
                 }
                 .disabled(model.googleDriveAccountBusy)
-                #if os(macOS)
-                CloudVaultSummaryList(model: model, openVault: { box in
-                    if let openVault { openVault(box) }
-                    else { model.select(box); dismiss() }
-                })
-                #endif
             }.formStyle(.grouped)
-            #if !os(macOS)
             HStack {
                 Spacer()
                 Button(L("完成")) { dismiss() }.keyboardShortcut(.cancelAction).disabled(model.googleDriveAccountBusy)
@@ -261,6 +325,152 @@ struct CloudAccounts: View {
         }
         .task { await model.refreshGoogleDriveAccount() }
     }
+
+    #if os(macOS)
+    @ViewBuilder private var iCloudCard: some View {
+        let badge: (title: String, symbol: String, color: Color, tint: Color?) = {
+            switch model.iCloudServiceState {
+            case .connected: (L("已连接"), "checkmark.circle.fill", VaultPalette.success, VaultPalette.success)
+            case .checking: (L("正在检查"), "clock", VaultPalette.info, VaultPalette.info)
+            case .signedOut: (L("未登录"), "person.crop.circle.badge.exclamationmark", VaultPalette.warning, VaultPalette.warning)
+            case .offline: (L("离线"), "wifi.slash", VaultPalette.warning, VaultPalette.warning)
+            case .needsAttention: (L("需要处理"), "exclamationmark.triangle.fill", VaultPalette.danger, VaultPalette.danger)
+            case .unavailable: (L("不可用"), "minus.circle", .secondary, nil)
+            }
+        }()
+        let subtitle: String = {
+            switch model.iCloudServiceState {
+            case .connected(let summary): summary + " · " + L("默认推荐，支持共享保险箱")
+            case .checking: L("正在检查 iCloud 账号…")
+            case .signedOut: L("登录 Apple ID 后即可同步保险箱或从云端恢复。")
+            case .offline: L("当前无法连接 iCloud，联网后可重新检查。")
+            case .needsAttention(let error): error
+            case .unavailable: L("此构建无法使用 iCloud。")
+            }
+        }()
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 12) {
+                VaultGlyph(symbol: "icloud", color: VaultPalette.steel, size: 36)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 8) {
+                        Text("iCloud").font(.headline)
+                        VaultBadge(title: badge.title, symbol: badge.symbol,
+                                   foreground: badge.color, tint: badge.tint)
+                    }
+                    Text(subtitle).font(.callout).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                HStack(spacing: 6) {
+                    switch model.iCloudServiceState {
+                    case .connected:
+                        Button(L("从云端添加…")) { importTarget = ImportTarget(id: .cloudKit) }
+                            .buttonStyle(.borderedProminent)
+                            .fixedSize()
+                    case .signedOut:
+                        Button(L("打开系统设置…")) {
+                            systemSettingsOpenFailed = !CloudSystemSettings.openAppleID()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .fixedSize()
+                    case .offline, .needsAttention:
+                        if model.cloud != nil {
+                            Button(L("重新检查")) {
+                                Task { await model.refreshICloudAccount() }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .fixedSize()
+                        }
+                    default:
+                        EmptyView()
+                    }
+                    if model.cloud != nil,
+                       model.iCloudServiceState != .offline,
+                       case .needsAttention = model.iCloudServiceState {
+                        EmptyView()
+                    } else if model.cloud != nil, model.iCloudServiceState != .offline {
+                        VaultIconAction(L("重新检查"), systemImage: "arrow.clockwise") {
+                            Task { await model.refreshICloudAccount() }
+                        }
+                        .disabled(model.iCloudServiceState == .checking)
+                    }
+                }
+            }
+            if systemSettingsOpenFailed {
+                Text(L("无法打开系统设置，请在“系统设置”中登录 Apple ID。"))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .padding(14)
+        .vaultInsetPanel()
+    }
+
+    @ViewBuilder private var googleDriveCard: some View {
+        let badge: (title: String, symbol: String, color: Color, tint: Color?) = {
+            if model.googleDrive == nil { return (L("不可用"), "minus.circle", .secondary, nil) }
+            if model.googleDriveSignedIn { return (L("已连接"), "checkmark.circle.fill", VaultPalette.success, VaultPalette.success) }
+            return (L("未登录"), "person.crop.circle", .secondary, nil)
+        }()
+        let subtitle: String = {
+            if model.googleDrive == nil { return L("此构建无法使用 Google Drive。") }
+            if model.googleDriveSignedIn { return model.googleDriveAccountSummary ?? L("已登录 Google 账号") }
+            return L("保存在 Google Drive 隐藏应用目录中，仅存储加密密文。")
+        }()
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 12) {
+                VaultGlyph(symbol: "externaldrive.badge.icloud", color: VaultPalette.teal, size: 36)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 8) {
+                        Text("Google Drive").font(.headline)
+                        VaultBadge(title: badge.title, symbol: badge.symbol,
+                                   foreground: badge.color, tint: badge.tint)
+                    }
+                    Text(subtitle).font(.callout).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                if model.googleDriveAccountBusy {
+                    ProgressView().controlSize(.small)
+                } else if model.googleDrive != nil {
+                    HStack(spacing: 6) {
+                        if model.googleDriveSignedIn {
+                            Button(L("从云端添加…")) { importTarget = ImportTarget(id: .googleDrive) }
+                                .buttonStyle(.bordered)
+                                .fixedSize()
+                            Menu {
+                                Button(L("切换 Google 账号")) { changeGoogleAccount { try await model.signInGoogleDrive() } }
+                                Divider()
+                                Button(L("退出 Google 账号"), role: .destructive) {
+                                    changeGoogleAccount { try await model.signOutGoogleDrive() }
+                                }
+                            } label: {
+                                Label(L("更多"), systemImage: "ellipsis.circle").labelStyle(.iconOnly)
+                            }
+                            .fixedSize()
+                        } else {
+                            Button(L("登录 Google 账号")) { changeGoogleAccount { try await model.signInGoogleDrive() } }
+                                .buttonStyle(.borderedProminent)
+                                .fixedSize()
+                        }
+                    }
+                }
+            }
+            #if DEBUG
+            if model.googleDrive == nil {
+                Text(GoogleDriveBuildConfiguration.diagnostic(info: Bundle.main.infoDictionary ?? [:]))
+                    .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            }
+            #endif
+            if let problem {
+                Label(problem, systemImage: "exclamationmark.triangle")
+                    .font(.callout).foregroundStyle(VaultPalette.danger)
+            }
+        }
+        .padding(14)
+        .vaultInsetPanel()
+        .disabled(model.googleDriveAccountBusy)
+    }
+    #endif
 
     private func changeGoogleAccount(_ change: @escaping @MainActor () async throws -> Void) {
         problem = nil
@@ -287,19 +497,56 @@ struct VaultSyncSettings: View {
     @State private var removal: VaultWorkspace.CloudCopyTarget?
     @State private var removed = false
     @State private var confirmsMigration = false
+    #if os(macOS)
+    @State private var systemSettingsOpenFailed = false
+    @State private var advancedExpanded = false
+    #endif
 
     private var syncFailed: Bool {
         if case .error = model.syncState { return true }
         return false
     }
 
+    #if os(macOS)
+    private func hasDuplicateName(_ box: Box) -> Bool {
+        model.boxes.contains { $0.id != box.id && VaultName.key($0.name) == VaultName.key(box.name) }
+    }
+
+    private func presentationAppearance(_ presentation: VaultSyncPresentation) -> (symbol: String, color: Color) {
+        switch presentation {
+        case .synced: ("checkmark.icloud.fill", VaultPalette.success)
+        case .syncing: ("arrow.triangle.2.circlepath", VaultPalette.info)
+        case .pending: ("icloud.and.arrow.up", VaultPalette.steel)
+        case .paused: ("pause.circle.fill", VaultPalette.warning)
+        case .attention: ("exclamationmark.triangle.fill", VaultPalette.danger)
+        case .off: ("icloud", VaultPalette.steel)
+        }
+    }
+
+    private var isUnconfiguredOnboarding: Bool {
+        model.vaultSyncSummary == nil
+            && model.cloudSyncEnabled == false
+            && !model.hasDamagedRevisions
+            && model.vaultSyncSettingsError == nil
+    }
+    #endif
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             if let session = model.session {
-                #if !os(macOS)
+                #if os(macOS)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        macVaultHeader(session)
+                        macVaultBody(session)
+                        macStatusFeedback
+                    }
+                    .padding(.horizontal, 22).padding(.bottom, 16)
+                    .disabled(model.cloudBusy)
+                }
+                #else
                 VaultHeading(title: L("当前箱同步"), subtitle: session.box.name,
                              symbol: model.cloudSyncEnabled == nil ? "arrow.triangle.2.circlepath" : backend.symbol)
-                #endif
                 Form {
                     Section {
                         LabeledContent(L("同步状态"), value: model.vaultSyncPresentation.title)
@@ -312,12 +559,6 @@ struct VaultSyncSettings: View {
                             servicePicker
                             Text(L("请确认其他设备也选择同一云服务。")).font(.footnote).foregroundStyle(.secondary)
                         }
-                        #if os(macOS)
-                        LabeledContent(L("本机条目数"), value: model.hasDamagedRevisions ? "—" : String(model.groups.count))
-                        if let date = model.vaultSyncSummary?.lastModifiedAt {
-                            LabeledContent(L("最后修改"), value: L10n.timestamp(date))
-                        }
-                        #endif
                     }
                     if model.unavailableRevisions > 0 {
                         Label(VaultWorkspace.unavailableNotice, systemImage: "info.circle")
@@ -341,31 +582,7 @@ struct VaultSyncSettings: View {
                         Text(error).foregroundStyle(VaultPalette.danger)
                         Button(L("重新检查")) { Task { await loadSettings(session) } }
                     } else if model.vaultSyncSummary?.removalPending == true {
-                        if model.cloudCopyRecovery == .changed {
-                            Label(L("发现新更改。新增或未知的云端对象已保留；原删除任务不能继续。"),
-                                  systemImage: "exclamationmark.triangle")
-                        } else if model.cloudCopyRecovery == .remaining, let target = model.cloudCopyTarget {
-                            Text(L("原删除范围内仍有残留。本箱同步保持暂停。"))
-                            Button(L("继续清理…"), role: .destructive) { removal = target }
-                        } else {
-                            Text(L("删除结果未知。本箱同步已暂停；连回原账号后自动核对。"))
-                        }
-                        if let showAccounts, model.syncState.requiresCloudAccount ||
-                            model.syncAvailabilityIssue(for: model.activeSyncBackend) != nil {
-                            Button(L("切回原账号"), action: showAccounts)
-                        } else {
-                            Button(L("重新核对")) { Task { await model.synchronize(session, manual: true) } }
-                            if model.cloudCopyRecovery == .changed, let target = model.cloudCopyTarget {
-                                Button(L("停止删除…")) { stoppingRemoval = target }
-                            } else if let target = model.cloudCopyTarget {
-                                Button(L("取消删除并恢复同步")) {
-                                    Task {
-                                        do { try await model.cancelCloudCopyRemoval(target); problem = nil }
-                                        catch { problem = L(error) }
-                                    }
-                                }
-                            }
-                        }
+                        removalRecoveryContent(session)
                     } else if model.vaultSyncSummary?.remoteMissing == true || model.syncState == .remoteMissing {
                         recovery
                     } else if let progress = model.vaultSyncSummary?.migration {
@@ -386,11 +603,9 @@ struct VaultSyncSettings: View {
                             }
                         }
                     }
-                    #if !os(macOS)
                     Section {
                         DisclosureGroup(L("保险箱详情")) { CloudShortID(id: session.box.id) }
                     }
-                    #endif
                 }.formStyle(.grouped).disabled(model.cloudBusy)
                 if model.settingUpSync {
                     Button(L("暂停本箱同步")) { pauseSync(session) }
@@ -407,14 +622,13 @@ struct VaultSyncSettings: View {
                         Text(status).font(.callout).foregroundStyle(.secondary)
                     }
                 }
+                HStack {
+                    if model.cloudBusy { ProgressView().controlSize(.small) }
+                    Spacer()
+                    Button(L("完成")) { dismiss() }.keyboardShortcut(.cancelAction)
+                }
+                #endif
             }
-            #if !os(macOS)
-            HStack {
-                if model.cloudBusy { ProgressView().controlSize(.small) }
-                Spacer()
-                Button(L("完成")) { dismiss() }.keyboardShortcut(.cancelAction)
-            }
-            #endif
         }
         #if !os(macOS)
         .padding(24)
@@ -479,6 +693,492 @@ struct VaultSyncSettings: View {
         } message: { review in
             if !review.canUseCloud {
                 Text(L("云端有多个不同的主密码，只能保留本机主密码。"))
+            }
+        }
+    }
+
+    #if os(macOS)
+    private func macVaultHeader(_ session: Session) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Image(systemName: "lock.open")
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(VaultPalette.teal)
+                    .accessibilityHidden(true)
+                Text(verbatim: session.box.name)
+                    .font(.headline)
+                    .lineLimit(1).truncationMode(.middle)
+                    .help(session.box.name).textSelection(.enabled)
+                Spacer(minLength: 0)
+                Text(model.hasDamagedRevisions ? "—" : L("%d 个条目", model.groups.count))
+                    .font(.callout).foregroundStyle(.secondary).monospacedDigit()
+            }
+            if hasDuplicateName(session.box) {
+                CloudShortID(id: session.box.id)
+            }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 10)
+        .vaultInsetPanel()
+    }
+
+    @ViewBuilder private func macVaultBody(_ session: Session) -> some View {
+        if model.unavailableRevisions > 0 {
+            macNoticeCard(VaultWorkspace.unavailableNotice, symbol: "info.circle", tint: VaultPalette.info)
+        }
+        if model.vaultSyncSummary?.hasDeferredRevisions == true {
+            macNoticeCard(L("部分云端条目需要较新版本才能读取。其他条目仍会同步。"), symbol: "info.circle", tint: VaultPalette.info)
+        }
+        if model.hasDamagedRevisions {
+            macCard {
+                Label(L("本机历史不完整，无法同步或删除云端副本。请保留原箱，用已验证的备份恢复为独立副本。"),
+                      systemImage: "exclamationmark.triangle")
+                    .font(.callout).foregroundStyle(VaultPalette.warning)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 10) {
+                    Button(L("重新读取条目"), action: model.reloadEntries).disabled(model.busy)
+                    if model.cloudSyncEnabled == true {
+                        Button(L("暂停本箱同步")) { pauseSync(session) }
+                    }
+                }
+                DisclosureGroup(L("更多恢复选项")) {
+                    Button(L("恢复为独立副本…"), action: restoreCopy).padding(.top, 4)
+                }
+            }
+        } else if let error = model.vaultSyncSettingsError {
+            macCard(tint: VaultPalette.danger) {
+                Label(error, systemImage: "exclamationmark.triangle")
+                    .font(.callout).foregroundStyle(VaultPalette.danger)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button(L("重新检查")) { Task { await loadSettings(session) } }
+            }
+        } else if model.vaultSyncSummary?.removalPending == true {
+            macCard(tint: VaultPalette.warning) {
+                removalRecoveryContent(session)
+            }
+        } else if model.vaultSyncSummary?.remoteMissing == true || model.syncState == .remoteMissing {
+            macCard(tint: VaultPalette.danger) {
+                Text(L("恢复云端副本")).font(.headline)
+                Text(L("云端副本已确认丢失，本箱同步已暂停。用完整本机箱导出加密备份，或选用已有的有效备份。"))
+                    .font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 10) {
+                    Button(L("导出加密备份…"), action: exportBackup).buttonStyle(.borderedProminent)
+                    Button(L("作为新云端副本重新上传…"), action: restoreCopy)
+                    Button(L("改为仅本机使用")) {
+                        guard let session = model.session, let store = model.store else { return }
+                        Task {
+                            do {
+                                try await store.detachMissingCloudCopy(session)
+                                guard model.session == session else { return }
+                                model.syncState = .idle
+                                await model.refreshCloudDomain(session)
+                            } catch { problem = L(error) }
+                        }
+                    }
+                }
+                Text(L("恢复为独立副本后核对条目和历史，再对新箱启用同步。没有完整本机箱或有效备份时，无法找回只在已丢失云端的改动。"))
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        } else if let progress = model.vaultSyncSummary?.migration {
+            macCard(tint: VaultPalette.info) {
+                Text(L("切换同步服务")).font(.headline)
+                migrationContent(from: progress.source, to: progress.target, session: session, progress: progress)
+            }
+        } else if isUnconfiguredOnboarding {
+            macOnboarding(session)
+        } else if model.cloudSyncEnabled == nil {
+            HStack {
+                Spacer()
+                ProgressView()
+                Spacer()
+            }
+            .padding(24)
+            .vaultInsetPanel()
+        } else {
+            let service = model.vaultSyncBackend ?? backend
+            macHeroStatusCard(session, service: service)
+            if let issue = model.syncState.formatIssue {
+                macCard(tint: VaultPalette.warning) {
+                    Text(L("本次解锁期间已停止自动重试。请保留原箱，核对各设备的应用版本后再试。"))
+                        .font(.callout).fixedSize(horizontal: false, vertical: true)
+                    DisclosureGroup(L("更多恢复选项")) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            if issue == .localVault {
+                                Text(L("如需恢复，请用已验证的加密备份另存为独立副本。"))
+                                    .font(.caption).foregroundStyle(.secondary)
+                            } else {
+                                Text(L("仅当本机数据完整时，才可用本机备份创建独立副本。云端未下载的改动不会包含在内。"))
+                                    .font(.caption).foregroundStyle(.secondary)
+                                Button(L("导出加密备份…"), action: exportBackup)
+                            }
+                            Button(L("恢复为独立副本…"), action: restoreCopy)
+                        }
+                        .padding(.top, 4)
+                    }
+                }
+            }
+        }
+
+        if !isUnconfiguredOnboarding && !model.hasDamagedRevisions {
+            macAdvancedCard(session)
+        } else if isUnconfiguredOnboarding {
+            CollapsiblePanelCard(title: L("保险箱详情"), isExpanded: $advancedExpanded) {
+                CloudShortID(id: session.box.id)
+                    .padding(.vertical, 10)
+            }
+        }
+    }
+
+    private func macOnboarding(_ session: Session) -> some View {
+        let noServicesAvailable = model.cloud == nil && model.googleDrive == nil
+        let needsDriveLogin = backend == .googleDrive && model.googleDrive != nil && !model.googleDriveSignedIn
+        let unavailable = model.syncAvailabilityIssue(for: backend)
+        let iCloudStatusColor: Color = {
+            switch model.iCloudServiceState {
+            case .connected: VaultPalette.success
+            case .checking: VaultPalette.info
+            case .signedOut, .offline: VaultPalette.warning
+            case .needsAttention: VaultPalette.danger
+            case .unavailable: .secondary
+            }
+        }()
+        return VStack(alignment: .leading, spacing: 12) {
+            if noServicesAvailable {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label(L("当前构建未启用云同步"), systemImage: "icloud.slash")
+                        .font(.headline)
+                    Text(L("此版本未配置 iCloud 或 Google Drive 同步。你的数据仍安全保存在本机，可导出加密备份以防止丢失。"))
+                        .font(.callout).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 10) {
+                        Button(L("导出加密备份…"), action: exportBackup)
+                            .buttonStyle(.borderedProminent)
+                    }
+                    .padding(.top, 4)
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(L("选择云服务以开启端到端加密同步")).font(.headline).accessibilityAddTraits(.isHeader)
+                    Text(L("条目在离开此 Mac 前已完成加密，云端无法读取你的密码与密钥。"))
+                        .font(.callout).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                HStack(alignment: .top, spacing: 12) {
+                    providerCard(
+                        kind: .cloudKit,
+                        title: "iCloud",
+                        badgeTitle: L("推荐"),
+                        statusText: model.iCloudServiceStatus,
+                        statusColor: iCloudStatusColor,
+                        description: L("跟随 Apple ID 自动同步，支持共享保险箱。")
+                    )
+                    providerCard(
+                        kind: .googleDrive,
+                        title: "Google Drive",
+                        badgeTitle: nil,
+                        statusText: model.googleDrive == nil ? L("不可用") : (model.googleDriveSignedIn ? L("已连接") : L("未登录")),
+                        statusColor: model.googleDrive == nil ? .secondary : (model.googleDriveSignedIn ? VaultPalette.success : VaultPalette.steel),
+                        description: L("独立 Google 账号，存于隐藏应用目录。")
+                    )
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 8) {
+                    if backend == .cloudKit && model.iCloudServiceState == .signedOut {
+                        HStack(spacing: 8) {
+                            Button(L("打开系统设置登录 iCloud")) {
+                                systemSettingsOpenFailed = !CloudSystemSettings.openAppleID()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            Button(L("重新检查")) { Task { await model.refreshICloudAccount() } }
+                        }
+                        if systemSettingsOpenFailed {
+                            Text(L("无法打开系统设置，请在“系统设置”中登录 Apple ID。"))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    } else if needsDriveLogin {
+                        driveLoginButton(session, enable: true)
+                            .buttonStyle(.borderedProminent)
+                    } else if let unavailable {
+                        Label(unavailable, systemImage: "info.circle")
+                            .font(.callout).foregroundStyle(.secondary)
+                    } else {
+                        HStack(spacing: 12) {
+                            Button(L("使用 %@ 开启同步", backend.displayName)) {
+                                sync(session, backend: backend, enable: true)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .fixedSize()
+                            Text(L("请确认其他设备也选择同一云服务。"))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .padding(.top, 2)
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .vaultInsetPanel()
+    }
+
+    private func providerCard(kind: SyncBackendKind, title: String, badgeTitle: String?,
+                              statusText: String, statusColor: Color, description: String) -> some View {
+        let selected = backend == kind
+        let shape = RoundedRectangle(cornerRadius: 10)
+        return Button { backend = kind } label: {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Image(systemName: kind.symbol)
+                        .font(.title3)
+                        .foregroundStyle(selected ? VaultPalette.accent : VaultPalette.steel)
+                    Text(verbatim: title).font(.callout.weight(.semibold)).foregroundStyle(.primary)
+                    if let badgeTitle {
+                        VaultBadge(title: badgeTitle, foreground: VaultPalette.accent, tint: VaultPalette.accent)
+                    }
+                    Spacer(minLength: 0)
+                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                        .foregroundStyle(selected ? VaultPalette.accent : Color.secondary.opacity(0.6))
+                }
+                Text(description)
+                    .font(.caption).foregroundStyle(.secondary)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                Text(statusText)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(statusColor)
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(selected ? VaultPalette.accent.opacity(0.08) : VaultPalette.detail, in: shape)
+            .overlay {
+                shape.strokeBorder(selected ? VaultPalette.accent : Color(nsColor: .separatorColor), lineWidth: selected ? 1.5 : 1)
+            }
+            .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    @ViewBuilder private func macHeroStatusCard(_ session: Session, service: SyncBackendKind) -> some View {
+        let presentation = model.vaultSyncPresentation
+        let appearance = presentationAppearance(presentation)
+        let serviceConfigured = (service == .cloudKit && model.cloud != nil) || (service == .googleDrive && model.googleDrive != nil)
+        let needsDriveLogin = service == .googleDrive && model.googleDrive != nil && !model.googleDriveSignedIn
+        let enabled = model.cloudSyncEnabled ?? false
+        let reason = model.syncReason(for: session.box, summary: model.vaultSyncSummary)
+        let subtitle: String = {
+            var parts = [service.displayName]
+            if let reason { parts.append(reason) }
+            if let date = model.vaultSyncSummary?.lastModifiedAt {
+                parts.append(L("最后修改 %@", L10n.timestamp(date)))
+            }
+            return parts.joined(separator: " · ")
+        }()
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 12) {
+                Image(systemName: appearance.symbol)
+                    .font(.title2)
+                    .foregroundStyle(appearance.color)
+                    .frame(width: 28)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(presentation.title).font(.headline)
+                    Text(subtitle).font(.callout).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                macHeroPrimaryAction(session, service: service, enabled: enabled, needsDriveLogin: needsDriveLogin)
+            }
+            let guidance: String = {
+                if !needsDriveLogin && model.syncAvailabilityIssue(for: service) != nil {
+                    return L("当前无法连接 %@，待服务可用或账号恢复后可继续同步。", service.displayName)
+                }
+                if service == .cloudKit && model.iCloudServiceState == .signedOut {
+                    return L("请在系统设置登录 Apple ID 后重新检查。")
+                }
+                if needsDriveLogin {
+                    return L("登录原 Google 账号后即可恢复同步。")
+                }
+                if !enabled && model.vaultSyncSummary != nil {
+                    return L("已暂停同步。本机与云端数据均已保留，随时可恢复。")
+                }
+                if !enabled {
+                    return L("开启后，加密的修订将上传到 %@。", service.displayName)
+                }
+                if !model.syncState.allowsAutomaticSync {
+                    return L("本次解锁期间已停止自动重试。请处理同步问题后手动重试。")
+                }
+                return L("保存条目后自动同步，解锁期间也会定期检查变更。")
+            }()
+            HStack(alignment: .center, spacing: 10) {
+                Text(guidance).font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                if (serviceConfigured && model.vaultSyncBackend == service && enabled) || model.settingUpSync {
+                    Button(L("暂停同步")) { pauseSync(session) }
+                        .buttonStyle(.borderless)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+                }
+            }
+            if systemSettingsOpenFailed && service == .cloudKit && model.iCloudServiceState == .signedOut {
+                Text(L("无法打开系统设置，请在“系统设置”中登录 Apple ID。"))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .padding(14)
+        .vaultInsetPanel(tint: appearance.color)
+    }
+
+    @ViewBuilder private func macHeroPrimaryAction(_ session: Session, service: SyncBackendKind,
+                                                   enabled: Bool, needsDriveLogin: Bool) -> some View {
+        if model.syncState.formatIssue != nil {
+            if needsDriveLogin {
+                driveLoginButton(session, enable: !enabled).buttonStyle(.borderedProminent).fixedSize()
+            } else if let unavailable = model.syncAvailabilityIssue(for: service) {
+                Text(unavailable).font(.caption).foregroundStyle(.secondary)
+            } else {
+                Button(enabled ? L("重新检查") : L("为本箱开启同步")) {
+                    sync(session, backend: service, enable: !enabled)
+                }
+                .buttonStyle(.borderedProminent).fixedSize()
+            }
+        } else if let conflict = model.syncState.passwordReview {
+            Button(L("选择要保留的主密码…")) { passwordReview = conflict }
+                .buttonStyle(.borderedProminent).fixedSize()
+        } else if case .error(_, .auth) = model.syncState {
+            if let showAccounts {
+                Button(L("切回原账号"), action: showAccounts).buttonStyle(.borderedProminent).fixedSize()
+            } else {
+                Text(L("请切回此保险箱原先绑定的云账号。")).font(.caption).foregroundStyle(.secondary)
+            }
+        } else if let unavailable = model.syncAvailabilityIssue(for: service), !needsDriveLogin {
+            let serviceConfigured = (service == .cloudKit && model.cloud != nil) || (service == .googleDrive && model.googleDrive != nil)
+            HStack(spacing: 6) {
+                Text(unavailable).font(.caption).foregroundStyle(.secondary)
+                if serviceConfigured, let showAccounts, model.vaultSyncBackend != nil {
+                    Button(L("切回原账号"), action: showAccounts).fixedSize()
+                }
+            }
+        } else if service == .cloudKit, model.iCloudServiceState == .signedOut {
+            HStack(spacing: 6) {
+                Button(L("打开系统设置…")) {
+                    systemSettingsOpenFailed = !CloudSystemSettings.openAppleID()
+                }
+                .buttonStyle(.borderedProminent).fixedSize()
+                VaultIconAction(L("重新检查"), systemImage: "arrow.clockwise") {
+                    Task { await model.refreshICloudAccount() }
+                }
+            }
+        } else if case .error(_, .quota) = model.syncState {
+            Button(L("释放云端空间后重试")) { sync(session, backend: service, enable: !enabled) }
+                .buttonStyle(.borderedProminent).fixedSize()
+        } else if needsDriveLogin {
+            driveLoginButton(session, enable: !enabled).buttonStyle(.borderedProminent).fixedSize()
+        } else {
+            let action = !enabled ? L("恢复同步") : (syncFailed ? L("重试同步") : L("立即同步"))
+            Button(action) { sync(session, backend: service, enable: !enabled) }
+                .buttonStyle(.borderedProminent).fixedSize()
+        }
+    }
+
+    private func macAdvancedCard(_ session: Session) -> some View {
+        let canMigrate = model.vaultSyncBackend != nil
+            && model.vaultSyncPresentation != .attention
+            && model.vaultSyncSummary?.migration == nil
+            && model.vaultSyncSummary?.removalPending != true
+        let canRemove = model.vaultSyncSummary?.removalPending != true && model.cloudCopyTarget != nil
+        return CollapsiblePanelCard(title: L("管理与高级选项"), isExpanded: $advancedExpanded) {
+            CloudShortID(id: session.box.id)
+                .padding(.vertical, 10)
+            if canMigrate, let source = model.vaultSyncBackend {
+                let target: SyncBackendKind = source == .cloudKit ? .googleDrive : .cloudKit
+                Divider()
+                DisclosureGroup(L("更换同步服务…")) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        migrationContent(from: source, to: target, session: session)
+                    }
+                    .padding(.top, 4)
+                }
+                .font(.callout)
+                .padding(.vertical, 10)
+            }
+            if canRemove, let target = model.cloudCopyTarget {
+                Divider()
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L("删除云端副本")).font(.callout.weight(.medium))
+                        Text(L("永久删除云端数据，本机保险箱保留。")).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button(L("删除云端副本…"), role: .destructive) { removal = target }
+                        .fixedSize()
+                }
+                .padding(.vertical, 10)
+            }
+        }
+    }
+
+    @ViewBuilder private var macStatusFeedback: some View {
+        if (removed || model.cloudCopyRecovery == .removed), model.vaultSyncSummary == nil, problem == nil {
+            macNoticeCard(L("云端副本已移除。本机保险箱已保留，同步未开启。"),
+                          symbol: "checkmark.circle", tint: VaultPalette.success)
+        } else if model.vaultSyncSettingsError == nil,
+                  let status = problem ?? (model.vaultSyncPresentation == .attention ? model.syncStatusText : nil) {
+            if problem != nil || syncFailed || model.syncState.formatIssue != nil {
+                macNoticeCard(status, symbol: "exclamationmark.triangle", tint: VaultPalette.danger)
+            } else {
+                Text(status).font(.callout).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func macCard<Content: View>(tint: Color? = nil, @ViewBuilder _ content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 10, content: content)
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .vaultInsetPanel(tint: tint)
+    }
+
+    private func macNoticeCard(_ message: String, symbol: String, tint: Color) -> some View {
+        Label(message, systemImage: symbol)
+            .font(.callout)
+            .foregroundStyle(tint == VaultPalette.info ? Color.primary : tint)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .vaultInsetPanel(tint: tint)
+    }
+    #endif
+
+    @ViewBuilder private func removalRecoveryContent(_ session: Session) -> some View {
+        if model.cloudCopyRecovery == .changed {
+            Label(L("发现新更改。新增或未知的云端对象已保留；原删除任务不能继续。"),
+                  systemImage: "exclamationmark.triangle")
+                .fixedSize(horizontal: false, vertical: true)
+        } else if model.cloudCopyRecovery == .remaining, let target = model.cloudCopyTarget {
+            Text(L("原删除范围内仍有残留。本箱同步保持暂停。"))
+            Button(L("继续清理…"), role: .destructive) { removal = target }
+        } else {
+            Text(L("删除结果未知。本箱同步已暂停；连回原账号后自动核对。"))
+        }
+        if let showAccounts, model.syncState.requiresCloudAccount ||
+            model.syncAvailabilityIssue(for: model.activeSyncBackend) != nil {
+            Button(L("切回原账号"), action: showAccounts)
+        } else {
+            Button(L("重新核对")) { Task { await model.synchronize(session, manual: true) } }
+            if model.cloudCopyRecovery == .changed, let target = model.cloudCopyTarget {
+                Button(L("停止删除…")) { stoppingRemoval = target }
+            } else if let target = model.cloudCopyTarget {
+                Button(L("取消删除并恢复同步")) {
+                    Task {
+                        do { try await model.cancelCloudCopyRemoval(target); problem = nil }
+                        catch { problem = L(error) }
+                    }
+                }
             }
         }
     }

@@ -145,5 +145,36 @@ final class SSHAgentSetupTests: XCTestCase {
 
         XCTAssertTrue(DeveloperSetupSnippets.isInApplicationsFolder(URL(fileURLWithPath: "/Applications/ZeroVault.app")))
         XCTAssertFalse(DeveloperSetupSnippets.isInApplicationsFolder(URL(fileURLWithPath: "/tmp/ZeroVault.app")))
+
+        let vscodeText = try XCTUnwrap(DeveloperSetupSnippets.vscodeMCPJSON(executablePath: devPath))
+        let vscodeDecoded = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(vscodeText.utf8)) as? [String: Any])
+        let serversDict = try XCTUnwrap(vscodeDecoded["servers"] as? [String: Any])
+        let vscodeZV = try XCTUnwrap(serversDict["zerovault"] as? [String: Any])
+        XCTAssertEqual(vscodeZV["type"] as? String, "stdio")
+        XCTAssertEqual(vscodeZV["command"] as? String, devPath)
+        XCTAssertEqual(vscodeZV["args"] as? [String], ["mcp"])
+
+        XCTAssertEqual(DeveloperSetupSnippets.addLocalBinToPathCommand(),
+                       #"echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc"#)
+        XCTAssertEqual(DeveloperSetupSnippets.sshHostConfigSnippet(agent: agent, host: "github.com"),
+                       "Host github.com\n    IdentityAgent \"/tmp/Mock Agent/agent.sock\"")
+        XCTAssertNil(DeveloperSetupSnippets.sshHostConfigSnippet(agent: agent, host: "bad host"))
+        XCTAssertNil(DeveloperSetupSnippets.sshHostConfigSnippet(agent: agent, host: " "))
+        XCTAssertEqual(DeveloperSetupSnippets.sshExportCommand(agent: agent),
+                       "export SSH_AUTH_SOCK='/tmp/Mock Agent/agent.sock'")
+        XCTAssertEqual(DeveloperSetupSnippets.sshVerifyCommand(agent: agent),
+                       "SSH_AUTH_SOCK='/tmp/Mock Agent/agent.sock' /usr/bin/ssh-add -L")
+        XCTAssertEqual(DeveloperSetupSnippets.sshQuickCommand(vaultName: "Work's Vault", keyTitle: "deploy"),
+                       "zv ssh --vault 'Work'\\''s Vault' --key 'deploy' user@example.invalid")
+        XCTAssertEqual(DeveloperSetupSnippets.sshQuickCommand(vaultName: nil, keyTitle: nil),
+                       "zv ssh --vault DefaultVault --key deploy user@example.invalid")
+        XCTAssertEqual(DeveloperSetupSnippets.cliQuickRunCommand(vaultName: "Work", setName: "staging"),
+                       "zv run --vault 'Work' --set 'staging' -- your-command")
+        XCTAssertEqual(DeveloperSetupSnippets.cliQuickRunCommand(vaultName: nil, setName: nil),
+                       "zv run --vault Work --set dev -- your-command")
+        XCTAssertEqual(DeveloperSetupSnippets.mcpProjectTomlExample(vaultName: "Work \"A\"", envSetName: "dev env", sshKeyName: "id\\work"),
+                       "vault = \"Work \\\"A\\\"\"\nssh_key = [\"id\\\\work\"]\n\n[mcp.credentials]\n\"dev env\" = [\"APP_MODE\"]")
+        XCTAssertEqual(DeveloperSetupSnippets.mcpProjectTomlExample(vaultName: nil, envSetName: nil, sshKeyName: nil),
+                       "vault = \"Work\"\nssh_key = [\"work-ssh\"]\n\n[mcp.credentials]\ndev = [\"APP_MODE\"]")
     }
 }

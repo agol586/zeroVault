@@ -18,6 +18,22 @@
 			<string>%d variables</string>
 		</dict>
 	</dict>
+	<key>已就绪 %d 把密钥 · 每次签名均需本机确认，私钥不离开保险箱。</key>
+	<dict>
+		<key>NSStringLocalizedFormatKey</key>
+		<string>%#@count@</string>
+		<key>count</key>
+		<dict>
+			<key>NSStringFormatSpecTypeKey</key>
+			<string>NSStringPluralRuleType</string>
+			<key>NSStringFormatValueTypeKey</key>
+			<string>d</string>
+			<key>one</key>
+			<string>%d key ready · Every signature requires local approval; private keys never leave your vault.</string>
+			<key>other</key>
+			<string>%d keys ready · Every signature requires local approval; private keys never leave your vault.</string>
+		</dict>
+	</dict>
 	<key>%d 个条目</key>
 	<dict>
 		<key>NSStringLocalizedFormatKey</key>

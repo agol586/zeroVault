@@ -652,6 +652,24 @@ enum DeveloperSetupSnippets {
         return String(data: data, encoding: .utf8)
     }
 
+    static func vscodeMCPJSON(executablePath: String, prettyPrinted: Bool = true) -> String? {
+        let payload: [String: Any] = [
+            "servers": [
+                "zerovault": [
+                    "type": "stdio",
+                    "command": executablePath,
+                    "args": ["mcp"]
+                ]
+            ]
+        ]
+        var options: JSONSerialization.WritingOptions = [.sortedKeys, .withoutEscapingSlashes]
+        if prettyPrinted { options.insert(.prettyPrinted) }
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: options) else {
+            return nil
+        }
+        return String(data: data, encoding: .utf8)
+    }
+
     static func claudeCodeCommand(executablePath: String) -> String {
         "claude mcp add zerovault -- \(shellQuoted(executablePath)) mcp"
     }
@@ -662,6 +680,89 @@ enum DeveloperSetupSnippets {
 
     static func installCLICommand(executablePath: String) -> String {
         "mkdir -p ~/.local/bin && ln -sf \(shellQuoted(executablePath)) ~/.local/bin/zv"
+    }
+
+    static func addLocalBinToPathCommand() -> String {
+        #"echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc"#
+    }
+
+    static func sshHostConfigSnippet(agent: URL, host: String) -> String? {
+        guard agent.isFileURL else { return nil }
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.contains("${"),
+              trimmed.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil
+        else { return nil }
+        let socket = agent.path(percentEncoded: false)
+        guard !socket.trimmingCharacters(in: .whitespaces).isEmpty,
+              !socket.contains("${"),
+              socket.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil
+        else { return nil }
+        let escapedSocket = socket
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "%", with: "%%")
+        return "Host \(trimmed)\n    IdentityAgent \"\(escapedSocket)\""
+    }
+
+    static func sshExportCommand(agent: URL) -> String {
+        "export SSH_AUTH_SOCK=\(shellQuoted(agent.path))"
+    }
+
+    static func sshVerifyCommand(agent: URL) -> String {
+        "SSH_AUTH_SOCK=\(shellQuoted(agent.path)) /usr/bin/ssh-add -L"
+    }
+
+    static func sshQuickCommand(vaultName: String?, keyTitle: String?) -> String {
+        let vault = cleanSingleLine(vaultName) ?? "DefaultVault"
+        let key = cleanSingleLine(keyTitle) ?? "deploy"
+        if cleanSingleLine(vaultName) != nil, cleanSingleLine(keyTitle) != nil {
+            return "zv ssh --vault \(shellQuoted(vault)) --key \(shellQuoted(key)) user@example.invalid"
+        }
+        return "zv ssh --vault DefaultVault --key deploy user@example.invalid"
+    }
+
+    static func cliQuickRunCommand(vaultName: String?, setName: String?) -> String {
+        if let vault = cleanSingleLine(vaultName), let set = cleanSingleLine(setName) {
+            return "zv run --vault \(shellQuoted(vault)) --set \(shellQuoted(set)) -- your-command"
+        }
+        return "zv run --vault Work --set dev -- your-command"
+    }
+
+    static func mcpProjectTomlExample(vaultName: String?, envSetName: String?, sshKeyName: String?) -> String {
+        let vault = cleanSingleLine(vaultName) ?? "Work"
+        let envSet = cleanSingleLine(envSetName) ?? "dev"
+        let sshKey = cleanSingleLine(sshKeyName) ?? "work-ssh"
+        var lines = ["vault = \(tomlString(vault))"]
+        lines.append("ssh_key = [\(tomlString(sshKey))]")
+        lines.append("")
+        lines.append("[mcp.credentials]")
+        lines.append("\(tomlKey(envSet)) = [\"APP_MODE\"]")
+        return lines.joined(separator: "\n")
+    }
+
+    static func shellCompletionCommand() -> String {
+        "source <(zv completion zsh)"
+    }
+
+    private static func cleanSingleLine(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              trimmed.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil
+        else { return nil }
+        return trimmed
+    }
+
+    private static func tomlString(_ value: String) -> String {
+        let escaped = value
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        return "\"\(escaped)\""
+    }
+
+    private static func tomlKey(_ value: String) -> String {
+        if value.wholeMatch(of: #/[A-Za-z0-9_-]+/#) != nil { return value }
+        return tomlString(value)
     }
 
     static func isInApplicationsFolder(_ bundleURL: URL) -> Bool {
@@ -677,11 +778,157 @@ enum DeveloperSetupSnippets {
     }
 }
 
+private struct SetupStepCard<Trailing: View, Content: View>: View {
+    let number: Int
+    let title: String
+    var subtitle: String? = nil
+    @ViewBuilder var trailing: () -> Trailing
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(alignment: .top, spacing: 10) {
+                Text(number.formatted())
+                    .font(.caption.weight(.bold).monospacedDigit())
+                    .foregroundStyle(.white)
+                    .frame(width: 21, height: 21)
+                    .background(VaultPalette.steel, in: Circle())
+                    .padding(.top, 1)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(.headline).accessibilityAddTraits(.isHeader)
+                    if let subtitle {
+                        Text(subtitle).font(.callout).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                trailing()
+            }
+            content()
+        }
+        .padding(13)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .vaultInsetPanel()
+    }
+}
+
+extension SetupStepCard where Trailing == EmptyView {
+    init(number: Int, title: String, subtitle: String? = nil, @ViewBuilder content: @escaping () -> Content) {
+        self.init(number: number, title: title, subtitle: subtitle, trailing: { EmptyView() }, content: content)
+    }
+}
+
+struct CollapsiblePanelCard<Content: View>: View {
+    let title: String
+    @Binding var isExpanded: Bool
+    @ViewBuilder var content: () -> Content
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(VaultMotion.snappy(reduceMotion: reduceMotion)) {
+                    isExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                        .frame(width: 12)
+                        .accessibilityHidden(true)
+                    Text(title).font(.callout.weight(.medium))
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 14).padding(.vertical, 11)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(isExpanded ? L("已展开") : L("已收起"))
+            if isExpanded {
+                Divider()
+                VStack(alignment: .leading, spacing: 0, content: content)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 4)
+            }
+        }
+        .vaultInsetPanel()
+    }
+}
+
+private struct CommandSnippetCard: View {
+    let value: String
+    var copyLabel: String = L("复制命令")
+    var label: String? = nil
+    var caption: String? = nil
+
+    private var prefersInlineAction: Bool {
+        caption == nil && value.split(separator: "\n", omittingEmptySubsequences: false).count <= 2
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if let label {
+                Text(label).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            }
+            Group {
+                if prefersInlineAction {
+                    HStack(alignment: .center, spacing: 10) {
+                        codeContent
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        copyButton
+                    }
+                } else {
+                    VStack(alignment: .leading, spacing: 7) {
+                        codeContent
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        HStack(spacing: 8) {
+                            if let caption {
+                                Text(caption).font(.caption).foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 0)
+                            copyButton
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 11).padding(.vertical, 8)
+            .background(VaultPalette.detail, in: RoundedRectangle(cornerRadius: 8))
+            .overlay {
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(Color(nsColor: .separatorColor).opacity(0.75))
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+
+    private var copyButton: some View {
+        VaultCopyAction(copyLabel, color: VaultPalette.steel, labelSymbol: "doc.on.doc") {
+            NSPasteboard.general.writeLocalText(value) != nil
+        }
+        .controlSize(.small)
+        .fixedSize()
+    }
+
+    private var codeContent: some View {
+        Text(verbatim: value)
+            .font(.system(.callout, design: .monospaced))
+            .foregroundStyle(.primary)
+            .textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
 private struct SetupValue: View {
     let title: String
     let value: String
     var collapsedPreview: String? = nil
     let symbol: String
+    var caption: String? = nil
     var expandable = true
     @State private var expanded = false
 
@@ -689,7 +936,7 @@ private struct SetupValue: View {
         HStack(alignment: .center, spacing: 10) {
             Image(systemName: symbol).foregroundStyle(VaultPalette.steel)
                 .frame(width: 20).accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text(title).fontWeight(.medium)
                     .contentShape(Rectangle())
                     .onTapGesture { if expandable { expanded.toggle() } }
@@ -698,6 +945,10 @@ private struct SetupValue: View {
                     .lineLimit(expanded ? nil : 1).truncationMode(.middle)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled).help(value)
+                if let caption {
+                    Text(caption).font(.caption).foregroundStyle(.tertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             if expandable {
@@ -710,7 +961,7 @@ private struct SetupValue: View {
                 NSPasteboard.general.writeLocalText(value) != nil
             }
         }
-        .padding(.vertical, 11)
+        .padding(.vertical, 10)
     }
 }
 
@@ -719,10 +970,46 @@ struct DeveloperSettings: View {
         case ssh = "SSH", cli = "CLI", mcp = "MCP"
     }
 
+    private enum SSHConnectionMode: String, CaseIterable {
+        case sshConfig, terminal
+    }
+
+    private enum MCPClientPreset: String, CaseIterable {
+        case claudeCode, codex, cursor, claudeDesktop, antigravity, vscode
+
+        var title: String {
+            switch self {
+            case .claudeCode: "Claude Code"
+            case .codex: "Codex"
+            case .cursor: "Cursor"
+            case .claudeDesktop: "Claude Desktop"
+            case .antigravity: "Antigravity"
+            case .vscode: "VS Code"
+            }
+        }
+
+        var configPath: String? {
+            switch self {
+            case .cursor: "~/.cursor/mcp.json"
+            case .claudeDesktop: "~/Library/Application Support/Claude/claude_desktop_config.json"
+            case .vscode: ".vscode/mcp.json"
+            case .claudeCode, .codex, .antigravity: nil
+            }
+        }
+    }
+
     @ObservedObject var model: VaultWorkspace
     @Environment(\.dismiss) private var dismiss
     let showSSHActivity: () -> Void
     @State var section: Section = .ssh
+    @State private var sshMode: SSHConnectionMode = .sshConfig
+    @State private var sshHost = "github.com"
+    @State private var mcpClient: MCPClientPreset = .claudeCode
+    @State private var detectedAgents: [String] = []
+    @State private var sshAdvancedExpanded = false
+    @State private var cliAdvancedExpanded = false
+    @State private var mcpAdvancedExpanded = false
+    @State private var mcpInstructionsExpanded = false
     @State private var choosingKnownHosts = false
     @State private var knownHostsSelection: (Session, DeveloperSockets)?
     @State private var knownHostsError: String?
@@ -731,35 +1018,44 @@ struct DeveloperSettings: View {
 
     private var executable: URL { Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/zv") }
 
+    private var firstSSHKeyTitle: String? {
+        guard model.session != nil else { return nil }
+        return model.heads.compactMap { revision -> String? in
+            guard let entry = revision.value, entry.kind == .ssh else { return nil }
+            let trimmed = entry.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }.sorted().first
+    }
+
+    private var firstEnvSetTitle: String? {
+        guard model.session != nil else { return nil }
+        return model.heads.compactMap { revision -> String? in
+            guard let entry = revision.value, entry.kind == .environment else { return nil }
+            let trimmed = entry.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }.sorted().first
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            VStack(spacing: 16) {
-                HStack {
-                    VaultHeading(title: L("接入方式"), subtitle: L("本机 SSH、CLI 与 MCP 代理"),
+            VStack(spacing: 12) {
+                HStack(alignment: .center, spacing: 12) {
+                    VaultHeading(title: L("接入方式"), subtitle: L("让终端和 AI 工具安全使用保险箱凭证"),
                                  symbol: "terminal", color: VaultPalette.steel)
                         .lineLimit(1).truncationMode(.middle)
-                    if model.sockets == nil {
-                        VaultBadge(title: model.agentStatusLabel, symbol: model.agentStartupError == nil ? "circle" : "exclamationmark.triangle")
-                    } else {
-                        VaultBadge(title: L("代理运行中"), symbol: "checkmark.circle.fill",
-                                   foreground: VaultPalette.success, tint: VaultPalette.success)
+                    Picker(L("接入方式"), selection: $section) {
+                        ForEach(Section.allCases, id: \.self) { section in
+                            Text(verbatim: section.rawValue).tag(section)
+                        }
                     }
+                    .labelsHidden().pickerStyle(.segmented).frame(width: 210)
+                    .accessibilityIdentifier("setup.section")
                 }
-                Picker(L("接入方式"), selection: $section) {
-                    ForEach(Section.allCases, id: \.self) { section in
-                        Text(verbatim: section.rawValue).tag(section)
-                    }
-                }
-                .labelsHidden().pickerStyle(.segmented).accessibilityIdentifier("setup.section")
+                agentStatusBanner
             }
-            .padding(.horizontal, 22).padding(.top, 20).padding(.bottom, 14)
+            .padding(.horizontal, 22).padding(.top, 18).padding(.bottom, 12)
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    if let error = model.agentStartupError { warning(error) }
-                    if model.session == nil {
-                        Text(L("无需解锁即可配置连接。使用凭证前，请解锁目标保险箱。"))
-                            .font(.callout).foregroundStyle(.secondary)
-                    }
+                VStack(alignment: .leading, spacing: 12) {
                     switch section {
                     case .ssh: ssh
                     case .cli: cli
@@ -776,6 +1072,14 @@ struct DeveloperSettings: View {
         .serviceSheetSize(width: 720, height: 650)
         .scrollBounceBehavior(.basedOnSize)
         .background(VaultPalette.detail)
+        .onAppear {
+            detectedAgents = [("Secretive", "com.maxgoedjen.Secretive.Host"), ("1Password", "com.1password.1password")]
+                .compactMap { name, id in NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) == nil ? nil : name }
+            if model.sshIdentityFiles != nil || model.hasSSHKnownHosts
+                || model.sshIdentityFilesError != nil || knownHostsError != nil {
+                sshAdvancedExpanded = true
+            }
+        }
         .fileImporter(isPresented: $choosingKnownHosts, allowedContentTypes: [.data]) { result in
             guard let (session, agent) = knownHostsSelection else { return }
             knownHostsSelection = nil
@@ -793,10 +1097,37 @@ struct DeveloperSettings: View {
         }
     }
 
-    private var footer: some View {
+    @ViewBuilder private var agentStatusBanner: some View {
+        let running = model.sockets != nil
+        let failed = model.agentStartupError != nil
+        let tint: Color = running ? VaultPalette.success : (failed ? VaultPalette.warning : VaultPalette.steel)
+        let symbol = running ? "checkmark.circle.fill" : (failed ? "exclamationmark.triangle.fill" : "power.circle")
+        let title = running ? L("本机代理运行中") : (failed ? L("本机代理启动失败") : L("本机代理未启动"))
+        let detail: String = {
+            if let error = model.agentStartupError { return error }
+            if running {
+                if let active = model.session {
+                    return L("当前保险箱：「%@」 · 可接收 SSH、CLI 与 MCP 请求", active.box.name)
+                }
+                return L("可先配置客户端；使用凭证前请解锁保险箱")
+            }
+            return L("启动后，终端和 AI 工具才能请求签名或凭证。")
+        }()
         HStack(spacing: 12) {
-            if model.sockets != nil {
-                Button(L("停止代理…")) { confirmingStop = true }
+            Image(systemName: symbol)
+                .font(.title3)
+                .foregroundStyle(tint)
+                .frame(width: 24)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.callout.weight(.semibold))
+                Text(detail).font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if running {
+                Button(L("停止…")) { confirmingStop = true }
+                    .fixedSize()
                     .confirmationDialog(L("停止本机代理？"), isPresented: $confirmingStop,
                                         titleVisibility: .visible) {
                         Button(L("停止代理"), role: .destructive) { model.stopSockets() }
@@ -805,9 +1136,17 @@ struct DeveloperSettings: View {
                         Text(L("将断开所有保险箱的代理连接并取消待处理请求。保险箱保持解锁，启动偏好不变。"))
                     }
             } else {
-                Button(model.agentStartupError == nil ? L("启动本机代理") : L("重试")) { model.startSockets() }
+                Button(failed ? L("重试") : L("启动本机代理")) { model.startSockets() }
                     .buttonStyle(.borderedProminent)
+                    .fixedSize()
             }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 10)
+        .vaultInsetPanel(tint: tint)
+    }
+
+    private var footer: some View {
+        HStack(spacing: 12) {
             Toggle(L("随 ZeroVault 启动"), isOn: $startOnLaunch)
                 .toggleStyle(.checkbox)
             Spacer()
@@ -819,7 +1158,7 @@ struct DeveloperSettings: View {
             }
             Button(L("完成")) { dismiss() }.keyboardShortcut(.cancelAction)
         }
-        .padding(.horizontal, 22).padding(.vertical, 14)
+        .padding(.horizontal, 22).padding(.vertical, 12)
     }
 
     private func warning(_ message: String) -> some View {
@@ -828,9 +1167,11 @@ struct DeveloperSettings: View {
             .fixedSize(horizontal: false, vertical: true)
     }
 
-    private func group(@ViewBuilder _ content: () -> some View) -> some View {
-        VStack(alignment: .leading, spacing: 0, content: content)
-            .padding(.horizontal, 14).vaultInsetPanel()
+    private func warningBanner(_ message: String) -> some View {
+        warning(message)
+            .padding(.horizontal, 14).padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .vaultInsetPanel(tint: VaultPalette.warning)
     }
 
     private func option(_ title: String, _ hint: String, symbol: String,
@@ -846,28 +1187,141 @@ struct DeveloperSettings: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             actions()
         }
-        .padding(.vertical, 12)
+        .padding(.vertical, 10)
+    }
+
+    private func hostPresetChip(_ host: String) -> some View {
+        let selected = sshHost.trimmingCharacters(in: .whitespacesAndNewlines) == host
+        return Button {
+            sshHost = host
+        } label: {
+            Text(verbatim: host)
+                .font(.caption.weight(selected ? .semibold : .medium))
+                .foregroundStyle(selected ? Color.white : Color.primary)
+                .padding(.horizontal, 9).padding(.vertical, 4)
+                .background(selected ? VaultPalette.accent : Color.secondary.opacity(0.14), in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func mcpClientChip(_ preset: MCPClientPreset) -> some View {
+        let selected = mcpClient == preset
+        return Button {
+            mcpClient = preset
+        } label: {
+            Text(verbatim: preset.title)
+                .font(.caption.weight(selected ? .semibold : .medium))
+                .foregroundStyle(selected ? Color.white : Color.primary)
+                .padding(.horizontal, 10).padding(.vertical, 5)
+                .background(selected ? VaultPalette.accent : Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 7))
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     @ViewBuilder private var ssh: some View {
         let agentURL = model.sockets?.agentURL ?? VaultWorkspace.agentDirectory.appendingPathComponent("agent.sock")
-        HStack {
-            Text(L("SSH 代理")).font(.headline)
-            Spacer()
-            if model.session != nil {
-                Button(L("查看 SSH 签名历史"), action: showSSHActivity).buttonStyle(.link)
+        if let active = model.session {
+            let readyCount = VaultStore.sshAgentIdentities(model.heads, boxName: active.box.name).count
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(alignment: .center, spacing: 10) {
+                    Text(L("向本机 SSH 客户端提供「%@」的密钥", active.box.name))
+                        .font(.callout.weight(.medium))
+                        .lineLimit(1).truncationMode(.middle)
+                    Toggle(L("向本机 SSH 客户端提供「%@」的密钥", active.box.name),
+                           isOn: Binding(get: { model.allowsOrdinarySSH }, set: { model.setOrdinarySSH($0, for: active) }))
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                    Spacer(minLength: 0)
+                    Button(L("签名历史"), action: showSSHActivity)
+                        .buttonStyle(.link)
+                        .fixedSize()
+                }
+                if readyCount > 0 {
+                    Label(L("已就绪 %d 把密钥 · 每次签名均需本机确认，私钥不离开保险箱。", readyCount),
+                          systemImage: "checkmark.shield")
+                        .font(.caption).foregroundStyle(VaultPalette.teal)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if !model.hasSkippedSSHKeys {
+                    Text(L("当前保险箱暂无可用 SSH 密钥。在保险箱中新建或导入 SSH 密钥即可使用。"))
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if model.hasSkippedSSHKeys {
+                    warning(L("部分 SSH 密钥未列出。请检查密钥和证书是否有效、是否有重复公钥或未解决的版本冲突。"))
+                }
+            }
+            .padding(13).frame(maxWidth: .infinity, alignment: .leading).vaultInsetPanel()
+        } else {
+            Label(L("保险箱已锁定。你可以先完成下方配置；实际 SSH 登录或 Git 签名时请先解锁目标保险箱。"),
+                  systemImage: "lock")
+                .font(.callout).foregroundStyle(.secondary)
+                .padding(12).frame(maxWidth: .infinity, alignment: .leading).vaultInsetPanel()
+        }
+
+        SetupStepCard(number: 1, title: L("选择 SSH 接入方式")) {
+            Picker(L("选择 SSH 接入方式"), selection: $sshMode) {
+                Text(L("SSH 配置文件（推荐）")).tag(SSHConnectionMode.sshConfig)
+                Text(L("临时终端使用")).tag(SSHConnectionMode.terminal)
+            }
+            .labelsHidden().pickerStyle(.segmented)
+            if sshMode == .sshConfig {
+                if !detectedAgents.isEmpty {
+                    VaultBadge(title: L("已检测到 %@，按主机配置可与之安全共存", detectedAgents.joined(separator: " / ")),
+                               symbol: "checkmark.circle", foreground: VaultPalette.teal, tint: VaultPalette.teal, wrap: true)
+                }
+                HStack(spacing: 8) {
+                    Text(L("目标主机")).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                    hostPresetChip("github.com")
+                    hostPresetChip("gitlab.com")
+                    TextField(L("自定义主机，如 server.example.com"), text: $sshHost)
+                        .textFieldStyle(.roundedBorder)
+                        .controlSize(.small)
+                        .font(.callout.monospaced())
+                        .vaultPlainTextInput()
+                        .frame(minWidth: 160, maxWidth: 240)
+                }
+                Text(L("添加到 ~/.ssh/config（放在 Host * 之前）："))
+                    .font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let snippet = DeveloperSetupSnippets.sshHostConfigSnippet(agent: agentURL, host: sshHost)
+                    ?? SSHAgentSetup.snippet(agent: agentURL) {
+                    CommandSnippetCard(value: snippet, copyLabel: L("复制 SSH 配置"))
+                }
+                Text(L("如需配置 GitHub 多账号或 Git 提交签名，请打开对应 SSH 密钥详情页一键复制。"))
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text(L("无需修改 SSH 配置文件：用 zv ssh 单次连接，或在当前终端临时指定代理："))
+                    .font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                CommandSnippetCard(
+                    value: DeveloperSetupSnippets.sshQuickCommand(vaultName: model.session?.box.name, keyTitle: firstSSHKeyTitle),
+                    copyLabel: L("复制命令"),
+                    label: L("单次连接（推荐）")
+                )
+                CommandSnippetCard(
+                    value: DeveloperSetupSnippets.sshExportCommand(agent: agentURL),
+                    copyLabel: L("复制导出命令"),
+                    label: L("当前终端临时启用")
+                )
             }
         }
-        if let active = model.session {
-            Toggle(L("在普通 SSH 代理中提供「%@」的身份", active.box.name),
-                   isOn: Binding(get: { model.allowsOrdinarySSH }, set: { model.setOrdinarySSH($0, for: active) }))
-            Text(L("本机客户端可枚举已解锁箱的可用公钥。重复身份不会列出，请关闭其中一个箱的身份或使用限钥代理。"))
+
+        SetupStepCard(number: 2, title: L("验证连接是否生效")) {
+            Text(L("启动代理并解锁保险箱后，在终端运行下方命令，列出公钥即表示接入成功："))
                 .font(.callout).foregroundStyle(.secondary)
-        } else {
-            Text(L("请先选择并解锁目标保险箱，再运行 Git 或 SSH。全锁后需重新解锁才能选钥。"))
-                .font(.callout).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if model.sockets == nil {
+                Label(L("请先点击上方「启动本机代理」，否则该命令无法连接。"), systemImage: "info.circle")
+                    .font(.caption).foregroundStyle(VaultPalette.warning)
+            }
+            CommandSnippetCard(value: DeveloperSetupSnippets.sshVerifyCommand(agent: agentURL),
+                               copyLabel: L("复制验证命令"))
         }
-        group {
+
+        CollapsiblePanelCard(title: L("进阶选项（选钥文件、known_hosts、代理路径）"), isExpanded: $sshAdvancedExpanded) {
             option(L("OpenSSH 密钥选择文件"),
                    model.sshIdentityFiles == nil ? L("为不同主机指定 SSH 密钥。") : L("在 SSH 私钥详情中复制公钥和证书路径。"),
                    symbol: "key") {
@@ -877,7 +1331,7 @@ struct DeveloperSettings: View {
                 .disabled(!model.allowsOrdinarySSH || model.sockets == nil)
                 .accessibilityLabel(model.sshIdentityFiles == nil ? L("生成 OpenSSH 选钥文件") : L("清除 OpenSSH 选钥文件"))
             }
-            if let error = model.sshIdentityFilesError { warning(error).padding(.bottom, 10) }
+            if let error = model.sshIdentityFilesError { warning(error).padding(.bottom, 8) }
             Divider()
             option(L("已知主机"),
                    model.hasSSHKnownHosts ? L("已载入，停止代理后自动清除。") : L("载入 known_hosts 以识别签名请求中的主机。"),
@@ -894,66 +1348,167 @@ struct DeveloperSettings: View {
                         .accessibilityLabel(L("清除已载入的 known_hosts"))
                 }
             }
-            if let knownHostsError { warning(knownHostsError).padding(.bottom, 10) }
+            if let knownHostsError { warning(knownHostsError).padding(.bottom, 8) }
             Divider()
             SetupValue(title: "SSH_AUTH_SOCK", value: agentURL.path, symbol: "point.3.connected.trianglepath.dotted")
-        }
-        if model.hasSkippedSSHKeys {
-            warning(L("部分 SSH 密钥未列出。请检查密钥和证书是否有效、是否有重复公钥或未解决的版本冲突。"))
-        }
-        SSHAgentGuide(agent: agentURL)
-        if model.sockets == nil {
-            Label(L("SSH 签名逐次验证，不保留可复用的签名授权。"), systemImage: "signature")
-                .font(.callout).foregroundStyle(VaultPalette.teal)
         }
     }
 
     @ViewBuilder private var cli: some View {
-        Text(L("在终端中使用 zv")).font(.headline)
-        group {
-            SetupValue(title: L("安装 zv 到 ~/.local/bin"), value: DeveloperSetupSnippets.installCLICommand(executablePath: executable.path), symbol: "square.and.arrow.down")
+        if !DeveloperSetupSnippets.isInApplicationsFolder(Bundle.main.bundleURL) {
+            warningBanner(L("建议先将 ZeroVault 移入「应用程序」文件夹，避免移动应用后命令路径失效。"))
+        }
+        SetupStepCard(number: 1, title: L("安装 zv 命令"),
+                      subtitle: L("在终端运行下方命令，将 zv 安装到 ~/.local/bin。")) {
+            CommandSnippetCard(value: DeveloperSetupSnippets.installCLICommand(executablePath: executable.path),
+                               copyLabel: L("复制安装命令"))
+            HStack(spacing: 8) {
+                Text(L("若终端提示 command not found: zv，可一键添加 PATH："))
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                VaultCopyAction(L("复制加入 PATH 命令"), color: VaultPalette.steel, labelSymbol: "doc.on.doc") {
+                    NSPasteboard.general.writeLocalText(DeveloperSetupSnippets.addLocalBinToPathCommand()) != nil
+                }
+                .controlSize(.small)
+                .fixedSize()
+            }
+        }
+        SetupStepCard(number: 2, title: L("检查连接"),
+                      subtitle: L("核对 zv 版本、本机代理与 SSH 环境是否就绪。")) {
+            CommandSnippetCard(value: "zv doctor", copyLabel: L("复制诊断命令"))
+        }
+        SetupStepCard(number: 3, title: L("在项目中使用")) {
+            CommandSnippetCard(value: "zv init", copyLabel: L("复制命令"),
+                               label: L("初始化项目声明（.zv.toml）"),
+                               caption: L("交互式选择保险箱、变量集和 SSH 密钥，安全生成项目配置。"))
+            CommandSnippetCard(
+                value: DeveloperSetupSnippets.cliQuickRunCommand(vaultName: model.session?.box.name, setName: firstEnvSetTitle),
+                copyLabel: L("复制示例"),
+                label: L("向命令注入获批环境变量")
+            )
+            Label(L("首次读取变量需本机确认，授权范围随时可在「访问管理」撤销。"), systemImage: "lock.shield")
+                .font(.caption).foregroundStyle(VaultPalette.teal)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        CollapsiblePanelCard(title: L("手动配置与路径详情"), isExpanded: $cliAdvancedExpanded) {
+            SetupValue(title: L("添加到 PATH 的目录"), value: executable.deletingLastPathComponent().path, symbol: "folder")
             Divider()
             SetupValue(title: L("zv 命令"), value: executable.path, symbol: "terminal")
             Divider()
-            SetupValue(title: L("添加到 PATH 的目录"), value: executable.deletingLastPathComponent().path, symbol: "folder")
-            Divider()
             let endpoint = model.sockets?.cliURL ?? VaultWorkspace.agentDirectory.appendingPathComponent("cli.sock")
-            SetupValue(title: "ZV_SOCKET", value: endpoint.path, symbol: "point.3.connected.trianglepath.dotted")
+            SetupValue(title: "ZV_SOCKET", value: endpoint.path,
+                       symbol: "point.3.connected.trianglepath.dotted",
+                       caption: L("仅自定义连接路径时需要，默认无需设置。"))
+            Divider()
+            SetupValue(title: L("Shell 命令补全（zsh）"), value: DeveloperSetupSnippets.shellCompletionCommand(),
+                       symbol: "text.badge.checkmark", expandable: false)
         }
-        Text(L("运行上方安装命令（确保 ~/.local/bin 在 PATH 中），或直接将上方目录加入 PATH。然后在终端运行 zv doctor 检查连接。只有自定义连接路径时才需设置 ZV_SOCKET。"))
-            .font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
-        Label(L("首次授权读取变量需要本机验证。之后的命令只有在授权范围内才能复用权限。"), systemImage: "lock.shield")
-            .font(.callout).foregroundStyle(VaultPalette.teal)
     }
 
     @ViewBuilder private var mcp: some View {
-        Text(L("连接 MCP 客户端")).font(.headline)
         if !DeveloperSetupSnippets.isInApplicationsFolder(Bundle.main.bundleURL) {
-            warning(L("建议先将 ZeroVault 移入「应用程序」文件夹，再复制客户端配置，避免移动应用后连接失效。"))
+            warningBanner(L("建议先将 ZeroVault 移入「应用程序」文件夹，避免移动应用后命令路径失效。"))
         }
-        group {
-            if let configJSON = DeveloperSetupSnippets.mcpJSON(executablePath: executable.path) {
-                SetupValue(title: L("通用 MCP 配置（Cursor / Antigravity / Claude Desktop）"),
-                           value: configJSON,
-                           collapsedPreview: DeveloperSetupSnippets.mcpJSON(executablePath: executable.path, prettyPrinted: false),
-                           symbol: "curlybraces")
-                Divider()
+        SetupStepCard(number: 1, title: L("选择 AI 客户端并复制配置")) {
+            VaultBadgeFlow {
+                ForEach(MCPClientPreset.allCases, id: \.self) { preset in
+                    mcpClientChip(preset)
+                }
             }
-            SetupValue(title: L("Claude Code 命令"), value: DeveloperSetupSnippets.claudeCodeCommand(executablePath: executable.path), symbol: "terminal")
-            Divider()
-            SetupValue(title: L("Codex 命令"), value: DeveloperSetupSnippets.codexCommand(executablePath: executable.path), symbol: "terminal")
-            Divider()
-            SetupValue(title: L("Agent 项目指令"), value: DeveloperSetupSnippets.mcpInstructions, symbol: "text.document")
+            switch mcpClient {
+            case .claudeCode:
+                Text(L("在终端运行下方命令，即可为 Claude Code 添加 ZeroVault MCP 服务："))
+                    .font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                CommandSnippetCard(value: DeveloperSetupSnippets.claudeCodeCommand(executablePath: executable.path),
+                                   copyLabel: L("复制命令"))
+            case .codex:
+                Text(L("在终端运行下方命令，即可为 Codex 添加 ZeroVault MCP 服务："))
+                    .font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                CommandSnippetCard(value: DeveloperSetupSnippets.codexCommand(executablePath: executable.path),
+                                   copyLabel: L("复制命令"))
+            case .cursor, .claudeDesktop, .antigravity:
+                if let path = mcpClient.configPath {
+                    HStack(spacing: 6) {
+                        Text(L("配置文件：%@", path))
+                            .font(.callout).foregroundStyle(.secondary)
+                            .lineLimit(1).truncationMode(.middle)
+                        VaultCopyAction(L("复制文件路径"), color: VaultPalette.steel) {
+                            NSPasteboard.general.writeLocalText(path) != nil
+                        }
+                        Spacer(minLength: 0)
+                    }
+                } else {
+                    Text(L("粘贴到 Antigravity 的 MCP 配置文件中，保存后重启客户端："))
+                        .font(.callout).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let configJSON = DeveloperSetupSnippets.mcpJSON(executablePath: executable.path) {
+                    CommandSnippetCard(value: configJSON, copyLabel: L("复制 JSON 配置"))
+                }
+            case .vscode:
+                HStack(spacing: 6) {
+                    Text(L("配置文件：%@", ".vscode/mcp.json"))
+                        .font(.callout).foregroundStyle(.secondary)
+                    VaultCopyAction(L("复制文件路径"), color: VaultPalette.steel) {
+                        NSPasteboard.general.writeLocalText(".vscode/mcp.json") != nil
+                    }
+                    Spacer(minLength: 0)
+                }
+                if let configJSON = DeveloperSetupSnippets.vscodeMCPJSON(executablePath: executable.path) {
+                    CommandSnippetCard(value: configJSON, copyLabel: L("复制 JSON 配置"))
+                }
+            }
         }
-        group {
+        SetupStepCard(number: 2, title: L("在项目中声明可用凭证（.zv.toml）"),
+                      subtitle: L("AI 只能申请项目 .zv.toml 中声明的凭证名称。可在条目详情页一键复制，或在终端运行 zv init。")) {
+            CommandSnippetCard(
+                value: DeveloperSetupSnippets.mcpProjectTomlExample(
+                    vaultName: model.session?.box.name,
+                    envSetName: firstEnvSetTitle,
+                    sshKeyName: firstSSHKeyTitle
+                ),
+                copyLabel: L("复制示例配置")
+            )
+        }
+        SetupStepCard(number: 3, title: L("Agent 使用规范（可选）"),
+                      subtitle: L("添加到项目指令文件（如 CLAUDE.md / AGENTS.md），引导模型规范调用且不索取明文。")) {
+            HStack(spacing: 10) {
+                VaultCopyAction(L("复制 Agent 指令"), color: VaultPalette.steel, labelSymbol: "doc.on.doc") {
+                    NSPasteboard.general.writeLocalText(DeveloperSetupSnippets.mcpInstructions) != nil
+                }
+                .controlSize(.small)
+                Button(mcpInstructionsExpanded ? L("收起预览") : L("预览指令全文")) {
+                    mcpInstructionsExpanded.toggle()
+                }
+                .buttonStyle(.link)
+                .font(.callout)
+                Spacer()
+            }
+            if mcpInstructionsExpanded {
+                Text(verbatim: DeveloperSetupSnippets.mcpInstructions)
+                    .font(.caption).foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(VaultPalette.detail, in: RoundedRectangle(cornerRadius: 8))
+            }
+        }
+        CollapsiblePanelCard(title: L("手动配置参数"), isExpanded: $mcpAdvancedExpanded) {
             SetupValue(title: L("命令"), value: executable.path, symbol: "terminal")
             Divider()
             SetupValue(title: L("启动参数"), value: "mcp", symbol: "chevron.left.forwardslash.chevron.right", expandable: false)
+            Divider()
+            SetupValue(title: L("精简环境参数（可选）"), value: "mcp --clean-env",
+                       symbol: "leaf", caption: L("不继承客户端环境变量，仅保留基础环境与获批变量。"), expandable: false)
         }
-        Text(L("复制上方对应客户端的配置即可接入。请在项目的 .zv.toml 中声明保险箱、环境变量集或 SSH 密钥（可在条目详情一键复制，或运行 zv init）。"))
-            .font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
-        Label(L("首次连接时，请在 ZeroVault 中核对项目目录和访问范围后再批准配对。"), systemImage: "checkmark.shield")
-            .font(.callout).foregroundStyle(VaultPalette.teal)
+        Label(L("首次连接需在 ZeroVault 核对项目目录与范围后批准配对；默认仅返回命令退出状态，不暴露明文变量。"),
+              systemImage: "checkmark.shield")
+            .font(.caption).foregroundStyle(VaultPalette.teal)
+            .fixedSize(horizontal: false, vertical: true)
     }
 }
 #endif
