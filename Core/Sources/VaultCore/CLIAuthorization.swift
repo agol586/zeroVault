@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 import LocalAuthentication
 
-public enum CLIApprovalDecision: String, Codable, Sendable { case deny, once, onceOutput, session, always, pair }
+public enum CLIApprovalDecision: String, Codable, Sendable { case deny, once, onceOutput, session, always }
 public enum CLIGrantTier: String, Codable, Sendable { case once, session, always }
 
 /// A failed audit never restores access that was already removed.
@@ -56,6 +56,8 @@ public struct CLIApprovalRequest: Identifiable, Sendable {
     public var directoryID: String?
     public var project: MCPProject?
     public var bridgePID: Int32?
+    public internal(set) var pairingClient: String?
+    public internal(set) var pairingKeys: [String: String] = [:]
     public var connection: MCPConnectionInfo?
     public var requestPreview: String?
     public var redact = false
@@ -65,13 +67,17 @@ public struct CLIApprovalRequest: Identifiable, Sendable {
     public internal(set) var hasMatchingGrant = false
     var repeatableCommand = false
     public var allowsSession: Bool { !hasMatchingGrant && (source == "zv" || repeatableCommand) }
-    public var allowsAlways: Bool { !hasMatchingGrant && !highRisk && source == "zv" }
+    public var allowsAlways: Bool {
+        if source == "mcp_pair" { return pairingClient != nil }
+        return !hasMatchingGrant && !highRisk && source == "zv"
+    }
 }
 
 /// The host owns the user interface. The store owns every decision about secrets and authorization.
 public struct CLIHost: Sendable {
     public var session: @Sendable () async -> Session?
     var peer: SSHAgentPeer?
+    var pairingClient: (@Sendable () -> String?)?
     public var resolve: (@Sendable (Box) async throws -> (Session?, UUID))?
     /// Throw ApprovalError.denied only when the user declines the unlock prompt.
     public var unlock: @Sendable (CLIUnlockRequest) async throws -> Session
@@ -194,7 +200,8 @@ extension Array where Element == Revision {
     }
 }
 
-private struct CLIRules: LocalLog {
+struct CLIRules: LocalLog {
+    var pairings: [MCPTrust]?
     static let table = "cli_rules"
     static let domain = "cli-rules/1/"
     var version = 1
@@ -338,7 +345,7 @@ extension VaultStore {
             let title = grant.command?.revisions.keys.sorted().joined(separator: " · ") ?? entry.title
             result.append(ActiveGrant(id: grant.id, item: revision.item, title: title, scope: grant.variables,
                                       location: grant.location.path, directoryID: grant.location.directoryID, sshKey: grant.sshKey,
-                                      expires: min(grant.expires, pair?.info.expires ?? .distantFuture),
+                                      expires: grant.expires,
                                       connection: pair?.info, originalCommand: grant.originalCommand, commandPreview: grant.commandPreview, redact: grant.redact))
         }
         result.sort { ($0.expires ?? .distantFuture) < ($1.expires ?? .distantFuture) }
@@ -486,7 +493,6 @@ extension VaultStore {
     // Once observed, expiry is final even if the system clock later moves back.
     private func pruneExpiredGrants(_ session: Session) {
         let time = now()
-        pruneExpiredMCP(session, at: time)
         var expired: [CLISessionGrant] = []
         cliGrants[session]?.removeAll { grant in
             if grant.expires > time, grant.deadline > .now { return false }
@@ -524,10 +530,11 @@ extension VaultStore {
     }
 
     enum PairAction: String {
-        case pair, pause, revoke, expired, changed = "scope-changed"
+        case pair, pause, revoke, changed = "scope-changed"
     }
 
-    func recordAgentEvent(_ action: PairAction, pair: MCPPairing, request: Attempt? = nil) throws {
+    func recordAgentEvent(_ action: PairAction, pair: MCPPairing, request: Attempt? = nil,
+                          saving trust: MCPTrust? = nil) throws {
         var attempt = request ?? Attempt(trace: AccessTrace(started: now()), box: pair.session.box, item: nil, variables: [], tier: nil,
                               argv0: String(pair.id.uuidString.prefix(8)), cwd: pair.info.directory, source: "mcp_pair")
         attempt.variables = [action.rawValue]
@@ -540,14 +547,23 @@ extension VaultStore {
         case .revoke:
             attempt.trace.decide(.revoked, at: now())
             result = .revoked
-        case .expired:
-            result = .expired
         case .changed:
             result = .denied
         case .pair:
             result = .released
         }
-        try recordCLI(event(attempt, box: pair.session.box, result), box: pair.session.box)
+        try recordCLI(event(attempt, box: pair.session.box, result), box: pair.session.box) { db in
+            guard let trust else { return }
+            let box = pair.session.box
+            var log = try self.readCLIRules(db, box: box)
+            var saved = log.pairings ?? []
+            guard saved.count < Self.cliRuleLimit,
+                  !saved.contains(where: { $0.matches(client: trust.client, directory: trust.directory, project: trust.project) && $0.keys == trust.keys })
+            else { throw VaultError.changed }
+            saved.append(trust)
+            log.pairings = saved
+            try self.writeLog(log, db: db, box: box)
+        }
     }
 
     func attemptSession(_ vault: String, set: String = "", host: CLIHost, attempt: inout Attempt) async throws -> Session {
@@ -676,11 +692,17 @@ extension VaultStore {
             }
             let keys = try usable(.ssh, session)
             guard let identities = Self.sshScopes(keys)[name], let selected = identities.first else { throw AssetError.environment }
-            let scope = SSHAgentScope(selectionID: attempt.id, session: session, pair: connection, item: selected.item, revision: selected.revision,
+            var scope = SSHAgentScope(selectionID: attempt.id, session: session, pair: connection, item: selected.item, revision: selected.revision,
                                       blobs: identities.map(\.blob), keyRevisions: Set(keys.map(\.id)))
             attempt.item = selected.item
             attempt.trace.sshFingerprint = selected.fingerprint
-            if let pair = connection {
+            if let pair = connection, let approved = pair.approvedKeys[name],
+               approved.item == selected.item, approved.revision == selected.revision,
+               !selected.highRisk, pair.info.isSaved || singleSelections.remove(pair.id) != nil {
+                scope.pairingApproved = true
+                attempt.trace.decide(pair.info.isSaved ? .ruleReuse : .scope, at: now())
+                attempt.tier = pair.info.isSaved ? .always : .once
+            } else if let pair = connection {
                 var approval = CLIApprovalRequest(id: attempt.id, box: session.box, set: "", item: selected.item, variables: [],
                     argv: request.argv, cwd: request.cwd,
                     highRisk: keys.first(where: { $0.id == selected.revision })?.value?.isHighRisk == true,
@@ -694,7 +716,7 @@ extension VaultStore {
                 guard decision == .once, try matchesSSHScope(scope) else { throw CLIError.refused }
             }
             if request.isCLI { attempt.trace.decide(.scope, at: now()) }
-            attempt.tier = .once
+            if attempt.tier == nil { attempt.tier = .once }
             try recordCLI(event(attempt, box: session.box, .released), box: session.box)
             return scope
         } catch {
@@ -895,7 +917,7 @@ extension VaultStore {
         }
         let decision = try await ask(approval, host: host, attempt: &attempt)
         switch decision {
-        case .deny, .pair: throw CLIError.refused
+        case .deny: throw CLIError.refused
         case .onceOutput:
             guard source == "mcp_run" else { throw CLIError.refused }
             attempt.trace.returnsOutput = true

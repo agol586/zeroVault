@@ -118,6 +118,24 @@ public struct SSHAgentRequest: SSHSigningRecord, Sendable {
     /// Software signing needs a device enrollment. Enclave keys carry their own policy.
     public internal(set) var requiresBiometricSetup = false
     public internal(set) var requiresBiometrics = true
+    /// The key carries a `production` or `high-risk` tag.
+    public internal(set) var highRisk = false
+    /// Another system authentication for this box was already in flight when the request arrived.
+    public internal(set) var hasCompetingAuthentication = false
+}
+
+/// What the approval UI hands back. `parallel` means the system prompt runs inside signing itself,
+/// under the request's own deadline, while the approval card stays on screen.
+public struct SSHApprovalAuthorization: Sendable {
+    public let session: Session
+    public let parallel: Bool
+    public let deadline: ContinuousClock.Instant?
+    public let endReason: (@Sendable () -> Error?)?
+
+    public init(session: Session, parallel: Bool = false, deadline: ContinuousClock.Instant? = nil,
+                endReason: (@Sendable () -> Error?)? = nil) {
+        self.session = session; self.parallel = parallel; self.deadline = deadline; self.endReason = endReason
+    }
 }
 
 public struct SSHAgentDirectory: Sendable {
@@ -171,9 +189,10 @@ public struct SSHAgentIdentity: Sendable, Equatable {
     let available: Bool
     let title: String
     let comment: String
+    public let highRisk: Bool
     public var publicOnly: Self {
         Self(item: item, revision: revision, blob: blob, fingerprint: fingerprint, algorithm: algorithm,
-             policy: policy, certificate: certificate, available: available, title: "", comment: "")
+             policy: policy, certificate: certificate, available: available, title: "", comment: "", highRisk: false)
     }
 
 }
@@ -244,7 +263,7 @@ extension VaultStore {
         return candidates.filter { counts[$0.blob]?.count == 1 }
     }
 
-    public nonisolated static func sshCandidates(_ heads: [Revision], includeComments: Bool = false) -> [SSHAgentIdentity] {
+    public nonisolated static func sshCandidates(_ heads: [Revision], includeComments: Bool = false, includeTitle: Bool = false) -> [SSHAgentIdentity] {
         unconflicted(heads).flatMap { revision -> [SSHAgentIdentity] in
             guard let entry = revision.value, entry.kind == .ssh,
                   let identity = try? SSHIdentity(entry.secret) else { return [] }
@@ -257,8 +276,8 @@ extension VaultStore {
                                  fingerprint: identity.fingerprint, algorithm: identity.algorithm,
                                  policy: identity.enclaveSigningPolicy, certificate: blob == certificate,
                                  available: identity.isAvailableOnThisDevice,
-                                 title: includeComments ? entry.title : "",
-                                 comment: comment ?? "")
+                                 title: includeComments || includeTitle ? entry.title : "",
+                                 comment: comment ?? "", highRisk: entry.isHighRisk)
             }
         }
     }
@@ -273,7 +292,8 @@ extension VaultStore {
             if let selection {
                 guard selection.box == session.box.id else { continue }
             } else if disabled.contains(session.box.id) { continue }
-            entries[session.box] = try Self.sshCandidates(heads(session), includeComments: selection == nil)
+            // The local approval needs a title even when a scoped socket suppresses comments.
+            entries[session.box] = try Self.sshCandidates(heads(session), includeComments: selection == nil, includeTitle: true)
             active.insert(session.box)
         }
         return SSHAgentDirectory(entries: entries, active: active)
@@ -289,6 +309,17 @@ extension VaultStore {
                            revealComments: Bool, id: UUID = UUID(), applicationName: String? = nil, knownHosts: String? = nil,
                            selection: SSHSelectionReference? = nil,
                            authorize: @Sendable (SSHAgentRequest) async throws -> Session) async throws -> Data {
+        try await agentApprovedReply(packet, box: box, identities: identities, peer: peer, revealComments: revealComments,
+                                     id: id, applicationName: applicationName, knownHosts: knownHosts, selection: selection) {
+            SSHApprovalAuthorization(session: try await authorize($0))
+        }
+    }
+
+    public func agentApprovedReply(_ packet: Data, box: Box, identities: [SSHAgentIdentity], peer: String,
+                                   revealComments: Bool, id: UUID = UUID(), applicationName: String? = nil, knownHosts: String? = nil,
+                                   selection: SSHSelectionReference? = nil,
+                                   beforeDelivery: @Sendable () async throws -> Void = {},
+                                   approval: @Sendable (SSHAgentRequest) async throws -> SSHApprovalAuthorization) async throws -> Data {
         var reader = SSHReader(data: packet)
         switch try reader.take(1).first {
         case 11:
@@ -311,6 +342,8 @@ extension VaultStore {
             request.keyTitle = revealComments ? sshApprovalLabel(target.title) : nil
             request.usedCertificate = target.certificate
             request.requiresBiometrics = target.policy == .biometrics
+            request.highRisk = target.highRisk
+            request.hasCompetingAuthentication = hasAuthentication(for: box)
             var trace = AccessTrace(started: now())
             if let selection {
                 guard selection.box == box.id, selection.item == target.item,
@@ -327,21 +360,49 @@ extension VaultStore {
                     purpose: purpose?.category, trace: trace), box: box)
             }
             let signature: Data
+            var authorization: SSHApprovalAuthorization?
+            func checkActive(_ approved: SSHApprovalAuthorization, requireSession: Bool = true) throws {
+                try Task.checkCancellation()
+                if let end = approved.endReason?() { throw end }
+                if let deadline = approved.deadline, ContinuousClock.now >= deadline { throw SSHAgentRequest.End.timedOut }
+                if requireSession { _ = try key(approved.session) }
+            }
             do {
                 try Task.checkCancellation()
                 if target.policy == nil {
                     request.requiresBiometricSetup = try biometricEnrollment(box)?.isAvailableOnThisDevice != true
                 }
                 try record(.unfinished)
-                let session = try await authorize(request)
-                trace.decide(.approved, at: now())
-                try record(.unfinished)
-                try Task.checkCancellation()
+                var approved = try await approval(request)
+                authorization = approved
+                // The UI may have suspended while another operation acquired this box.
+                if approved.parallel, hasAuthentication(for: box) {
+                    try checkActive(approved, requireSession: false)
+                    request.hasCompetingAuthentication = true
+                    approved = try await approval(request)
+                    authorization = approved
+                    guard !approved.parallel else { throw VaultError.locked }
+                }
+                let session = approved.session
+                if !approved.parallel {
+                    trace.decide(.approved, at: now())
+                    try record(.unfinished)
+                }
                 guard session.box == box else { throw VaultError.changed }
-                signature = try await signSSH(target, message: message, flags: flags, request: request, session: session)
-                try Task.checkCancellation()
-                _ = try key(session)
+                try checkActive(approved, requireSession: false)
+                let context = SSHSigningContext(requestID: request.id, deadline: approved.deadline)
+                signature = try await signSSH(target, message: message, flags: flags, request: request, session: session,
+                                              ssh: context)
+                try checkActive(approved)
+                // Keep the audit unfinished through the workspace's asynchronous route check.
+                try await beforeDelivery()
+                try checkActive(approved)
+                if approved.parallel { trace.decide(.approved, at: now()) }
             } catch {
+                var error = error
+                if let end = authorization?.endReason?() { error = end }
+                else if !(error is SSHAgentRequest.End), let deadline = authorization?.deadline,
+                        ContinuousClock.now >= deadline { error = SSHAgentRequest.End.timedOut }
                 if case SSHAgentRequest.End.refused = error, trace.decision == nil { trace.decide(.denied, at: now()) }
                 try record(.init(error: error))
                 throw error
@@ -353,7 +414,8 @@ extension VaultStore {
     }
 
     private func signSSH(_ target: SSHAgentIdentity, message: Data, flags: UInt32,
-                         request: SSHAgentRequest, session: Session) async throws -> Data {
+                         request: SSHAgentRequest, session: Session,
+                         ssh: SSHSigningContext? = nil) async throws -> Data {
         let current = try usable(.ssh, session)
         func matches(_ revisions: [Revision]) -> Bool {
             Self.sshAgentIdentities(revisions, includeComments: false).contains {
@@ -368,12 +430,12 @@ extension VaultStore {
                                            localize: localizeAuthentication)
         let signature: Data
         if let policy = identity.enclaveSigningPolicy {
-            signature = try await withSensitiveContext(session, reason: reason) { [deviceUnlock] context in
+            signature = try await withSensitiveContext(session, reason: reason, ssh: ssh) { [deviceUnlock] context in
                 try await deviceUnlock.authenticate(context, policy: policy.authentication, reason: reason)
                 return try deviceUnlock.signSSH(entry.secret, message, flags, context)
             }
         } else {
-            try await approveSensitiveUse(session, reason: reason, promptForBiometrics: true)
+            try await approveSensitiveUse(session, reason: reason, promptForBiometrics: true, ssh: ssh)
             try Task.checkCancellation()
             signature = try identity.signature(for: message, flags: flags)
         }

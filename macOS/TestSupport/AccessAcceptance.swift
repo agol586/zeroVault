@@ -74,10 +74,10 @@ enum AccessAcceptance {
             if request.source == "mcp_pair", request.project?.keys == ["fixture"] {
                 prompts += 1
                 switch nextPair {
-                case .normal: return revoked ? .deny : .pair
+                case .normal: return revoked ? .deny : .once
                 case .permitOnce:
                     nextPair = .normal
-                    return .pair
+                    return .once
                 case .awaitCancellation:
                     nextPair = .normal
                     return try await waitForCancellation()
@@ -207,8 +207,10 @@ enum AccessAcceptance {
         try await testDevice.install(store.key(session))
         try await store.saveDeviceEnvelope(DeviceEnvelope(version: 1, boxID: session.box.id, protectedKey: Data(),
             peer: Data(), wrapped: Data()), for: session.box)
-        try await store.save(Entry(kind: .ssh, title: "fixture", secret: SSHIdentity.generate(.ed25519)),
-                             item: UUID(), parents: [], session: session)
+        // Keep the explicit selection prompt for cancellation and refusal exercises.
+        var fixtureKey = try Entry(kind: .ssh, title: "fixture", secret: SSHIdentity.generate(.ed25519))
+        fixtureKey.tags = ["high-risk"]
+        try await store.save(fixtureKey, item: UUID(), parents: [], session: session)
         try await store.save(Entry(kind: .environment, title: "demo", secret: "SAMPLE=mock-delivery-marker"),
                              item: UUID(), parents: [], session: session)
         try await store.save(Entry(kind: .environment, title: "mixed",
@@ -446,7 +448,7 @@ enum AccessAcceptance {
                     report("awaiting-cancel")
                     try await waitUntil { model.cliPrompt?.id != prompt.id }
                 } else if source == "mcp_pair", request.project?.keys == ["fixture"] {
-                    model.answerCLI(prompt, .pair)
+                    model.answerCLI(prompt, .once)
                 } else if source == "mcp_ssh", request.sshKey == "fixture", request.argv.first == "/usr/bin/ssh",
                           request.argv.suffix(4) == ["-G", "-F", "/dev/null", "fixture.invalid"] {
                     model.answerCLI(prompt, .once)
@@ -483,7 +485,7 @@ enum AccessAcceptance {
               let fresh = model.session, fresh != session, fresh.box == session.box,
               try await store.activeGrants(fresh).isEmpty, try await store.mcpStatus(fresh).connections.isEmpty
         else { throw Failure.unexpectedState }
-        model.answerCLI(pair, .pair)
+        model.answerCLI(pair, .once)
         let reconnect = try await commands.next()
         guard reconnect == "check-reconnect" || reconnect == "check-lifecycle", !pairPanel.isVisible,
               pairPanel.contentViewController == nil, model.pendingApprovalCount == 0 else { throw Failure.unexpectedState }
@@ -590,7 +592,7 @@ enum AccessAcceptance {
             guard case .approve(let next) = replacement, next.source == "mcp_pair",
                   next.box == session.box, next.project?.keys == ["fixture"], replacement.eventID != interruptedID
             else { throw Failure.unexpectedState }
-            model.answerCLI(replacement, .pair)
+            model.answerCLI(replacement, .once)
             guard try await commands.next() == "check-pair", !newPanel.isVisible,
                   let active = try await store.mcpStatus(current).connections.first, active.id != prior,
                   model.pendingApprovalCount == 0 else { throw Failure.unexpectedState }

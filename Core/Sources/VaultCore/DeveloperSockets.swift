@@ -20,6 +20,30 @@ extension SSHAgentPeer {
 
     var parentPID: pid_t? { Self.processInfo(pid).map { pid_t($0.pbi_ppid) } }
 
+    // Only the live signed bridge's direct application parent can receive persistent trust.
+    // Never accept an identifier from argv, MCP clientInfo, a shell or a PID saved on disk.
+    func signedMCPClient() -> String? {
+        guard let parent = parentPID, parent > 1 else { return nil }
+        var guest: SecCode?
+        var requirement: SecRequirement?
+        var code: SecStaticCode?
+        var signing: CFDictionary?
+        guard SecCodeCopyGuestWithAttributes(nil, [kSecGuestAttributePid as String: parent] as CFDictionary,
+                                             [], &guest) == errSecSuccess, let guest,
+              SecRequirementCreateWithString("anchor apple generic" as CFString, [], &requirement) == errSecSuccess,
+              let requirement, SecCodeCheckValidity(guest, [], requirement) == errSecSuccess,
+              SecCodeCopyStaticCode(guest, [], &code) == errSecSuccess, let code,
+              SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &signing) == errSecSuccess,
+              let info = signing as? [String: Any],
+              let team = info[kSecCodeInfoTeamIdentifier as String] as? String,
+              let identifier = info[kSecCodeInfoIdentifier as String] as? String,
+              let executable = info[kSecCodeInfoMainExecutable as String] as? URL,
+              executable.path.contains(".app/Contents/MacOS/"),
+              AgentPolicy.displayable(team, limit: 64), AgentPolicy.displayable(identifier, limit: 256),
+              parentPID == parent else { return nil }
+        return identifier + " (" + team + ")"
+    }
+
     public var processAncestry: [pid_t] {
         var result: [pid_t] = []
         var current = pid
@@ -315,6 +339,7 @@ public final class DeveloperSockets: @unchecked Sendable {
                                     throw CLIError.refused
                                 }
                                 if request.op == "lease" {
+                                    caller.pairingClient = { peer.signedMCPClient() }
                                     let pair = try await self.store.pairMCP(request, pid: peer.pid, host: caller)
                                     let ack = LeaseAcknowledgment()
                                     if (try? self.sendBytes(SSHWire.field(JSONEncoder().encode(ack)), fd: fd)) != nil {

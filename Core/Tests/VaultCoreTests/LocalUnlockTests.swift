@@ -684,7 +684,12 @@ final class LocalUnlockIntegrationTests: XCTestCase {
         let scope = SSHSelectionReference(id: UUID(), connectionID: nil, bridgePID: nil,
                                           box: a.box.id, item: item, revision: revision.id)
         let limited = try await vault.sshDirectory(active, known: [:], disabled: [a.box.id], selection: scope)
-        XCTAssertEqual(try limited.resolve(packet).0, a.box)
+        let (target, identity) = try limited.resolve(packet)
+        XCTAssertEqual(target, a.box)
+        XCTAssertEqual(identity.title, "deploy")
+        XCTAssertEqual(identity.publicOnly.title, "")
+        XCTAssertEqual(identity.comment, "")
+        XCTAssertNil(limited.enumeration().range(of: Data("deploy".utf8)))
         await vault.lock(b.box)
         let known = both.entries.mapValues { $0.map(\.publicOnly) }
         let locked = try await vault.sshDirectory([a.box.id: a], known: known, disabled: [], selection: nil)

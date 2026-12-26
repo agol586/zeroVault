@@ -69,7 +69,7 @@ final class MultiVaultApprovalTests: XCTestCase {
         model.focusCLI(first)
         XCTAssertTrue(panel === shown.last)
         XCTAssertEqual(model.approvalDeadlines[first.id], deadline)
-        model.answerCLI(first, .pair)
+        model.answerCLI(first, .once)
         model.answerCLI(first, .deny)
         let pair = try await other.value
         XCTAssertEqual(pair.session, b)
@@ -80,7 +80,7 @@ final class MultiVaultApprovalTests: XCTestCase {
         model.showApprovalInbox(matching: ids)
         XCTAssertEqual(shown.count, 2)
         model.focusCLI(second, at: try XCTUnwrap(model.approvalDeadlines[second.id]))
-        model.answerCLI(second, .pair)
+        model.answerCLI(second, .once)
         do { _ = try await local.value; XCTFail("Expired request was approved") }
         catch CLIError.timedOut {}
         XCTAssertTrue(model.approvalGroups.isEmpty)

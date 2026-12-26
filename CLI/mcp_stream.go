@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"os"
 	"os/signal"
 	"slices"
 	"syscall"
@@ -73,6 +74,14 @@ func queuedIndex(queue []waitingTool, id string) int {
 }
 
 func runMCP(in io.Reader, out io.Writer, b mcpBroker, clean bool) error {
+	path, _ := os.Executable()
+	return serveMCP(in, out, b, clean, path)
+}
+
+func serveMCP(in io.Reader, out io.Writer, b mcpBroker, clean bool, path string) error {
+	// Remember the launch path before an installer moves the old bundle.
+	original, _ := os.Stat(path)
+	var retiring bool
 	// Termination belongs to the bridge for its entire lifetime, including
 	// while git or ssh owns the active tool. Cancelling closes its scope.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
@@ -109,6 +118,17 @@ func runMCP(in io.Reader, out io.Writer, b mcpBroker, clean bool) error {
 			if active == nil && len(queue) > 0 {
 				next := queue[0]
 				queue = slices.Delete(queue, 0, 1)
+				// Only retire between calls. Let the client launch the replacement
+				// with a fresh handshake. Never exec a changed path or replay a call.
+				if original != nil {
+					current, err := os.Stat(path)
+					if os.IsNotExist(err) || (err == nil && !os.SameFile(original, current)) {
+						retiring = true
+						pending = append(pending, &rpcResponse{JSONRPC: "2.0", ID: next.ID,
+							Result: textResult("ZeroVault's zv executable was replaced or removed. This request did not start. Reload the ZeroVault MCP server in your client, or restart the client.", true)})
+						continue
+					}
+				}
 				active = startTool(ctx, b, next.rpcRequest, results, next.behindTool, clean)
 			}
 		} else if written == nil {
@@ -124,6 +144,9 @@ func runMCP(in io.Reader, out io.Writer, b mcpBroker, clean bool) error {
 		case err := <-written:
 			if err != nil {
 				return err
+			}
+			if retiring {
+				return nil
 			}
 			pending = slices.Delete(pending, 0, 1)
 			written = nil

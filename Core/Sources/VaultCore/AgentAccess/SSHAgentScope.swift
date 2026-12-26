@@ -6,6 +6,7 @@ public struct SSHSelectionReference: Sendable {
     public let id: UUID
     public let connectionID: UUID?
     public let bridgePID: Int32?
+    public internal(set) var pairingApproved = false
     let box: UUID
     let item: UUID
     let revision: UUID
@@ -21,12 +22,13 @@ struct SSHAgentScope: Sendable {
     let blobs: [Data]
     let keyRevisions: Set<UUID>
     // A combined selection is valid only while the entire command remains authorized.
+    var pairingApproved = false
     var commandGrantID: UUID?
     var environmentRevisions: [String: UUID] = [:]
     let revoked = OSAllocatedUnfairLock(initialState: false)
 
     var selection: SSHSelectionReference {
-        SSHSelectionReference(id: selectionID, connectionID: pair?.id, bridgePID: pair?.info.pid,
+        SSHSelectionReference(id: selectionID, connectionID: pair?.id, bridgePID: pair?.info.pid, pairingApproved: pairingApproved,
                               box: session.box.id, item: item, revision: revision)
     }
 }

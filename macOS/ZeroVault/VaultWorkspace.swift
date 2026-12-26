@@ -679,6 +679,7 @@ enum ICloudServiceState: Equatable {
     @Published private(set) var sshRequests: [SSHAgentRequest] = []
     @Published private(set) var approvingSSH = false
     @Published private(set) var sshApprovalError: String?
+    var approvalLocalAuthAvailable: () -> Bool = { VaultStore.localAuthenticationAvailable }
     var approvalBiometricStatus: () -> DeviceBiometricsStatus = { VaultStore.biometricStatus }
     @Published var sshBiometricProblem: String?
 
@@ -705,7 +706,7 @@ enum ICloudServiceState: Equatable {
             sshBoxGenerations[box.id] = UUID()
             sshPreferences.removeObject(forKey: key)
             disabledSSH.remove(box.id)
-            knownSSH[box] = VaultStore.sshCandidates(heads)
+            knownSSH[box] = VaultStore.sshCandidates(heads).map(\.publicOnly)
         } else {
             sshPreferences.set(true, forKey: key)
             disabledSSH.insert(box.id)
@@ -715,6 +716,7 @@ enum ICloudServiceState: Equatable {
 
     private func cancelSSH(for box: Box) {
         sshBoxGenerations[box.id] = UUID()
+        cancelParallelSSH(for: box)
         for request in sshRequests where request.box == box {
             finishSSHRequest(request.id, result: .failure(CancellationError()), cancelling: true)
         }
@@ -737,7 +739,114 @@ enum ICloudServiceState: Equatable {
     @Published private(set) var sshIdentityFilesError: String?
     @Published private var sshKnownHosts: String?
     var hasSSHKnownHosts: Bool { sshKnownHosts != nil }
-    private var sshWaiters: [UUID: CheckedContinuation<Session, Error>] = [:]
+    private struct SSHWaiter {
+        let continuation: CheckedContinuation<SSHApprovalAuthorization, Error>
+        let initiallyUnlocked: Bool
+        let initiatedByVault: Bool
+        let foreground: Bool
+    }
+    private var sshWaiters: [UUID: SSHWaiter] = [:]
+
+    final class ParallelEnd: @unchecked Sendable {
+        private let lock = NSLock()
+        private var error: Error?
+        var reason: Error? { lock.withLock { error } }
+        func finish(_ reason: SSHAgentRequest.End?) {
+            lock.withLock {
+                if error == nil { error = reason ?? CancellationError() }
+            }
+        }
+    }
+    private struct ParallelSSH {
+        let request: SSHAgentRequest
+        let end: ParallelEnd
+    }
+    private var sshParallel: [UUID: ParallelSSH] = [:]
+    @Published private(set) var sshParallelID: UUID?
+    static let parallelAutoAuthKey = "SSHParallelAutoAuth"
+    var sshParallelAutoAuth: Bool {
+        get { sshPreferences.object(forKey: Self.parallelAutoAuthKey) as? Bool ?? true }
+        set { objectWillChange.send(); sshPreferences.set(newValue, forKey: Self.parallelAutoAuthKey) }
+    }
+
+    struct ParallelSSHGates {
+        var unlocked, foreground, idle, noCompetition, knownPurpose, lowRisk, biometricReady, enabled, initiatedByVault: Bool
+    }
+    /// All gates must pass (and vault-initiated self-tests stay on their own path).
+    /// Otherwise the card falls back to the manual "Allow once" flow.
+    nonisolated static func allowsParallelSSHAuth(_ g: ParallelSSHGates) -> Bool {
+        g.unlocked && g.foreground && g.idle && g.noCompetition && g.knownPurpose && g.lowRisk
+            && g.biometricReady && g.enabled && !g.initiatedByVault
+    }
+
+    private func beginParallelSSH(_ request: SSHAgentRequest, userOpened: Bool) -> Bool {
+        guard let waiter = sshWaiters[request.id], waiter.initiallyUnlocked,
+              let deadline = approvalDeadlines[request.id], deadline > .now,
+              let session = unlockedSessions[request.box.id], session.box == request.box else { return false }
+        let gates = ParallelSSHGates(
+            unlocked: !session.isExpired,
+            foreground: waiter.foreground || userOpened || request.selection?.pairingApproved == true,
+            idle: sshPresentedID == nil && sshSigningID == nil && cliPrompt == nil && !busy && panel == nil
+                && (userOpened || sshRequests.count == 1) && sshParallel.isEmpty && cliPresentedID == nil,
+            noCompetition: !request.hasCompetingAuthentication,
+            knownPurpose: request.purpose != nil,
+            lowRisk: !request.highRisk && !request.requiresBiometricSetup,
+            biometricReady: request.requiresBiometrics ? approvalBiometricStatus().approvalProblem == nil
+                : approvalLocalAuthAvailable(),
+            enabled: sshParallelAutoAuth,
+            initiatedByVault: waiter.initiatedByVault)
+        guard Self.allowsParallelSSHAuth(gates), let screen = NSScreen.main ?? NSScreen.screens.first,
+              let window = ApprovalPanel.signingPanel(model: self, request: request, screen: screen.frame,
+                                                       visible: screen.visibleFrame) else { return false }
+        // Keep the original timer and queue slot. Automatic presentation is not user activity.
+        let end = ParallelEnd()
+        sshWaiters[request.id] = nil
+        sshParallel[request.id] = ParallelSSH(request: request, end: end)
+        sshParallelID = request.id
+        sshPresentedID = request.id
+        sshSigningID = request.id
+        sshApprovalError = nil
+        closeSSHPanelWindowOnly()
+        sshPanel = window
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        waiter.continuation.resume(returning: SSHApprovalAuthorization(
+            session: session, parallel: true, deadline: deadline, endReason: { end.reason }))
+        return true
+    }
+
+    /// Ends one in-flight one-step request and dismisses its system prompt. `reason == nil` means cancelled.
+    private func endParallelSSH(_ id: UUID, reason: SSHAgentRequest.End?) {
+        guard let entry = sshParallel[id] else { return }
+        entry.end.finish(reason)
+        let box = entry.request.box
+        Task { [weak self] in await self?.store?.invalidateSSHContext(id: id, for: box) }
+    }
+
+    private func cancelParallelSSH(for box: Box? = nil) {
+        for (id, entry) in sshParallel where box == nil || entry.request.box == box { endParallelSSH(id, reason: nil) }
+    }
+
+    func settleParallelSSH(_ id: UUID, error: Error?) {
+        guard let entry = sshParallel.removeValue(forKey: id) else { return }
+        sshTimeouts.removeValue(forKey: id)?.cancel()
+        sshRequests.removeAll { $0.id == id }
+        if pendingApprovalCount == 0 { inbox.hide() }
+        approvalDeadlines[id] = nil
+        if sshParallelID == id { sshParallelID = nil }
+        if sshPresentedID == id { sshPresentedID = nil }
+        var closes = error == nil || entry.end.reason != nil || error is SSHAgentRequest.End || error is CancellationError
+        if case VaultError.locked? = error { closes = true }
+        if closes { closeSSHPanel() }
+        if desktopCanPromptSSH, pendingApprovalCount > 0, sshPresentedID == nil, cliPresentedID == nil {
+            inbox.show(model: self, expanded: false)
+        }
+    }
+
+    private func closeSSHPanelWindowOnly() {
+        sshPanel?.orderOut(nil)
+        sshPanel = nil
+    }
     private var sshTimeouts: [UUID: Task<Void, Never>] = [:]
     @Published private(set) var sshPresentedID: UUID?
     private let inbox = ApprovalInboxPresenter()
@@ -754,7 +863,7 @@ enum ICloudServiceState: Equatable {
         guard desktopCanPromptSSH, pendingApprovalCount > 0 else { return }
         if pendingApprovalCount == 1 {
             if let prompt = cliPrompt { focusCLI(prompt); return }
-            if let request = sshRequests.first, sshSigningID == nil {
+            if let request = sshRequests.first, sshSigningID == nil || sshParallelID == request.id {
                 presentSSHRequest(request)
                 return
             }
@@ -874,7 +983,7 @@ enum ICloudServiceState: Equatable {
             }, cli: cliHost(socketID: id))
             sshSocketID = id
             sshIdentities = session.map { VaultStore.sshAgentIdentities(heads, boxName: $0.box.name) } ?? []
-            if let session, allowsOrdinarySSH { knownSSH[session.box] = VaultStore.sshCandidates(heads) }
+            if let session, allowsOrdinarySSH { knownSSH[session.box] = VaultStore.sshCandidates(heads).map(\.publicOnly) }
         } catch {
             let message = L(error)
             agentStartupError = message
@@ -977,24 +1086,28 @@ enum ICloudServiceState: Equatable {
             NSRunningApplication(processIdentifier: $0)?.localizedName
         }.first
         do {
-            let reply = try await store.agentReply(packet, box: box, identities: [identity], peer: peer.identifier,
+            let reply = try await store.agentApprovedReply(packet, box: box, identities: [identity], peer: peer.identifier,
                                               revealComments: active[box.id] != nil, id: id,
-                                              applicationName: applicationName, knownHosts: selected == box ? sshKnownHosts : nil, selection: peer.selection) { [weak self] request in
+                                              applicationName: applicationName, knownHosts: selected == box ? sshKnownHosts : nil,
+                                              selection: peer.selection, beforeDelivery: { [weak self] in
                 guard let self else { throw VaultError.locked }
-                return try await self.waitForSSHApproval(request, socketID: socketID, epoch: started,
-                                                         deadline: deadline, initiatedByVault: peer.initiatedByVault,
-                                                         foreground: inForeground)
+                try await self.validateSSHDelivery(packet, box: box, identity: identity, selection: peer.selection,
+                                                   socketID: socketID, epoch: started, id: id, deadline: deadline)
+            }) { [weak self] request in
+                guard let self else { throw VaultError.locked }
+                return try await self.waitForSSHApproval(
+                    request, socketID: socketID, epoch: started, deadline: deadline,
+                    initiatedByVault: peer.initiatedByVault, foreground: inForeground, initiallyUnlocked: active[box.id] != nil)
             }
+            try Task.checkCancellation()
             guard started == (sshBoxGenerations[box.id] ?? sshGeneration), sshSocketID == socketID,
-                  desktopCanPromptSSH, deadline > .now, unlockedSessions[box.id] != nil else { throw VaultError.locked }
-            let latest = unlockedSessions
-            let current = try await store.sshDirectory(latest, known: knownSSH, disabled: disabledSSH, selection: peer.selection)
-            let (owner, key) = try current.resolve(packet)
-            guard started == (sshBoxGenerations[box.id] ?? sshGeneration), latest == unlockedSessions,
-                  owner == box, key.publicOnly == identity.publicOnly, deadline > .now else { throw VaultError.changed }
+                  desktopCanPromptSSH, unlockedSessions[box.id] != nil else { throw VaultError.locked }
+            guard deadline > .now else { throw SSHAgentRequest.End.timedOut }
             if sshSigningID == id { closeSSHPanel() }
             return reply
         } catch {
+            settleParallelSSH(id, error: error)
+            if sshSigningID == id, error is SSHAgentRequest.End { closeSSHPanel() }
             if sshSigningID == id {
                 sshSigningID = nil
                 let result = SSHSigningEvent.Result(error: error)
@@ -1004,22 +1117,59 @@ enum ICloudServiceState: Equatable {
         }
     }
 
+    private func validateSSHDelivery(_ packet: Data, box: Box, identity: SSHAgentIdentity,
+                                     selection: SSHSelectionReference?, socketID: UUID, epoch started: UUID,
+                                     id: UUID, deadline: ContinuousClock.Instant) async throws {
+        guard let store, sshSocketID == socketID, desktopCanPromptSSH,
+              unlockedSessions[box.id] != nil else { throw VaultError.locked }
+        let latest = unlockedSessions
+        let current = try await store.sshDirectory(latest, known: knownSSH, disabled: disabledSSH, selection: selection)
+        let (owner, key) = try current.resolve(packet)
+        try Task.checkCancellation()
+        if let end = sshParallel[id]?.end.reason { throw end }
+        guard deadline > .now else { throw SSHAgentRequest.End.timedOut }
+        guard started == (sshBoxGenerations[box.id] ?? sshGeneration), sshSocketID == socketID,
+              desktopCanPromptSSH, latest == unlockedSessions, owner == box,
+              key.publicOnly == identity.publicOnly else { throw VaultError.changed }
+        // Close the rejection window in the same MainActor turn as the final check.
+        settleParallelSSH(id, error: nil)
+    }
+
     private func waitForSSHApproval(_ request: SSHAgentRequest, socketID: UUID, epoch started: UUID,
-                                    deadline: ContinuousClock.Instant, initiatedByVault: Bool, foreground: Bool) async throws -> Session {
+                                    deadline: ContinuousClock.Instant, initiatedByVault: Bool, foreground: Bool,
+                                    initiallyUnlocked: Bool) async throws -> SSHApprovalAuthorization {
+        if let previous = sshParallel[request.id] {
+            if let end = previous.end.reason { throw end }
+            settleParallelSSH(request.id, error: nil)
+        }
         guard started == (sshBoxGenerations[request.box.id] ?? sshGeneration), sshSocketID == socketID, desktopCanPromptSSH, selected == request.box || keepsVaultsUnlocked else { throw VaultError.locked }
         guard deadline > .now else { throw SSHAgentRequest.End.timedOut }
-        if initiatedByVault, let session = sshSession(socketID: socketID, box: request.box) { return session }
+        if initiatedByVault, let session = sshSession(socketID: socketID, box: request.box) {
+            return SSHApprovalAuthorization(session: session, deadline: deadline)
+        }
         guard started == (sshBoxGenerations[request.box.id] ?? sshGeneration) else { throw VaultError.locked }
+        return try await enqueueSSHApproval(request, deadline: deadline, initiatedByVault: initiatedByVault,
+                                            foreground: foreground, initiallyUnlocked: initiallyUnlocked)
+    }
+
+    func enqueueSSHApproval(_ request: SSHAgentRequest, deadline: ContinuousClock.Instant, initiatedByVault: Bool,
+                            foreground: Bool, initiallyUnlocked: Bool) async throws -> SSHApprovalAuthorization {
         guard pendingApprovalCount < 4, sshRequests.filter({ $0.process == request.process }).count < 2 else { throw ApprovalError.queueFull }
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { continuation in
-                sshWaiters[request.id] = continuation
+                sshWaiters[request.id] = SSHWaiter(continuation: continuation,
+                                                  initiallyUnlocked: initiallyUnlocked, initiatedByVault: initiatedByVault, foreground: foreground)
                 sshTimeouts[request.id] = startApprovalTimer(request.id, until: deadline) {
-                    $0.finishSSHRequest(request.id, result: .failure(SSHAgentRequest.End.timedOut))
+                    $0.rejectSSHRequest(request, at: deadline)
                 }
                 sshRequests.append(request)
-                if foreground, sshPresentedID == nil, cliPrompt == nil { presentSSHRequest(request) }
+                if foreground, !request.hasCompetingAuthentication, sshPresentedID == nil, cliPrompt == nil {
+                    presentSSHRequest(request, userOpened: false)
+                } else if !foreground, request.selection?.pairingApproved == true, desktopCanPromptSSH,
+                          beginParallelSSH(request, userOpened: false) {
+                    inbox.hide()
+                }
                 if desktopCanPromptSSH, sshPresentedID != request.id {
                     inbox.show(model: self, expanded: false)
                 }
@@ -1029,8 +1179,15 @@ enum ICloudServiceState: Equatable {
         }
     }
 
-    func presentSSHRequest(_ request: SSHAgentRequest) {
-        guard desktopCanPromptSSH, sshPresentedID == nil || sshPresentedID == request.id, sshSigningID == nil,
+    func presentSSHRequest(_ selectedRequest: SSHAgentRequest, userOpened: Bool = true) {
+        if desktopCanPromptSSH, sshParallelID == selectedRequest.id, isPending(selectedRequest.id), let sshPanel {
+            inbox.hide()
+            NSApp.activate(ignoringOtherApps: true)
+            sshPanel.makeKeyAndOrderFront(nil)
+            return
+        }
+        guard let request = sshRequests.first(where: { $0.id == selectedRequest.id }),
+              desktopCanPromptSSH, sshPresentedID == nil || sshPresentedID == request.id, sshSigningID == nil,
               sshWaiters[request.id] != nil else { return }
         guard isPending(request.id) else {
             finishSSHRequest(request.id, result: .failure(SSHAgentRequest.End.timedOut))
@@ -1042,6 +1199,7 @@ enum ICloudServiceState: Equatable {
             sshPanel.makeKeyAndOrderFront(nil)
             return
         }
+        if beginParallelSSH(request, userOpened: userOpened) { return }
         closeSSHPanel()
         sshPresentedID = request.id
         checkSSHBiometrics(request)
@@ -1059,6 +1217,10 @@ enum ICloudServiceState: Equatable {
     }
 
     func rejectSSHRequest(_ request: SSHAgentRequest, at now: ContinuousClock.Instant = .now) {
+        if sshParallel[request.id] != nil {
+            endParallelSSH(request.id, reason: isPending(request.id, at: now) ? .refused : .timedOut)
+            return
+        }
         let reason: SSHAgentRequest.End = isPending(request.id, at: now) ? .refused : .timedOut
         finishSSHRequest(request.id, result: .failure(reason))
     }
@@ -1137,7 +1299,8 @@ enum ICloudServiceState: Equatable {
     }
 
     private func finishSSHRequest(_ id: UUID, result: Result<Session, Error>, cancelling: Bool = false) {
-        guard let continuation = sshWaiters.removeValue(forKey: id) else { return }
+        guard let waiter = sshWaiters.removeValue(forKey: id) else { return }
+        let deadline = approvalDeadlines[id]
         sshTimeouts.removeValue(forKey: id)?.cancel()
         approvalDeadlines[id] = nil
         sshRequests.removeAll { $0.id == id }
@@ -1158,7 +1321,7 @@ enum ICloudServiceState: Equatable {
                 inbox.show(model: self, expanded: false)
             }
         }
-        continuation.resume(with: result)
+        waiter.continuation.resume(with: result.map { SSHApprovalAuthorization(session: $0, deadline: deadline) })
     }
 
     private func closeSSHPanel() {
@@ -1364,6 +1527,7 @@ enum ICloudServiceState: Equatable {
     private func cancelSSHRequests() {
         cliGenerations.removeAll()
         for cliPrompt in cliPrompts { finishCLI(cliPrompt.id, result: .failure(CancellationError()), cancelling: true) }
+        cancelParallelSSH()
         closeSSHPanel()
         for request in sshRequests { finishSSHRequest(request.id, result: .failure(CancellationError()), cancelling: true) }
     }
@@ -2358,7 +2522,7 @@ enum ICloudServiceState: Equatable {
             let current = heads.filter { ids.contains($0.item) }
             if current != previousHeads.filter({ ids.contains($0.item) }) || sshIdentities.isEmpty {
                 sshIdentities = VaultStore.sshAgentIdentities(current, boxName: session.box.name)
-                if allowsOrdinarySSH { knownSSH[session.box] = VaultStore.sshCandidates(heads) }
+                if allowsOrdinarySSH { knownSSH[session.box] = VaultStore.sshCandidates(heads).map(\.publicOnly) }
                 if sshIdentityFiles != nil { publishSSHIdentityFiles(for: session.box) }
             }
         }

@@ -87,8 +87,8 @@ final class MultiVaultIntegrationTests: XCTestCase {
         let b = try await pending(boxes[1])
         model.submitCLIUnlock(first, password: password, allowMacPassword: false)
         let a = try await pending(boxes[0])
-        model.answerCLI(a, .pair)
-        model.answerCLI(b, .pair)
+        model.answerCLI(a, .once)
+        model.answerCLI(b, .once)
         let pairs = try await [clients[0].value, clients[1].value]
         XCTAssertEqual(pairs.map { $0.session.box }, boxes)
         XCTAssertEqual(model.session, pairs[0].session)

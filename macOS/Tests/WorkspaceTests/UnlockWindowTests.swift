@@ -2382,7 +2382,7 @@ final class WorkspaceIntegrationTests: XCTestCase {
         try await store.save(Entry(kind: .environment, title: "mock", secret: "TOKEN=mock-value"),
                              item: UUID(), parents: [], session: session)
         let host = CLIHost(session: { session }, unlock: { _ in throw VaultError.locked },
-                           approve: { $0.source == "mcp_pair" ? .pair : .session })
+                           approve: { $0.source == "mcp_pair" ? .once : .session })
         let project = MCPProject(directoryID: "123", keys: [], credentials: ["mock": ["TOKEN"]], clean: false)
         var connections = [UUID]()
         for pid: Int32 in [42, 43] {
@@ -3311,7 +3311,7 @@ extension WorkspaceIntegrationTests {
                 XCTAssertTrue(revoked)
                 XCTAssertEqual(model.cliPrompt?.id, prompt.id)
             }
-            model.answerCLI(prompt, .pair)
+            model.answerCLI(prompt, .once)
             return try await client.value
         }
 

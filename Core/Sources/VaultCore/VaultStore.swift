@@ -110,12 +110,15 @@ public actor VaultStore {
     private let sessionClock: @Sendable () -> ContinuousClock.Instant
     private var sessions: [UUID: (Session, SessionKey)] = [:]
     private var authentication: [UUID: LAContext] = [:]
+    /// In-flight SSH signing contexts, so one request can be cancelled without touching other prompts.
+    private var requestContexts: [UUID: (box: UUID, context: LAContext)] = [:]
     // A hint for idle socket monitors only. Packet and delivery checks always verify the vault.
     var revisionEpoch = UUID()
     var cliGrants: [Session: [CLISessionGrant]] = [:]
     var sshSelections: [Session: [UUID: SSHAgentScope]] = [:]
     var revisionAccessNotices: [Session: Set<String>] = [:]
     var mcpPairs: [UUID: MCPPairing] = [:]
+    var singleSelections = Set<UUID>()
     var pendingPairings: [UUID: String] = [:]
     var pendingGrants: [Session: Set<UUID>] = [:]
     var removingCloudCopies = Set<UUID>()
@@ -478,11 +481,18 @@ public actor VaultStore {
         }
     }
 
-    func approveSensitiveUse(_ session: Session, reason: String, promptForBiometrics: Bool = false) async throws {
+    struct SSHSigningContext: Sendable {
+        let requestID: UUID
+        let deadline: ContinuousClock.Instant?
+    }
+
+    func approveSensitiveUse(_ session: Session, reason: String, promptForBiometrics: Bool = false,
+                             ssh: SSHSigningContext? = nil) async throws {
         let vek = try key(session)
         guard let device = try readDeviceEnvelope(session.box) else { throw VaultError.deviceRequired }
         try await authorize(device, expected: vek, session: session, purpose: .biometricUnlock, reason: reason,
-                            policy: promptForBiometrics ? DeviceEnvelope.localAuthenticationPolicy : nil)
+                            policy: promptForBiometrics ? DeviceEnvelope.localAuthenticationPolicy : nil,
+                            ssh: ssh)
         guard try readDeviceEnvelope(session.box) == device else { throw VaultError.changed }
     }
 
@@ -514,33 +524,74 @@ public actor VaultStore {
     }
 
     private func authorize(_ device: DeviceEnvelope, expected: SymmetricKey, session: Session,
-                           purpose: DeviceEnvelopePurpose, reason: String, policy: LAPolicy?) async throws {
-        try await withSensitiveContext(session, reason: reason) { context in
+                           purpose: DeviceEnvelopePurpose, reason: String, policy: LAPolicy?,
+                           ssh: SSHSigningContext? = nil) async throws {
+        try await withSensitiveContext(session, reason: reason, ssh: ssh) { context in
             if let policy { try await self.deviceUnlock.authenticate(context, policy: policy, reason: reason) }
             let unwrapped = try await self.unwrapDeviceEnvelope(device, box: session.box, context: context, purpose: purpose, policy: policy)
             guard unwrapped == expected else { throw VaultError.authentication }
         }
     }
 
+    private final class TimeoutFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var fired = false
+        var isSet: Bool { lock.withLock { fired } }
+        func mark() { lock.withLock { fired = true } }
+    }
+
     func withSensitiveContext<T: Sendable>(_ session: Session, reason: String,
+                                           ssh: SSHSigningContext? = nil,
                                            operation: @escaping @Sendable (LAContext) async throws -> T) async throws -> T {
         _ = try key(session)
+        let deadline = ssh?.deadline ?? ContinuousClock.now.advanced(by: .seconds(45))
+        let remaining = deadline - ContinuousClock.now
+        if ssh?.deadline != nil, remaining <= .zero { throw SSHAgentRequest.End.timedOut }
+        // Check and register in one actor turn. SSH must never evict an existing prompt.
+        if ssh != nil, hasAuthentication(for: session.box) { throw VaultError.locked }
         let context = context(for: session.box, reason: reason)
-        defer { finishContext(context, for: session.box) }
-        let deadline = ContinuousClock.now.advanced(by: .seconds(45))
+        if let requestID = ssh?.requestID { requestContexts[requestID] = (session.box.id, context) }
+        defer {
+            if let requestID = ssh?.requestID, requestContexts[requestID]?.context === context {
+                requestContexts[requestID] = nil
+            }
+            finishContext(context, for: session.box)
+        }
+        let components = remaining.components
+        let milliseconds = max(0, Int(components.seconds) * 1000 + Int((components.attoseconds + 999_999_999_999_999) / 1_000_000_000_000_000))
+        let timedOut = TimeoutFlag()
         let timeout = DispatchSource.makeTimerSource()
-        timeout.schedule(deadline: .now() + .seconds(45))
-        timeout.setEventHandler { context.invalidate() }
+        timeout.schedule(deadline: .now() + .milliseconds(milliseconds))
+        timeout.setEventHandler { timedOut.mark(); context.invalidate() }
         timeout.resume()
         defer { timeout.cancel() }
-        let value = try await withTaskCancellationHandler {
-            try await Task.detached { try await operation(context) }.value
-        } onCancel: { context.invalidate() }
+        let value: T
+        do {
+            value = try await withTaskCancellationHandler {
+                try await Task.detached { try await operation(context) }.value
+            } onCancel: { context.invalidate() }
+        } catch {
+            if ssh?.deadline != nil, timedOut.isSet || ContinuousClock.now >= deadline {
+                throw SSHAgentRequest.End.timedOut
+            }
+            throw error
+        }
         try Task.checkCancellation()
-        guard ContinuousClock.now < deadline, isCurrentContext(context, for: session.box) else { throw VaultError.locked }
+        guard !timedOut.isSet, ContinuousClock.now < deadline else {
+            throw ssh?.deadline != nil ? SSHAgentRequest.End.timedOut : VaultError.locked
+        }
+        guard isCurrentContext(context, for: session.box) else { throw VaultError.locked }
         _ = try key(session)
         return value
     }
+
+    /// Cancels exactly one in-flight SSH request's system prompt. Other prompts are untouched.
+    public func invalidateSSHContext(id: UUID, for box: Box) {
+        guard let entry = requestContexts[id], entry.box == box.id else { return }
+        entry.context.invalidate()
+    }
+
+    func hasAuthentication(for box: Box) -> Bool { authentication[box.id] != nil }
     public func disableBiometrics(_ s: Session) throws {
         _ = try key(s)
         invalidateAuthorization(for: s.box)

@@ -69,7 +69,7 @@ final class MultiVaultRollbackTests: XCTestCase {
         await model.disableMultiVaultTesting()
         observation.cancel()
         model.resolveSwitch(stale, keep: true)
-        model.answerCLI(prompt, .pair)
+        model.answerCLI(prompt, .once)
         do { _ = try await client.value; XCTFail("Late pairing survived rollback") } catch is CancellationError {}
         XCTAssertNil(model.session)
         XCTAssertTrue(model.heads.isEmpty)

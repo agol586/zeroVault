@@ -84,11 +84,11 @@ flowchart LR
 
 - **入口**　[stdio 调度](../CLI/mcp_stream.go)串行执行工具，最多排队 8 条。回复由单独的写入任务按序发送。输出阻塞时暂停调度，继续按编号处理取消和断连。待写回复超过 8 条时终止连接。[请求层](../CLI/mcp_request.go)核对项目目录和能力声明，使用的 `mcpBroker` 接口没有获取变量值的方法。
 - **输入与展示**　Go 子命令共用 `flag.FlagSet` 和安全错误提示。[协议编解码](../CLI/wire.go)统一使用 `encoding/json/v2`。发往宿主的请求在连接前校验 UTF-8，保留省略与显式空值的区别。读取 MCP 请求和宿主响应时拒绝重复字段、未知字段和无效空值。Swift 通过 [AccessJSON](../Core/Sources/VaultCore/AgentAccess/AgentPolicy.swift) 生成审批预览，执行仍使用原始请求。
-- **身份与会话**　[本机套接字](../Core/Sources/VaultCore/DeveloperSockets.swift)核验进程签名与 PID。[Go 客户端](../CLI/broker.go)与 [Swift 宿主](../Core/Sources/VaultCore/DeveloperService.swift)使用相同协议版本，请求须指定来源和操作。[会话管理](../Core/Sources/VaultCore/AgentAccess/AgentSession.swift)在用户批准项目快照后登记连接。解锁与配对共用 120 秒，配对最长 30 分钟。
+- **身份与会话**　[本机套接字](../Core/Sources/VaultCore/DeveloperSockets.swift)核验进程签名与 PID。[Go 客户端](../CLI/broker.go)与 [Swift 宿主](../Core/Sources/VaultCore/DeveloperService.swift)使用相同协议版本，请求须指定来源和操作。[会话管理](../Core/Sources/VaultCore/AgentAccess/AgentSession.swift)在用户批准项目快照后登记连接。配对无固定期限。实时租约绑定已核验的桥接进程及当前解锁会话。「始终允许」作为本机加密规则保存在该箱，重连时核对直接父应用的签名标识与团队、项目路径和目录身份、声明、密钥条目及修订。每条新连接仍有独立的租约和连接编号。
 - **决策与执行**　[策略](../Core/Sources/VaultCore/AgentAccess/AgentPolicy.swift)验证申请形状与配对范围。只选 SSH 密钥时桥接进程使用限钥代理运行 SSH 或 Git。使用环境变量集时由桥接进程启动[独立执行进程](../CLI/runner.go)。[授权服务](../Core/Sources/VaultCore/AgentAccess/MCPExecution.swift)核对各条目修订，提交审计后通过专用连接直接交付保险箱变量。组合调用的 SSH 签名仍需单独审批。
 - **交互与结果**　[配对和审批面板](../macOS/ZeroVault/AgentAccessViews.swift)显示项目、环境模式及申请范围。仅选钥时只返回退出状态。变量交付默认也只返回退出状态。单次批准返回脱敏输出时，标准输出与错误输出分别限制为 64 KiB。参见[调用流程](developer-assets.md#mcp-服务)和[执行边界](adr/mcp-command-execution.md)。
 
-每条 MCP 连接固定一个项目、一个保险箱会话和一种环境模式。桥接进程在处理请求和交付结果时复核目录与有效声明。检测到原项目换箱或能力范围变化时关闭旧租约，改回原声明也要重新配对。排队请求不能发起新配对。宿主按完整配对和原会话复核，单箱锁定或撤销不影响其他箱。全局暂停在本次应用运行期间有效，停止再启动代理仍保持暂停。
+每条 MCP 连接固定一个项目、一个保险箱会话和一种环境模式。桥接进程在处理请求和交付结果时复核目录与有效声明。检测到原项目换箱或能力范围变化时关闭旧租约，恢复原声明后须建立新连接，仍有效的已保存配对可复用。排队请求不能发起新配对。宿主按完整配对和原会话复核，单箱锁定或撤销不影响其他箱。全局暂停在本次应用运行期间有效，停止再启动代理仍保持暂停。
 
 项目绑定不监控文件的实时变化，不提供进程或网络沙箱。配对不持久化。执行进程的直接父进程须为原配对桥接进程，宿主还核验连接、租约和会话。旧请求不能触发解锁或借用其他连接。
 

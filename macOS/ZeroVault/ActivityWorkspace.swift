@@ -512,7 +512,7 @@ struct ActivitySnapshot {
         let connection: UUID?
     }
     private var grants = [GrantLink: Date]()
-    private var connections = [UUID: Date]()
+    private var connections = Set<UUID>()
     private(set) var nextExpiry: Date?
 
     func links(for row: ActivityRecord, at time: Date = .now) -> ActivityLinks {
@@ -522,7 +522,7 @@ struct ActivitySnapshot {
         if let scope = row.selectionScope, records.contains(where: { $0.id != row.id && scope.matches($0) }) {
             links.relatedSSH = scope
         }
-        if let id = row.trace?.connectionID, let end = connections[id], end > time { links.connection = id }
+        if let id = row.trace?.connectionID, connections.contains(id) { links.connection = id }
         guard case .access(let event) = row, let trace = event.trace else { return links }
         guard let id = trace.grantID else { return links }
         if let end = grants[GrantLink(id: id, connection: trace.connectionID)], end > time,
@@ -613,11 +613,10 @@ struct ActivitySnapshot {
         connectionFailed = state.connectionFailed
         nextExpiry = state.nextExpiry
         grants.removeAll()
-        connections.removeAll()
         for grant in state.currentGrants {
             grants[GrantLink(id: grant.id, connection: grant.connectionID)] = grant.expires ?? .distantFuture
         }
-        for pair in state.currentConnections { connections[pair.id] = pair.expires }
+        connections = Set(state.currentConnections.map(\.id))
     }
 
     static func read(_ store: VaultStore, session: Session,

@@ -31,6 +31,13 @@ private struct AgentScopeView: View {
     }
 }
 
+@MainActor @ViewBuilder
+private func forEachFingerprint(_ keys: [String: String]) -> some View {
+    ForEach(keys.keys.sorted(), id: \.self) { name in
+        LabeledContent(name, value: keys[name] ?? "").font(.caption.monospaced())
+    }
+}
+
 struct AgentApprovalView: View {
     let request: CLIApprovalRequest
     let deadline: ContinuousClock.Instant?
@@ -51,7 +58,12 @@ struct AgentApprovalView: View {
             ApprovalHeading(title: title, subtitle: pid.map { "zv mcp · PID " + String($0) } ?? "zv mcp",
                             symbol: pairing ? "link" : "checkmark.shield", deadline: deadline, recordID: request.id)
                 .lineLimit(2)
-            Text(L("仅验证本机 zv 进程，无法验证上游模型。")).font(.callout).foregroundStyle(.secondary)
+            if let client = request.pairingClient {
+                Text(verbatim: client).font(.callout).textSelection(.enabled)
+                Text(L("已核验本机客户端签名，无法验证上游模型。")).font(.callout).foregroundStyle(.secondary)
+            } else {
+                Text(L("仅验证本机 zv 进程，无法验证上游模型。")).font(.callout).foregroundStyle(.secondary)
+            }
             ScrollView {
                 VStack(alignment: .leading, spacing: 9) {
                     LabeledContent(L("保险箱"), value: request.box.name)
@@ -59,6 +71,7 @@ struct AgentApprovalView: View {
                     LabeledContent(L("工作目录"), value: request.cwd)
                     if let project = request.project {
                         AgentScopeView(project: project)
+                        forEachFingerprint(request.pairingKeys)
                     } else {
                         Text(L("完整参数")).font(.headline)
                         Text(verbatim: request.requestPreview ?? "—").font(.caption.monospaced())
@@ -83,7 +96,15 @@ struct AgentApprovalView: View {
             }
             .frame(height: pairing ? 174 : 222).background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
             if pairing {
-                Text(L("配对后可查看以上名称，操作需另行审批。配对最长 30 分钟，锁箱或断开即失效。"))
+                if !request.pairingKeys.isEmpty {
+                    Text(L("允许一次仅限下一次选钥。始终允许后，本项目可用标有指纹的密钥运行不同的 SSH 或 Git 命令，无需逐条确认命令。每次签名仍需本机验证。"))
+                } else {
+                    Text(L("允许查看项目声明的名称。没有可自动选用的 SSH 密钥。"))
+                }
+                Text(request.pairingClient == nil
+                     ? L("无法验证客户端签名，只能允许一次。")
+                     : L("始终允许在重启后保留，直至在访问管理中断开。环境变量和高风险密钥另行审批。"))
+                    .font(.callout).foregroundStyle(.secondary)
             } else if execution {
                 Label(request.interpreter ? L("解释器可执行脚本。它及其子进程可读取继承的环境变量和获批的保险箱变量。仅返回状态也不限制网络访问。") : L("此命令及其子进程可读取继承的环境变量和获批的保险箱变量。仅返回状态也不限制网络访问。"),
                       systemImage: "exclamationmark.triangle").foregroundStyle(VaultPalette.warning)
@@ -105,16 +126,25 @@ struct AgentApprovalView: View {
             HStack {
                 Button(L("拒绝")) { answer(.deny) }.keyboardShortcut(.cancelAction)
                 Spacer()
-                Button(pairing ? L("配对") : reuse ? L("允许相同命令") : L("允许一次")) {
-                    answer(pairing ? .pair : output ? .onceOutput : reuse ? .session : .once)
-                }.buttonStyle(.borderedProminent)
+                if pairing {
+                    Button(L("允许一次")) { answer(.once) }
+                    Button(L("始终允许")) { answer(.always) }
+                        .buttonStyle(.borderedProminent).disabled(!request.allowsAlways)
+                } else {
+                    Button(reuse ? L("允许相同命令") : L("允许一次")) {
+                        answer(output ? .onceOutput : reuse ? .session : .once)
+                    }.buttonStyle(.borderedProminent)
+                }
             }
         }
     }
 }
 
 extension MCPConnectionInfo {
-    var process: String { "zv mcp · PID \(pid)" }
+    var process: String {
+        let name = client ?? "zv mcp"
+        return offline ? name + " · " + L("离线") : name + " · PID " + String(pid)
+    }
     var displayName: String { process + " · " + ApprovalReference.short(id) }
 
     var revocationSummary: String {
@@ -148,7 +178,7 @@ struct AgentSessionsView: View {
                 Spacer()
             }
             if access.mcp?.paused == true {
-                Text(L("已暂停。恢复后须重新配对。")).foregroundStyle(.secondary)
+                Text(L("已暂停。恢复接入后可复用已保存的配对。")).foregroundStyle(.secondary)
             }
             if access.connectionFailed {
                 Label(L("无法更新 MCP 连接"), systemImage: "exclamationmark.circle")
@@ -162,16 +192,18 @@ struct AgentSessionsView: View {
             ForEach(visible) { pair in
                 AccessCard(navigation: navigation, scope: .connection(pair.id),
                            targeted: connectionID == pair.id, title: pair.displayName, source: .mcp, directory: pair.directory,
-                           expires: pair.expires, connection: true,
+                           expires: nil, connection: true,
                            history: { history(.connection(pair.id)) }) {
+                    Text(pair.isSaved ? L("始终允许") : L("允许一次")).font(.callout.bold())
                     AgentScopeView(project: pair.project, compact: true)
                 } details: {
                     AgentScopeView(project: pair.project)
+                    forEachFingerprint(pair.fingerprints)
                     LabeledContent(L("连接标识"), value: pair.id.uuidString)
                     let related = access.currentGrants.filter { $0.connectionID == pair.id }
                     if access.grants == nil {
                         Text(L("关联授权数量未知"))
-                    } else if related.isEmpty {
+                    } else if related.isEmpty && !pair.isSaved {
                         Text(L("已配对，暂无有效授权"))
                     } else {
                         ForEach(related) { grant in
@@ -181,7 +213,7 @@ struct AgentSessionsView: View {
                 } revoke: {
                     Button(L("断开")) { revoke(pair) }
                         .keyboardShortcut(connectionID == pair.id ? KeyboardShortcut("r", modifiers: [.command, .option]) : nil)
-                        .accessibilityLabel(L("断开 MCP 连接，进程号 %@", String(pair.pid)))
+                        .accessibilityLabel(pair.offline ? L("断开") : L("断开 MCP 连接，进程号 %@", String(pair.pid)))
                         .accessibilityValue(Text(verbatim: pair.revocationSummary))
                 }
             }

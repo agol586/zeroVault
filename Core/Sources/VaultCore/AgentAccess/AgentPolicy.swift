@@ -26,7 +26,33 @@ public struct MCPConnectionInfo: Identifiable, Equatable, Sendable {
     public let pid: Int32
     public let directory: String
     public let project: MCPProject
-    public let expires: Date
+    public internal(set) var client: String?
+    public internal(set) var trustID: UUID?
+    public internal(set) var fingerprints: [String: String] = [:]
+    public var isSaved: Bool { trustID != nil }
+    public var offline: Bool { pid == 0 }
+}
+
+struct MCPTrust: Codable, Equatable, Sendable {
+    struct Key: Codable, Equatable, Sendable {
+        let item: UUID
+        let revision: UUID
+        let fingerprint: String
+    }
+    let id: UUID
+    let client: String
+    let directory: String
+    let project: MCPProject
+    let keys: [String: Key]
+
+    func matches(client: String, directory: String, project: MCPProject) -> Bool {
+        self.client == client && self.directory.utf8.elementsEqual(directory.utf8) && self.project == project
+    }
+
+    var offlineInfo: MCPConnectionInfo {
+        MCPConnectionInfo(id: id, pid: 0, directory: directory, project: project, client: client, trustID: id,
+                          fingerprints: keys.mapValues(\.fingerprint))
+    }
 }
 
 struct MCPPairing: Identifiable, Equatable, Sendable {
@@ -34,7 +60,7 @@ struct MCPPairing: Identifiable, Equatable, Sendable {
     var id: UUID { info.id }
     let session: Session
     let lease: UUID
-    let deadline: ContinuousClock.Instant
+    var approvedKeys: [String: MCPTrust.Key] = [:]
 
     func matchesScope(of request: RunRequest) -> Bool {
         request.op != "lease" && request.lease.flatMap(UUID.init(uuidString:)) == lease
@@ -44,7 +70,6 @@ struct MCPPairing: Identifiable, Equatable, Sendable {
 }
 
 enum AgentPolicy {
-    static let lifetime: TimeInterval = 1800
 
     static let nonPrinting = CharacterSet.controlCharacters.union(.newlines)
 

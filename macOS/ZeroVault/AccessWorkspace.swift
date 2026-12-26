@@ -158,13 +158,12 @@ struct AccessState {
     var connectionFailed = false
 
     var currentConnections: [MCPConnectionInfo] {
-        guard let mcp, !mcp.paused, !connectionFailed else { return [] }
-        let now = Date.now
-        return mcp.connections.filter { $0.expires > now }
+        guard let mcp, !connectionFailed else { return [] }
+        return mcp.connections.filter { !mcp.paused || $0.offline }
     }
 
     var nextExpiry: Date? {
-        (currentConnections.map(\.expires) + currentGrants.compactMap(\.expires)).min()
+        currentGrants.compactMap(\.expires).min()
     }
 
     // Connections refresh more frequently than grants. A later pairing in the
@@ -186,9 +185,10 @@ struct AccessState {
     }
 
     func scope(for connection: UUID? = nil) -> AccessRevocationScope {
-        AccessRevocationScope(
-            grants: grants == nil ? nil : Set(currentGrants.filter { connection == nil || $0.connectionID == connection }.map(\.id)),
-            connections: connectionFailed || mcp == nil ? nil : Set(currentConnections.filter { connection == nil || $0.id == connection }.map(\.id)),
+        let ids = connection.flatMap { mcp?.relatedIDs($0) }
+        return AccessRevocationScope(
+            grants: grants == nil ? nil : Set(currentGrants.filter { ids == nil || $0.connectionID.map { ids?.contains($0) == true } == true }.map(\.id)),
+            connections: connectionFailed || mcp == nil ? nil : Set(currentConnections.filter { ids?.contains($0.id) ?? true }.map(\.id)),
             rulesUnavailable: connection == nil && grantIssue == .rules)
     }
 
@@ -263,7 +263,7 @@ struct AccessCard<Summary: View, Details: View, Revoke: View>: View {
                             .monospacedDigit().fixedSize()
                     } icon: { Image(systemName: "clock") }
                     .font(.callout).foregroundStyle(.secondary).help(L("%@ 到期", time))
-                } else {
+                } else if !connection {
                     VaultBadge(title: L("长期规则"), symbol: "infinity", foreground: VaultPalette.brass, tint: VaultPalette.brass)
                 }
             }
@@ -373,6 +373,7 @@ struct AccessWorkspace: View {
                          L("待审批（%d）", pending.count)].compactMap { $0 }.joined(separator: "\n")
             case .connection(let pair, let snapshot):
                 scope = box + "\n" + pair.revocationSummary + "\n"
+                    + (pair.isSaved ? L("将删除已保存的配对并断开所有使用它的连接。") + "\n" : "")
                     + (snapshot.grants.map { L("将失效的关联授权：%d", $0.count) } ?? L("关联授权数量未知"))
             case .pause(let snapshot):
                 scope = [L("暂停会撤销所有保险箱的 MCP 连接，重启应用后恢复接入。"),
@@ -657,7 +658,9 @@ struct AccessWorkspace: View {
                 guard pending == boxRequests,
                       try await model.revokeBoxAccess(scope, session: session, store: store) else { throw ScopeChanged() }
             case .connection(let pair, let scope):
-                let affected = model.cliPrompts.filter { $0.affectedByMCPRevocation(connectionID: pair.id) }
+                let affected = model.cliPrompts.filter { prompt in
+                    scope.connections?.contains { prompt.affectedByMCPRevocation(connectionID: $0) } == true
+                }
                 let revoked = try await model.revokeAccess(affected) {
                     try await store.revokeConfirmed(scope, connection: pair.id, session: session)
                 }

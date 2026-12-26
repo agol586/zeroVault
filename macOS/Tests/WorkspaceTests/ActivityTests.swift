@@ -147,7 +147,7 @@ final class ActivityTests: XCTestCase {
         for language in [AppLanguage.en, .zhHans] {
             L10n.setOverride(language)
             for (source, zh, en) in [
-                ("mcp_pair", "只有你批准后，客户端才能配对", "pair only after you approve"),
+                ("mcp_pair", "解锁后可恢复已授权的配对", "Unlock to resume a saved pairing"),
                 ("zv_describe", "无法读取凭证内容", "Credential values stay hidden"),
                 ("zv_ssh", "每次签名仍需单独批准", "Each signature still needs separate approval"),
                 ("zv", "只有你批准后，程序才能读取变量值", "read variable values only after you approve")
@@ -942,7 +942,7 @@ final class ActivityTests: XCTestCase {
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
         let store = try VaultStore(directory: root, directoryKey: .init(size: .bits256))
         let session = try await store.createAndUnlock(name: "Demo", password: "mock passphrase")
-        let host = CLIHost(session: { session }, unlock: { _ in throw VaultError.locked }, approve: { _ in .pair })
+        let host = CLIHost(session: { session }, unlock: { _ in throw VaultError.locked }, approve: { _ in .once })
         let request = RunRequest(vault: "Demo", cwd: "/tmp/mock-project", op: "lease", source: "mcp",
                                  lease: UUID().uuidString, project: MCPProject(directoryID: "123", keys: ["mock-key"]))
         let pair = try await store.pairMCP(request, pid: 42, host: host)
@@ -1019,7 +1019,7 @@ final class ActivityTests: XCTestCase {
                         directoryID: nil, sshKey: nil, expires: expires, connection: connection,
                         originalCommand: "/usr/bin/true", redact: nil)
         }
-        let expiry = pair.info.expires.addingTimeInterval(-60)
+        let expiry = Date.now.addingTimeInterval(600)
         let command = grant(pair.info, expires: expiry)
         let cli = grant(nil, expires: nil)
         var event = access("mcp_run", box: session.box.id)
@@ -1040,8 +1040,8 @@ final class ActivityTests: XCTestCase {
         XCTAssertEqual(history.links(for: row, at: expiry.addingTimeInterval(-1)).grant, command.id)
         XCTAssertNil(history.links(for: row, at: expiry).grant)
         XCTAssertEqual(history.links(for: row, at: expiry).connection, pair.id)
-        XCTAssertNil(history.links(for: row, at: pair.info.expires).grant)
-        XCTAssertNil(history.links(for: row, at: pair.info.expires).connection)
+        XCTAssertNil(history.links(for: row, at: expiry.addingTimeInterval(86400)).grant)
+        XCTAssertEqual(history.links(for: row, at: expiry.addingTimeInterval(86400)).connection, pair.id)
 
         trace.connectionID = UUID()
         event.trace = trace
@@ -1065,7 +1065,7 @@ final class ActivityTests: XCTestCase {
         state.grants = [command]
         XCTAssertFalse(state.canRevokeAll)
 
-        let host = CLIHost(session: { session }, unlock: { _ in throw VaultError.locked }, approve: { _ in .pair })
+        let host = CLIHost(session: { session }, unlock: { _ in throw VaultError.locked }, approve: { _ in .once })
         let replacement = try await store.pairMCP(request, pid: pair.info.pid, host: host)
         XCTAssertNotEqual(replacement.id, pair.id)
         state.mcp = try await store.mcpStatus(session)
@@ -1082,7 +1082,7 @@ final class ActivityTests: XCTestCase {
         for clean in [false, true] {
             let grant = ActiveGrant(id: UUID(), item: UUID(), title: "Mock", scope: clean ? ["TOKEN", "--clean-env"] : ["TOKEN"],
                                     location: pair.info.directory, directoryID: nil, sshKey: nil,
-                                    expires: pair.info.expires, connection: pair.info, originalCommand: "/usr/bin/true", commandPreview: #"["/usr/bin/true","mock arg"]"#, redact: false)
+                                    expires: Date.now.addingTimeInterval(600), connection: pair.info, originalCommand: "/usr/bin/true", commandPreview: #"["/usr/bin/true","mock arg"]"#, redact: false)
             let summary = grant.revocationSummary
             XCTAssertTrue(summary.contains(#""mock arg""#))
             XCTAssertTrue(summary.contains("/usr/bin/true"))
@@ -1103,7 +1103,7 @@ final class ActivityTests: XCTestCase {
         access.updateGrants(try await store.grantSnapshot(session))
         access.mcp = try await store.mcpStatus(session)
         let original = access.scope()
-        let client = CLIHost(session: { session }, unlock: { _ in throw VaultError.locked }, approve: { _ in .pair })
+        let client = CLIHost(session: { session }, unlock: { _ in throw VaultError.locked }, approve: { _ in .once })
         let other = RunRequest(vault: session.box.name, cwd: request.cwd, op: "lease", source: "mcp",
                                lease: UUID().uuidString, project: request.project)
         let second = try await store.pairMCP(other, pid: 43, host: client)
@@ -1128,7 +1128,7 @@ final class ActivityTests: XCTestCase {
     func testConnectionRevokeButtonPresentsConfirmation() async throws {
         _ = NSApplication.shared
         let (store, session, request, pair) = try await pairedProject()
-        let client = CLIHost(session: { session }, unlock: { _ in throw VaultError.locked }, approve: { _ in .pair })
+        let client = CLIHost(session: { session }, unlock: { _ in throw VaultError.locked }, approve: { _ in .once })
         let other = RunRequest(vault: session.box.name, cwd: request.cwd, op: "lease", source: "mcp",
                                lease: UUID().uuidString, project: request.project)
         let retainedPair = try await store.pairMCP(other, pid: 43, host: client)
@@ -1435,7 +1435,7 @@ final class ActivityTests: XCTestCase {
         let entry = Entry(kind: .ssh, title: "deploy", secret: try SSHIdentity.generate(.ed25519))
         try await store.save(entry, item: item, parents: [], session: session)
         let host = CLIHost(session: { session }, unlock: { _ in throw VaultError.locked },
-                           approve: { $0.source == "mcp_pair" ? .pair : .once })
+                           approve: { _ in .once })
         let project = MCPProject(directoryID: "mock", keys: [entry.title])
         let lease = UUID().uuidString
         let request = RunRequest(vault: session.box.name, cwd: "/tmp/mock", op: "lease", source: "mcp",

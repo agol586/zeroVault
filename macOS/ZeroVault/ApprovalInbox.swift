@@ -12,7 +12,7 @@ final class ApprovalPanel: NSPanel {
         styleMask: NSWindow.StyleMask,
         title: String? = nil
     ) -> ApprovalPanel {
-        let (controller, size) = makeHostingController(for: rootView)
+        let (controller, size) = makeHostingController(for: rootView, fullSize: styleMask.contains(.fullSizeContentView))
         let window = ApprovalPanel(contentRect: NSRect(origin: .zero, size: size),
                                    styleMask: styleMask, backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -22,6 +22,40 @@ final class ApprovalPanel: NSPanel {
         return window
     }
 
+    // The system sheet is centred on the display, even with a side Dock.
+    // Reserve space for its password variant as well as the Touch ID prompt.
+    static func signingFrame(size: CGSize, screen: CGRect, visible: CGRect) -> CGRect? {
+        let bounds = visible.insetBy(dx: 12, dy: 12)
+        guard size.width <= bounds.width, size.height <= bounds.height else { return nil }
+        let top = bounds.maxY - size.height
+        if top >= screen.midY + 180 {
+            return CGRect(x: bounds.midX - size.width / 2, y: top, width: size.width, height: size.height)
+        }
+        let right = bounds.maxX - size.width
+        if right >= screen.midX + 180 {
+            return CGRect(x: right, y: top, width: size.width, height: size.height)
+        }
+        if bounds.minX + size.width <= screen.midX - 180 {
+            return CGRect(x: bounds.minX, y: top, width: size.width, height: size.height)
+        }
+        return nil
+    }
+
+    static func signingPanel(model: VaultWorkspace, request: SSHAgentRequest,
+                             screen: CGRect, visible: CGRect) -> ApprovalPanel? {
+        for width: CGFloat in [520, 360] {
+            let card = SSHSigningCard(model: model, request: request, width: width)
+            let window = make(rootView: card, styleMask: [.titled, .fullSizeContentView], title: L("SSH 签名请求"))
+            window.titleVisibility = .hidden
+            window.titlebarAppearsTransparent = true
+            if let frame = signingFrame(size: window.frame.size, screen: screen, visible: visible) {
+                window.setFrameOrigin(frame.origin)
+                return window
+            }
+        }
+        return nil
+    }
+
     @MainActor
     func replaceContent<Content: View>(with rootView: Content) {
         let (controller, size) = Self.makeHostingController(for: rootView)
@@ -29,10 +63,11 @@ final class ApprovalPanel: NSPanel {
     }
 
     @MainActor
-    private static func makeHostingController<Content: View>(for rootView: Content) -> (NSHostingController<Content>, CGSize) {
+    private static func makeHostingController<Content: View>(for rootView: Content, fullSize: Bool = false) -> (NSHostingController<Content>, CGSize) {
         let controller = NSHostingController(rootView: rootView)
         // Disable automatic window resizing; macOS 27's windowDidLayout/updateAnimatedWindowSize re-enters CoreAutoLayout.
         controller.sizingOptions = []
+        if fullSize { controller.safeAreaRegions = [] }
         return (controller, controller.sizeThatFits(in: maxContentSize))
     }
 
@@ -290,7 +325,7 @@ struct ApprovalInbox: View {
                 row(summary.title, summary.subtitle, summary.symbol, id) { model.focusCLI(prompt) }
                     .disabled(model.cliPresentedID != nil && model.cliPresentedID != id)
             } else if let request = model.sshRequests.first(where: { $0.id == id }) {
-                let blocked = model.sshSigningID != nil || (model.sshPresentedID != nil && model.sshPresentedID != id)
+                let blocked = (model.sshSigningID != nil && model.sshParallelID != id) || (model.sshPresentedID != nil && model.sshPresentedID != id)
                 row(locked ? "SSH · " + L("解锁") : request.approvalPurpose,
                     [request.requestReference, locked ? nil : request.selectionSummary, request.applicationName, request.process]
                     .compactMap { $0 }.joined(separator: " · "), "signature", id) {

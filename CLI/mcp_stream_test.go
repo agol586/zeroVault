@@ -32,6 +32,54 @@ func mcpPipe(t *testing.T, b mcpBroker) (net.Conn, <-chan error) {
 	return client, done
 }
 
+func TestMCPUpgradeReportsReplacementBeforeExiting(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "zv")
+	if err := os.WriteFile(path, []byte("mock"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	client, server := net.Pipe()
+	defer client.Close()
+	client.SetDeadline(time.Now().Add(5 * time.Second))
+	done := make(chan error, 1)
+	go func() {
+		defer server.Close()
+		done <- serveMCP(server, server, newFake(), false, path)
+	}()
+	decoder := json.NewDecoder(client)
+	call := func(id int) string {
+		t.Helper()
+		if _, err := fmt.Fprintf(client, `{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"list_credentials","arguments":{}}}`+"\n", id); err != nil {
+			t.Fatal(err)
+		}
+		var reply struct {
+			ID     int
+			Result toolResult
+		}
+		if err := decoder.Decode(&reply); err != nil || reply.ID != id || len(reply.Result.Content) != 1 {
+			t.Fatalf("bad response: %+v (%v)", reply, err)
+		}
+		return reply.Result.Content[0]["text"]
+	}
+	if strings.Contains(call(1), "Reload") {
+		t.Fatal("unchanged executable rejected")
+	}
+	if err := os.Rename(path, path+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("mock"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if text := call(2); !strings.Contains(text, "Reload the ZeroVault MCP server") {
+		t.Fatalf("missing restart guidance: %s", text)
+	}
+	if err := decoder.Decode(new(rpcResponse)); err != io.EOF {
+		t.Fatalf("expected stale bridge to exit, got %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestMCPRequestIdentity(t *testing.T) {
 	for _, tc := range []struct {
 		first, second string

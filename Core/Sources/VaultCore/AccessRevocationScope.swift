@@ -20,9 +20,10 @@ extension VaultStore {
     public func revokeConfirmed(_ expected: AccessRevocationScope, connection: UUID?, session: Session) throws -> Bool {
         let snapshot = try? grantSnapshot(session)
         let status = try mcpStatus(session)
+        let ids = connection.map { status.relatedIDs($0) }
         let scope = AccessRevocationScope(
-            grants: snapshot.map { Set($0.grants.filter { connection == nil || $0.connectionID == connection }.map(\.id)) },
-            connections: Set(status.connections.filter { connection == nil || $0.id == connection }.map(\.id)),
+            grants: snapshot.map { Set($0.grants.filter { ids == nil || $0.connectionID.map { ids?.contains($0) == true } == true }.map(\.id)) },
+            connections: Set(status.connections.filter { ids?.contains($0.id) ?? true }.map(\.id)),
             rulesUnavailable: connection == nil && snapshot?.rulesUnavailable == true)
         guard expected == scope else { return false }
         if let connection {

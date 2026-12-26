@@ -3,11 +3,10 @@ import Foundation
 public struct MCPStatus: Equatable, Sendable {
     public let connections: [MCPConnectionInfo]
     public let paused: Bool
-}
 
-private extension MCPPairing {
-    func hasExpired(at time: Date) -> Bool {
-        info.expires <= time || deadline <= .now
+    public func relatedIDs(_ id: UUID) -> Set<UUID> {
+        guard let trust = connections.first(where: { $0.id == id })?.trustID else { return [id] }
+        return Set(connections.filter { $0.trustID == trust }.map(\.id))
     }
 }
 
@@ -16,6 +15,7 @@ extension VaultStore {
         let id = pair.lease
         guard mcpPairs[id]?.id == pair.id else { return }
         mcpPairs[id] = nil
+        singleSelections.remove(pair.id)
         cliGrants[pair.session]?.removeAll { $0.lease == id }
     }
 
@@ -38,55 +38,70 @@ extension VaultStore {
 
     public func mcpStatus(_ session: Session) throws -> MCPStatus {
         _ = try key(session)
-        let connections = mcpPairs.values.filter { $0.session == session && isActiveMCP($0) }
-        return MCPStatus(connections: connections.map(\.info).sorted { $0.expires < $1.expires }, paused: agentsPaused)
+        let active = mcpPairs.values.filter { $0.session == session && isActiveMCP($0) }.map(\.info)
+        let online = Set(active.compactMap(\.trustID))
+        let offline = (try? savedPairings(session.box))?.filter { !online.contains($0.id) }.map(\.offlineInfo) ?? []
+        return MCPStatus(connections: (active + offline).sorted { $0.id.uuidString < $1.id.uuidString }, paused: agentsPaused)
+    }
+
+    private func savedPairings(_ box: Box) throws -> [MCPTrust] {
+        try readLog(CLIRules.self, db: Database(url(box.name)), box: box).pairings ?? []
     }
 
     public func revokeMCP(_ id: UUID, session: Session) throws {
         _ = try key(session)
-        guard let pair = mcpPairs.values.first(where: { $0.id == id && $0.session == session }) else { return }
-        let expired = pair.hasExpired(at: now())
-        endCLILease(pair)
-        do { try recordAgentEvent(expired ? .expired : .revoke, pair: pair) }
-        catch { throw AccessRevocationError.auditFailed }
+        let current = mcpPairs.values.first { $0.id == id && $0.session == session }
+        let trustID = current?.info.trustID ?? id
+        let affected = mcpPairs.values.filter {
+            $0.session == session && ($0.id == id || $0.info.trustID == trustID)
+        }
+        for pair in affected { endCLILease(pair) }
+        let box = session.box
+        var removed: MCPTrust?
+        if current == nil || current?.info.isSaved == true {
+            do {
+                let db = try Database(url(box.name))
+                _ = try readHeader(db, box: box)
+                try db.transaction {
+                    var log = try readLog(CLIRules.self, db: db, box: box)
+                    guard let index = log.pairings?.firstIndex(where: { $0.id == trustID }) else { return }
+                    removed = log.pairings?.remove(at: index)
+                    try writeLog(log, db: db, box: box)
+                }
+            } catch { throw AccessRevocationError.ruleRemovalFailed }
+        }
+        do {
+            for pair in affected {
+                try recordAgentEvent(.revoke, pair: pair)
+            }
+            if affected.isEmpty, let removed {
+                var attempt = Attempt(trace: AccessTrace(started: now()), box: box, variables: ["revoke"],
+                                      argv0: "disconnect", cwd: removed.directory, source: "mcp_pair")
+                attempt.trace.connectionID = removed.id
+                attempt.trace.decide(.revoked, at: now())
+                try recordCLI(event(attempt, box: box, .revoked), box: box)
+            }
+        } catch { throw AccessRevocationError.auditFailed }
     }
 
     public func setAgentsPaused(_ paused: Bool, session: Session) throws {
         _ = try key(session)
         agentsPaused = paused
         if paused {
-            let time = now()
-            let pairs = mcpPairs.values.map { ($0, $0.hasExpired(at: time)) }
+            let pairs = Array(mcpPairs.values)
             endAgentSessions()
             // Each vault owns a separate audit log. Failure in one must not skip the others.
             var auditFailed = false
-            for (pair, expired) in pairs {
-                do { try recordAgentEvent(expired ? .expired : .pause, pair: pair) }
+            for pair in pairs {
+                do { try recordAgentEvent(.pause, pair: pair) }
                 catch { auditFailed = true }
             }
             if auditFailed { throw AccessRevocationError.auditFailed }
         }
     }
 
-    func pruneExpiredMCP(_ session: Session, at time: Date) {
-        for pair in mcpPairs.values where pair.session == session && pair.hasExpired(at: time) {
-            expireMCP(pair)
-        }
-    }
-
-    private func expireMCP(_ pair: MCPPairing) {
-        // The lease monitor, Access and a request may all notice the same deadline.
-        endCLILease(pair)
-        try? recordAgentEvent(.expired, pair: pair)
-    }
-
     func isActiveMCP(_ pair: MCPPairing) -> Bool {
-        guard !agentsPaused, mcpPairs[pair.lease] == pair else { return false }
-        if pair.hasExpired(at: now()) {
-            expireMCP(pair)
-            return false
-        }
-        return isCurrentSession(pair.session)
+        !agentsPaused && mcpPairs[pair.lease] == pair && isCurrentSession(pair.session)
     }
 
     func pairedMCP(_ request: RunRequest, pid: Int32) throws -> MCPPairing {
@@ -102,6 +117,17 @@ extension VaultStore {
         return pair
     }
 
+    private func pairingKeys(_ project: MCPProject, session: Session) throws -> [String: MCPTrust.Key] {
+        guard !project.keys.isEmpty else { return [:] }
+        let available = Self.sshScopes(try usable(.ssh, session))
+        var result: [String: MCPTrust.Key] = [:]
+        for name in project.keys {
+            guard let key = available[name]?.first, !key.highRisk else { continue }
+            result[name] = MCPTrust.Key(item: key.item, revision: key.revision, fingerprint: key.fingerprint)
+        }
+        return result
+    }
+
     func pairMCP(_ request: RunRequest, pid: Int32, host: CLIHost) async throws -> MCPPairing {
         guard request.op == "lease", pid > 0, !agentsPaused, AgentPolicy.accepts(request), let project = request.project,
               let id = request.lease.flatMap(UUID.init(uuidString:)), mcpPairs[id] == nil else { throw CLIError.refused }
@@ -115,20 +141,47 @@ extension VaultStore {
             let session = try await attemptSession(request.vault, host: host, attempt: &attempt)
             guard pendingPairings[attempt.id] != nil, mcpPairs[id] == nil else { throw CLIError.refused }
             let identity = UUID()
-            var prompt = CLIApprovalRequest(id: attempt.id, box: session.box, set: "", item: identity, variables: [],
-                                            argv: [], cwd: request.cwd, highRisk: false, interpreter: false,
-                                            source: "mcp_pair", sshKey: nil, afterUnlock: attempt.afterUnlock)
-            prompt.project = project
-            prompt.bridgePID = pid
-            let decision = try await ask(prompt, host: host, attempt: &attempt)
-            try Task.checkCancellation()
-            _ = try key(session)
-            guard pendingPairings[attempt.id] != nil, mcpPairs[id] == nil,
-                  decision == .pair else { throw CLIError.refused }
-            let info = MCPConnectionInfo(id: identity, pid: pid, directory: request.cwd, project: project,
-                expires: now().addingTimeInterval(AgentPolicy.lifetime))
-            let pair = MCPPairing(info: info, session: session, lease: id, deadline: .now.advanced(by: .seconds(AgentPolicy.lifetime)))
-            try recordAgentEvent(.pair, pair: pair, request: attempt)
+            let client = host.pairingClient?()
+            let keys = try pairingKeys(project, session: session)
+            let saved = client.flatMap { client in
+                (try? savedPairings(session.box))?.first {
+                    $0.matches(client: client, directory: request.cwd, project: project) && $0.keys == keys
+                }
+            }
+            var info = MCPConnectionInfo(id: identity, pid: pid, directory: request.cwd, project: project, client: client)
+            var save: MCPTrust?
+            if let saved {
+                try Task.checkCancellation()
+                info.trustID = saved.id
+                attempt.trace.decide(.ruleReuse, at: now())
+            } else {
+                var prompt = CLIApprovalRequest(id: attempt.id, box: session.box, set: "", item: identity, variables: [],
+                                                argv: [], cwd: request.cwd, highRisk: false, interpreter: false,
+                                                source: "mcp_pair", sshKey: nil, afterUnlock: attempt.afterUnlock)
+                prompt.project = project
+                prompt.bridgePID = pid
+                prompt.pairingClient = client
+                prompt.pairingKeys = keys.mapValues(\.fingerprint)
+                let decision = try await ask(prompt, host: host, attempt: &attempt)
+                try Task.checkCancellation()
+                _ = try key(session)
+                guard pendingPairings[attempt.id] != nil, mcpPairs[id] == nil, !agentsPaused,
+                      try pairingKeys(project, session: session) == keys else { throw CLIError.refused }
+                switch decision {
+                case .always:
+                    guard let client, host.pairingClient?() == client else { throw CLIError.refused }
+                    let rule = MCPTrust(id: UUID(), client: client, directory: request.cwd, project: project, keys: keys)
+                    save = rule
+                    info.trustID = rule.id
+                case .once: break
+                default: throw CLIError.refused
+                }
+            }
+            info.fingerprints = keys.mapValues(\.fingerprint)
+            attempt.tier = info.isSaved ? .always : .once
+            let pair = MCPPairing(info: info, session: session, lease: id, approvedKeys: keys)
+            try recordAgentEvent(.pair, pair: pair, request: attempt, saving: save)
+            if !info.isSaved && !keys.isEmpty { singleSelections.insert(identity) }
             mcpPairs[id] = pair
             return pair
         } catch {

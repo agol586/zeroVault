@@ -6,7 +6,7 @@ final class MCPPairIsolationTests: XCTestCase {
     private func host(_ sessions: [Session]) -> CLIHost {
         var host = CLIHost(session: { XCTFail("Unexpected UI selection lookup"); return nil },
                            unlock: { _ in XCTFail("Unexpected unlock"); throw VaultError.locked },
-                           approve: { _ in .pair })
+                           approve: { _ in .once })
         let generation = UUID()
         host.resolve = { box in (sessions.first { $0.box == box }, generation) }
         return host
@@ -49,7 +49,7 @@ final class MCPPairIsolationTests: XCTestCase {
         async let firstPair = store.pairMCP(first, pid: 42, host: client)
         async let secondPair = store.pairMCP(second, pid: 42, host: client)
         let (left, right) = try await (firstPair, secondPair)
-        let mixed = MCPPairing(info: left.info, session: b, lease: left.lease, deadline: left.deadline)
+        let mixed = MCPPairing(info: left.info, session: b, lease: left.lease)
         let accepted = await store.isActiveMCP(mixed)
         XCTAssertFalse(accepted, "Pairing identity from A accepted in session B")
         for (connection, name) in [(left, "alpha"), (right, "beta")] {
