@@ -180,7 +180,7 @@ struct AccessState {
     }
 
     var isEmpty: Bool {
-        grants != nil && grantIssue == nil && !connectionFailed && mcp?.paused == false
+        grants != nil && grantIssue == nil && !connectionFailed && mcp?.paused == false && mcp?.savedPairingsUnavailable == false
             && currentConnections.isEmpty && currentGrants.isEmpty
     }
 
@@ -397,7 +397,8 @@ struct AccessWorkspace: View {
             else { return nil }
             return AccessTarget.grant(id).label + " · " + L("没有匹配的有效权限")
         case .connection(let id) where filter == nil:
-            guard !access.currentConnections.contains(where: { $0.id == id }) else { return nil }
+            guard access.mcp?.savedPairingsUnavailable == false,
+                  !access.currentConnections.contains(where: { $0.id == id }) else { return nil }
             return AccessTarget.connection(id).label + " · " + L("连接已结束")
         default: return nil
         }
@@ -468,7 +469,9 @@ struct AccessWorkspace: View {
             } else if filter == nil && !(access.isEmpty && model.pendingApprovalCount == 0) {
                 connections(nil)
             } else if access.connectionFailed {
-                Button(L("无法更新 MCP 连接"), systemImage: "arrow.clockwise") { refresh = UUID() }
+                Label(L("无法更新 MCP 连接"), systemImage: "exclamationmark.circle")
+                    .foregroundStyle(VaultPalette.warning)
+                Button(L("重试"), systemImage: "arrow.clockwise") { refresh = UUID() }
             }
         }
         .accessibilityIdentifier("access.workspace")
@@ -521,9 +524,9 @@ struct AccessWorkspace: View {
     private var actions: some View {
         HStack {
             if model.sockets == nil {
-                Button(L("启动本机代理")) { model.startSockets() }
+                Button(L("启动本机代理")) { model.startSockets() }.fixedSize()
             }
-            Button(L("接入方式"), systemImage: "terminal", action: setup)
+            Button(L("接入方式"), systemImage: "terminal", action: setup).fixedSize()
             Menu {
                 Button(L("刷新"), systemImage: "arrow.clockwise") { refresh = UUID() }
                 if filter == nil {

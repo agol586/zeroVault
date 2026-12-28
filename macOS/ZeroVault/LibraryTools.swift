@@ -568,32 +568,29 @@ struct PasswordReview: View {
     private var breachLookup: some View {
         let logins = review.breachCandidates
         return VStack(alignment: .leading, spacing: 8) {
-            Picker(L("检查泄露记录"), selection: $selected) {
-                Text(L("选择登录条目")).tag(nil as BreachCheckTarget?)
-                ForEach(logins) { row in
-                    if let session = model.session {
-                        Text(verbatim: row.label)
-                            .tag(Optional(BreachCheckTarget(session: session, revisionID: row.id)))
+            if logins.isEmpty {
+                Text(L("没有可检查的登录凭据。只能检查已保存密码且没有版本冲突的登录凭据。"))
+                    .font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Picker(L("登录凭据"), selection: $selected) {
+                    Text(L("选择登录条目")).tag(nil as BreachCheckTarget?)
+                    ForEach(logins) { row in
+                        if let session = model.session {
+                            Text(verbatim: row.label)
+                                .tag(Optional(BreachCheckTarget(session: session, revisionID: row.id)))
+                        }
                     }
                 }
+                Text(L("本地检查不联网。在线检查只向 Pwned Passwords 发送密码哈希的前 5 位。"))
+                    .font(.footnote).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                ViewThatFits(in: .horizontal) {
+                    HStack { breachActions }.fixedSize(horizontal: true, vertical: false)
+                    VStack(alignment: .leading) { breachActions }
+                }
+                .disabled(target == nil || job != nil || pickingLocalDirectory)
             }
-            .disabled(logins.isEmpty)
-            .onChange(of: target) { _, current in
-                cancelQuery()
-                cancelDirectoryPicker()
-                if current == nil { selected = nil }
-            }
-            Button(L("选择本地 SHA-1 前缀目录…")) {
-                #if os(macOS)
-                openBreachDirectoryPicker()
-                #else
-                guard let origin = target else { return }
-                directorySelection = BreachDirectorySelection(target: origin, epoch: model.epoch)
-                pickingDirectory = true
-                #endif
-            }.disabled(target == nil || job != nil || pickingLocalDirectory)
-            Button(L("向 Pwned Passwords 查询哈希前 5 位")) { lookup(directory: nil) }
-                .disabled(target == nil || job != nil)
             if job != nil {
                 HStack {
                     ProgressView().controlSize(.small)
@@ -602,6 +599,24 @@ struct PasswordReview: View {
             }
             if target != nil, let result { Text(result) }
         }
+        .onChange(of: target) { _, current in
+            cancelQuery()
+            cancelDirectoryPicker()
+            if current == nil { selected = nil }
+        }
+    }
+
+    @ViewBuilder private var breachActions: some View {
+        Button(L("选择本地 SHA-1 前缀目录…"), systemImage: "folder") {
+            #if os(macOS)
+            openBreachDirectoryPicker()
+            #else
+            guard let origin = target else { return }
+            directorySelection = BreachDirectorySelection(target: origin, epoch: model.epoch)
+            pickingDirectory = true
+            #endif
+        }
+        Button(L("在线检查"), systemImage: "network") { lookup(directory: nil) }
     }
 
     #if os(macOS)
@@ -1073,7 +1088,14 @@ struct VaultCommandPalette: View {
             commandSearch(matches).textFieldStyle(.roundedBorder)
             #endif
             if matches.isEmpty {
-                ContentUnavailableView.search(text: query)
+                ContentUnavailableView {
+                    Label(L("没有匹配的条目或命令"), systemImage: "magnifyingglass")
+                } actions: {
+                    Button(L("清除搜索")) {
+                        query = ""
+                        searchFocused = true
+                    }.vaultAction()
+                }
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {

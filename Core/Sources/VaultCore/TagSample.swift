@@ -3,6 +3,17 @@ import CryptoKit
 import Foundation
 
 extension VaultStore {
+    public static func librarySample() async throws -> (VaultStore, Session) {
+        try await librarySample(in: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+    }
+
+    static func librarySample(in directory: URL) async throws -> (VaultStore, Session) {
+        let sample = try VaultStore(directory: directory, directoryKey: SymmetricKey(size: .bits256))
+        let (box, _) = try await sample.generateDebugSamples()
+        let session = try await sample.unlock(box, password: debugSamplePassword)
+        return (sample, session)
+    }
+
     /// Ephemeral synthetic data for exploring tags in the Debug app.
     public static func tagSample() async throws -> (VaultStore, Session, UUID) {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

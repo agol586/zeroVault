@@ -150,7 +150,9 @@ final class LibraryTests: XCTestCase {
         for (index, id) in ids.enumerated() {
             try await store.save(Entry(kind: .secret, title: "Mock \(index)", secret: "Note \(index)"), item: id, parents: [], session: session)
         }
-        let model = makeWorkspace()
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let model = makeWorkspace(clipboard: board)
         model.store = store
         model.selected = session.box
         model.boxes = [session.box]
@@ -211,9 +213,13 @@ final class LibraryTests: XCTestCase {
 
         try await check(5, 0, 0)
         XCTAssertTrue(window.makeFirstResponder(first(NSTableView.self, in: host)))
+        let row = try XCTUnwrap(model.heads.first { $0.item == ids[0] })
+        XCTAssertTrue(model.copySecret("Note 0", from: row, session: session))
+        XCTAssertEqual(board.string(forType: .string), "Note 0")
         for i in 1...3 {
             try sendDownArrow(to: window)
             try await check(5, i, i, focused: true)
+            XCTAssertNil(board.string(forType: .string))
         }
         try sidebar(.recent)
         try await check(4, 0, 3, focused: true)
@@ -349,6 +355,13 @@ final class LibraryTests: XCTestCase {
         XCTAssertNil(EnvironmentAccessChange(from: [previous], to: edited))
     }
 
+    func testEnvironmentInputRejectsMalformedDraftAndClearsWarningOnCorrection() {
+        XCTAssertEqual(EnvironmentInput("  \n"), .empty)
+        XCTAssertEqual(EnvironmentInput("NOT VALID"), .invalid)
+        XCTAssertEqual(EnvironmentInput("MODE=mock\nMODE=other"), .invalid)
+        XCTAssertEqual(EnvironmentInput("# mock\nMODE=demo\nEMPTY=\nTOKEN=a=b"), .valid(count: 3))
+    }
+
     func testEnvironmentEditorHidesExistingValuesUntilExplicitlyOpened() {
         _ = NSApplication.shared
         func height(isNew: Bool, value: String, phase: ScenePhase = .active) -> CGFloat {
@@ -359,6 +372,13 @@ final class LibraryTests: XCTestCase {
         }
         let short = "TOKEN=mock"
         let long = "TOKEN=" + String(repeating: "mock", count: 100)
+        let blank = height(isNew: false, value: "")
+        XCTAssertEqual(height(isNew: false, value: "  \n"), blank, accuracy: 1)
+        let duplicate = "MODE=mock\nMODE=other"
+        let hiddenWarning = height(isNew: false, value: duplicate) - blank
+        let visibleWarning = height(isNew: true, value: duplicate) - height(isNew: true, value: "")
+        XCTAssertGreaterThan(hiddenWarning, 0)
+        XCTAssertEqual(visibleWarning, hiddenWarning, accuracy: 1)
         XCTAssertEqual(height(isNew: false, value: short), height(isNew: false, value: long), accuracy: 1)
         let hidden = height(isNew: false, value: long)
         XCTAssertGreaterThan(height(isNew: true, value: long), hidden)
@@ -1077,4 +1097,95 @@ extension LibraryTests {
         )
         XCTAssertEqual(status, .enrolledNeedsReenrollment(DeviceEnvelopeAlgorithm.p256.displayName))
     }
+
+    func testVaultNameFeedbackUsesCanonicalNamesAndChecksCopySourceFirst() {
+        XCTAssertEqual(VaultNameCheck("  Mock  ", localNames: []), .valid("Mock"))
+        XCTAssertEqual(VaultNameCheck(" MOCK ", localNames: ["mock"]), .invalid(.duplicate))
+        XCTAssertEqual(VaultNameCheck(" mock ", localNames: ["mock"], source: "Mock"), .invalid(.copyName))
+        for input in ["   ", "Mock/Box", "Mock\\Box", "Mock\nBox", String(repeating: "箱", count: 86)] {
+            XCTAssertEqual(VaultNameCheck(input, localNames: []), .invalid(.name))
+        }
+        let limit = String(repeating: "a", count: 256)
+        XCTAssertEqual(VaultNameCheck(limit, localNames: []), .valid(limit))
+    }
+
+    func testHardwareRecoveryActionRequiresAtLeastOneSavedValue() {
+        var item = HardwareInventory()
+        item.serial = "mock-serial"
+        item.services = "mock.example"
+        XCTAssertFalse(item.hasRecoveryDetails)
+        for field in [\HardwareInventory.pin, \.puk, \.recovery] {
+            var copy = item
+            copy[keyPath: field] = "mock"
+            XCTAssertTrue(copy.hasRecoveryDetails)
+        }
+    }
+
+    #if DEBUG
+    func testMockLibraryWindowVisitsEveryEntryKind() async throws {
+        _ = NSApplication.shared
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (store, session) = try await VaultStore.librarySample(in: root)
+        let box = session.box
+        let model = makeWorkspace()
+        model.store = store
+        model.selected = box
+        model.boxes = [box]
+        model.ready = true
+        model.show(try await store.contents(session), session: session)
+        defer { model.lock() }
+        let host = NSHostingView(rootView: VaultWindow(model: model).environment(\.scenePhase, .active))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1040, height: 680),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = host
+        defer { window.orderOut(nil); window.contentView = nil }
+        window.alphaValue = 0
+        window.orderFront(nil)
+        func render(_ label: String, view: NSView = host) async throws {
+            try await Task.sleep(for: .milliseconds(160))
+            view.layoutSubtreeIfNeeded()
+            guard let folder = ProcessInfo.processInfo.environment["ZV_LIBRARY_SNAPSHOTS"] else { return }
+            let image = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+            view.cacheDisplay(in: view.bounds, to: image)
+            let data = try XCTUnwrap(image.representation(using: .png, properties: [:]))
+            try data.write(to: URL(fileURLWithPath: folder).appendingPathComponent(label + ".png"))
+        }
+        try await render("library")
+        let table = try XCTUnwrap(first(NSTableView.self, in: host))
+        XCTAssertEqual(table.numberOfRows, model.groups.count)
+        XCTAssertTrue(window.makeFirstResponder(table))
+        var visited = Set<Entry.Kind>()
+        for (index, group) in model.groups.enumerated() {
+            if index > 0 { try sendDownArrow(to: window) }
+            let deadline = SuspendingClock.now + .seconds(2)
+            while model.itemID != group.item && SuspendingClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            try Task.checkCancellation()
+            XCTAssertEqual(model.itemID, group.item)
+            guard model.itemID == group.item else { return }
+            let kind = try XCTUnwrap(group.versions.first?.value?.kind)
+            if visited.insert(kind).inserted { try await render(kind.rawValue) }
+        }
+        XCTAssertEqual(visited, Set(Entry.Kind.allCases))
+        if ProcessInfo.processInfo.environment["ZV_LIBRARY_SNAPSHOTS"] != nil {
+            let audit = PasswordReview(model: model, embedded: true, repairPassword: { _ in }, addMFA: { _ in })
+            let generator = VaultSecretGenerator(model: model, embedded: true)
+            for (view, name) in [(AnyView(audit), "audit"), (AnyView(generator), "generator")] {
+                let tool = NSHostingView(rootView: view.environment(\.scenePhase, .active))
+                let toolWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 780),
+                                          styleMask: .borderless, backing: .buffered, defer: false)
+                toolWindow.contentView = tool
+                toolWindow.alphaValue = 0
+                toolWindow.orderFront(nil)
+                defer { toolWindow.orderOut(nil); toolWindow.contentView = nil }
+                try await render(name, view: tool)
+            }
+        }
+        model.lock()
+        try await render("locked")
+        XCTAssertNil(model.itemID)
+    }
+    #endif
 }

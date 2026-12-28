@@ -78,8 +78,14 @@ extension VaultWindow {
         return ordered
     }
 
+    private var searchPrompt: String {
+        deletedOnly ? L("搜索已删除条目的标题") : L("搜索标题、账号、域名、地址或标签")
+    }
+
+    var searchTerm: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+
     var hasActiveFilters: Bool {
-        hasFilterChips || !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        hasFilterChips || !searchTerm.isEmpty
     }
 
     private var hasFilterChips: Bool {
@@ -292,9 +298,17 @@ extension VaultWindow {
                 } else if model.groups.isEmpty && !hasActiveFilters {
                     let hasDeleted = model.allGroups.contains { $0.versions.isDeletedItem }
                     ContentUnavailableView {
-                        Label(hasDeleted ? L("所有可见条目均已删除") : L("保险箱还是空的"), systemImage: hasDeleted ? "trash" : "tray")
+                        if model.unavailableRevisions > 0 {
+                            Label(L("没有可显示的条目"), systemImage: "eye.slash")
+                        } else {
+                            Label(hasDeleted ? L("所有可见条目均已删除") : L("保险箱还是空的"), systemImage: hasDeleted ? "trash" : "tray")
+                        }
                     } description: {
-                        Text(hasDeleted ? L("删除的条目会保留在这里，方便随时从版本历史中恢复。") : L("添加登录凭证、SSH 密钥、验证码或安全笔记，所有内容均在本机加密保存。"))
+                        if hasDeleted {
+                            Text(L("删除的条目会保留在这里，方便随时从版本历史中恢复。"))
+                        } else if model.unavailableRevisions == 0 {
+                            Text(L("添加登录凭证、SSH 密钥、验证码或安全笔记，所有内容均在本机加密保存。"))
+                        }
                     } actions: {
                         Button(action: newEntry) {
                             Label(L("新建条目"), systemImage: "plus")
@@ -307,20 +321,30 @@ extension VaultWindow {
                         }
                     }
                 } else {
+                    let emptyTrash = deletedOnly && searchTerm.isEmpty
                     ContentUnavailableView {
-                        Label(deletedOnly ? L("没有已删除条目") : L("没有匹配的条目"),
-                              systemImage: deletedOnly ? "trash" : "magnifyingglass")
+                        Label(emptyTrash ? L("没有已删除条目") : L("没有匹配的条目"),
+                              systemImage: emptyTrash ? "trash" : "magnifyingglass")
                     } description: {
-                        if !query.isEmpty {
-                            Text(L("没有找到包含「%@」的条目。", query))
-                        } else if deletedOnly {
+                        if emptyTrash {
                             Text(L("删除的条目会保留在这里，方便随时从版本历史中恢复。"))
-                        } else {
+                        } else if deletedOnly {
+                            Text(L("已删除条目仅按标题搜索。"))
+                        } else if searchTerm.isEmpty {
                             Text(L("当前筛选条件下暂无条目。"))
                         }
                     } actions: {
-                        Button(deletedOnly ? L("返回全部条目") : L("清除筛选和搜索"), action: resetFilters)
-                            .vaultAction()
+                        if !searchTerm.isEmpty {
+                            Button(L("清除搜索")) {
+                                query = ""
+                                #if os(macOS)
+                                libraryFocus = .search
+                                #endif
+                            }.vaultAction()
+                        } else {
+                            Button(deletedOnly ? L("返回全部条目") : L("清除筛选"), action: resetFilters)
+                                .vaultAction()
+                        }
                     }
                 }
             }
@@ -394,7 +418,7 @@ extension VaultWindow {
         }
         #if !os(macOS)
         .navigationTitle(box.name)
-        .searchable(text: $query, isPresented: $searching, prompt: L("搜索标题、账号、域名或标签"))
+        .searchable(text: $query, isPresented: $searching, prompt: searchPrompt)
         .toolbar { entryFilterMenu }
         #endif
     }
@@ -431,9 +455,9 @@ extension VaultWindow {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(entrySearchFocused ? Color.accentColor : .secondary)
                     .accessibilityHidden(true)
-                TextField(L("搜索条目 (⌘F)"), text: $query)
+                TextField(deletedOnly ? L("搜索已删除条目的标题") : L("搜索条目 (⌘F)"), text: $query)
                     .textFieldStyle(.plain)
-                    .accessibilityLabel(L("搜索标题、账号、域名、地址或标签"))
+                    .accessibilityLabel(searchPrompt)
                     .accessibilityIdentifier("library.search")
                     .focused($libraryFocus, equals: .search)
                     .onSubmit {

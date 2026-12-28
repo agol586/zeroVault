@@ -3,6 +3,32 @@ import CryptoKit
 import LocalAuthentication
 import VaultCore
 
+enum VaultNameCheck: Equatable {
+    case valid(String)
+    case invalid(VaultError)
+
+    init(_ input: String, localNames: Set<String>, source: String? = nil) {
+        guard let display = try? VaultName.display(input) else { self = .invalid(.name); return }
+        let key = VaultName.key(display)
+        if let source, key == VaultName.key(source) { self = .invalid(.copyName) }
+        else if localNames.contains(key) { self = .invalid(.duplicate) }
+        else { self = .valid(display) }
+    }
+
+    var value: String? {
+        if case .valid(let name) = self { return name }
+        return nil
+    }
+
+    @ViewBuilder var warning: some View {
+        if case .invalid(let error) = self {
+            Label(L(error), systemImage: "exclamationmark.triangle")
+                .font(.footnote).foregroundStyle(VaultPalette.warning)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
 extension VaultPanel {
     func initialEntry(suggestedTag: String?) -> Entry? {
         guard case .edit(_, let revisions) = self else { return nil }
@@ -129,6 +155,20 @@ struct EnvironmentAccessChange {
 
 enum SensitiveTextPurpose { case environment, secret }
 
+enum EnvironmentInput: Equatable {
+    case empty, invalid, valid(count: Int)
+
+    init(_ text: String) {
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            self = .empty
+        } else if let fields = try? EnvironmentSet.parse(text) {
+            self = .valid(count: fields.count)
+        } else {
+            self = .invalid
+        }
+    }
+}
+
 struct SensitiveTextEditor<Trailing: View>: View {
     let purpose: SensitiveTextPurpose
     @ViewBuilder let trailing: () -> Trailing
@@ -208,10 +248,17 @@ struct SensitiveTextEditor<Trailing: View>: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             } else if purpose == .secret {
                 if !text.isEmpty { Text("••••••••••••").accessibilityLabel(L("已隐藏")) }
-            } else if let summary = try? EnvironmentSet.summary(text) {
-                Text(L("环境变量名（%d 个）", summary.names.count)).font(.footnote).foregroundStyle(.secondary)
-            } else if !text.isEmpty {
-                Text(L("无法解析配置，请显示变量值后检查。")).font(.footnote).foregroundStyle(.secondary)
+            }
+            if purpose == .environment {
+                switch EnvironmentInput(text) {
+                case .invalid:
+                    Label(L(AssetError.environment), systemImage: "exclamationmark.triangle")
+                        .font(.footnote).foregroundStyle(VaultPalette.warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                case .valid(let count) where !revealed:
+                    Text(L("环境变量名（%d 个）", count)).font(.footnote).foregroundStyle(.secondary)
+                default: EmptyView()
+                }
             }
         }
         .resetRevealOnExit($revealRequested, phase: phase)
@@ -345,12 +392,9 @@ struct VaultForm: View {
     #if os(macOS)
     @State private var enableDeviceAuthentication = VaultStore.localAuthenticationAvailable
     #endif
-    private var duplicateName: Bool {
-        model.boxes.contains { VaultName.key($0.name) == VaultName.key(name) }
-    }
-    private var usesSourceName: Bool {
-        guard forcesIndependentRestore || restoreAsCopy, let preview else { return false }
-        return VaultName.key(name) == VaultName.key(preview.name)
+    private var nameCheck: VaultNameCheck {
+        VaultNameCheck(name, localNames: Set(model.boxes.map { VaultName.key($0.name) }),
+                       source: preview?.name)
     }
     private var existingKey: Entry? {
         guard case .edit(_, let versions) = panel, let entry = versions.first?.value, entry.hasPrivateKey else { return nil }
@@ -718,14 +762,18 @@ struct VaultForm: View {
         if !isCurrent || model.busy || sshImport != nil { return false }
         if needsNewPassword && (!VaultPasswordPolicy.accepts(pass) || !passwordsMatch) { return false }
         switch panel {
-        case .create: return !duplicateName && (try? VaultName.display(name)) != nil
+        case .create: return nameCheck.value != nil
         case .edit:
             let titled = !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             if kind == .ssh, existingKey == nil {
                 return titled && (generatesHardwareSSH ? signingPolicy.isAvailable : !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             if kind == .login { return titled && (!text.isEmpty || !otp.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) }
-            if [.secret, .sharedNote, .environment, .sshPublic].contains(kind) {
+            if kind == .environment {
+                guard case .valid = EnvironmentInput(text) else { return false }
+                return titled
+            }
+            if [.secret, .sharedNote, .sshPublic].contains(kind) {
                 return titled && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             }
             if kind == .seed, model.usesSampleStore { return false }
@@ -741,7 +789,7 @@ struct VaultForm: View {
             guard let preview else { return !pass.isEmpty }
             switch preview.route {
             case .unlock: return !pass.isEmpty
-            case .independent: return !duplicateName && !usesSourceName && (try? VaultName.display(name)) != nil
+            case .independent: return nameCheck.value != nil
             default: return true
             }
         }
@@ -765,9 +813,6 @@ struct VaultForm: View {
             }
             .formStyle(.grouped)
             .disabled(model.busy || sshImport != nil)
-            #if os(macOS)
-            .scrollIndicators(isNewEntry ? .never : .automatic)
-            #endif
             formErrorSection
             formFooter
         }
@@ -823,7 +868,8 @@ struct VaultForm: View {
         Section(L("保险箱信息")) {
             VaultFormField(L("保险箱名称"), text: $name, prompt: L("输入保险箱名称"), fieldIdentifier: "vault.name")
                 .focused($focusedField, equals: .name)
-            Text(duplicateName ? L("这个名称已被使用。") : L("箱名创建后固定，用于备份和恢复。")).font(.footnote)
+            if !name.isEmpty, nameCheck.value == nil { nameCheck.warning }
+            else { Text(L("使用易于辨认的名称，方便在备份和恢复时区分保险箱。")).font(.footnote).foregroundStyle(.secondary) }
         }
         #if os(macOS)
         if VaultStore.localAuthenticationAvailable {
@@ -1013,8 +1059,7 @@ struct VaultForm: View {
                     Text(restoreAsCopy ? L("为备份中的条目和历史设置新的箱名与主密码。") : L("本机保险箱与备份的身份或名称不匹配。请为独立副本命名并设置主密码。"))
                     VaultFormField(L("副本名称"), text: $name, prompt: L("输入新的副本名称"))
                         .focused($focusedField, equals: .name)
-                    if usesSourceName { Text(L(VaultError.copyName)).font(.footnote) }
-                    else if duplicateName { Text(L("这个名称已被使用。")).font(.footnote) }
+                    if !name.isEmpty { nameCheck.warning }
                 case .unlock(let box):
                     VaultFormField(L("「%@」的主密码", box.name), text: $pass, prompt: L("输入主密码"), kind: .password)
                         .focused($focusedField, equals: .password)
@@ -1082,7 +1127,7 @@ struct VaultForm: View {
 
     @ViewBuilder private var formErrorSection: some View {
         if let error = model.error {
-            Text(error).foregroundStyle(.red)
+            Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(VaultPalette.danger)
             if case .restore = panel, let preview {
                 Button(L("重新核对目标")) {
                     model.updateRestorePreview(for: presentation) { store in
@@ -1258,7 +1303,6 @@ struct VaultForm: View {
                 case .sshPublic: _ = try SSHPublicIdentity(text)
                 case .ssh: _ = try SSHIdentity(savedSecret).certificateBlob(certificate)
                 case .seed: secret = try Mnemonic.validate(text).joined(separator: " ")
-                case .environment: _ = try EnvironmentSet.summary(text)
                 default: break
                 }
                 var entry = Entry(kind: kind, title: name, username: [.login, .passkey].contains(kind) ? username : "", secret: kind == .hardware ? "" : secret)

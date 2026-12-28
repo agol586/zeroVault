@@ -511,7 +511,15 @@ enum ICloudServiceState: Equatable {
         didSet { if oldValue?.id != historyTarget?.id { detailID = UUID() } }
     }
     @Published var itemID: UUID? {
-        didSet { if oldValue != itemID { detailID = UUID(); historyTarget = nil } }
+        didSet {
+            guard oldValue != itemID else { return }
+            detailID = UUID()
+            historyTarget = nil
+            #if os(macOS)
+            // A context-menu copy may belong to a different row.
+            if let oldValue, clipboardSource?.item == oldValue { clearClipboard() }
+            #endif
+        }
     }
     @Published var restorePreview: RestorePreview?
     var panel: VaultPanel? {
@@ -1721,15 +1729,22 @@ enum ICloudServiceState: Equatable {
             #if DEBUG && os(macOS)
             let proSample = CommandLine.arguments.contains("--pro-sample")
             let tagSample = Bundle.main.bundleIdentifier == "local.zerovault.tagsdemo" || CommandLine.arguments.contains("--tag-sample")
-            if proSample || tagSample {
-                let (sample, session, item) = try await (proSample ? VaultStore.proSample() : VaultStore.tagSample())
+            let librarySample = Bundle.main.bundleIdentifier == "local.zerovault.librarydemo" || CommandLine.arguments.contains("--library-sample")
+            if librarySample || proSample || tagSample {
+                let (sample, session, item): (VaultStore, Session, UUID?)
+                if librarySample {
+                    let (store, active) = try await VaultStore.librarySample()
+                    (sample, session, item) = (store, active, nil)
+                } else {
+                    (sample, session, item) = try await (proSample ? VaultStore.proSample() : VaultStore.tagSample())
+                }
                 usesSampleStore = true
                 enableMultiVaultTesting(defaults: .standard)
                 store = sample
                 boxes = [session.box]
                 selected = session.box
                 show(try await sample.contents(session), session: session)
-                itemID = item
+                itemID = item ?? groups.first?.item
                 ready = true
                 return
             }

@@ -188,6 +188,13 @@ struct ActivityNavigation {
     var showsTimeline = true
     var details = ActivityDisclosure()
 
+    var hasLogFilters: Bool { source != nil || outcome != nil }
+
+    mutating func resetLogFilters() {
+        source = nil
+        outcome = nil
+    }
+
     mutating func reconcile(_ rows: [ActivityRecord], initial: Bool) {
         if let selection {
             if !rows.contains(where: { $0.id == selection }) { self.selection = nil }
@@ -792,8 +799,7 @@ struct ActivityWorkspace<Sidebar: View>: View {
 
     private func clearFilters() {
         cleared = true
-        state.source = nil
-        state.outcome = nil
+        state.resetLogFilters()
     }
 
     private func selectFirst() {
@@ -871,20 +877,20 @@ struct ActivityWorkspace<Sidebar: View>: View {
         return ContentUnavailableView {
             if unavailable {
                 Label(L("记录读取不完整"), systemImage: "exclamationmark.triangle")
-            } else if scope != nil || state.source != nil || state.outcome != nil {
+            } else if scope != nil || state.hasLogFilters {
                 Label(L("没有符合条件的记录"), systemImage: "line.3.horizontal.decrease.circle")
             } else {
                 Label(L("暂无活动"), systemImage: "clock")
             }
         } description: {
-            if !unavailable && scope != nil {
+            if !unavailable && scope != nil && !state.hasLogFilters {
                 Text(L("这里只显示关联记录。清除筛选可查看本箱全部活动。"))
-            } else if !unavailable && state.source == nil && state.outcome == nil {
+            } else if !unavailable && !state.hasLogFilters {
                 Text(L("本机的 SSH 签名、CLI 和 MCP 活动会显示在这里。"))
             }
         } actions: {
-            if scope == nil && (state.source != nil || state.outcome != nil) {
-                Button(L("清除筛选")) { clearFilters() }
+            if state.hasLogFilters {
+                Button(scope == nil ? L("清除筛选") : L("重置来源和结果")) { state.resetLogFilters() }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

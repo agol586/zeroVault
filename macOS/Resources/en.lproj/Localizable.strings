@@ -2,7 +2,7 @@
 
 "请重新输入保险箱主密码以继续使用本机解锁。" = "Enter your master password again to keep using local unlock.";
 "此设备不支持该记录使用的算法。" = "This device does not support the algorithm used by this record.";
-"请输入有效箱名，避免斜杠和控制字符。" = "Enter a vault name without slashes or control characters.";
+"请输入有效箱名，避免斜杠和控制字符。" = "Enter a name of up to 256 UTF-8 bytes, without slashes, backslashes or control characters.";
 "这个保险箱名称已被使用。" = "A vault with this name already exists. Choose another name.";
 "请为独立副本选择与来源箱不同的名称。" = "Choose a name that differs from the original vault’s name.";
 "请先解锁目标保险箱。" = "Unlock the destination vault first.";
@@ -255,7 +255,8 @@
 "合并后待解决的冲突" = "Conflicts to Resolve After Merge";
 "合并目标" = "Merge Target";
 "合盖查看请在「保险箱操作 → 本机解锁设置」中允许用 Mac 登录密码访问软件 SSH 私钥。" = "To view software SSH private keys with the lid closed, allow access with your Mac login password in Vault Settings → Local Unlock Settings.";
-"向 Pwned Passwords 查询哈希前 5 位" = "Send only the first 5 characters of the password hash to Pwned Passwords";
+"本地检查不联网。在线检查只向 Pwned Passwords 发送密码哈希的前 5 位。" = "Local checks stay on this device. Online checks send only the first 5 characters of the password hash to Pwned Passwords.";
+"在线检查" = "Check Online";
 "启动本机 SSH、CLI 与 MCP 代理" = "Start Local SSH, CLI & MCP Agent";
 "启动本机代理" = "Start Local Agent";
 "本机代理的套接字已被占用。" = "The local agent’s socket is already in use.";
@@ -446,7 +447,7 @@
 "搜索条目 (⌘F)" = "Search items (⌘F)";
 "搜索条目或输入命令" = "Search items or type a command";
 "搜索标题、账号、域名、地址或标签" = "Search by title, username, domain, address, or tag";
-"搜索标题、账号、域名或标签" = "Search by title, username, domain, or tag";
+"搜索已删除条目的标题" = "Search deleted titles";
 "操作未完成" = "Couldn’t Complete Action";
 "支持" = "Supported";
 "支持 ES256 与后量子 ML-DSA-65（-49）。" = "Supports ES256 and post-quantum ML-DSA-65 (-49).";
@@ -542,7 +543,7 @@
 "标题" = "Title";
 "核对恢复目标" = "Confirm Restore Destination";
 "检查密码泄露记录" = "Check for Exposed Passwords";
-"检查泄露记录" = "Check for Breaches";
+"没有可检查的登录凭据。只能检查已保存密码且没有版本冲突的登录凭据。" = "No eligible logins. Checks require a saved password and no version conflicts.";
 "启动代理并验证 SSH 签名" = "Start Agent and Verify SSH Signature";
 "验证本机 SSH 签名" = "Verify Local SSH Signature";
 "欢迎使用 ZeroVault" = "Welcome to ZeroVault";
@@ -672,7 +673,8 @@
 "没有已删除条目" = "No Deleted Items";
 "请在 ZeroVault 中确认保险箱已启用系统填充，并检查条目的网站域名。" = "In ZeroVault, check that AutoFill is on for this vault and that the item’s domain matches the website.";
 "没有已授权的匹配凭据" = "No authorized credentials match this service";
-"没有找到包含「%@」的条目。" = "No items found matching \"%@\".";
+"已删除条目仅按标题搜索。" = "Deleted items are searched by title only.";
+"没有可显示的条目" = "No Items to Display";
 "浅色" = "Light";
 "涉及的条目（%d）" = "Affected Items (%d)";
 "深色" = "Dark";
@@ -742,7 +744,7 @@
 "签名算法" = "Signing Algorithm";
 "算法支持" = "Algorithm Support";
 "箱名" = "Vault Name";
-"箱名创建后固定，用于备份和恢复。" = "You’ll need this name for backups and recovery. You can’t change it after creating the vault.";
+"使用易于辨认的名称，方便在备份和恢复时区分保险箱。" = "Choose a name you’ll recognize when backing up or restoring this vault.";
 "箱名和导出时间（本地时间）" = "Vault name and export time (local time)";
 "类型" = "Type";
 "粘贴私钥" = "Paste private key";
@@ -825,7 +827,6 @@
 "输入用户名或邮箱" = "Enter username or email";
 "输入账号" = "Enter account";
 "返回全部条目" = "Back to All Items";
-"这个名称已被使用。" = "This name is already in use.";
 "这把 SEP 密钥需要原设备的 Touch ID。请打开盖子或使用已配对的 Touch ID 键盘后重试。" = "This key requires Touch ID on the original Mac. Open the lid or connect a paired Touch ID keyboard, then try again.";
 "连接" = "Connections";
 "连续字母或数字" = "Sequential letters or numbers";
@@ -1250,6 +1251,7 @@
 "SSH 仅保留最近 %d 条签名记录。" = "Only the latest %d SSH signing records are kept.";
 "CLI 和 MCP 合计保留最近 %d 条记录。" = "Only the latest %d CLI and MCP events are kept across both sources.";
 "清除筛选" = "Clear Filters";
+"重置来源和结果" = "Reset Source and Result";
 "环境变量授权" = "Environment Variable Access";
 "记录编号" = "Event ID";
 "记录读取不完整" = "Some Records Are Unavailable";
@@ -1504,7 +1506,6 @@
 "%@（云端）" = "%@ (Cloud)";
 "本机名称" = "Local Name";
 "本机已有同名保险箱，请为导入的保险箱选择本机名称。" = "A vault on this device already has that name. Choose a local name for the imported vault.";
-"请输入有效且未使用的保险箱名称。" = "Enter a valid vault name that isn't already in use.";
 "更多恢复选项" = "More Recovery Options";
 "解锁以管理同步" = "Unlock to Manage Sync";
 "查看同步详情" = "View Sync Details";
@@ -1750,3 +1751,5 @@
 "应用" = "App";
 "进程" = "Process";
 "详情" = "Details";
+"无法读取已保存的配对。这里只显示已核实的在线连接。" = "Can’t load saved pairings. Only verified online connections are shown.";
+"没有匹配的条目或命令" = "No Matching Items or Commands";

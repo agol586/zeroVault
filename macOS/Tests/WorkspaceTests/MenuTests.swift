@@ -167,6 +167,35 @@ final class MenuTests: XCTestCase {
         XCTAssertEqual(model.clipboardSeconds, 0)
     }
 
+    func testLeavingCopiedItemEndsCountdownWithoutClearingUnrelatedWrites() async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let model = try await unlockedMenuModel(clipboard: board)
+        defer { model.lock() }
+        let first = Revision(id: UUID(), item: UUID(), parents: [],
+                             value: Entry(kind: .secret, title: "Mock A", secret: "mock-a"))
+        let other = Revision(id: UUID(), item: UUID(), parents: [],
+                             value: Entry(kind: .secret, title: "Mock B", secret: "mock-b"))
+        model.heads = [first, other]
+        model.itemID = first.item
+        XCTAssertTrue(model.copySecret("mock-a", from: first, session: model.session))
+        model.itemID = first.item
+        XCTAssertEqual(board.string(forType: .string), "mock-a")
+        model.itemID = other.item
+        XCTAssertNil(board.string(forType: .string))
+        XCTAssertEqual(model.clipboardSeconds, 0)
+
+        // A context-menu copy can come from a different row than the selection.
+        XCTAssertTrue(model.copySecret("mock-a", from: first, session: model.session))
+        model.itemID = first.item
+        XCTAssertEqual(board.string(forType: .string), "mock-a")
+        board.clearContents()
+        XCTAssertTrue(board.setString("mock-external", forType: .string))
+        model.itemID = nil
+        XCTAssertEqual(board.string(forType: .string), "mock-external")
+        XCTAssertNil(model.clipboardChange)
+    }
+
     func testClipboardTracksOnlyTheCopiedEntryAndPreservesExternalWrites() async throws {
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }

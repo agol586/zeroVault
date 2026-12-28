@@ -236,17 +236,20 @@ struct CLIPromptView: View {
             if let explanation = request.unlockExplanation {
                 Text(explanation).font(.callout).fixedSize(horizontal: false, vertical: true)
             }
-            ScrollView {
-                VStack(alignment: .leading, spacing: 8) {
-                    if let peer = request.peer {
-                        LabeledContent(L("调用进程"), value: "\(peer.identifier) · PID \(peer.pid)")
-                    }
-                    LabeledContent(L("保险箱"), value: request.vault)
-                    if let target = request.target { VaultIDRow(id: target.id) }
+            let identity = VStack(alignment: .leading, spacing: 8) {
+                if let peer = request.peer {
+                    LabeledContent(L("调用进程"), value: "\(peer.identifier) · PID \(peer.pid)")
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .textSelection(.enabled)
-            }.frame(height: 144)
+                LabeledContent(L("保险箱"), value: request.vault)
+                if let target = request.target { VaultIDRow(id: target.id) }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .textSelection(.enabled)
+            ViewThatFits(in: .vertical) {
+                identity.fixedSize(horizontal: false, vertical: true)
+                ScrollView { identity }.frame(height: 144)
+            }
+            .frame(maxHeight: 144)
             .padding(12)
             .background(VaultPalette.card, in: RoundedRectangle(cornerRadius: 10))
             SecureField(L("保险箱主密码"), text: $password)

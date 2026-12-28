@@ -108,6 +108,14 @@ extension VaultWindow {
                 SecureField(L("主密码"), text: $password).vaultPlainTextInput()
                     .textFieldStyle(.roundedBorder).focused($passwordFocused)
                     .onSubmit { unlock(origin) }
+                    #if os(macOS)
+                    .onChange(of: model.activity) { previous, activity in
+                        if previous == .unlocking, activity == nil, model.error != nil,
+                           phase == .active, model.panel == nil, model.unlockSelection == origin {
+                            passwordFocused = true
+                        }
+                    }
+                    #endif
                     .task {
                         #if os(macOS)
                         passwordFocused = true

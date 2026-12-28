@@ -1410,6 +1410,8 @@ final class ActivityTests: XCTestCase {
         failed.trace = trace
         XCTAssertTrue(after.links(for: .access(failed)).reviewAccess)
         var partial = AccessState()
+        partial.mcp = try await store.mcpStatus(session)
+        XCTAssertEqual(partial.mcp?.savedPairingsUnavailable, true)
         partial.updateGrants(try await store.grantSnapshot(session))
         XCTAssertEqual(partial.grantIssue, .rules)
         XCTAssertEqual(partial.currentGrants, [other])
@@ -1419,6 +1421,8 @@ final class ActivityTests: XCTestCase {
         try await store.revokeAllCLIAuthorizations(session)
         let restored = await ActivitySnapshot.read(store, session: session)
         XCTAssertNil(restored.grantIssue)
+        partial.mcp = try await store.mcpStatus(session)
+        XCTAssertEqual(partial.mcp?.savedPairingsUnavailable, false)
         XCTAssertNil(restored.links(for: remaining).grant)
         XCTAssertFalse(restored.links(for: .access(failed)).reviewAccess)
         XCTAssertEqual(restored.links(for: revoked).original?.id, grant.id)
@@ -1607,5 +1611,18 @@ extension ActivityTests {
                 XCTAssertNil(row.decisionStep.time)
             }
         }
+    }
+
+    func testResetLogFiltersKeepsLinkedActivityAndTimelinePreference() {
+        let scope = ActivityScope.item(UUID(), "Mock")
+        var navigation = ActivityNavigation(scope: scope, source: .cli, outcome: .failed)
+        navigation.showsTimeline = false
+        XCTAssertTrue(navigation.hasLogFilters)
+        navigation.resetLogFilters()
+        XCTAssertFalse(navigation.hasLogFilters)
+        XCTAssertNil(navigation.source)
+        XCTAssertNil(navigation.outcome)
+        XCTAssertEqual(navigation.scope, scope)
+        XCTAssertFalse(navigation.showsTimeline)
     }
 }

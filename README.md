@@ -26,7 +26,9 @@ Mac 版需要搭载 Apple 芯片并运行 macOS 15 或更新版本。支持 iOS 
 2. 创建保险箱并设置主密码。解锁后点「新建条目」，用「登录凭据」保存账号和密码，用「私密文本」保存 API Key、Token、恢复码或多行文本。
 3. 在 Mac 上，打开右上角「… → 导出加密备份…」保存 `.zvbackup`。恢复时选择菜单栏「保险箱 → 从备份恢复…」。[合并和独立恢复](docs/vault-format.md#备份与恢复)
 
-在 Mac 上试界面时，可给 Debug 版加 `--tag-sample` 或 `--pro-sample`。这两个示例箱的密码分别是 `tag-demo-passphrase` 和 `pro-demo-passphrase`，示例钱包使用占位地址。
+在 Mac 上试界面时，给 Debug 版加 `--library-sample`，会在临时目录新建并打开含全部九类 mock 条目的 `DefaultVault`，锁定后用 `default-vault-demo-passphrase` 解锁。每次启动都生成新箱，请勿存放真实资料。
+
+也可给 Debug 版加 `--tag-sample` 或 `--pro-sample`。这两个示例箱的密码分别是 `tag-demo-passphrase` 和 `pro-demo-passphrase`，示例钱包使用占位地址。
 
 在 Mac 的 Debug 版打开菜单栏「开发 → 在 DefaultVault 生成各类型示例条目」。首次点击会创建独立的 `DefaultVault`，示例箱初始口令为 `default-vault-demo-passphrase`。每次点击都会追加一批带批次编号的 mock 条目，每种类型 2–5 条。
 

@@ -202,7 +202,7 @@ struct VaultWindow: View {
 
     var visibleGroups: [(item: UUID, versions: [Revision])] {
         if !hasActiveFilters { return model.groups }
-        let query = self.query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let query = searchTerm
         let groups = model.allGroups.compactMap { group -> (item: UUID, versions: [Revision])? in
             let deleted = group.versions.isDeletedItem
             if deletedOnly {

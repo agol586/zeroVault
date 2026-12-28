@@ -1208,6 +1208,9 @@ final class CLIAuthorizationTests: XCTestCase {
         let db = try Database(await f.store.url(f.session.box.name))
         let rules = try XCTUnwrap(db.localBlob("cli_rules"))
         try db.setLocalBlob("cli_rules", Data([1]))
+        let partial = try await f.store.mcpStatus(f.session)
+        XCTAssertTrue(partial.savedPairingsUnavailable)
+        XCTAssertEqual(partial.connections, [pair.info])
         clock.withLock { $0 = deadline }
         do {
             _ = try await f.store.activeGrants(f.session)
@@ -1218,6 +1221,7 @@ final class CLIAuthorizationTests: XCTestCase {
         let remaining = try await f.store.activeGrants(f.session)
         XCTAssertEqual(remaining.map(\.id), initial.filter { $0.expires == nil }.map(\.id))
         let status = try await f.store.mcpStatus(f.session)
+        XCTAssertFalse(status.savedPairingsUnavailable)
         XCTAssertEqual(status.connections, [pair.info])
         let events = try await f.store.cliAudit(f.session).filter { $0.result == .expired }
         XCTAssertEqual(events.compactMap { $0.trace?.grantID }, [temporary.id])

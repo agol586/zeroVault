@@ -73,10 +73,14 @@ extension VaultWindow {
                     .font(.callout.weight(.medium))
                     .foregroundStyle(selected ? Color.primary : color)
                     .frame(width: 17).accessibilityHidden(true)
-                Text(title).fontWeight(selected ? .semibold : .regular).lineLimit(1)
+                Text(title).fontWeight(selected ? .semibold : .regular)
+                    .lineLimit(2).minimumScaleFactor(0.9)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
                 if let count {
                     Text(count.formatted()).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        .fixedSize()
                 }
             }
             .vaultSidebarRow(selected: selected)
@@ -226,7 +230,10 @@ extension VaultWindow {
             }
             .lineLimit(1)
             Spacer(minLength: 0)
-        }.contentShape(Rectangle()).help(status)
+        }
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+        .help(status)
     }
     #endif
 
@@ -324,7 +331,8 @@ extension VaultWindow {
             } else {
                 VaultGlyph(symbol: "lock", color: VaultPalette.steel, size: 30)
             }
-            Text(box.name).font(.callout.weight(.medium)).lineLimit(1)
+            Text(verbatim: box.name).font(.callout.weight(.medium))
+                .lineLimit(1).minimumScaleFactor(0.9).truncationMode(.middle)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(session?.box == box ? L("%@，已解锁", box.name) : L("%@，已锁定", box.name))
@@ -399,7 +407,7 @@ extension VaultWindow {
                 Button(L("切换时锁定原箱…")) { model.requestSingleMode() }
             }
         } label: {
-            HStack(spacing: 8) {
+            HStack(spacing: 4) {
                 if let selected = model.selected {
                     sidebarBoxLabel(selected)
                 } else {
@@ -411,7 +419,7 @@ extension VaultWindow {
                     .foregroundStyle(.secondary)
                     .accessibilityHidden(true)
             }
-            .padding(.horizontal, 10).padding(.vertical, 4)
+            .padding(.horizontal, 7).padding(.vertical, 4)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(.quaternary, in: RoundedRectangle(cornerRadius: 11))
             .contentShape(Rectangle())
@@ -419,7 +427,8 @@ extension VaultWindow {
         .menuStyle(.button)
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
-        .help(model.session.map { L("已解锁 · 剩余 %d 分钟", $0.remainingMinutes) } ?? L("切换保险箱"))
+        .help([model.selected?.name, model.session.map { L("已解锁 · 剩余 %d 分钟", $0.remainingMinutes) } ?? L("切换保险箱")]
+            .compactMap { $0 }.joined(separator: "\n"))
         .accessibilityLabel(L("切换保险箱"))
         .accessibilityValue(model.selected.map {
             model.session?.box == $0 ? L("%@，已解锁", $0.name) : L("%@，已锁定", $0.name)

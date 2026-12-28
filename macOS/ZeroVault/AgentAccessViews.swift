@@ -186,6 +186,10 @@ struct AgentSessionsView: View {
                 Button(L("重试"), systemImage: "arrow.clockwise", action: refresh)
             } else if access.mcp == nil {
                 ProgressView().controlSize(.small)
+            } else if access.mcp?.savedPairingsUnavailable == true {
+                Label(L("无法读取已保存的配对。这里只显示已核实的在线连接。"), systemImage: "exclamationmark.circle")
+                    .foregroundStyle(VaultPalette.warning)
+                Button(L("重试"), systemImage: "arrow.clockwise", action: refresh)
             } else if visible.isEmpty && access.mcp?.paused == false {
                 Text(connectionID == nil ? L("当前保险箱没有配对连接") : L("连接已结束")).foregroundStyle(.secondary)
             }
@@ -203,7 +207,7 @@ struct AgentSessionsView: View {
                     let related = access.currentGrants.filter { $0.connectionID == pair.id }
                     if access.grants == nil {
                         Text(L("关联授权数量未知"))
-                    } else if related.isEmpty && !pair.isSaved {
+                    } else if related.isEmpty && !pair.offline {
                         Text(L("已配对，暂无有效授权"))
                     } else {
                         ForEach(related) { grant in

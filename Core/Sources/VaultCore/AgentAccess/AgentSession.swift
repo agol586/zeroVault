@@ -3,6 +3,7 @@ import Foundation
 public struct MCPStatus: Equatable, Sendable {
     public let connections: [MCPConnectionInfo]
     public let paused: Bool
+    public let savedPairingsUnavailable: Bool
 
     public func relatedIDs(_ id: UUID) -> Set<UUID> {
         guard let trust = connections.first(where: { $0.id == id })?.trustID else { return [id] }
@@ -40,8 +41,10 @@ extension VaultStore {
         _ = try key(session)
         let active = mcpPairs.values.filter { $0.session == session && isActiveMCP($0) }.map(\.info)
         let online = Set(active.compactMap(\.trustID))
-        let offline = (try? savedPairings(session.box))?.filter { !online.contains($0.id) }.map(\.offlineInfo) ?? []
-        return MCPStatus(connections: (active + offline).sorted { $0.id.uuidString < $1.id.uuidString }, paused: agentsPaused)
+        let saved = try? savedPairings(session.box)
+        let offline = saved?.filter { !online.contains($0.id) }.map(\.offlineInfo) ?? []
+        return MCPStatus(connections: (active + offline).sorted { $0.id.uuidString < $1.id.uuidString },
+                         paused: agentsPaused, savedPairingsUnavailable: saved == nil)
     }
 
     private func savedPairings(_ box: Box) throws -> [MCPTrust] {

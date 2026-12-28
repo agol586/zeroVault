@@ -455,6 +455,20 @@ struct LocalVaultChangeSheet: View {
     @State private var problem: String?
     @State private var submitting = false
 
+    private var nameCheck: VaultNameCheck {
+        let others = model.boxes.filter { $0.id != session.box.id }
+        return VaultNameCheck(name, localNames: Set(others.map { VaultName.key($0.name) }))
+    }
+
+    private var pendingChange: VaultWorkspace.LocalVaultChange? {
+        if removing {
+            guard let review, review.canRemove else { return nil }
+            return .remove(review)
+        }
+        guard let proposed = nameCheck.value, proposed != session.box.name else { return nil }
+        return .rename(proposed)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text(removing ? L("从本机移除保险箱") : L("重命名保险箱")).font(.title2.bold())
@@ -476,6 +490,7 @@ struct LocalVaultChangeSheet: View {
             } else {
                 Text(L("保险箱 ID 保持不变。若使用本机别名，只会更改别名。其他保险箱的新名称会在重新解锁并同步后更新到其他设备。请更新引用旧箱名的项目配置。"))
                 TextField(L("新保险箱名称"), text: $name)
+                nameCheck.warning
             }
             SecureField(L("当前保险箱主密码"), text: $password).vaultPlainTextInput()
             if model.cloudBusy { Text(L("请等待本箱同步操作结束。")).foregroundStyle(.secondary) }
@@ -486,11 +501,10 @@ struct LocalVaultChangeSheet: View {
                 Button(L("取消")) { dismiss() }.keyboardShortcut(.cancelAction)
                 if removing {
                     Button(L("从本机移除…"), role: .destructive) { confirming = true }
-                        .disabled(password.isEmpty || review?.canRemove != true || model.busy || model.cloudBusy)
+                        .disabled(password.isEmpty || pendingChange == nil || model.busy || model.cloudBusy)
                 } else {
-                    let proposed = try? VaultName.display(name)
                     Button(L("重命名"), action: submit).keyboardShortcut(.defaultAction)
-                        .disabled(password.isEmpty || model.busy || model.cloudBusy || proposed == nil || proposed == session.box.name)
+                        .disabled(password.isEmpty || pendingChange == nil || model.busy || model.cloudBusy)
                 }
             }
         }
@@ -514,6 +528,7 @@ struct LocalVaultChangeSheet: View {
 
     private func submit() {
         guard !submitting, !password.isEmpty, !model.busy, !model.cloudBusy else { return }
+        guard let change = pendingChange else { return }
         submitting = true
         problem = nil
         let submitted = password
@@ -521,11 +536,6 @@ struct LocalVaultChangeSheet: View {
         Task {
             defer { submitting = false }
             do {
-                let change: VaultWorkspace.LocalVaultChange
-                if removing {
-                    guard let review, review.canRemove else { throw VaultError.changed }
-                    change = .remove(review)
-                } else { change = .rename(name) }
                 try await model.changeLocalVault(session, change: change, password: submitted)
                 dismiss()
             } catch VaultError.changed where removing {

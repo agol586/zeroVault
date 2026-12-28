@@ -1525,14 +1525,8 @@ struct CloudImportRow: View {
         _name = State(initialValue: L("%@（云端）", base))
     }
 
-    static func validateName(_ input: String, localNames: Set<String>) throws -> String {
-        let name = try VaultName.display(input)
-        guard !localNames.contains(VaultName.key(name)) else { throw VaultError.duplicate }
-        return name
-    }
-
     private var nameConflict: Bool { match.nameConflict || localNames.contains(VaultName.key(match.box.name)) }
-    private var validName: String? { try? Self.validateName(name, localNames: localNames) }
+    private var nameCheck: VaultNameCheck { VaultNameCheck(name, localNames: localNames) }
 
     var importLabel: String {
         if nameConflict || sameRemoteName {
@@ -1556,14 +1550,12 @@ struct CloudImportRow: View {
                     Text(L("本机已有同名保险箱，请为导入的保险箱选择本机名称。"))
                         .font(.footnote).foregroundStyle(.secondary)
                     TextField(L("本机名称"), text: $name)
-                    if validName == nil {
-                        Text(L("请输入有效且未使用的保险箱名称。")).font(.footnote).foregroundStyle(VaultPalette.warning)
-                    }
+                    nameCheck.warning
                 }
-                Button(L("导入")) { importVault(match.id, nameConflict ? validName : nil) }
+                Button(L("导入")) { importVault(match.id, nameConflict ? nameCheck.value : nil) }
                     .buttonStyle(.bordered)
                     .accessibilityLabel(importLabel)
-                    .disabled(nameConflict && validName == nil)
+                    .disabled(nameConflict && nameCheck.value == nil)
             }
         }
     }

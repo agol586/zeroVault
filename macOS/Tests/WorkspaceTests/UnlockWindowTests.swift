@@ -604,8 +604,8 @@ final class WorkspaceIntegrationTests: XCTestCase {
             }
             XCTAssertEqual(labels.count, 2)
         }
-        XCTAssertThrowsError(try CloudImportRow.validateName("  MOCK VAULT ", localNames: ["mock vault"]))
-        XCTAssertEqual(try CloudImportRow.validateName(" Mock Vault (Cloud) ", localNames: ["mock vault"]), "Mock Vault (Cloud)")
+        XCTAssertNil(VaultNameCheck("  MOCK VAULT ", localNames: ["mock vault"]).value)
+        XCTAssertEqual(VaultNameCheck(" Mock Vault (Cloud) ", localNames: ["mock vault"]).value, "Mock Vault (Cloud)")
     }
 
     func testCloudCopyRemovalCanStartEnabledAndBindsReviewToSession() async throws {

@@ -77,6 +77,13 @@ final class SensitiveDetailTests: XCTestCase {
         try await settle()
         let copied = try XCTUnwrap(board.string(forType: .string))
         XCTAssertTrue(try SSHIdentity(copied).publicBlob == SSHIdentity(entry.secret).publicBlob)
+        model.itemID = nil
+        XCTAssertNil(board.string(forType: .string))
+        XCTAssertEqual(model.clipboardSeconds, 0)
+        model.itemID = item
+        binding.requestSSHPrivateKey(revision, session: session, model: model, copy: true)
+        try await settle()
+        XCTAssertNotNil(board.string(forType: .string))
         model.lock()
         XCTAssertTrue(board.string(forType: .string) == nil)
     }

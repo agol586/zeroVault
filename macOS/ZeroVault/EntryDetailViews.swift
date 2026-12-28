@@ -155,6 +155,10 @@ extension Binding where Value == DetailAccess {
     }
 }
 
+extension HardwareInventory {
+    var hasRecoveryDetails: Bool { !pin.isEmpty || !puk.isEmpty || !recovery.isEmpty }
+}
+
 struct AssetSummary: View {
     let entry: Entry
     let revision: Revision
@@ -441,14 +445,16 @@ struct AssetSummary: View {
                     .foregroundStyle(services.isEmpty ? .secondary : .primary)
                     .textSelection(.enabled)
             }
-            HStack {
-                reveal
-                Spacer(minLength: 0)
-                if revealed != nil {
-                    Text(L("20 秒后自动隐藏")).font(.footnote).foregroundStyle(.secondary)
+            if let hardware = entry.hardware, hardware.hasRecoveryDetails {
+                HStack {
+                    reveal
+                    Spacer(minLength: 0)
+                    if revealed != nil {
+                        Text(L("20 秒后自动隐藏")).font(.footnote).foregroundStyle(.secondary)
+                    }
                 }
+                .padding(.vertical, 10)
             }
-            .padding(.vertical, 10)
             if let h = revealed?.hardware {
                 Divider()
                 hardwareField("PIN", value: h.pin, copyTitle: L("复制 PIN"))
